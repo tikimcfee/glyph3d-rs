@@ -7,9 +7,9 @@
 //!   `(table_tag28 << 36) | (slot_gen20 << 16) | slot16`.
 //! - Slot `0` is reserved and never allocated (`HotHandle::NULL == HotHandle(0)` is always
 //!   invalid).
-//! - Each table derives a unique non-zero 28-bit `table_tag` via SplitMix64 over a monotonic
-//!   instance sequence and table address, so handles minted by table A fail validation against
-//!   table B on the very first compare — even for slot 1, gen 1.
+//! - Each table gets a deterministic, monotonically assigned non-zero 28-bit `table_tag`
+//!   (distinct across up to `2^28 - 1` tables in one process), so handles minted by table A fail
+//!   validation against table B on the very first compare — even for slot 1, gen 1.
 //! - The 20-bit per-slot generation advances on every release (`1..=SLOT_GEN_MAX`) and **never
 //!   wraps**: releasing a slot at `SLOT_GEN_MAX` parks it permanently `FREE` at `slot_gen = 0`
 //!   off the free list, so a stale gen-1 handle can never alias a later occupant.
@@ -67,23 +67,9 @@ fn current_tid() -> u64 {
 }
 
 #[inline]
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
-}
-
-#[inline]
-fn derive_table_tag(salt: u64) -> u32 {
+fn derive_table_tag() -> u32 {
     let seq = NEXT_TABLE_ID.fetch_add(1, Ordering::Relaxed);
-    let mixed = splitmix64(salt ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    let tag = (mixed as u32) & HOT_TABLE_TAG_MAX;
-    if tag == 0 {
-        1
-    } else {
-        tag
-    }
+    (((seq - 1) % (HOT_TABLE_TAG_MAX as u64)) as u32) + 1
 }
 
 #[inline]
@@ -217,13 +203,12 @@ struct ErasedBox {
     drop_fn: unsafe fn(*mut u8),
 }
 
-// SAFETY: `HotTable` enforces thread affinity via `owner_tid`: non-`Send` values can only be
-// inserted via `insert_pinned` (`owner_tid == creator_tid`), so they are only ever accessed or
-// removed on their creating thread; `insert_shared` requires `T: Send + 'static`.
+// SAFETY: `ErasedBox::new` requires `T: Send + 'static`, so ownership (and dropping via `Drop`)
+// may safely move across threads.
 unsafe impl Send for ErasedBox {}
 
 impl ErasedBox {
-    fn new<T: 'static>(value: T) -> Self {
+    fn new<T: Send + 'static>(value: T) -> Self {
         unsafe fn drop_typed<T>(raw: *mut u8) {
             // SAFETY: `raw` was produced by `Box::into_raw(Box::new(value)).cast::<u8>()`.
             let _ = unsafe { Box::from_raw(raw.cast::<T>()) };
@@ -276,6 +261,9 @@ struct HotSlot {
     owner_tid: AtomicU64,
     /// ABA-safe intrusive free-list link (`0` = end of list).
     next_free: AtomicU32,
+    /// Exact Rust [`TypeId`] bound to the current slot generation (persists while `TAKEN` so
+    /// [`HotTable::try_put`] cannot swap a different same-size type into a leased slot).
+    slot_type_id: UnsafeCell<Option<TypeId>>,
     /// Payload accessed strictly under exclusive `BUSY` or `FREE`-reserved ownership.
     payload: UnsafeCell<Option<ErasedBox>>,
 }
@@ -290,6 +278,7 @@ impl HotSlot {
             abi_hi: AtomicU64::new(0),
             owner_tid: AtomicU64::new(0),
             next_free: AtomicU32::new(0),
+            slot_type_id: UnsafeCell::new(None),
             payload: UnsafeCell::new(None),
         }
     }
@@ -316,11 +305,12 @@ pub struct HotTable {
     free_head: AtomicU64,
 }
 
-// SAFETY: `HotSlot` coordinates all mutations through atomic `state_word` transitions
-// (`FREE`/`IDLE`/`TAKEN`/`BUSY`), atomic descriptor fields, and `owner_tid` thread pinning.
+// SAFETY: `HotSlot` coordinates all payload and `slot_type_id` mutations through atomic
+// `state_word` transitions (`FREE`/`IDLE`/`TAKEN`/`BUSY`), atomic descriptor fields, and
+// `owner_tid` thread affinity. Every stored payload is `T: Send + 'static`.
 unsafe impl Sync for HotTable {}
-// SAFETY: `HotTable` may move across threads while thread-pinned slots remain restricted to their
-// creator's `current_tid()` on every access/removal and `Drop` only runs with `&mut self`.
+// SAFETY: Every payload stored in `HotTable` is `T: Send + 'static`, so moving or dropping the
+// table on another thread is sound.
 unsafe impl Send for HotTable {}
 
 struct RestoreStateGuard<'a> {
@@ -369,8 +359,7 @@ impl HotTable {
             vec.push(HotSlot::empty());
         }
         let slots = vec.into_boxed_slice();
-        let salt = slots.as_ptr() as usize as u64;
-        let table_tag = derive_table_tag(salt);
+        let table_tag = derive_table_tag();
         Self {
             table_tag,
             slots,
@@ -385,16 +374,22 @@ impl HotTable {
         self.slots.len() - 1
     }
 
-    /// This table's unique non-zero 28-bit identity tag.
+    /// This table's deterministic non-zero 28-bit identity tag (distinct across up to
+    /// `HOT_TABLE_TAG_MAX` tables created in one process).
     #[must_use]
     pub fn table_tag(&self) -> u32 {
         self.table_tag
     }
 
-    /// Insert a thread-pinned value tagged with `abi`. Only the inserting thread may access or
-    /// remove it. Returns `Err(value)` without dropping `value` if the table is full or every
-    /// slot has retired.
-    pub fn insert_pinned<T: 'static>(&self, value: T, abi: AbiDigest) -> Result<HotHandle, T> {
+    /// Insert a thread-pinned value (`T: Send + 'static`) tagged with `abi`. Only the inserting
+    /// thread may access, lease, or remove it (enforced via `owner_tid` affinity; `T: Send`
+    /// ensures dropping the table itself on another thread remains sound). Returns `Err(value)`
+    /// without dropping `value` if the table is full or every slot has retired.
+    pub fn insert_pinned<T: Send + 'static>(
+        &self,
+        value: T,
+        abi: AbiDigest,
+    ) -> Result<HotHandle, T> {
         self.insert_inner(value, abi, current_tid())
     }
 
@@ -409,7 +404,7 @@ impl HotTable {
         self.insert_inner(value, abi, OWNER_SHARED)
     }
 
-    fn insert_inner<T: 'static>(
+    fn insert_inner<T: Send + 'static>(
         &self,
         value: T,
         abi: AbiDigest,
@@ -427,6 +422,7 @@ impl HotTable {
         // SAFETY: `reserve_slot` grants exclusive ownership of this `FREE` slot until we publish
         // `STATE_IDLE` with `Release`.
         unsafe {
+            *slot.slot_type_id.get() = Some(TypeId::of::<T>());
             *slot.payload.get() = Some(ErasedBox::new(value));
         }
         slot.state_word
@@ -505,8 +501,11 @@ impl HotTable {
 
     /// Restore a value leased by [`Self::try_take`], transitioning `TAKEN -> IDLE`.
     /// Returns `Err(value)` without dropping `value` if `handle` is not currently `TAKEN` or no
-    /// longer matches `(T, abi, owner)`.
-    pub fn try_put<T: 'static>(
+    /// longer matches `(TypeId::of::<T>(), abi, owner)`.
+    ///
+    /// Note: a slot left in `TAKEN` cannot be removed via [`Self::try_remove`] or
+    /// [`Self::try_drop`] until restored via [`Self::try_put`].
+    pub fn try_put<T: Send + 'static>(
         &self,
         handle: HotHandle,
         abi: AbiDigest,
@@ -516,7 +515,8 @@ impl HotTable {
             Some(slot) => slot,
             None => return Err(value),
         };
-        // SAFETY: slot is exclusively `BUSY` (transitioned from `TAKEN`) and metadata matches.
+        // SAFETY: slot is exclusively `BUSY` (transitioned from `TAKEN`) and `slot_type_id`
+        // matched `TypeId::of::<T>()`.
         unsafe {
             *slot.payload.get() = Some(ErasedBox::new(value));
         }
@@ -574,6 +574,27 @@ impl HotTable {
         };
         let gen48 = handle.gen48();
         let tid = current_tid();
+
+        // Pre-CAS check: reject stale generations and wrong-owner / wrong-ABI / wrong-layout
+        // probes BEFORE touching `STATE_BUSY`, so foreign threads probing a pinned handle cannot
+        // inflict spurious `Busy` on its legitimate owner.
+        let before = slot.state_word.load(Ordering::Acquire);
+        if (before >> GEN_SHIFT) != gen48 {
+            return ClaimOutcome::Invalid;
+        }
+        let pre_matches = slot.meta_matches(size_of::<T>(), align_of::<T>(), abi, tid);
+        let check = slot.state_word.load(Ordering::Acquire);
+        if (check >> GEN_SHIFT) != gen48 || !pre_matches {
+            return ClaimOutcome::Invalid;
+        }
+        let pre_state = check & STATE_MASK;
+        if pre_state == STATE_BUSY || pre_state == STATE_TAKEN {
+            return ClaimOutcome::Busy;
+        }
+        if pre_state != expected_state {
+            return ClaimOutcome::Invalid;
+        }
+
         let expected_word = pack_word(gen48, expected_state);
         let busy_word = pack_word(gen48, STATE_BUSY);
 
@@ -584,14 +605,16 @@ impl HotTable {
             Ordering::Acquire,
         ) {
             Ok(_) => {
-                // Exclusive `BUSY` ownership: validate atomic metadata + erased `TypeId`.
+                // Exclusive `BUSY` ownership: validate atomic metadata + exact `TypeId`.
                 let meta_ok = slot.meta_matches(size_of::<T>(), align_of::<T>(), abi, tid);
-                // SAFETY: exclusive `BUSY` ownership prevents concurrent access to `payload`.
+                // SAFETY: exclusive `BUSY` ownership prevents concurrent access to `slot_type_id`
+                // and `payload`.
                 let type_ok = meta_ok
                     && unsafe {
-                        (*slot.payload.get())
-                            .as_ref()
-                            .is_some_and(|b| b.type_id == TypeId::of::<T>())
+                        *slot.slot_type_id.get() == Some(TypeId::of::<T>())
+                            && (*slot.payload.get())
+                                .as_ref()
+                                .is_some_and(|b| b.type_id == TypeId::of::<T>())
                     };
                 if type_ok {
                     ClaimOutcome::Claimed(slot)
@@ -624,12 +647,27 @@ impl HotTable {
         let slot = self.slot_for(handle)?;
         let gen48 = handle.gen48();
         let tid = current_tid();
+
+        // Pre-CAS check avoids toggling `TAKEN -> BUSY` on wrong-owner/wrong-ABI probes.
+        let before = slot.state_word.load(Ordering::Acquire);
+        if (before >> GEN_SHIFT) != gen48 || (before & STATE_MASK) != STATE_TAKEN {
+            return None;
+        }
+        let pre_matches = slot.meta_matches(size_of::<T>(), align_of::<T>(), abi, tid);
+        let check = slot.state_word.load(Ordering::Acquire);
+        if (check >> GEN_SHIFT) != gen48 || !pre_matches {
+            return None;
+        }
+
         let taken_word = pack_word(gen48, STATE_TAKEN);
         let busy_word = pack_word(gen48, STATE_BUSY);
         slot.state_word
             .compare_exchange(taken_word, busy_word, Ordering::AcqRel, Ordering::Acquire)
             .ok()?;
-        if slot.meta_matches(size_of::<T>(), align_of::<T>(), abi, tid) {
+        let meta_ok = slot.meta_matches(size_of::<T>(), align_of::<T>(), abi, tid);
+        // SAFETY: exclusive `BUSY` ownership prevents concurrent access to `slot_type_id`.
+        let type_ok = meta_ok && unsafe { *slot.slot_type_id.get() == Some(TypeId::of::<T>()) };
+        if type_ok {
             Some(slot)
         } else {
             slot.state_word.store(taken_word, Ordering::Release);
@@ -695,6 +733,10 @@ impl HotTable {
 
     fn release_slot(&self, slot_idx: u16, gen48: u64) {
         let slot = &self.slots[slot_idx as usize];
+        // SAFETY: caller holds exclusive `BUSY` ownership of `slot`.
+        unsafe {
+            *slot.slot_type_id.get() = None;
+        }
         slot.size.store(0, Ordering::Relaxed);
         slot.align.store(0, Ordering::Relaxed);
         slot.abi_lo.store(0, Ordering::Relaxed);
@@ -802,9 +844,8 @@ impl ScopedHandleTable {
         let cap = initial_capacity.clamp(1, MAX_HOT_SLOTS);
         let mut slots = Vec::with_capacity(cap + 1);
         slots.push(ScopedSlot::empty()); // reserved slot 0
-        let salt = slots.as_ptr() as usize as u64;
         Self {
-            table_tag: derive_table_tag(salt),
+            table_tag: derive_table_tag(),
             slots,
             free_head: 0,
         }
@@ -1112,5 +1153,85 @@ mod tests {
         assert_eq!(h2.slot_gen(), h.slot_gen() + 1);
         assert_eq!(table.begin_borrow::<u64>(h, abi), ClaimOutcome::Invalid);
         table.unregister(h2);
+    }
+
+    #[test]
+    fn try_put_rejects_same_size_wrong_type_and_off_thread_drop_works() {
+        use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
+
+        let table = HotTable::with_capacity(4);
+        let abi = AbiDigest::for_contract("test::Word", "w:usize");
+        let h = table.insert_shared(7usize, abi).unwrap();
+        assert_eq!(table.try_take::<usize>(h, abi), ClaimOutcome::Claimed(7));
+
+        // Same size, same align, same ABI, DIFFERENT Rust TypeId -> must be rejected!
+        let wrong_val: isize = -7;
+        assert_eq!(table.try_put::<isize>(h, abi, wrong_val), Err(-7isize));
+        // Original type restores cleanly.
+        assert!(table.try_put::<usize>(h, abi, 42usize).is_ok());
+        assert_eq!(
+            table.try_with::<usize, _>(h, abi, |v| *v),
+            ClaimOutcome::Claimed(42)
+        );
+
+        // Moving a table with a thread-pinned `Send` payload to another thread and dropping it
+        // cleanly runs Drop (compile-time `T: Send` bound guarantees soundness).
+        #[derive(Debug)]
+        struct TrackDrop(Arc<AtomicUsize>);
+        impl Drop for TrackDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, AtomicOrd::SeqCst);
+            }
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        let moved_table = HotTable::with_capacity(2);
+        let _pinned = moved_table
+            .insert_pinned(TrackDrop(Arc::clone(&drops)), abi)
+            .unwrap();
+        std::thread::spawn(move || drop(moved_table))
+            .join()
+            .unwrap();
+        assert_eq!(drops.load(AtomicOrd::SeqCst), 1);
+    }
+
+    #[test]
+    fn foreign_probes_never_cause_spurious_busy_for_pinned_owner() {
+        use core::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
+
+        let table = Arc::new(HotTable::with_capacity(4));
+        let abi = AbiDigest::for_contract("test::Pinned", "x:u64");
+        let handle = table.insert_pinned(123u64, abi).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut workers = Vec::new();
+        for _ in 0..3 {
+            let t = Arc::clone(&table);
+            let s = Arc::clone(&stop);
+            workers.push(std::thread::spawn(move || {
+                while !s.load(AtomicOrd::Relaxed) {
+                    assert_eq!(
+                        t.try_with::<u64, _>(handle, abi, |v| *v),
+                        ClaimOutcome::Invalid
+                    );
+                }
+            }));
+        }
+
+        let mut busy = 0usize;
+        for _ in 0..50_000 {
+            match table.try_with::<u64, _>(handle, abi, |v| *v) {
+                ClaimOutcome::Claimed(123) => {}
+                ClaimOutcome::Busy => busy += 1,
+                other => panic!("unexpected owner outcome: {other:?}"),
+            }
+        }
+        stop.store(true, AtomicOrd::Relaxed);
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert_eq!(
+            busy, 0,
+            "foreign wrong-owner probes must never cause spurious Busy on pinned owner"
+        );
     }
 }

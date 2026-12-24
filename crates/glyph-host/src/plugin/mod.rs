@@ -251,8 +251,17 @@ impl UiPluginHost {
         match self.load_cdylib(path) {
             Ok((backend, target)) => {
                 let source = target.display().to_string();
-                self.last_path = Some(target);
-                Ok(self.install(backend, source, started, false))
+                match self.install(backend, source, started, false) {
+                    Ok(outcome) => {
+                        self.last_path = Some(target);
+                        Ok(outcome)
+                    }
+                    Err(e) => {
+                        log::warn!("stage ui plugin: install failed: {e}");
+                        self.last_error = Some(e.clone());
+                        Err(e)
+                    }
+                }
             }
             Err(e) => {
                 log::warn!("stage ui plugin: load failed: {e}");
@@ -314,8 +323,17 @@ impl UiPluginHost {
         label: &str,
     ) -> Result<PluginReloadOutcome, String> {
         let started = Instant::now();
+        let got_abi = backend.abi_digest();
+        if got_abi != UI_CHROME_ABI_DIGEST {
+            let msg = format!(
+                "plugin {label} ABI digest mismatch: got {got_abi}, expected {UI_CHROME_ABI_DIGEST}"
+            );
+            log::warn!("stage ui plugin: {msg}");
+            self.last_error = Some(msg.clone());
+            return Err(msg);
+        }
         match smoke_test(backend.as_ref()) {
-            Ok(()) => Ok(self.install(backend, label.to_owned(), started, true)),
+            Ok(()) => self.install(backend, label.to_owned(), started, true),
             Err(e) => {
                 let msg = format!("plugin {label} failed smoke test: {e}");
                 log::warn!("stage ui plugin: {msg}");
@@ -348,19 +366,26 @@ impl UiPluginHost {
         source: String,
         started: Instant,
         count_generation: bool,
-    ) -> PluginReloadOutcome {
+    ) -> Result<PluginReloadOutcome, String> {
         let name = backend.name().to_owned();
         let abi_digest = backend.abi_digest();
-        // Retire the evicted rollback slot before inserting so slot count stays bounded to <=2.
+        // Insert before mutating `active`/`previous` so an exhausted table leaves current state
+        // intact. (Table capacity is 8 and at most 2 slots stay live at rest, so space is
+        // guaranteed unless a single process retires all 8 * 1_048_575 slots.)
+        let handle = match self.table.insert_pinned(backend, abi_digest) {
+            Ok(h) => h,
+            Err(_) => {
+                return Err(
+                    "stage ui plugin generational handle table exhausted; restart Stage".to_owned(),
+                );
+            }
+        };
         if let Some(old_prev) = self.previous.take() {
             self.retire_installed(old_prev);
         }
         if let Some(old_active) = self.active.take() {
             self.previous = Some(old_active);
         }
-        let Ok(handle) = self.table.insert_pinned(backend, abi_digest) else {
-            panic!("UiPluginHost HotTable holds at most two live slots");
-        };
         self.active = Some(InstalledPlugin {
             handle,
             abi_digest,
@@ -379,14 +404,14 @@ impl UiPluginHost {
             "stage ui plugin: gen {} active: {name} ({source}, abi={digest_hex})",
             self.gen
         );
-        PluginReloadOutcome {
+        Ok(PluginReloadOutcome {
             gen: self.gen,
             name,
             path: source,
             abi_digest: digest_hex,
             reload_ms,
             generations_loaded: self.generations_loaded,
-        }
+        })
     }
 
     /// Revert immediately to compiled-in `glyph-ui` builders without restarting Stage.
@@ -1018,16 +1043,20 @@ pub struct PluginDescriptor {{
     magic: u32, abi_version: u32, kind: u32, descriptor_size: u32,
     abi_digest: AbiDigest, name_ptr: *const u8, name_len: usize,
 }}
+#[repr(transparent)]
+struct SyncDesc(PluginDescriptor);
+unsafe impl Sync for SyncDesc {{}}
 type HostWriteFn = extern "C" fn(*mut c_void, *const u8, usize) -> i32;
 static NAME: &[u8] = b"{name}";
 static OUTPUT: &[u8] = br##"{output}"##;
+static DESC: SyncDesc = SyncDesc(PluginDescriptor {{
+    magic: {magic}, abi_version: {abi_version}, kind: 1, descriptor_size: {descriptor_size},
+    abi_digest: AbiDigest {{ lo: {digest_lo}, hi: {digest_hi} }},
+    name_ptr: NAME.as_ptr(), name_len: NAME.len(),
+}});
 #[no_mangle]
-pub extern "C" fn glyph_plugin_descriptor() -> PluginDescriptor {{
-    PluginDescriptor {{
-        magic: {magic}, abi_version: {abi_version}, kind: 1, descriptor_size: {descriptor_size},
-        abi_digest: AbiDigest {{ lo: {digest_lo}, hi: {digest_hi} }},
-        name_ptr: NAME.as_ptr(), name_len: NAME.len(),
-    }}
+pub extern "C" fn glyph_plugin_descriptor() -> *const PluginDescriptor {{
+    &DESC.0 as *const PluginDescriptor
 }}
 #[no_mangle]
 pub extern "C" fn glyph_plugin_invoke(
@@ -1551,16 +1580,93 @@ pub extern "C" fn glyph_plugin_invoke(
         let err = host.load_from_path(Some(&bad_size)).unwrap_err();
         assert_baseline_kept(&host, &err, "descriptor_size mismatch");
 
-        // Stale v1 plugin rejected cleanly.
-        let bad_ver = build_cdylib(
-            &dir,
-            &CdylibSpec {
-                abi_version: 1,
-                ..good_spec("stale_v1", &output)
-            },
+        // Stale v1 plugin returning an actual smaller 16-byte header-only struct rejected cleanly
+        // without reading trailing bytes.
+        let header_only_src = format!(
+            r###"
+use std::ffi::c_void;
+#[repr(C)]
+pub struct HeaderOnly {{ magic: u32, abi_version: u32, kind: u32, descriptor_size: u32 }}
+static HDR: HeaderOnly = HeaderOnly {{ magic: {magic}, abi_version: 1, kind: 1, descriptor_size: 16 }};
+#[no_mangle]
+pub extern "C" fn glyph_plugin_descriptor() -> *const HeaderOnly {{ &HDR as *const HeaderOnly }}
+#[no_mangle]
+pub extern "C" fn glyph_plugin_invoke(_: u32, _: *const u8, _: usize, _: *mut c_void, _: extern "C" fn(*mut c_void, *const u8, usize) -> i32, _: *mut c_void, _: extern "C" fn(*mut c_void, *const u8, usize) -> i32) -> i32 {{ 0 }}
+"###,
+            magic = PLUGIN_ABI_MAGIC
         );
-        let err = host.load_from_path(Some(&bad_ver)).unwrap_err();
+        let header_rs = dir.join("stale_v1_header.rs");
+        fs::write(&header_rs, header_only_src).unwrap();
+        let stale_v1 = dir.join(&format!("libstale_v1_header.{EXT}"));
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+        assert!(std::process::Command::new(&rustc)
+            .args([
+                "--edition",
+                "2021",
+                "--crate-type",
+                "cdylib",
+                "-A",
+                "warnings",
+                "--crate-name",
+                "stale_v1_header",
+            ])
+            .arg("-o")
+            .arg(&stale_v1)
+            .arg(&header_rs)
+            .status()
+            .unwrap()
+            .success());
+        let err = host.load_from_path(Some(&stale_v1)).unwrap_err();
         assert_baseline_kept(&host, &err, "ABI version mismatch");
+
+        // Null descriptor pointer rejected cleanly before any dereference.
+        let null_src = r###"
+use std::ffi::c_void;
+#[no_mangle]
+pub extern "C" fn glyph_plugin_descriptor() -> *const c_void { core::ptr::null() }
+#[no_mangle]
+pub extern "C" fn glyph_plugin_invoke(_: u32, _: *const u8, _: usize, _: *mut c_void, _: extern "C" fn(*mut c_void, *const u8, usize) -> i32, _: *mut c_void, _: extern "C" fn(*mut c_void, *const u8, usize) -> i32) -> i32 { 0 }
+"###;
+        let null_rs = dir.join("null_desc.rs");
+        fs::write(&null_rs, null_src).unwrap();
+        let null_lib = dir.join(&format!("libnull_desc.{EXT}"));
+        assert!(std::process::Command::new(&rustc)
+            .args([
+                "--edition",
+                "2021",
+                "--crate-type",
+                "cdylib",
+                "-A",
+                "warnings",
+                "--crate-name",
+                "null_desc",
+            ])
+            .arg("-o")
+            .arg(&null_lib)
+            .arg(&null_rs)
+            .status()
+            .unwrap()
+            .success());
+        let err = host.load_from_path(Some(&null_lib)).unwrap_err();
+        assert_baseline_kept(&host, &err, "pointer is null");
+
+        // In-process backend with wrong ABI digest is rejected at load time (not deferred to draw).
+        struct WrongAbiBackend;
+        impl ByteSlicePlugin for WrongAbiBackend {
+            fn name(&self) -> &str {
+                "wrong-abi-backend"
+            }
+            fn abi_digest(&self) -> AbiDigest {
+                AbiDigest::from_words(UI_CHROME_ABI_DIGEST.lo ^ 1, UI_CHROME_ABI_DIGEST.hi)
+            }
+            fn invoke(&self, _op: u32, _input: &[u8]) -> Result<Vec<u8>, PluginCallError> {
+                Ok(Vec::new())
+            }
+        }
+        let err = host
+            .load_backend(Arc::new(WrongAbiBackend), "wrong-abi")
+            .unwrap_err();
+        assert_baseline_kept(&host, &err, "ABI digest mismatch");
     }
 
     #[test]

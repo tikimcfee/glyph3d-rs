@@ -39,22 +39,13 @@ pub use native_host::Host;
 mod native_host {
     use core::cell::RefCell;
     use core::marker::PhantomData;
-    use core::mem::{align_of, size_of};
 
     use glyph_plugin_abi::{AbiDigest, ClaimOutcome, HotHandle, ScopedHandleTable};
 
+    use super::LIVE_API_ABI_DIGEST;
+
     thread_local! {
         static TABLE: RefCell<ScopedHandleTable> = RefCell::new(ScopedHandleTable::new(16));
-    }
-
-    /// Derive a deterministic 128-bit ABI digest for native `Host<T>` scopes.
-    fn native_type_abi<T: 'static>() -> AbiDigest {
-        AbiDigest::for_struct_layout(
-            core::any::type_name::<T>(),
-            size_of::<T>(),
-            align_of::<T>(),
-            "glyph_live_api::native_host",
-        )
     }
 
     /// Scoped, non-reentrant, ABA-proof generational capability handle mirroring
@@ -106,9 +97,10 @@ mod native_host {
 
         /// Lend `object` to `f` synchronously on the current thread; every copy of the handle
         /// becomes stale (with its slot generation advanced) as soon as `with_scoped` returns or
-        /// unwinds.
+        /// unwinds. Tags the handle with compile-time [`LIVE_API_ABI_DIGEST`] (zero runtime
+        /// hashing; `ScopedHandleTable` also enforces exact `TypeId`, size, and alignment).
         pub fn with_scoped<R>(object: &mut T, f: impl FnOnce(Host<T>) -> R) -> R {
-            Self::with_scoped_abi(object, native_type_abi::<T>(), f)
+            Self::with_scoped_abi(object, LIVE_API_ABI_DIGEST, f)
         }
 
         /// Like [`Self::with_scoped`], tagging the handle with an explicit 128-bit [`AbiDigest`].
@@ -128,9 +120,9 @@ mod native_host {
         }
 
         /// Resolve this capability handle, checking liveness, table tag, generation, type/ABI
-        /// identity, and non-reentrancy.
+        /// identity, and non-reentrancy with zero runtime hashing.
         pub fn with<R>(self, f: impl FnOnce(&mut T) -> R) -> Result<R, String> {
-            match self.with_abi(native_type_abi::<T>(), f) {
+            match self.with_abi(LIVE_API_ABI_DIGEST, f) {
                 ClaimOutcome::Claimed(v) => Ok(v),
                 ClaimOutcome::Busy => Err("host handle is already borrowed (busy)".to_owned()),
                 ClaimOutcome::Invalid => {
@@ -444,10 +436,10 @@ impl HookKind {
 /// Canonical nominal identity of the `glyph-live-api` guest/host contract.
 pub const LIVE_API_NOMINAL_NAME: &str = "glyph_live_api::LiveCtx";
 
-/// Compile-time 128-bit BLAKE3 structural + nominal ABI digest covering `glyph-live-api`'s
-/// version and the compile-time `(size_of, align_of)` of every arena-crossing `Copy` type.
+/// Compile-time 128-bit BLAKE3 ABI digest binding `glyph-live-api`'s nominal version and the
+/// `(size_of, align_of)` of the 15 listed arena-crossing `Copy` data types.
 ///
-/// Any layout shift in `Text64`/`Text128`/`Text512`, `HookKind`, `WindowPoseInfo`,
+/// Any size/alignment shift in `Text64`/`Text128`/`Text512`, `HookKind`, `WindowPoseInfo`,
 /// `ProgramSummary`, `TerminalSummary`, `FleetAgentSummary`, `PoseOverride`, or the world
 /// snapshot/mesh structs flips this digest at compile time.
 pub const LIVE_API_ABI_DIGEST: AbiDigest = compute_live_api_abi_digest();

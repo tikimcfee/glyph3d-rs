@@ -843,8 +843,8 @@ mod relax_impl {
     use std::time::Instant;
 
     use glyph_live_api::{
-        AbiDigest, HookKind, HostSnapshot, HotHandle, LiveCtx, LiveEffect, ProgramSummary, Text128,
-        Text64, WindowPoseInfo, EVENT_COMMAND, EVENT_HIT, EVENT_IPC,
+        AbiDigest, ClaimOutcome, HookKind, HostSnapshot, HotHandle, LiveCtx, LiveEffect,
+        ProgramSummary, Text128, Text64, WindowPoseInfo, EVENT_COMMAND, EVENT_HIT, EVENT_IPC,
     };
     use glyph_ui::{validate_draw_list, UiDrawList};
 
@@ -1085,6 +1085,40 @@ mod relax_impl {
     }
 
     impl Inner {
+        fn register_handle(
+            registry: &LiveModuleRegistry,
+            name: &str,
+            gen: u64,
+            state_abi: Option<AbiDigest>,
+        ) -> HotHandle {
+            match registry.register(name, gen, state_abi) {
+                Ok(h) => h,
+                Err(e) => {
+                    log::warn!(
+                        "live runtime: failed to register handle for '{name}' gen={gen}: {e}"
+                    );
+                    HotHandle::NULL
+                }
+            }
+        }
+
+        fn validate_handle(registry: &LiveModuleRegistry, entry: &LoadedModule) -> bool {
+            matches!(
+                registry.validate(entry.handle, &entry.name, entry.gen, entry.state_abi),
+                ClaimOutcome::Claimed(())
+            )
+        }
+
+        fn sync_handle_generation(registry: &LiveModuleRegistry, entry: &LoadedModule) {
+            if !registry.update_generation(entry.handle, entry.gen, entry.state_abi) {
+                log::warn!(
+                    "live runtime: failed to update handle generation for '{}' gen={}",
+                    entry.name,
+                    entry.gen
+                );
+            }
+        }
+
         pub(super) fn new() -> Self {
             Self {
                 warmed: false,
@@ -1236,13 +1270,15 @@ mod relax_impl {
                         LoadAction::Loaded
                     };
                     if let Some(old) = self.modules.remove(name) {
-                        self.registry.retire(old.handle, old.state_abi);
+                        self.registry.retire(old.handle);
                         old.module.unload();
                     }
-                    entry.handle = self
-                        .registry
-                        .register(&entry.name, entry.gen, entry.state_abi)
-                        .unwrap_or(HotHandle::NULL);
+                    entry.handle = Self::register_handle(
+                        &self.registry,
+                        &entry.name,
+                        entry.gen,
+                        entry.state_abi,
+                    );
                     self.modules.insert(name.to_owned(), entry);
                     LoadVerdict {
                         ok: true,
@@ -1334,13 +1370,15 @@ mod relax_impl {
                     let hooks = restored.probed.names();
                     let has_state = restored.inst.is_some();
                     if let Some(old) = self.modules.remove(name) {
-                        self.registry.retire(old.handle, old.state_abi);
+                        self.registry.retire(old.handle);
                         old.module.unload();
                     }
-                    restored.handle = self
-                        .registry
-                        .register(&restored.name, restored.gen, restored.state_abi)
-                        .unwrap_or(HotHandle::NULL);
+                    restored.handle = Self::register_handle(
+                        &self.registry,
+                        &restored.name,
+                        restored.gen,
+                        restored.state_abi,
+                    );
                     self.modules.insert(name.to_owned(), restored);
                     (
                         prev_gen,
@@ -1385,12 +1423,9 @@ mod relax_impl {
             };
 
             let next_state_abi = source_state_abi_digest(name, source);
-            if let StatePatchDecision::ReloadRequired { reason } = evaluate_state_patch(
-                prev_state_abi,
-                next_state_abi,
-                had_inst,
-                next_state_abi.is_some(),
-            ) {
+            if let StatePatchDecision::ReloadRequired { reason } =
+                evaluate_state_patch(prev_state_abi, next_state_abi, had_inst)
+            {
                 log::info!("live runtime: '{name}': {reason}");
                 return self.load_fresh(name, source, Some(prev_gen), t0);
             }
@@ -1458,6 +1493,7 @@ mod relax_impl {
                             let entry = self.modules.get_mut(name).expect("module exists");
                             entry.gen = entry.gen.saturating_add(1);
                             entry.state_abi = next_state_abi;
+                            Self::sync_handle_generation(&self.registry, entry);
                             entry.source = source.to_owned();
                             entry.last_complete_source = Some(source.to_owned());
                             entry.pending_stream = None;
@@ -1588,11 +1624,12 @@ mod relax_impl {
                         };
                         let hooks = probed.names();
                         let activation_seq = self.next_activation();
-                        let state_abi = source_state_abi_digest(name, text);
-                        let handle = self
-                            .registry
-                            .register(name, 1, state_abi)
-                            .unwrap_or(HotHandle::NULL);
+                        let state_abi = if inst.is_some() {
+                            source_state_abi_digest(name, text)
+                        } else {
+                            None
+                        };
+                        let handle = Self::register_handle(&self.registry, name, 1, state_abi);
                         let entry = LoadedModule {
                             name: name.to_owned(),
                             module,
@@ -1664,12 +1701,9 @@ mod relax_impl {
                     )
                 };
                 let next_state_abi = source_state_abi_digest(name, text);
-                if let StatePatchDecision::ReloadRequired { reason } = evaluate_state_patch(
-                    prev_state_abi,
-                    next_state_abi,
-                    had_inst,
-                    next_state_abi.is_some(),
-                ) {
+                if let StatePatchDecision::ReloadRequired { reason } =
+                    evaluate_state_patch(prev_state_abi, next_state_abi, had_inst)
+                {
                     log::info!("live runtime: '{name}' finish_stream: {reason}");
                     let v = self.load_fresh(name, text, Some(prev_gen), t0);
                     return StreamVerdict {
@@ -1753,6 +1787,7 @@ mod relax_impl {
                                 let entry = self.modules.get_mut(name).expect("module exists");
                                 entry.gen = entry.gen.saturating_add(1);
                                 entry.state_abi = next_state_abi;
+                                Self::sync_handle_generation(&self.registry, entry);
                                 entry.source = text.to_owned();
                                 entry.last_complete_source = Some(text.to_owned());
                                 entry.pending_stream = None;
@@ -1843,30 +1878,9 @@ mod relax_impl {
                 };
             }
 
-            // Streaming prefix into an already-loaded module.
-            let next_state_abi = source_state_abi_digest(name, text);
-            {
-                let existing = &self.modules[name];
-                if existing.inst.is_some() {
-                    if let (Some(prev), Some(next)) = (existing.state_abi, next_state_abi) {
-                        if prev != next {
-                            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                            let entry = self.modules.get_mut(name).expect("module exists");
-                            entry.pending_stream = None;
-                            return StreamVerdict {
-                                ok: true,
-                                name: name.to_owned(),
-                                status: StreamStatus::NeedsReload,
-                                kept_items: 0,
-                                gen: entry.gen,
-                                hooks: entry.probed.names(),
-                                elapsed_ms,
-                                error: None,
-                            };
-                        }
-                    }
-                }
-            }
+            // Streaming prefix into an already-loaded module: do not digest partial prefixes
+            // (Relax's own `Stream::NeedsReload` handles prefix incompatibility; our state-ABI
+            // digest guard runs on complete sources at `replace_existing` and `finish_stream`).
             let module = self.modules[name].module;
             let stream_res = module.stream(text);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1917,12 +1931,10 @@ mod relax_impl {
                         }
                     }
                     entry.probed = probed;
-                    if next_state_abi.is_some() {
-                        entry.state_abi = next_state_abi;
-                    }
                     entry.source = text.to_owned();
                     entry.pending_stream = None;
                     entry.gen = entry.gen.saturating_add(1);
+                    Self::sync_handle_generation(&self.registry, entry);
                     entry.faulted = false;
                     entry.last_error = None;
                     entry.last_compile_ms = elapsed_ms;
@@ -2024,12 +2036,10 @@ mod relax_impl {
                 }
                 entry.probed = probed;
                 if let Some(pending) = entry.pending_stream.take() {
-                    if let Some(next_abi) = source_state_abi_digest(&entry.name, &pending) {
-                        entry.state_abi = Some(next_abi);
-                    }
                     entry.source = pending;
                 }
                 entry.gen = entry.gen.saturating_add(1);
+                Self::sync_handle_generation(&self.registry, entry);
                 entry.faulted = false;
                 entry.last_error = None;
             }
@@ -2037,7 +2047,7 @@ mod relax_impl {
 
         pub(super) fn unload(&mut self, name: &str) -> bool {
             if let Some(entry) = self.modules.remove(name) {
-                self.registry.retire(entry.handle, entry.state_abi);
+                self.registry.retire(entry.handle);
                 entry.module.unload();
                 true
             } else {
@@ -2209,6 +2219,14 @@ mod relax_impl {
                 if !entry.is_hook_active(HookKind::Tick) {
                     continue;
                 }
+                if !Self::validate_handle(&self.registry, entry) {
+                    latch_fault(
+                        entry,
+                        "on_tick refused: stale or desynced generational handle".to_owned(),
+                        pending_faults,
+                    );
+                    continue;
+                }
                 let Some(&hook_fn) = entry.probed.hooks.get(&HookKind::Tick) else {
                     continue;
                 };
@@ -2260,6 +2278,11 @@ mod relax_impl {
             }
             if entry.muted_hooks.contains(&HookKind::Event) {
                 return Err(format!("live program '{name}' hook 'on_event' is muted"));
+            }
+            if !Self::validate_handle(&self.registry, entry) {
+                let msg = "on_event refused: stale or desynced generational handle".to_owned();
+                latch_fault(entry, msg.clone(), pending_faults);
+                return Err(msg);
             }
             let Some(&ev_fn) = entry.probed.hooks.get(&HookKind::Event) else {
                 return Err(format!("live program '{name}' exports no `on_event` hook"));
@@ -2326,6 +2349,11 @@ mod relax_impl {
             }
             if entry.muted_hooks.contains(&HookKind::Command) {
                 return Err(format!("live program '{name}' hook 'on_command' is muted"));
+            }
+            if !Self::validate_handle(&self.registry, entry) {
+                let msg = "on_command refused: stale or desynced generational handle".to_owned();
+                latch_fault(entry, msg.clone(), pending_faults);
+                return Err(msg);
             }
             let cmd_fn = entry.probed.hooks[&HookKind::Command];
             let mut ctx = LiveCtx::for_command(name, "stagectl", payload, snapshot);
@@ -2498,6 +2526,14 @@ mod relax_impl {
             let Some(entry) = self.modules.get_mut(&owner) else {
                 return ArrangePassOutput::default();
             };
+            if !Self::validate_handle(&self.registry, entry) {
+                latch_fault(
+                    entry,
+                    "arrange refused: stale or desynced generational handle".to_owned(),
+                    pending_faults,
+                );
+                return ArrangePassOutput::default();
+            }
             let Some(&arrange_fn) = entry.probed.hooks.get(&HookKind::Arrange) else {
                 return ArrangePassOutput::default();
             };
@@ -2543,6 +2579,14 @@ mod relax_impl {
             let Some(entry) = self.modules.get_mut(&owner) else {
                 return WorldPassOutput::default();
             };
+            if !Self::validate_handle(&self.registry, entry) {
+                latch_fault(
+                    entry,
+                    "world refused: stale or desynced generational handle".to_owned(),
+                    pending_faults,
+                );
+                return WorldPassOutput::default();
+            }
             let Some(&world_fn) = entry.probed.hooks.get(&HookKind::World) else {
                 return WorldPassOutput::default();
             };
@@ -2600,6 +2644,14 @@ mod relax_impl {
                             last_error: entry.last_error.clone(),
                         });
                     }
+                    continue;
+                }
+                if !Self::validate_handle(&self.registry, entry) {
+                    latch_fault(
+                        entry,
+                        "hud refused: stale or desynced generational handle".to_owned(),
+                        pending_faults,
+                    );
                     continue;
                 }
                 let mut ctx = LiveCtx::new(HookKind::Hud, &entry.name, Arc::clone(&snapshot));

@@ -9,13 +9,16 @@ use core::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use glyph_plugin_abi::{
-    write_to_host_cb, HostWriteFn, PluginDescriptor, MAX_PLUGIN_INPUT_BYTES, PLUGIN_ABI_MAGIC,
-    PLUGIN_ABI_VERSION, PLUGIN_KIND_UI_CHROME, RC_BAD_OP, RC_DECODE_ERR, RC_OK, RC_PANIC,
+    write_to_host_cb, HostWriteFn, PluginDescriptor, StaticPluginDescriptor,
+    MAX_PLUGIN_INPUT_BYTES, PLUGIN_KIND_UI_CHROME, RC_BAD_OP, RC_DECODE_ERR, RC_OK, RC_PANIC,
     RC_WRITE_ERR, UI_CHROME_ABI_DIGEST,
 };
 use glyph_ui::plugin_wire::{MinimapInput, PaletteInput, PerfHudInput, TitleBarInput};
 
-const PLUGIN_NAME: &[u8] = b"glyph-ui-live";
+const PLUGIN_NAME: &str = "glyph-ui-live";
+
+static DESCRIPTOR: StaticPluginDescriptor =
+    StaticPluginDescriptor::new(PLUGIN_KIND_UI_CHROME, UI_CHROME_ABI_DIGEST, PLUGIN_NAME);
 
 /// Pure Rust dispatch helper invoked by [`glyph_plugin_invoke`] and unit tests.
 pub fn dispatch_ui_op(op: u32, input: &[u8]) -> Result<Vec<u8>, (i32, String)> {
@@ -57,17 +60,12 @@ pub fn dispatch_ui_op(op: u32, input: &[u8]) -> Result<Vec<u8>, (i32, String)> {
 }
 
 /// Exported C-ABI descriptor queried by the Stage host immediately after `dlopen`.
+///
+/// Returns a pointer to a static v2 [`PluginDescriptor`] whose 16-byte header
+/// (`magic`/`abi_version`/`kind`/`descriptor_size`) is validated before reading trailing fields.
 #[no_mangle]
-pub extern "C" fn glyph_plugin_descriptor() -> PluginDescriptor {
-    PluginDescriptor {
-        magic: PLUGIN_ABI_MAGIC,
-        abi_version: PLUGIN_ABI_VERSION,
-        kind: PLUGIN_KIND_UI_CHROME,
-        descriptor_size: PluginDescriptor::EXPECTED_SIZE,
-        abi_digest: UI_CHROME_ABI_DIGEST,
-        name_ptr: PLUGIN_NAME.as_ptr(),
-        name_len: PLUGIN_NAME.len(),
-    }
+pub extern "C" fn glyph_plugin_descriptor() -> *const PluginDescriptor {
+    DESCRIPTOR.as_ptr()
 }
 
 /// Exported C-ABI invocation entrypoint. Catches all panics and writes output/errors strictly
@@ -344,8 +342,16 @@ mod tests {
 
     #[test]
     fn exported_descriptor_validates() {
-        let desc = glyph_plugin_descriptor();
-        validate_descriptor_fields(&desc, PLUGIN_KIND_UI_CHROME, UI_CHROME_ABI_DIGEST).unwrap();
+        let desc_ptr = glyph_plugin_descriptor();
+        // SAFETY: `glyph_plugin_descriptor` returns a valid pointer to static `DESCRIPTOR`.
+        let desc = unsafe {
+            glyph_plugin_abi::read_and_validate_descriptor(
+                desc_ptr,
+                PLUGIN_KIND_UI_CHROME,
+                UI_CHROME_ABI_DIGEST,
+            )
+        }
+        .unwrap();
         // SAFETY: the descriptor points at the `'static` `PLUGIN_NAME` bytes.
         let name = unsafe { core::slice::from_raw_parts(desc.name_ptr, desc.name_len) };
         assert_eq!(name, b"glyph-ui-live");

@@ -56,15 +56,16 @@ pub const UI_CHROME_WIRE_VERSION: u32 = 2;
 /// Canonical nominal identity of the `PLUGIN_KIND_UI_CHROME` contract.
 pub const UI_CHROME_NOMINAL_NAME: &str = "glyph_plugin_abi::ui_chrome";
 
-/// Canonical versioned structural schema tag for `PLUGIN_KIND_UI_CHROME`.
+/// Canonical versioned contract schema tag for `PLUGIN_KIND_UI_CHROME` (manually versioned
+/// alongside `glyph_ui::plugin_wire`).
 pub const UI_CHROME_SCHEMA_TAG: &str =
     "glyph-ui-chrome:abi=2:wire=2:ops=title_bar=2,minimap=3,palette=4,perf_hud=5";
 
-/// Compile-time 128-bit BLAKE3 nominal + structural ABI digest for `PLUGIN_KIND_UI_CHROME`.
+/// Compile-time 128-bit BLAKE3 nominal + versioned contract digest for `PLUGIN_KIND_UI_CHROME`.
 pub const UI_CHROME_ABI_DIGEST: AbiDigest =
     AbiDigest::for_contract(UI_CHROME_NOMINAL_NAME, UI_CHROME_SCHEMA_TAG);
 
-/// Exported C symbol returning [`PluginDescriptor`] (NUL-terminated for `dlsym`).
+/// Exported C symbol returning `*const PluginDescriptor` (NUL-terminated for `dlsym`).
 pub const SYMBOL_DESCRIPTOR: &[u8] = b"glyph_plugin_descriptor\0";
 
 /// Exported C symbol invoking one plugin operation (NUL-terminated for `dlsym`).
@@ -144,7 +145,27 @@ impl UiPluginOp {
     }
 }
 
-/// Self-describing C-ABI header returned by `glyph_plugin_descriptor` (ABI v2).
+/// Fixed 16-byte prefix of [`PluginDescriptor`] read and validated BEFORE dereferencing trailing
+/// fields so mismatched ABI versions or smaller/larger future descriptors never overrun or read
+/// past the plugin's static struct.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PluginDescriptorHeader {
+    pub magic: u32,
+    pub abi_version: u32,
+    pub kind: u32,
+    /// `size_of::<PluginDescriptor>() as u32`, checked before reading trailing fields.
+    pub descriptor_size: u32,
+}
+
+impl PluginDescriptorHeader {
+    /// Fixed byte size of the prefix header (`16`).
+    pub const EXPECTED_SIZE: usize = size_of::<Self>();
+}
+
+/// Self-describing C-ABI descriptor pointed to by `glyph_plugin_descriptor` (ABI v2).
+///
+/// The first 16 bytes are guaranteed layout-identical to [`PluginDescriptorHeader`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct PluginDescriptor {
@@ -153,7 +174,7 @@ pub struct PluginDescriptor {
     pub kind: u32,
     /// `size_of::<PluginDescriptor>() as u32`, checked before reading trailing fields.
     pub descriptor_size: u32,
-    /// 128-bit BLAKE3 nominal + structural ABI digest for `kind`.
+    /// 128-bit BLAKE3 nominal + contract ABI digest for `kind`.
     pub abi_digest: AbiDigest,
     pub name_ptr: *const u8,
     pub name_len: usize,
@@ -164,14 +185,47 @@ impl PluginDescriptor {
     pub const EXPECTED_SIZE: u32 = size_of::<Self>() as u32;
 }
 
+/// `Sync` wrapper for storing a [`PluginDescriptor`] with a `'static` UTF-8 name in a `static`
+/// returned by [`PluginDescriptorFn`].
+#[repr(transparent)]
+pub struct StaticPluginDescriptor(PluginDescriptor);
+
+// SAFETY: `StaticPluginDescriptor::new` only accepts a `'static str`, so `name_ptr` points to
+// immutable static bytes valid for the lifetime of the loaded image.
+unsafe impl Sync for StaticPluginDescriptor {}
+
+impl StaticPluginDescriptor {
+    /// Construct a static ABI v2 descriptor pointing to a `'static` UTF-8 plugin name.
+    #[must_use]
+    pub const fn new(kind: u32, abi_digest: AbiDigest, name: &'static str) -> Self {
+        Self(PluginDescriptor {
+            magic: PLUGIN_ABI_MAGIC,
+            abi_version: PLUGIN_ABI_VERSION,
+            kind,
+            descriptor_size: PluginDescriptor::EXPECTED_SIZE,
+            abi_digest,
+            name_ptr: name.as_ptr(),
+            name_len: name.len(),
+        })
+    }
+
+    /// Borrow a raw C-ABI pointer suitable for returning from `glyph_plugin_descriptor`.
+    #[must_use]
+    pub const fn as_ptr(&self) -> *const PluginDescriptor {
+        &self.0 as *const PluginDescriptor
+    }
+}
+
 /// Host-supplied byte sink: copies `ptr[..len]` into a host-owned buffer.
 ///
 /// Returning `0` signals success; any non-zero value instructs the plugin to abort writing
 /// (e.g. output cap exceeded).
 pub type HostWriteFn = extern "C" fn(ctx: *mut c_void, ptr: *const u8, len: usize) -> i32;
 
-/// Signature of the exported `glyph_plugin_descriptor` symbol.
-pub type PluginDescriptorFn = extern "C" fn() -> PluginDescriptor;
+/// Signature of the exported `glyph_plugin_descriptor` symbol (ABI v2: returns a pointer to a
+/// static [`PluginDescriptor`] whose 16-byte [`PluginDescriptorHeader`] is checked before reading
+/// trailing fields).
+pub type PluginDescriptorFn = extern "C" fn() -> *const PluginDescriptor;
 
 /// Signature of the exported `glyph_plugin_invoke` symbol.
 pub type PluginInvokeFn = extern "C" fn(
@@ -225,6 +279,78 @@ pub trait ByteSlicePlugin: Send + Sync {
     fn invoke(&self, op: u32, input: &[u8]) -> Result<Vec<u8>, PluginCallError>;
 }
 
+/// Validate the fixed 16-byte [`PluginDescriptorHeader`] prefix BEFORE reading trailing fields.
+pub fn validate_descriptor_header(
+    header: &PluginDescriptorHeader,
+    expected_kind: u32,
+) -> Result<(), String> {
+    if header.magic != PLUGIN_ABI_MAGIC {
+        return Err(format!(
+            "plugin ABI magic mismatch: got 0x{:08x}, expected 0x{:08x}",
+            header.magic, PLUGIN_ABI_MAGIC
+        ));
+    }
+    if header.abi_version != PLUGIN_ABI_VERSION {
+        return Err(format!(
+            "plugin ABI version mismatch: got {}, expected {}",
+            header.abi_version, PLUGIN_ABI_VERSION
+        ));
+    }
+    if header.kind != expected_kind {
+        return Err(format!(
+            "plugin kind mismatch: got {}, expected {}",
+            header.kind, expected_kind
+        ));
+    }
+    if header.descriptor_size != PluginDescriptor::EXPECTED_SIZE {
+        return Err(format!(
+            "plugin descriptor_size mismatch: got {}, expected {}",
+            header.descriptor_size,
+            PluginDescriptor::EXPECTED_SIZE
+        ));
+    }
+    Ok(())
+}
+
+/// Safely inspect a pointer returned by [`PluginDescriptorFn`]: validates non-null and alignment,
+/// reads ONLY the 16-byte [`PluginDescriptorHeader`] first, checks `magic`/`abi_version`/`kind`/
+/// `descriptor_size`, and only then reads and validates the full [`PluginDescriptor`].
+///
+/// # Safety
+/// If `ptr` is non-null and aligned to [`PluginDescriptorHeader`], it must be valid for reading
+/// at least `size_of::<PluginDescriptorHeader>()` bytes, and if those header fields match
+/// `PLUGIN_ABI_MAGIC`/`PLUGIN_ABI_VERSION`/`PluginDescriptor::EXPECTED_SIZE`, valid for reading
+/// a full [`PluginDescriptor`].
+pub unsafe fn read_and_validate_descriptor(
+    ptr: *const PluginDescriptor,
+    expected_kind: u32,
+    expected_abi_digest: AbiDigest,
+) -> Result<PluginDescriptor, String> {
+    if ptr.is_null() {
+        return Err("plugin descriptor pointer is null".to_owned());
+    }
+    let addr = ptr as usize;
+    if !addr.is_multiple_of(core::mem::align_of::<PluginDescriptorHeader>()) {
+        return Err(format!(
+            "plugin descriptor pointer 0x{addr:x} is misaligned for header"
+        ));
+    }
+    // SAFETY: caller guarantees at least `PluginDescriptorHeader` is readable at a non-null,
+    // header-aligned pointer returned by `glyph_plugin_descriptor`.
+    let header = unsafe { ptr.cast::<PluginDescriptorHeader>().read() };
+    validate_descriptor_header(&header, expected_kind)?;
+    if !addr.is_multiple_of(core::mem::align_of::<PluginDescriptor>()) {
+        return Err(format!(
+            "plugin descriptor pointer 0x{addr:x} is misaligned for PluginDescriptor"
+        ));
+    }
+    // SAFETY: header validated `magic`, `abi_version == PLUGIN_ABI_VERSION`, `kind`, and
+    // `descriptor_size == PluginDescriptor::EXPECTED_SIZE`, and alignment was checked above.
+    let desc = unsafe { ptr.read() };
+    validate_descriptor_fields(&desc, expected_kind, expected_abi_digest)?;
+    Ok(desc)
+}
+
 /// Validate scalar fields, struct size, 128-bit BLAKE3 ABI digest, and pointer/length invariants
 /// of a [`PluginDescriptor`] before reading `name_ptr[..name_len]`.
 pub fn validate_descriptor_fields(
@@ -232,31 +358,13 @@ pub fn validate_descriptor_fields(
     expected_kind: u32,
     expected_abi_digest: AbiDigest,
 ) -> Result<(), String> {
-    if desc.magic != PLUGIN_ABI_MAGIC {
-        return Err(format!(
-            "plugin ABI magic mismatch: got 0x{:08x}, expected 0x{:08x}",
-            desc.magic, PLUGIN_ABI_MAGIC
-        ));
-    }
-    if desc.abi_version != PLUGIN_ABI_VERSION {
-        return Err(format!(
-            "plugin ABI version mismatch: got {}, expected {}",
-            desc.abi_version, PLUGIN_ABI_VERSION
-        ));
-    }
-    if desc.kind != expected_kind {
-        return Err(format!(
-            "plugin kind mismatch: got {}, expected {}",
-            desc.kind, expected_kind
-        ));
-    }
-    if desc.descriptor_size != PluginDescriptor::EXPECTED_SIZE {
-        return Err(format!(
-            "plugin descriptor_size mismatch: got {}, expected {}",
-            desc.descriptor_size,
-            PluginDescriptor::EXPECTED_SIZE
-        ));
-    }
+    let header = PluginDescriptorHeader {
+        magic: desc.magic,
+        abi_version: desc.abi_version,
+        kind: desc.kind,
+        descriptor_size: desc.descriptor_size,
+    };
+    validate_descriptor_header(&header, expected_kind)?;
     if expected_abi_digest.is_zero() || desc.abi_digest != expected_abi_digest {
         return Err(format!(
             "plugin ABI digest mismatch: got {}, expected {}",
@@ -385,5 +493,51 @@ mod tests {
         assert!(
             validate_descriptor_fields(&bad, PLUGIN_KIND_UI_CHROME, UI_CHROME_ABI_DIGEST).is_err()
         );
+
+        // Pointer-based header-first validation: null, truncated 16-byte header, and valid static.
+        // SAFETY: null pointer is explicitly checked before any read.
+        assert!(unsafe {
+            read_and_validate_descriptor(
+                core::ptr::null(),
+                PLUGIN_KIND_UI_CHROME,
+                UI_CHROME_ABI_DIGEST,
+            )
+        }
+        .is_err());
+
+        let trunc = PluginDescriptorHeader {
+            magic: PLUGIN_ABI_MAGIC,
+            abi_version: PLUGIN_ABI_VERSION,
+            kind: PLUGIN_KIND_UI_CHROME,
+            descriptor_size: PluginDescriptorHeader::EXPECTED_SIZE as u32,
+        };
+        // SAFETY: `trunc` is a real 16-byte header; `read_and_validate_descriptor` must stop at
+        // `descriptor_size` mismatch and never read past 16 bytes.
+        let trunc_err = unsafe {
+            read_and_validate_descriptor(
+                core::ptr::from_ref(&trunc).cast::<PluginDescriptor>(),
+                PLUGIN_KIND_UI_CHROME,
+                UI_CHROME_ABI_DIGEST,
+            )
+        }
+        .unwrap_err();
+        assert!(trunc_err.contains("descriptor_size"), "{trunc_err}");
+
+        static STATIC_DESC: StaticPluginDescriptor = StaticPluginDescriptor::new(
+            PLUGIN_KIND_UI_CHROME,
+            UI_CHROME_ABI_DIGEST,
+            "static-test-plugin",
+        );
+        // SAFETY: points to valid static v2 `PluginDescriptor`.
+        let parsed = unsafe {
+            read_and_validate_descriptor(
+                STATIC_DESC.as_ptr(),
+                PLUGIN_KIND_UI_CHROME,
+                UI_CHROME_ABI_DIGEST,
+            )
+        }
+        .unwrap();
+        assert_eq!(parsed.abi_digest, UI_CHROME_ABI_DIGEST);
+        assert_eq!(parsed.name_len, "static-test-plugin".len());
     }
 }

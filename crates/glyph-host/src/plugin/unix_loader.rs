@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use glyph_plugin_abi::{
-    validate_descriptor_fields, AbiDigest, ByteSlicePlugin, PluginCallError, PluginDescriptorFn,
+    read_and_validate_descriptor, AbiDigest, ByteSlicePlugin, PluginCallError, PluginDescriptorFn,
     PluginInvokeFn, MAX_PLUGIN_ERROR_BYTES, MAX_PLUGIN_INPUT_BYTES, PLUGIN_KIND_UI_CHROME,
     RC_DECODE_ERR, RC_OK, RC_WRITE_ERR, SYMBOL_DESCRIPTOR, SYMBOL_INVOKE, UI_CHROME_ABI_DIGEST,
 };
@@ -215,8 +215,8 @@ pub(super) fn load(
         (descriptor, invoke)
     };
 
-    // SAFETY: the symbol named `glyph_plugin_descriptor` is, by the ABI contract, an
-    // `extern "C" fn() -> PluginDescriptor`; function and data pointers share a
+    // SAFETY: the symbol named `glyph_plugin_descriptor` is, by the ABI v2 contract, an
+    // `extern "C" fn() -> *const PluginDescriptor`; function and data pointers share a
     // representation on every Unix target this builds for.
     let descriptor: PluginDescriptorFn =
         unsafe { std::mem::transmute::<*mut c_void, PluginDescriptorFn>(descriptor) };
@@ -224,9 +224,14 @@ pub(super) fn load(
     let invoke: PluginInvokeFn =
         unsafe { std::mem::transmute::<*mut c_void, PluginInvokeFn>(invoke) };
 
-    let desc = descriptor();
-    validate_descriptor_fields(&desc, PLUGIN_KIND_UI_CHROME, UI_CHROME_ABI_DIGEST)?;
-    // SAFETY: `validate_descriptor_fields` checked `name_ptr` is non-null and `name_len` is
+    let desc_ptr = descriptor();
+    // SAFETY: `read_and_validate_descriptor` rejects null/misaligned pointers and reads ONLY the
+    // 16-byte `PluginDescriptorHeader` (`magic`/`abi_version`/`kind`/`descriptor_size`) before
+    // reading trailing fields of `PluginDescriptor`.
+    let desc = unsafe {
+        read_and_validate_descriptor(desc_ptr, PLUGIN_KIND_UI_CHROME, UI_CHROME_ABI_DIGEST)
+    }?;
+    // SAFETY: `read_and_validate_descriptor` checked `name_ptr` is non-null and `name_len` is
     // within `1..=MAX_PLUGIN_NAME_BYTES`; the bytes live in the plugin image, which is never
     // unmapped, and are copied out immediately.
     let name_bytes = unsafe { std::slice::from_raw_parts(desc.name_ptr, desc.name_len) };
