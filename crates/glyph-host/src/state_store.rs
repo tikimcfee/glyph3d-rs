@@ -944,3 +944,6 @@ mod tests {
         assert_eq!(legacy.last_spawn_choice, None);
     }
 }
+
+#[cfg(test)]
+mod verify_crash_durability;
