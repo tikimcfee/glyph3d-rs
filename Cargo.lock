@@ -90,6 +90,7 @@ dependencies = [
  "glam",
  "glyph-config",
  "glyph-scene-data",
+ "glyph-verify",
  "log",
  "serde",
  "serde_json",
@@ -2378,6 +2379,7 @@ version = "0.1.0"
 dependencies = [
  "glyph-motion",
  "glyph-unicode",
+ "glyph-verify",
  "serde",
  "serde_json",
 ]

@@ -19,23 +19,51 @@ pub enum DocumentMode {
     PlainText,
 }
 
-/// Inline formatting style for one parsed text run.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum InlineStyle {
-    #[default]
-    Plain,
-    Bold,
-    Code,
-    Link,
+/// Marker on a Markdown list item emitted by [`MarkdownBlockScanner`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MarkdownListMarker {
+    Bullet,
+    Checkbox(bool),
+    Ordered(String),
 }
 
-/// One inline text run extracted from Markdown source, preserving optional clickable [`LinkKind`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InlineSpan {
-    pub text: String,
-    pub style: InlineStyle,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<LinkKind>,
+/// One Markdown block emitted by [`MarkdownBlockScanner`] for our shared guide + agent-output
+/// dialect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MarkdownBlock {
+    Blank,
+    Heading {
+        level: u8,
+        text: String,
+    },
+    Rule,
+    CodeBlock {
+        lang: String,
+        lines: Vec<String>,
+    },
+    Table {
+        headers: Vec<String>,
+        aligns: Vec<TableAlign>,
+        rows: Vec<Vec<String>>,
+    },
+    Quote {
+        lines: Vec<String>,
+    },
+    ListItem {
+        marker: MarkdownListMarker,
+        indent: u8,
+        text: String,
+    },
+    ParagraphLine(String),
+}
+
+/// One block event from [`MarkdownBlockScanner`] with its 0-based source line range
+/// (`line_start..line_end`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkdownBlockEvent {
+    pub line_start: usize,
+    pub line_end: usize,
+    pub block: MarkdownBlock,
 }
 
 /// One clickable link range mapped to character indices inside a display line's `text`.
@@ -206,57 +234,6 @@ fn strip_html_comments_from_line(line: &str, in_comment: &mut bool) -> Option<St
     }
 }
 
-/// Push a plain text fragment into `spans`, splitting out any bare autolinks (URLs / file refs).
-fn push_plain_with_autolinks(text: &str, style: InlineStyle, spans: &mut Vec<InlineSpan>) {
-    if text.is_empty() {
-        return;
-    }
-    let detected = scan_links(text);
-    if detected.is_empty() {
-        push_or_merge_span(spans, text, style, None);
-        return;
-    }
-    let mut cursor = 0usize;
-    for link in detected {
-        if link.byte_start > cursor {
-            push_or_merge_span(spans, &text[cursor..link.byte_start], style, None);
-        }
-        spans.push(InlineSpan {
-            text: text[link.byte_start..link.byte_end].to_owned(),
-            style: InlineStyle::Link,
-            target: Some(link.kind),
-        });
-        cursor = link.byte_end;
-    }
-    if cursor < text.len() {
-        push_or_merge_span(spans, &text[cursor..], style, None);
-    }
-}
-
-fn push_or_merge_span(
-    spans: &mut Vec<InlineSpan>,
-    text: &str,
-    style: InlineStyle,
-    target: Option<LinkKind>,
-) {
-    if text.is_empty() {
-        return;
-    }
-    if target.is_none() {
-        if let Some(last) = spans.last_mut() {
-            if last.style == style && last.target.is_none() {
-                last.text.push_str(text);
-                return;
-            }
-        }
-    }
-    spans.push(InlineSpan {
-        text: text.to_owned(),
-        style,
-        target,
-    });
-}
-
 /// Find the closing `]` of a Markdown link label starting right after `[`, respecting backslash
 /// escapes and nested balanced `[...]` pairs so an unclosed `[` earlier in the line never swallows
 /// a following `[label](url)`.
@@ -310,154 +287,11 @@ fn find_balanced_paren_close(s: &str) -> Option<usize> {
     None
 }
 
-/// Parse inline Markdown (`**bold**`, `` `code` ``, `[label](url)`, backslash escapes, and bare
-/// autolinks) directly over UTF-8 byte slices without allocating a `Vec<char>`.
-#[must_use]
-pub fn parse_inline_spans(raw: &str) -> Vec<InlineSpan> {
-    let mut spans = Vec::new();
-    parse_inline_into(raw, InlineStyle::Plain, &mut spans);
-    spans
-}
-
-fn parse_inline_into(raw: &str, base_style: InlineStyle, spans: &mut Vec<InlineSpan>) {
-    let bytes = raw.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut plain_buf = String::new();
-
-    let flush_plain = |buf: &mut String, out: &mut Vec<InlineSpan>| {
-        if !buf.is_empty() {
-            push_plain_with_autolinks(buf, base_style, out);
-            buf.clear();
-        }
-    };
-
-    while i < len {
-        match bytes[i] {
-            b'\\' if i + 1 < len && matches!(bytes[i + 1], b'|' | b'*' | b'`' | b'[' | b']') => {
-                plain_buf.push(bytes[i + 1] as char);
-                i += 2;
-            }
-            b'`' => {
-                if let Some(rel_end) = raw[i + 1..].find('`') {
-                    flush_plain(&mut plain_buf, spans);
-                    let code = &raw[i + 1..i + 1 + rel_end];
-                    // If the entire code span is itself a valid link (e.g. `src/main.rs:42` or
-                    // `https://example.org`), keep it clickable while styled as Code.
-                    let code_target = scan_links(code)
-                        .into_iter()
-                        .find(|l| l.byte_start == 0 && l.byte_end == code.len())
-                        .map(|l| l.kind);
-                    spans.push(InlineSpan {
-                        text: code.to_owned(),
-                        style: InlineStyle::Code,
-                        target: code_target,
-                    });
-                    i += rel_end + 2;
-                } else {
-                    plain_buf.push('`');
-                    i += 1;
-                }
-            }
-            b'*' if i + 1 < len && bytes[i + 1] == b'*' => {
-                if let Some(rel_end) = raw[i + 2..].find("**") {
-                    flush_plain(&mut plain_buf, spans);
-                    let inner = &raw[i + 2..i + 2 + rel_end];
-                    parse_inline_into(inner, InlineStyle::Bold, spans);
-                    i += rel_end + 4;
-                } else {
-                    plain_buf.push('*');
-                    i += 1;
-                }
-            }
-            b'[' => {
-                if let Some(rel_br) = find_balanced_bracket_close(&raw[i + 1..]) {
-                    let after_br = i + 1 + rel_br + 1;
-                    if after_br < len && bytes[after_br] == b'(' {
-                        if let Some(rel_pa) = find_balanced_paren_close(&raw[after_br + 1..]) {
-                            flush_plain(&mut plain_buf, spans);
-                            let label_raw = &raw[i + 1..i + 1 + rel_br];
-                            let url_raw = raw[after_br + 1..after_br + 1 + rel_pa].trim();
-                            let label = clean_inline_markdown(label_raw);
-                            let target = classify_uri(url_raw);
-                            let style = if target.is_some() {
-                                InlineStyle::Link
-                            } else {
-                                base_style
-                            };
-                            push_or_merge_span(spans, &label, style, target);
-                            i = after_br + 1 + rel_pa + 1;
-                            continue;
-                        }
-                    }
-                }
-                plain_buf.push('[');
-                i += 1;
-            }
-            _ => {
-                let ch = raw[i..].chars().next().unwrap_or('\0');
-                plain_buf.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    flush_plain(&mut plain_buf, spans);
-}
-
-/// Remove paired inline Markdown syntax (`` `code` ``, `**bold**`, `[label](url)`) safely on UTF-8
-/// boundaries without allocating a `Vec<char>`.
+/// Remove paired inline Markdown syntax (`` `code` ``, `**bold**`, `~~strike~~`, `*italic*`,
+/// `[label](url)`) safely on UTF-8 boundaries via the single [`parse_rich_inline`] parser.
 #[must_use]
 pub fn clean_inline_markdown(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0usize;
-    while i < len {
-        match bytes[i] {
-            b'\\' if i + 1 < len && matches!(bytes[i + 1], b'|' | b'*' | b'`' | b'[' | b']') => {
-                out.push(bytes[i + 1] as char);
-                i += 2;
-            }
-            b'`' => {
-                if let Some(rel_end) = raw[i + 1..].find('`') {
-                    out.push_str(&raw[i + 1..i + 1 + rel_end]);
-                    i += rel_end + 2;
-                } else {
-                    out.push('`');
-                    i += 1;
-                }
-            }
-            b'*' if i + 1 < len && bytes[i + 1] == b'*' => {
-                if let Some(rel_end) = raw[i + 2..].find("**") {
-                    out.push_str(&clean_inline_markdown(&raw[i + 2..i + 2 + rel_end]));
-                    i += rel_end + 4;
-                } else {
-                    out.push('*');
-                    i += 1;
-                }
-            }
-            b'[' => {
-                if let Some(rel_br) = find_balanced_bracket_close(&raw[i + 1..]) {
-                    let after_br = i + 1 + rel_br + 1;
-                    if after_br < len && bytes[after_br] == b'(' {
-                        if let Some(rel_pa) = find_balanced_paren_close(&raw[after_br + 1..]) {
-                            out.push_str(&clean_inline_markdown(&raw[i + 1..i + 1 + rel_br]));
-                            i = after_br + 1 + rel_pa + 1;
-                            continue;
-                        }
-                    }
-                }
-                out.push('[');
-                i += 1;
-            }
-            _ => {
-                let ch = raw[i..].chars().next().unwrap_or('\0');
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    out
+    parse_rich_inline(raw).0
 }
 
 fn format_link_target(target: &LinkKind) -> String {
@@ -482,103 +316,334 @@ fn format_link_target(target: &LinkKind) -> String {
     }
 }
 
-/// Flatten parsed [`InlineSpan`]s into cleaned plain text plus character-indexed
-/// [`WrappedLinkSpan`]s.
-fn flatten_inline_spans(raw: &str) -> (String, Vec<WrappedLinkSpan>) {
-    let spans = parse_inline_spans(raw);
-    let mut text = String::with_capacity(raw.len());
-    let mut links = Vec::new();
-    let mut char_cursor = 0usize;
-    for span in spans {
-        let char_len = span.text.chars().count();
-        if let Some(target) = span.target {
-            if char_len > 0 {
-                let raw_str = format_link_target(&target);
-                links.push(WrappedLinkSpan {
-                    char_start: char_cursor,
-                    char_end: char_cursor + char_len,
-                    target,
-                    raw: raw_str,
-                });
-            }
-        }
-        text.push_str(&span.text);
-        char_cursor += char_len;
-    }
-    (text, links)
-}
-
 fn is_horizontal_rule(trimmed: &str) -> bool {
-    if trimmed.len() < 3 {
+    let mut bytes = trimmed.bytes().filter(|&b| b != b' ' && b != b'\t');
+    let Some(first) = bytes.next().filter(|b| matches!(b, b'-' | b'*' | b'_')) else {
         return false;
+    };
+    let mut count = 1usize;
+    for b in bytes {
+        if b != first {
+            return false;
+        }
+        count += 1;
     }
-    let first = trimmed.chars().next().unwrap_or(' ');
-    if !matches!(first, '-' | '*' | '_') {
-        return false;
-    }
-    let count = trimmed.chars().filter(|&c| c == first).count();
-    count >= 3 && trimmed.chars().all(|c| c == first || c == ' ')
+    count >= 3
 }
 
-fn parse_bullet_line(line: &str) -> Option<(String, u8, String, Vec<WrappedLinkSpan>)> {
-    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
-    let indent = (leading_spaces / 2).min(3) as u8;
-    let rest = line[leading_spaces..].trim_end();
-    if let Some(text) = rest.strip_prefix("- ").or_else(|| rest.strip_prefix("* ")) {
-        let (clean, links) = flatten_inline_spans(text.trim());
-        return Some(("•".to_owned(), indent, clean, links));
+fn parse_heading(trimmed: &str) -> Option<(u8, &str)> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
     }
-    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if digits > 0 && digits <= 3 {
-        let after = &rest[digits..];
-        if let Some(text) = after.strip_prefix(". ") {
-            let marker = format!("{}.", &rest[..digits]);
-            let (clean, links) = flatten_inline_spans(text.trim());
-            return Some((marker, indent, clean, links));
+    let rest = &trimmed[hashes..];
+    (rest.is_empty() || rest.starts_with([' ', '\t'])).then(|| (hashes as u8, rest.trim()))
+}
+
+fn parse_list_item(raw: &str, allow_plus: bool) -> Option<(MarkdownListMarker, u8, &str)> {
+    let leading_spaces: usize = raw
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .map(|b| if b == b'\t' { 2 } else { 1 })
+        .sum();
+    let indent = ((leading_spaces / 2).min(4)) as u8;
+    let trimmed = raw.trim_start();
+    let bullet_rest = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| allow_plus.then(|| trimmed.strip_prefix("+ ")).flatten());
+    if let Some(rest) = bullet_rest {
+        if let Some(cb) = rest
+            .strip_prefix("[x] ")
+            .or_else(|| rest.strip_prefix("[X] "))
+        {
+            return Some((MarkdownListMarker::Checkbox(true), indent, cb));
+        }
+        if let Some(cb) = rest.strip_prefix("[ ] ") {
+            return Some((MarkdownListMarker::Checkbox(false), indent, cb));
+        }
+        return Some((MarkdownListMarker::Bullet, indent, rest));
+    }
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if (1..=4).contains(&digits) {
+        if let Some(rest) = trimmed[digits..].strip_prefix(". ") {
+            return Some((
+                MarkdownListMarker::Ordered(format!("{}.", &trimmed[..digits])),
+                indent,
+                rest,
+            ));
         }
     }
     None
 }
 
-fn is_table_line(trimmed: &str) -> bool {
-    trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 2
+fn is_table_body_line(trimmed: &str) -> bool {
+    !trimmed.is_empty()
+        && !trimmed.starts_with("```")
+        && !trimmed.starts_with(['#', '>'])
+        && !is_horizontal_rule(trimmed)
+        && has_unescaped_pipe(trimmed)
 }
 
-fn split_table_cells(trimmed: &str) -> Vec<String> {
-    split_gfm_table_row(trimmed)
-        .into_iter()
-        .map(|cell| clean_inline_markdown(&cell))
-        .collect()
+#[derive(Clone, Debug)]
+enum BlockScannerState {
+    Normal,
+    PendingTableHeader(usize, String),
+    InTable(usize, Vec<String>, Vec<TableAlign>, Vec<Vec<String>>),
+    InCode(usize, String, Vec<String>),
+    InQuote(usize, Vec<String>),
 }
 
-fn is_table_separator(trimmed: &str) -> bool {
-    is_table_line(trimmed) && parse_gfm_separator_row(trimmed).is_some()
+/// Incremental line-oriented block scanner for our shared guide + agent-output Markdown dialect.
+///
+/// Feed arbitrary UTF-8 chunks via [`Self::push_str`] and conclude with [`Self::finish`]. Clone
+/// a live scanner to snapshot in-progress blocks without consuming the stream. Any valid UTF-8
+/// chunking produces the exact same [`MarkdownBlockEvent`] sequence (including 0-based
+/// `line_start..line_end` spans) as [`scan_markdown_blocks`].
+#[derive(Clone, Debug)]
+pub struct MarkdownBlockScanner {
+    strip_html_comments: bool,
+    in_html_comment: bool,
+    prev_was_paragraph: bool,
+    partial_line: String,
+    line_num: usize,
+    state: BlockScannerState,
+    events: Vec<MarkdownBlockEvent>,
 }
 
-fn has_top_level_h2(markdown: &str) -> bool {
-    let mut in_code = false;
-    let mut in_comment = false;
-    for raw_line in markdown.lines() {
-        let trimmed_raw = raw_line.trim();
-        if in_code {
-            if trimmed_raw.starts_with("```") {
-                in_code = false;
-            }
-            continue;
-        }
-        let Some(cleaned) = strip_html_comments_from_line(raw_line, &mut in_comment) else {
-            continue;
-        };
-        let trimmed = cleaned.trim();
-        if trimmed.starts_with("```") {
-            in_code = true;
-            continue;
-        }
-        if trimmed.starts_with("## ") {
-            return true;
+impl Default for MarkdownBlockScanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MarkdownBlockScanner {
+    /// Create a block scanner for agent/chat Markdown (HTML comments preserved literally).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            strip_html_comments: false,
+            in_html_comment: false,
+            prev_was_paragraph: false,
+            partial_line: String::new(),
+            line_num: 0,
+            state: BlockScannerState::Normal,
+            events: Vec::new(),
         }
     }
-    false
+
+    /// Create a block scanner that strips `<!-- ... -->` HTML comments outside fenced code blocks
+    /// (used by [`parse_guide_markdown`] for guide/doc anchors).
+    #[must_use]
+    pub fn with_html_comments_stripped() -> Self {
+        Self {
+            strip_html_comments: true,
+            ..Self::new()
+        }
+    }
+
+    /// Feed an arbitrary UTF-8 chunk into the scanner.
+    pub fn push_str(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.partial_line.push_str(chunk);
+        let mut consumed = 0usize;
+        while let Some(rel_nl) = self.partial_line[consumed..].find('\n') {
+            let line = self.partial_line[consumed..consumed + rel_nl]
+                .strip_suffix('\r')
+                .unwrap_or(&self.partial_line[consumed..consumed + rel_nl])
+                .to_owned();
+            consumed += rel_nl + 1;
+            self.feed_complete_line(&line);
+        }
+        if consumed > 0 {
+            self.partial_line.drain(..consumed);
+        }
+    }
+
+    /// Drain all block events finalized so far without ending the stream.
+    pub fn drain_events(&mut self) -> Vec<MarkdownBlockEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Flush any trailing incomplete line and open block, returning all remaining events.
+    #[must_use]
+    pub fn finish(mut self) -> Vec<MarkdownBlockEvent> {
+        if !self.partial_line.is_empty() {
+            let line = std::mem::take(&mut self.partial_line);
+            self.feed_complete_line(&line);
+        }
+        self.flush_open_state(self.line_num);
+        self.events
+    }
+
+    fn emit(&mut self, line_start: usize, line_end: usize, block: MarkdownBlock) {
+        self.prev_was_paragraph = matches!(block, MarkdownBlock::ParagraphLine(_));
+        self.events.push(MarkdownBlockEvent {
+            line_start,
+            line_end,
+            block,
+        });
+    }
+
+    fn flush_open_state(&mut self, end_line: usize) {
+        match std::mem::replace(&mut self.state, BlockScannerState::Normal) {
+            BlockScannerState::Normal => {}
+            BlockScannerState::PendingTableHeader(idx, trimmed) => {
+                self.emit(idx, idx + 1, MarkdownBlock::ParagraphLine(trimmed));
+            }
+            BlockScannerState::InTable(start, headers, aligns, rows) => {
+                self.emit(
+                    start,
+                    end_line,
+                    MarkdownBlock::Table {
+                        headers,
+                        aligns,
+                        rows,
+                    },
+                );
+            }
+            BlockScannerState::InCode(start, lang, lines) => {
+                self.emit(start, end_line, MarkdownBlock::CodeBlock { lang, lines });
+            }
+            BlockScannerState::InQuote(start, lines) => {
+                self.emit(start, end_line, MarkdownBlock::Quote { lines });
+            }
+        }
+    }
+
+    fn feed_complete_line(&mut self, raw_line: &str) {
+        let cur = self.line_num;
+        self.line_num += 1;
+
+        if matches!(self.state, BlockScannerState::InCode(..)) {
+            if raw_line.trim().starts_with("```") {
+                self.flush_open_state(cur + 1);
+            } else if let BlockScannerState::InCode(_, _, lines) = &mut self.state {
+                lines.push(raw_line.to_owned());
+            }
+            return;
+        }
+
+        let owned_clean: String;
+        let line: &str = if self.strip_html_comments {
+            let Some(cleaned) = strip_html_comments_from_line(raw_line, &mut self.in_html_comment)
+            else {
+                return;
+            };
+            owned_clean = cleaned;
+            &owned_clean
+        } else {
+            raw_line
+        };
+        let trimmed = line.trim();
+
+        match &mut self.state {
+            BlockScannerState::PendingTableHeader(..) => {
+                let BlockScannerState::PendingTableHeader(idx, hdr) =
+                    std::mem::replace(&mut self.state, BlockScannerState::Normal)
+                else {
+                    unreachable!();
+                };
+                if let Some(aligns) = parse_gfm_separator_row(trimmed) {
+                    self.state = BlockScannerState::InTable(
+                        idx,
+                        split_gfm_table_row(&hdr),
+                        aligns,
+                        Vec::new(),
+                    );
+                    return;
+                }
+                if hdr.starts_with('|') && is_streaming_gfm_separator(trimmed) {
+                    let headers = split_gfm_table_row(&hdr);
+                    let aligns = vec![TableAlign::Left; headers.len().max(1)];
+                    self.emit(
+                        idx,
+                        cur + 1,
+                        MarkdownBlock::Table {
+                            headers,
+                            aligns,
+                            rows: Vec::new(),
+                        },
+                    );
+                    return;
+                }
+                self.emit(idx, idx + 1, MarkdownBlock::ParagraphLine(hdr));
+            }
+            BlockScannerState::InTable(_, _, _, rows) => {
+                if is_table_body_line(trimmed) {
+                    if parse_gfm_separator_row(trimmed).is_none() {
+                        rows.push(split_gfm_table_row(trimmed));
+                    }
+                    return;
+                }
+                self.flush_open_state(cur);
+            }
+            BlockScannerState::InQuote(_, lines) => {
+                if let Some(rest) = trimmed.strip_prefix('>') {
+                    lines.push(rest.strip_prefix(' ').unwrap_or(rest).trim().to_owned());
+                    return;
+                }
+                self.flush_open_state(cur);
+            }
+            BlockScannerState::Normal | BlockScannerState::InCode(..) => {}
+        }
+
+        if trimmed.is_empty() {
+            self.emit(cur, cur + 1, MarkdownBlock::Blank);
+        } else if let Some(fence_rest) = trimmed.strip_prefix("```") {
+            let lang = fence_rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches('`')
+                .to_owned();
+            self.state = BlockScannerState::InCode(cur, lang, Vec::new());
+        } else if is_horizontal_rule(trimmed) {
+            self.emit(cur, cur + 1, MarkdownBlock::Rule);
+        } else if let Some((level, text)) = parse_heading(trimmed) {
+            self.emit(
+                cur,
+                cur + 1,
+                MarkdownBlock::Heading {
+                    level,
+                    text: text.to_owned(),
+                },
+            );
+        } else if let Some(rest) = trimmed.strip_prefix('>') {
+            let content = rest.strip_prefix(' ').unwrap_or(rest).trim().to_owned();
+            self.state = BlockScannerState::InQuote(cur, vec![content]);
+        } else if let Some((marker, indent, text)) = parse_list_item(line, !self.prev_was_paragraph)
+        {
+            self.emit(
+                cur,
+                cur + 1,
+                MarkdownBlock::ListItem {
+                    marker,
+                    indent,
+                    text: text.trim().to_owned(),
+                },
+            );
+        } else if has_unescaped_pipe(trimmed) {
+            self.state = BlockScannerState::PendingTableHeader(cur, trimmed.to_owned());
+        } else {
+            self.emit(
+                cur,
+                cur + 1,
+                MarkdownBlock::ParagraphLine(trimmed.to_owned()),
+            );
+        }
+    }
+}
+
+/// Scan a full Markdown string into [`MarkdownBlockEvent`]s using the shared guide + agent-output
+/// block scanner.
+#[must_use]
+pub fn scan_markdown_blocks(markdown: &str) -> Vec<MarkdownBlockEvent> {
+    let mut scanner = MarkdownBlockScanner::new();
+    scanner.push_str(markdown);
+    scanner.finish()
 }
 
 fn push_block(sec: &mut GuideSection, block: GuideBlock, links: Vec<WrappedLinkSpan>) {
@@ -589,18 +654,21 @@ fn push_block(sec: &mut GuideSection, block: GuideBlock, links: Vec<WrappedLinkS
 /// Parse a Markdown document into ordered top-level (`## `) [`GuideSection`]s while preserving
 /// inline `[label](url)` links and bare autolinks in [`GuideSection::block_links`].
 ///
-/// HTML comments (`<!-- ... -->`) outside code blocks are stripped cleanly. If a document has no
-/// `## ` headings, any body content is collected into a single `"overview"` section.
+/// Built directly on [`MarkdownBlockScanner::with_html_comments_stripped`] and
+/// [`parse_rich_inline`]. If a document has no `## ` headings, body content is collected into a
+/// single `"overview"` section.
 #[must_use]
 pub fn parse_guide_markdown(markdown: &str) -> Vec<GuideSection> {
-    let has_h2 = has_top_level_h2(markdown);
+    let mut scanner = MarkdownBlockScanner::with_html_comments_stripped();
+    scanner.push_str(markdown);
+    let events = scanner.finish();
+    let has_h2 = events
+        .iter()
+        .any(|ev| matches!(ev.block, MarkdownBlock::Heading { level: 2, .. }));
+
     let mut sections: Vec<GuideSection> = Vec::new();
     let mut current: Option<GuideSection> = None;
     let mut paragraph_buf: Vec<String> = Vec::new();
-    let mut in_code = false;
-    let mut code_lang = String::new();
-    let mut code_lines: Vec<String> = Vec::new();
-    let mut in_html_comment = false;
 
     let flush_paragraph = |sec: &mut Option<GuideSection>, buf: &mut Vec<String>| {
         if buf.is_empty() {
@@ -608,199 +676,129 @@ pub fn parse_guide_markdown(markdown: &str) -> Vec<GuideSection> {
         }
         let raw = buf.join(" ");
         buf.clear();
-        let (joined, links) = flatten_inline_spans(&raw);
+        let (joined, _, links) = parse_rich_inline(&raw);
         if !joined.is_empty() {
             if let Some(s) = sec.as_mut() {
                 push_block(s, GuideBlock::Paragraph(joined), links);
             }
         }
     };
+    fn ensure_section(sec: &mut Option<GuideSection>) -> &mut GuideSection {
+        sec.get_or_insert_with(|| GuideSection {
+            id: "overview".to_owned(),
+            title: "Overview".to_owned(),
+            blocks: Vec::new(),
+            block_links: Vec::new(),
+        })
+    }
 
-    let ensure_section = |sec: &mut Option<GuideSection>| {
-        if sec.is_none() {
-            *sec = Some(GuideSection {
-                id: "overview".to_owned(),
-                title: "Overview".to_owned(),
-                blocks: Vec::new(),
-                block_links: Vec::new(),
-            });
+    for ev in events {
+        if let MarkdownBlock::ParagraphLine(trimmed) = ev.block {
+            if current.is_some() || !has_h2 {
+                let _ = ensure_section(&mut current);
+                paragraph_buf.push(trimmed);
+            }
+            continue;
         }
-    };
-
-    let raw_lines: Vec<&str> = markdown.lines().collect();
-    let mut idx = 0;
-    while idx < raw_lines.len() {
-        let raw_line = raw_lines[idx];
-        let trimmed_raw = raw_line.trim();
-
-        if in_code {
-            if trimmed_raw.starts_with("```") {
-                if let Some(s) = current.as_mut() {
+        flush_paragraph(&mut current, &mut paragraph_buf);
+        match ev.block {
+            MarkdownBlock::Blank | MarkdownBlock::Heading { level: 1, .. } => {}
+            MarkdownBlock::Heading { level: 2, text } => {
+                if let Some(prev) = current.take() {
+                    sections.push(prev);
+                }
+                let title = clean_inline_markdown(&text);
+                let base_slug = slugify_heading(&title);
+                let mut id = base_slug.clone();
+                let mut n = 2usize;
+                while sections.iter().any(|s| s.id == id) {
+                    id = format!("{base_slug}-{n}");
+                    n += 1;
+                }
+                current = Some(GuideSection {
+                    id,
+                    title,
+                    blocks: Vec::new(),
+                    block_links: Vec::new(),
+                });
+            }
+            MarkdownBlock::Heading { text, .. } => {
+                let (cleaned, _, links) = parse_rich_inline(&text);
+                if !cleaned.is_empty() {
                     push_block(
-                        s,
-                        GuideBlock::CodeBlock {
-                            lang: std::mem::take(&mut code_lang),
-                            lines: std::mem::take(&mut code_lines),
-                        },
-                        Vec::new(),
+                        ensure_section(&mut current),
+                        GuideBlock::Subheading(cleaned),
+                        links,
                     );
-                } else {
-                    code_lang.clear();
-                    code_lines.clear();
-                }
-                in_code = false;
-            } else {
-                code_lines.push(raw_line.trim_end().to_owned());
-            }
-            idx += 1;
-            continue;
-        }
-
-        let Some(cleaned_line) = strip_html_comments_from_line(raw_line, &mut in_html_comment)
-        else {
-            idx += 1;
-            continue;
-        };
-        let trimmed = cleaned_line.trim();
-
-        if trimmed.is_empty() {
-            flush_paragraph(&mut current, &mut paragraph_buf);
-            idx += 1;
-            continue;
-        }
-
-        if trimmed.starts_with("# ") && !trimmed.starts_with("## ") {
-            flush_paragraph(&mut current, &mut paragraph_buf);
-            idx += 1;
-            continue;
-        }
-
-        if let Some(heading) = trimmed.strip_prefix("## ") {
-            flush_paragraph(&mut current, &mut paragraph_buf);
-            if let Some(prev) = current.take() {
-                sections.push(prev);
-            }
-            let title = clean_inline_markdown(heading.trim());
-            let base_slug = slugify_heading(&title);
-            let mut id = base_slug.clone();
-            let mut n = 2usize;
-            while sections.iter().any(|s| s.id == id) {
-                id = format!("{base_slug}-{n}");
-                n += 1;
-            }
-            current = Some(GuideSection {
-                id,
-                title,
-                blocks: Vec::new(),
-                block_links: Vec::new(),
-            });
-            idx += 1;
-            continue;
-        }
-
-        if trimmed.starts_with("### ")
-            || trimmed.starts_with("#### ")
-            || trimmed.starts_with("##### ")
-        {
-            flush_paragraph(&mut current, &mut paragraph_buf);
-            ensure_section(&mut current);
-            let (text, links) = flatten_inline_spans(trimmed.trim_start_matches('#').trim());
-            if !text.is_empty() {
-                if let Some(s) = current.as_mut() {
-                    push_block(s, GuideBlock::Subheading(text), links);
                 }
             }
-            idx += 1;
-            continue;
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("```") {
-            flush_paragraph(&mut current, &mut paragraph_buf);
-            ensure_section(&mut current);
-            in_code = true;
-            code_lang = rest.trim().to_owned();
-            code_lines.clear();
-            idx += 1;
-            continue;
-        }
-
-        if is_horizontal_rule(trimmed) {
-            flush_paragraph(&mut current, &mut paragraph_buf);
-            ensure_section(&mut current);
-            if let Some(s) = current.as_mut() {
-                push_block(s, GuideBlock::Rule, Vec::new());
-            }
-            idx += 1;
-            continue;
-        }
-
-        if is_table_line(trimmed) {
-            flush_paragraph(&mut current, &mut paragraph_buf);
-            ensure_section(&mut current);
-            let headers = split_table_cells(trimmed);
-            let mut rows = Vec::new();
-            idx += 1;
-            while idx < raw_lines.len() {
-                let Some(next_clean) =
-                    strip_html_comments_from_line(raw_lines[idx], &mut in_html_comment)
-                else {
-                    idx += 1;
-                    continue;
-                };
-                let next_trimmed = next_clean.trim();
-                if !is_table_line(next_trimmed) {
-                    break;
-                }
-                if !is_table_separator(next_trimmed) {
-                    rows.push(split_table_cells(next_trimmed));
-                }
-                idx += 1;
-            }
-            if let Some(s) = current.as_mut() {
-                push_block(s, GuideBlock::Table { headers, rows }, Vec::new());
-            }
-            continue;
-        }
-
-        if let Some((marker, indent, text, links)) = parse_bullet_line(&cleaned_line) {
-            flush_paragraph(&mut current, &mut paragraph_buf);
-            ensure_section(&mut current);
-            if let Some(s) = current.as_mut() {
+            MarkdownBlock::CodeBlock { lang, lines } => {
+                let lines = lines.into_iter().map(|l| l.trim_end().to_owned()).collect();
                 push_block(
-                    s,
+                    ensure_section(&mut current),
+                    GuideBlock::CodeBlock { lang, lines },
+                    Vec::new(),
+                );
+            }
+            MarkdownBlock::Rule => {
+                push_block(ensure_section(&mut current), GuideBlock::Rule, Vec::new())
+            }
+            MarkdownBlock::Table { headers, rows, .. } => {
+                let headers = headers
+                    .into_iter()
+                    .map(|c| clean_inline_markdown(&c))
+                    .collect();
+                let rows = rows
+                    .into_iter()
+                    .map(|r| r.into_iter().map(|c| clean_inline_markdown(&c)).collect())
+                    .collect();
+                push_block(
+                    ensure_section(&mut current),
+                    GuideBlock::Table { headers, rows },
+                    Vec::new(),
+                );
+            }
+            MarkdownBlock::ListItem {
+                marker,
+                indent,
+                text,
+            } => {
+                let marker = match marker {
+                    MarkdownListMarker::Bullet => "•".to_owned(),
+                    MarkdownListMarker::Checkbox(true) => "[x]".to_owned(),
+                    MarkdownListMarker::Checkbox(false) => "[ ]".to_owned(),
+                    MarkdownListMarker::Ordered(n) => n,
+                };
+                let (text, _, links) = parse_rich_inline(&text);
+                push_block(
+                    ensure_section(&mut current),
                     GuideBlock::Bullet {
                         marker,
-                        indent,
+                        indent: indent.min(3),
                         text,
                     },
                     links,
                 );
             }
-            idx += 1;
-            continue;
-        }
-
-        if current.is_none() && !has_h2 {
-            ensure_section(&mut current);
-        }
-        if current.is_some() {
-            paragraph_buf.push(trimmed.to_owned());
-        }
-        idx += 1;
-    }
-
-    if in_code && !code_lines.is_empty() {
-        if let Some(s) = current.as_mut() {
-            push_block(
-                s,
-                GuideBlock::CodeBlock {
-                    lang: code_lang,
-                    lines: code_lines,
-                },
-                Vec::new(),
-            );
+            MarkdownBlock::Quote { lines } => {
+                let joined_raw = lines
+                    .into_iter()
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let (joined, _, links) = parse_rich_inline(&joined_raw);
+                if !joined.is_empty() && (current.is_some() || !has_h2) {
+                    push_block(
+                        ensure_section(&mut current),
+                        GuideBlock::Paragraph(joined),
+                        links,
+                    );
+                }
+            }
+            MarkdownBlock::ParagraphLine(_) => unreachable!(),
         }
     }
+
     flush_paragraph(&mut current, &mut paragraph_buf);
     if let Some(last) = current {
         sections.push(last);
@@ -1689,50 +1687,189 @@ pub fn autolinks_char_spans(text: &str) -> Vec<WrappedLinkSpan> {
 }
 
 /// Parse inline Markdown (`**bold**`, `` `code` ``, `[label](url)`, bare autolinks, `~~strike~~`,
-/// and unambiguous `*italic*` marker stripping) into flat text plus char-indexed style & link spans.
+/// backslash escapes, and unambiguous `*italic*` marker stripping) in one UTF-8 pass into flat
+/// text plus char-indexed style & link spans.
 #[must_use]
 pub fn parse_rich_inline(raw: &str) -> (String, Vec<WrappedStyleSpan>, Vec<WrappedLinkSpan>) {
-    let spans = parse_inline_spans(raw);
     let mut text = String::with_capacity(raw.len());
     let mut styles = Vec::new();
     let mut links = Vec::new();
     let mut char_cursor = 0usize;
+    parse_rich_inline_into(
+        raw,
+        false,
+        &mut text,
+        &mut styles,
+        &mut links,
+        &mut char_cursor,
+    );
+    (text, styles, links)
+}
 
-    for span in spans {
-        if span.target.is_some() || span.style == InlineStyle::Code {
-            let clen = span.text.chars().count();
-            if clen == 0 {
-                continue;
-            }
-            if span.style == InlineStyle::Code {
-                styles.push(WrappedStyleSpan {
-                    char_start: char_cursor,
-                    char_end: char_cursor + clen,
-                    kind: StyledRunKind::Code,
-                });
-            }
-            if let Some(target) = span.target {
-                links.push(WrappedLinkSpan {
-                    char_start: char_cursor,
-                    char_end: char_cursor + clen,
-                    target,
-                    raw: span.text.clone(),
-                });
-            }
-            text.push_str(&span.text);
-            char_cursor += clen;
-        } else {
-            let base_bold = span.style == InlineStyle::Bold;
+fn flush_plain_run(
+    plain: &mut String,
+    base_bold: bool,
+    out: &mut String,
+    styles: &mut Vec<WrappedStyleSpan>,
+    links: &mut Vec<WrappedLinkSpan>,
+    char_cursor: &mut usize,
+) {
+    if plain.is_empty() {
+        return;
+    }
+    let detected = scan_links(plain);
+    let mut cursor = 0usize;
+    for d in detected {
+        if d.byte_start > cursor {
             push_plain_with_extra_inline(
-                &span.text,
+                &plain[cursor..d.byte_start],
                 base_bold,
-                &mut text,
-                &mut styles,
-                &mut char_cursor,
+                out,
+                styles,
+                char_cursor,
             );
         }
+        let seg = &plain[d.byte_start..d.byte_end];
+        let clen = seg.chars().count();
+        if clen > 0 {
+            let raw_target = format_link_target(&d.kind);
+            links.push(WrappedLinkSpan {
+                char_start: *char_cursor,
+                char_end: *char_cursor + clen,
+                target: d.kind,
+                raw: raw_target,
+            });
+            out.push_str(seg);
+            *char_cursor += clen;
+        }
+        cursor = d.byte_end;
     }
-    (text, styles, links)
+    if cursor < plain.len() {
+        push_plain_with_extra_inline(&plain[cursor..], base_bold, out, styles, char_cursor);
+    }
+    plain.clear();
+}
+
+fn parse_rich_inline_into(
+    raw: &str,
+    base_bold: bool,
+    out: &mut String,
+    styles: &mut Vec<WrappedStyleSpan>,
+    links: &mut Vec<WrappedLinkSpan>,
+    char_cursor: &mut usize,
+) {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut plain_buf = String::new();
+
+    while i < len {
+        match bytes[i] {
+            b'\\' if i + 1 < len && matches!(bytes[i + 1], b'|' | b'*' | b'`' | b'[' | b']') => {
+                plain_buf.push(bytes[i + 1] as char);
+                i += 2;
+            }
+            b'`' => {
+                if let Some(rel_end) = raw[i + 1..].find('`') {
+                    flush_plain_run(&mut plain_buf, base_bold, out, styles, links, char_cursor);
+                    let code = &raw[i + 1..i + 1 + rel_end];
+                    let clen = code.chars().count();
+                    if clen > 0 {
+                        styles.push(WrappedStyleSpan {
+                            char_start: *char_cursor,
+                            char_end: *char_cursor + clen,
+                            kind: StyledRunKind::Code,
+                        });
+                        if let Some(target) = scan_links(code)
+                            .into_iter()
+                            .find(|l| l.byte_start == 0 && l.byte_end == code.len())
+                            .map(|l| l.kind)
+                        {
+                            let raw_target = format_link_target(&target);
+                            links.push(WrappedLinkSpan {
+                                char_start: *char_cursor,
+                                char_end: *char_cursor + clen,
+                                target,
+                                raw: raw_target,
+                            });
+                        }
+                        out.push_str(code);
+                        *char_cursor += clen;
+                    }
+                    i += rel_end + 2;
+                } else {
+                    plain_buf.push('`');
+                    i += 1;
+                }
+            }
+            b'*' if i + 1 < len && bytes[i + 1] == b'*' => {
+                if let Some(rel_end) = raw[i + 2..].find("**") {
+                    flush_plain_run(&mut plain_buf, base_bold, out, styles, links, char_cursor);
+                    let inner = &raw[i + 2..i + 2 + rel_end];
+                    parse_rich_inline_into(inner, true, out, styles, links, char_cursor);
+                    i += rel_end + 4;
+                } else {
+                    plain_buf.push('*');
+                    i += 1;
+                }
+            }
+            b'[' => {
+                if let Some(rel_br) = find_balanced_bracket_close(&raw[i + 1..]) {
+                    let after_br = i + 1 + rel_br + 1;
+                    if after_br < len && bytes[after_br] == b'(' {
+                        if let Some(rel_pa) = find_balanced_paren_close(&raw[after_br + 1..]) {
+                            flush_plain_run(
+                                &mut plain_buf,
+                                base_bold,
+                                out,
+                                styles,
+                                links,
+                                char_cursor,
+                            );
+                            let label_raw = &raw[i + 1..i + 1 + rel_br];
+                            let url_raw = raw[after_br + 1..after_br + 1 + rel_pa].trim();
+                            let label = clean_inline_markdown(label_raw);
+                            let clen = label.chars().count();
+                            if let Some(target) = classify_uri(url_raw) {
+                                if clen > 0 {
+                                    let raw_target = format_link_target(&target);
+                                    links.push(WrappedLinkSpan {
+                                        char_start: *char_cursor,
+                                        char_end: *char_cursor + clen,
+                                        target,
+                                        raw: raw_target,
+                                    });
+                                    out.push_str(&label);
+                                    *char_cursor += clen;
+                                }
+                            } else if clen > 0 {
+                                let start = *char_cursor;
+                                out.push_str(&label);
+                                *char_cursor += clen;
+                                if base_bold {
+                                    styles.push(WrappedStyleSpan {
+                                        char_start: start,
+                                        char_end: *char_cursor,
+                                        kind: StyledRunKind::Bold,
+                                    });
+                                }
+                            }
+                            i = after_br + 1 + rel_pa + 1;
+                            continue;
+                        }
+                    }
+                }
+                plain_buf.push('[');
+                i += 1;
+            }
+            _ => {
+                let ch = raw[i..].chars().next().unwrap_or('\0');
+                plain_buf.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    flush_plain_run(&mut plain_buf, base_bold, out, styles, links, char_cursor);
 }
 
 fn push_plain_with_extra_inline(
@@ -1964,10 +2101,15 @@ mod tests {
     fn inline_spans_preserve_markdown_links_autolinks_and_strip_unsafe_schemes() {
         let raw = "Read [Stage Guide](docs/stage-guide.md#L10), visit https://example.org, \
                    edit `src/main.rs:42`, and ignore [xss](javascript:alert(1)).";
-        let spans = parse_inline_spans(raw);
-        let targets: Vec<(&str, &LinkKind)> = spans
+        let (text, _styles, links) = parse_rich_inline(raw);
+        let targets: Vec<(&str, &LinkKind)> = links
             .iter()
-            .filter_map(|s| s.target.as_ref().map(|t| (s.text.as_str(), t)))
+            .map(|l| {
+                (
+                    slice_chars(&text, l.char_start, l.char_end).unwrap_or(""),
+                    &l.target,
+                )
+            })
             .collect();
         assert_eq!(targets.len(), 3);
         assert_eq!(targets[0].0, "Stage Guide");
@@ -1990,19 +2132,18 @@ mod tests {
         );
         assert_eq!(targets[2].0, "src/main.rs:42");
         // Unsafe javascript: link was neutralized to plain text without target.
-        let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
-        assert!(joined.contains("and ignore xss."));
-        assert!(!joined.contains("javascript:"));
-        assert!(spans
+        assert!(text.contains("and ignore xss."));
+        assert!(!text.contains("javascript:"));
+        assert!(links
             .iter()
-            .filter(|s| s.target.is_some())
-            .all(|s| !s.text.contains("xss")));
+            .all(|l| slice_chars(&text, l.char_start, l.char_end) != Some("xss")));
 
         // An unclosed `[` earlier in the line must not swallow a following `[label](url)`.
-        let unbalanced = parse_inline_spans("arr[0 see [Docs](https://example.org/docs)!");
-        assert!(unbalanced.iter().any(|s| {
-            s.text == "Docs"
-                && s.target == Some(LinkKind::WebUrl("https://example.org/docs".to_owned()))
+        let (unbal_text, _, unbal_links) =
+            parse_rich_inline("arr[0 see [Docs](https://example.org/docs)!");
+        assert!(unbal_links.iter().any(|l| {
+            slice_chars(&unbal_text, l.char_start, l.char_end) == Some("Docs")
+                && l.target == LinkKind::WebUrl("https://example.org/docs".to_owned())
         }));
     }
 
@@ -2117,7 +2258,7 @@ mod tests {
 
         // Wrapped link with wide emoji & combining marks preserves exact scalar link offsets.
         let md = "👨‍👩‍👧 e\u{0301} [漢語Guide](https://example.org/u) 🇺🇸";
-        let (clean, links) = flatten_inline_spans(md);
+        let (clean, _, links) = parse_rich_inline(md);
         let wrapped = wrap_text_with_links(&clean, &links, 7);
         assert!(wrapped.len() >= 2);
         let recovered: Vec<String> = wrapped
@@ -2262,5 +2403,403 @@ mod tests {
         assert!(is_streaming_gfm_separator("|---"));
         assert!(is_streaming_gfm_separator("| --- | :--"));
         assert!(!is_streaming_gfm_separator("| foo | bar |"));
+    }
+
+    /// Promise: feeding any Markdown document into [`MarkdownBlockScanner`] in arbitrary UTF-8
+    /// chunks (including splitting `\r\n`, fences, tables, quotes, HTML comments, and multibyte
+    /// UTF-8 lines) yields the exact same [`MarkdownBlockEvent`] sequence and source line ranges
+    /// as whole-document scanning, and never panics.
+    ///
+    /// Method: `glyph_verify::check` ShortLex PBT comparing chunked streaming vs whole-document
+    /// scanning over Tape-assembled Markdown documents and arbitrary UTF-8 split boundaries.
+    #[test]
+    fn streaming_block_scanner_matches_whole_document_parse_for_any_chunking() {
+        const FRAGMENTS: &[&str] = &[
+            "",
+            "# Top Heading",
+            "## Section Two",
+            "### Subheading **bold**",
+            "---",
+            "***",
+            "___",
+            "```rust",
+            "```",
+            "fn main() { println!(\"hi\"); }",
+            "| Col A | Col B |",
+            "| :--- | ---: |",
+            "|---",
+            "| `a | b` | **val** |",
+            "> Quoted line with [link](https://example.org)",
+            ">",
+            "- bullet item",
+            "  - [x] nested done",
+            "- [ ] todo item",
+            "1. ordered item",
+            "<!-- comment -->",
+            "<!-- multi-line",
+            "still comment -->",
+            "Plain prose with **bold**, `code`, ~~old~~, *(it)*, 日本語 👨‍👩‍👧‍👦.",
+            "orphan | pipe | without | sep",
+        ];
+
+        let verdict = glyph_verify::check(
+            &glyph_verify::TrialOptions {
+                name: "markdown_chunk_independence".to_owned(),
+                seed: 0x3c_0001,
+                trials: 160,
+                shrink_replays: 256,
+                ..glyph_verify::TrialOptions::default()
+            },
+            |tape| {
+                let strip_comments = tape.bool();
+                let line_count = tape.uint_span(0, 14) as usize;
+                let mut doc = String::new();
+                for i in 0..line_count {
+                    let frag = FRAGMENTS[tape.pick(FRAGMENTS.len() as u64) as usize];
+                    doc.push_str(frag);
+                    if i + 1 < line_count || tape.bool() {
+                        match tape.pick(3) {
+                            0 => doc.push('\n'),
+                            1 => doc.push_str("\r\n"),
+                            _ => {
+                                doc.push('\r');
+                                doc.push('\n');
+                            }
+                        }
+                    }
+                }
+
+                // Reference: whole-document scan.
+                let whole = if strip_comments {
+                    let mut s = MarkdownBlockScanner::with_html_comments_stripped();
+                    s.push_str(&doc);
+                    s.finish()
+                } else {
+                    scan_markdown_blocks(&doc)
+                };
+
+                // Chunked stream: split at arbitrary UTF-8 char boundaries drawn from `tape`.
+                let char_bounds: Vec<usize> = doc
+                    .char_indices()
+                    .map(|(b, _)| b)
+                    .chain(std::iter::once(doc.len()))
+                    .collect();
+                let mut streamed_scanner = if strip_comments {
+                    MarkdownBlockScanner::with_html_comments_stripped()
+                } else {
+                    MarkdownBlockScanner::new()
+                };
+                let mut streamed = Vec::new();
+                let mut pos = 0usize;
+                while pos + 1 < char_bounds.len() {
+                    let rem = char_bounds.len() - 1 - pos;
+                    let step = tape.uint_span(1, rem.min(7) as u64) as usize;
+                    let next = (pos + step).min(char_bounds.len() - 1);
+                    let chunk = &doc[char_bounds[pos]..char_bounds[next]];
+                    streamed_scanner.push_str(chunk);
+                    if tape.bool() {
+                        streamed.extend(streamed_scanner.drain_events());
+                    }
+                    pos = next;
+                }
+                streamed.extend(streamed_scanner.finish());
+
+                if streamed != whole {
+                    tape.show("doc", format!("{doc:?}"));
+                    return false;
+                }
+
+                // Verify source line ranges are strictly well-formed and non-overlapping.
+                let mut prev_end = 0usize;
+                for ev in &whole {
+                    if ev.line_start >= ev.line_end || ev.line_start < prev_end {
+                        tape.show("bad_span", format!("{ev:?}"));
+                        return false;
+                    }
+                    prev_end = ev.line_end;
+                }
+                true
+            },
+        );
+        verdict.assert_ok();
+    }
+
+    /// Promise: both `parse_guide_markdown` and `scan_markdown_blocks` recognize the same core
+    /// constructs (headings, rules, code fences, GFM tables, lists, and rich inline links) over
+    /// shared source documents.
+    ///
+    /// Method: shared-fixture comparison across `scan_markdown_blocks` and `parse_guide_markdown`.
+    #[test]
+    fn guide_and_chat_scanner_agree_on_shared_markdown_constructs() {
+        let md = "\
+## Shared Section
+### Details
+---
+| Key | Action |
+| :--- | ---: |
+| `Mod+O` | **Overview** |
+- [x] Done with [Guide](https://example.org/g)
+1. First step
+```rust
+let x = 1;
+```
+Body line with **bold** and `src/main.rs:10`.
+";
+        let events = scan_markdown_blocks(md);
+        assert!(events.iter().any(|e| matches!(
+            &e.block,
+            MarkdownBlock::Heading { level: 2, text } if text == "Shared Section"
+        )));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e.block, MarkdownBlock::Rule)));
+        assert!(events.iter().any(|e| matches!(
+            &e.block,
+            MarkdownBlock::Table { headers, aligns, rows }
+                if headers == &["Key", "Action"]
+                    && aligns == &[TableAlign::Left, TableAlign::Right]
+                    && rows.len() == 1
+        )));
+        assert!(events.iter().any(|e| matches!(
+            &e.block,
+            MarkdownBlock::ListItem {
+                marker: MarkdownListMarker::Checkbox(true),
+                ..
+            }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            &e.block,
+            MarkdownBlock::CodeBlock { lang, lines } if lang == "rust" && lines == &["let x = 1;"]
+        )));
+
+        let sections = parse_guide_markdown(md);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].title, "Shared Section");
+        assert!(sections[0]
+            .blocks
+            .iter()
+            .any(|b| matches!(b, GuideBlock::Subheading(s) if s == "Details")));
+        assert!(sections[0]
+            .blocks
+            .iter()
+            .any(|b| matches!(b, GuideBlock::Rule)));
+        assert!(sections[0]
+            .blocks
+            .iter()
+            .any(|b| matches!(b, GuideBlock::Table { headers, rows } if headers == &["Key", "Action"] && rows == &[vec!["Mod+O", "Overview"]])));
+        assert!(sections[0]
+            .blocks
+            .iter()
+            .any(|b| matches!(b, GuideBlock::Bullet { marker, .. } if marker == "[x]")));
+        assert!(sections[0]
+            .blocks
+            .iter()
+            .any(|b| matches!(b, GuideBlock::CodeBlock { lang, lines } if lang == "rust" && lines == &["let x = 1;"])));
+        assert!(sections[0]
+            .block_links
+            .iter()
+            .flatten()
+            .any(|l| l.raw == "https://example.org/g"));
+        assert!(sections[0]
+            .block_links
+            .iter()
+            .flatten()
+            .any(|l| l.raw == "src/main.rs:10"));
+    }
+
+    /// Promise: [`MarkdownBlockScanner`] and [`parse_rich_inline`] obey every exact block and
+    /// inline rule of our dialect — CRLF stripping, repeated separator skipping inside table
+    /// bodies, non-exact closing fences, unclosed EOF fences, quote termination of tables,
+    /// trailing pipe lines at EOF, tab indentation, streaming partial separator guards, 7-hash
+    /// non-headings, multi-line quotes, 1–4 digit ordered lists, `+ ` wrapped prose vs standalone
+    /// bullets, bold unsafe-link labels, and live `Clone` snapshots.
+    ///
+    /// Method: table-driven assertions pinning exact `Vec<MarkdownBlockEvent>` (blocks and
+    /// `line_start..line_end` spans) and `parse_rich_inline` styles.
+    #[test]
+    fn block_scanner_exact_events_and_line_spans_cover_all_dialect_rules() {
+        // 1. CRLF stripping across headings, code, and prose (no `\r` leaked).
+        assert_eq!(
+            scan_markdown_blocks("# Hi\r\n```rs\r\nlet a = 1;\r\n```   \r\nend\r\n"),
+            vec![
+                MarkdownBlockEvent {
+                    line_start: 0,
+                    line_end: 1,
+                    block: MarkdownBlock::Heading {
+                        level: 1,
+                        text: "Hi".to_owned(),
+                    },
+                },
+                MarkdownBlockEvent {
+                    line_start: 1,
+                    line_end: 4,
+                    block: MarkdownBlock::CodeBlock {
+                        lang: "rs".to_owned(),
+                        lines: vec!["let a = 1;".to_owned()],
+                    },
+                },
+                MarkdownBlockEvent {
+                    line_start: 4,
+                    line_end: 5,
+                    block: MarkdownBlock::ParagraphLine("end".to_owned()),
+                },
+            ]
+        );
+
+        // 2. Unclosed fence at EOF emits CodeBlock with exact span; Clone previews open blocks.
+        let mut live = MarkdownBlockScanner::new();
+        live.push_str("```py\nprint(1)\n");
+        assert_eq!(
+            live.clone().finish(),
+            vec![MarkdownBlockEvent {
+                line_start: 0,
+                line_end: 2,
+                block: MarkdownBlock::CodeBlock {
+                    lang: "py".to_owned(),
+                    lines: vec!["print(1)".to_owned()],
+                },
+            }]
+        );
+        live.push_str("```\n");
+        assert_eq!(live.finish()[0].line_end, 3);
+
+        // 3. Table body drops repeated separators, stops on `> quote` even when the quote contains
+        //    a pipe (`|`), and emits multi-line quote.
+        assert_eq!(
+            scan_markdown_blocks("| A | B |\n|---|---|\n|---|---|\n| 1 | 2 |\n> q1 | pipe\n> q2\n"),
+            vec![
+                MarkdownBlockEvent {
+                    line_start: 0,
+                    line_end: 4,
+                    block: MarkdownBlock::Table {
+                        headers: vec!["A".to_owned(), "B".to_owned()],
+                        aligns: vec![TableAlign::Left, TableAlign::Left],
+                        rows: vec![vec!["1".to_owned(), "2".to_owned()]],
+                    },
+                },
+                MarkdownBlockEvent {
+                    line_start: 4,
+                    line_end: 6,
+                    block: MarkdownBlock::Quote {
+                        lines: vec!["q1 | pipe".to_owned(), "q2".to_owned()],
+                    },
+                },
+            ]
+        );
+
+        // 4. Trailing pipe line at EOF without separator is preserved as ParagraphLine (no loss).
+        assert_eq!(
+            scan_markdown_blocks("| orphan | pipe |"),
+            vec![MarkdownBlockEvent {
+                line_start: 0,
+                line_end: 1,
+                block: MarkdownBlock::ParagraphLine("| orphan | pipe |".to_owned()),
+            }]
+        );
+
+        // 5. Streaming partial separator (`| --- | :`, rejected by `parse_gfm_separator_row` but
+        //    accepted by `is_streaming_gfm_separator`) triggers ONLY when header starts with `|`.
+        assert_eq!(
+            scan_markdown_blocks("| A | B |\n| --- | :"),
+            vec![MarkdownBlockEvent {
+                line_start: 0,
+                line_end: 2,
+                block: MarkdownBlock::Table {
+                    headers: vec!["A".to_owned(), "B".to_owned()],
+                    aligns: vec![TableAlign::Left, TableAlign::Left],
+                    rows: Vec::new(),
+                },
+            }]
+        );
+        assert_eq!(
+            scan_markdown_blocks("a | b\n| --- | :"),
+            vec![
+                MarkdownBlockEvent {
+                    line_start: 0,
+                    line_end: 1,
+                    block: MarkdownBlock::ParagraphLine("a | b".to_owned()),
+                },
+                MarkdownBlockEvent {
+                    line_start: 1,
+                    line_end: 2,
+                    block: MarkdownBlock::ParagraphLine("| --- | :".to_owned()),
+                },
+            ]
+        );
+
+        // 6. Tab indent == 2 spaces (indent 1), 7 `#` is prose, 4-digit vs 9-digit ordered list,
+        //    wrapped `+ ` stays prose while standalone `+ ` is a bullet.
+        assert_eq!(
+            scan_markdown_blocks(
+                "\t- tabbed\n####### seven\n9999. ok\n123456789. too_many\nmodules\n+ 3D worlds\n\n+ standalone\n"
+            ),
+            vec![
+                MarkdownBlockEvent {
+                    line_start: 0,
+                    line_end: 1,
+                    block: MarkdownBlock::ListItem {
+                        marker: MarkdownListMarker::Bullet,
+                        indent: 1,
+                        text: "tabbed".to_owned(),
+                    },
+                },
+                MarkdownBlockEvent {
+                    line_start: 1,
+                    line_end: 2,
+                    block: MarkdownBlock::ParagraphLine("####### seven".to_owned()),
+                },
+                MarkdownBlockEvent {
+                    line_start: 2,
+                    line_end: 3,
+                    block: MarkdownBlock::ListItem {
+                        marker: MarkdownListMarker::Ordered("9999.".to_owned()),
+                        indent: 0,
+                        text: "ok".to_owned(),
+                    },
+                },
+                MarkdownBlockEvent {
+                    line_start: 3,
+                    line_end: 4,
+                    block: MarkdownBlock::ParagraphLine("123456789. too_many".to_owned()),
+                },
+                MarkdownBlockEvent {
+                    line_start: 4,
+                    line_end: 5,
+                    block: MarkdownBlock::ParagraphLine("modules".to_owned()),
+                },
+                MarkdownBlockEvent {
+                    line_start: 5,
+                    line_end: 6,
+                    block: MarkdownBlock::ParagraphLine("+ 3D worlds".to_owned()),
+                },
+                MarkdownBlockEvent {
+                    line_start: 6,
+                    line_end: 7,
+                    block: MarkdownBlock::Blank,
+                },
+                MarkdownBlockEvent {
+                    line_start: 7,
+                    line_end: 8,
+                    block: MarkdownBlock::ListItem {
+                        marker: MarkdownListMarker::Bullet,
+                        indent: 0,
+                        text: "standalone".to_owned(),
+                    },
+                },
+            ]
+        );
+
+        // 7. Bold preserved on an unsafe-link label (`**[xss](javascript:alert(1))**`).
+        let (text, styles, links) = parse_rich_inline("**[xss](javascript:alert(1))**");
+        assert_eq!(text, "xss");
+        assert!(links.is_empty());
+        assert_eq!(
+            styles,
+            vec![WrappedStyleSpan {
+                char_start: 0,
+                char_end: 3,
+                kind: StyledRunKind::Bold,
+            }]
+        );
     }
 }

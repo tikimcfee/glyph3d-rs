@@ -54,11 +54,11 @@ pub use guide::{
     guide_link_at, guide_rendered_links, guide_source_gutter_width, guide_visible_lines,
     guide_visible_lines_for, layout_document, layout_guide_section,
     layout_guide_section_with_aspect, layout_markdown_snippet, layout_plain_text,
-    layout_plain_text_with_aspect, parse_guide_link_hit, parse_guide_markdown, parse_inline_spans,
-    slugify_heading, wrap_chars, wrap_text_with_links, DocumentMode, GuideBlock, GuideDisplayLine,
-    GuideLayoutMetrics, GuideLineKind, GuideModel, GuideSection, GuideTabItem, InlineSpan,
-    InlineStyle, RenderedGuideLink, WrappedLinkSpan, CONTENT_MAX_FONT_PX, CONTENT_MIN_FONT_PX,
-    DEFAULT_CHAR_ASPECT, GUIDE_DEFAULT_SIZE,
+    layout_plain_text_with_aspect, parse_guide_link_hit, parse_guide_markdown, slugify_heading,
+    wrap_chars, wrap_text_with_links, DocumentMode, GuideBlock, GuideDisplayLine,
+    GuideLayoutMetrics, GuideLineKind, GuideModel, GuideSection, GuideTabItem, RenderedGuideLink,
+    WrappedLinkSpan, CONTENT_MAX_FONT_PX, CONTENT_MIN_FONT_PX, DEFAULT_CHAR_ASPECT,
+    GUIDE_DEFAULT_SIZE,
 };
 pub use inspect::{FrameReport, PointerButton, UiEvent, UiHarness, UiTape};
 pub use layout::{find_rect, solve_layout, Align, Edges, Flow, LayoutNode, Size, SolvedRect, Walk};
@@ -71,8 +71,9 @@ pub use links::{
 };
 pub use markdown::{
     autolinks_char_spans, has_unescaped_pipe, is_streaming_gfm_separator, parse_gfm_separator_row,
-    parse_rich_inline, slice_chars, split_gfm_table_row, wrap_rich_text, StyledLine, StyledRunKind,
-    TableAlign, WrappedStyleSpan,
+    parse_rich_inline, scan_markdown_blocks, slice_chars, split_gfm_table_row, wrap_rich_text,
+    MarkdownBlock, MarkdownBlockEvent, MarkdownBlockScanner, MarkdownListMarker, StyledLine,
+    StyledRunKind, TableAlign, WrappedStyleSpan,
 };
 pub use palette::{
     build_palette, palette_height_for_rows, palette_list_metrics, PaletteEntry, PaletteListMetrics,

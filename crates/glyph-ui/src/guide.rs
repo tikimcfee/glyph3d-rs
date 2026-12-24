@@ -16,10 +16,9 @@ use crate::theme::{Color, ThemeTokens};
 pub use crate::markdown::{
     clean_inline_markdown, content_font_sizes, content_source_gutter_width, layout_document,
     layout_guide_section, layout_guide_section_with_aspect, layout_markdown_snippet,
-    layout_plain_text, layout_plain_text_with_aspect, parse_guide_markdown, parse_inline_spans,
-    slugify_heading, wrap_chars, wrap_text_with_links, DocumentMode, GuideBlock, GuideDisplayLine,
-    GuideLineKind, GuideSection, InlineSpan, InlineStyle, WrappedLinkSpan, CONTENT_MAX_FONT_PX,
-    CONTENT_MIN_FONT_PX,
+    layout_plain_text, layout_plain_text_with_aspect, parse_guide_markdown, slugify_heading,
+    wrap_chars, wrap_text_with_links, DocumentMode, GuideBlock, GuideDisplayLine, GuideLineKind,
+    GuideSection, WrappedLinkSpan, CONTENT_MAX_FONT_PX, CONTENT_MIN_FONT_PX,
 };
 
 /// Default logical window size `(width, height)` for the floating Stage User Guide / File Viewer.
