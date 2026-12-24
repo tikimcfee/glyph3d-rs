@@ -11,17 +11,28 @@
 //! - [`break_gate`]: fail-first counterfactual mutation gate ([`breaks`]/[`assert_all_break`]).
 //! - [`model`]: unified [`Model`], [`Symmetric`], [`Named`], [`Spec`], [`FailureId`], [`Witness`],
 //!   and [`Proof`] vocabulary.
+//! - [`space`]: exhaustive BFS exploration with shortest-path traces & certified symmetry folding.
+//! - [`liveness`]: iterative Tarjan SCC temporal liveness under Weak/Strong fairness.
+//! - [`conform`]: exact SUT conformance replay and snapshot-based refinement checking.
+//! - [`mermaid`]: Mermaid `stateDiagram-v2` statechart export.
 
 pub mod break_gate;
+pub mod conform;
+pub mod liveness;
+pub mod mermaid;
 pub mod model;
 pub mod pbt;
 pub mod reach;
 pub mod shrink;
+pub mod space;
 pub mod tape;
 
 pub use break_gate::{
     all_break, assert_all_break, breaks, BreakOptions, BreakVerdict, SurvivedKind,
 };
+pub use conform::{ConformOptions, RefineOptions, Refused, Snapshot, Sut, SweepMode};
+pub use liveness::{Fairness, LivenessOptions, Property, Temporal};
+pub use mermaid::render_statechart;
 pub use model::{
     spec, Exact, FailureId, FailureKind, Folded, Model, Named, Proof, ProofStats, Spec, StopReason,
     Symmetric, SymmetryMode, TapeWitness, UnknownReason, Witness,
@@ -34,6 +45,7 @@ pub use reach::{
     ReachTracker, SwarmMask, Watermark, WatermarkDir,
 };
 pub use shrink::{shortlex_less, ShrinkCursor, ShrinkStats};
+pub use space::{Arrival, ExploreOptions, Explored, Space, SpaceEdge, StateId, SYM_CONCRETE_LIMIT};
 pub use tape::{
     decode_token, delete_span, encode_token, replace_slot, Drift, Note, ReplayToken, Rng, Span,
     Tape, TapeMode,
