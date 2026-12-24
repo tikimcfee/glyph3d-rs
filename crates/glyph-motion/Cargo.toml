@@ -1,0 +1,12 @@
+[package]
+name = "glyph-motion"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license.workspace = true
+description = "Zero-dependency closed-form analytical spring physics, easing curves with exact derivatives, and measured spline timelines."
+
+[dependencies]
+
+[lints]
+workspace = true

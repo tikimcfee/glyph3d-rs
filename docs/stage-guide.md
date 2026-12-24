@@ -391,6 +391,9 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 | Behavior & Dock | `wm.navigation_mode` | Navigation Mode | `Camera Pan` | `Camera Pan` / `Row Slide` | Pan camera across fixed columns, or slide each row |
 | Behavior & Dock | `wm.centering` | Strip Centering Mode | `On Overflow` | `Never` / `On Overflow` / `Always` | When the horizontal strip scrolls to center focus |
 | Behavior & Dock | `anim.enabled` | Smooth Animations | `true` | `true` / `false` | Enable smooth easing for moves, fades, and camera motion |
+| Behavior & Dock | `anim.curve` | Window Motion Curve | `Spring` | `Spring` / `Exponential` | Closed-form analytical spring (velocity-preserving) or classic exponential ease |
+| Behavior & Dock | `anim.spring_duration` | Spring Duration | `0.28s` | `0.01..=10s` (UI `0.05..=1.5s`) | Approximate settle time (seconds) for closed-form window springs |
+| Behavior & Dock | `anim.spring_bounce` | Spring Bounce | `0` | `-0.95..=0.95` (UI `-0.5..=0.6`) | Spring damping (-0.95 overdamped, 0.0 critically damped, >0 underdamped bounce) |
 | Behavior & Dock | `wm.view_ease_rate` | Strip Scroll Ease Rate | `14/s` | `>0..=10000/s` (UI `1..=100/s`) | Exponential rate (1/s) for workspace strip scrolling |
 | Behavior & Dock | `wm.view_snap` | Strip Scroll Snap Threshold | `0.5px` | `>0..=10000px` (UI `0.05..=20px`) | Distance (px) at which strip scroll snaps to target |
 | Behavior & Dock | `anim.pose_ease_rate` | Window Move Ease Rate | `18/s` | `>0..=10000/s` (UI `1..=100/s`) | Exponential rate (1/s) for window pose/size transitions |

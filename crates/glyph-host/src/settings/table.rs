@@ -7,6 +7,7 @@ use glyph_ui::{Color, SettingsPropertyValue, ThemeTokens};
 use glyph_wm::{Centering, NavigationMode};
 
 use super::SettingsTab::{self, Behavior, Colors, Fonts, Geometry};
+use crate::anim::AnimCurveMode;
 use crate::dock::{DockGroupSort, DOCK_MAX_WIDTH, DOCK_MIN_WIDTH};
 use crate::live_config::{
     resolve_theme_bundle, MacosOptionAsAlt, StageLiveConfig as Cfg, ThemeApplyScope,
@@ -1135,6 +1136,60 @@ pub static SETTINGS: &[Setting] = &[
         kind: Kind::Bool {
             get: |c| c.anim.enabled,
             set: |c, v| c.anim.enabled = v,
+        },
+    },
+    Setting {
+        key: "anim.curve",
+        label: "Window Motion Curve",
+        description: "Closed-form analytical spring (velocity-preserving) or classic exponential ease",
+        tab: Behavior,
+        section: "Navigation & Motion",
+        kind: Kind::Enum {
+            choices: &[
+                Choice {
+                    label: "Spring",
+                    search: "Spring closed-form analytical velocity",
+                },
+                Choice {
+                    label: "Exponential",
+                    search: "Exponential classic lerp",
+                },
+            ],
+            get: |c| match c.anim.curve {
+                AnimCurveMode::Spring => 0,
+                AnimCurveMode::Exponential => 1,
+            },
+            set: |c, i| {
+                c.anim.curve = match i {
+                    1 => AnimCurveMode::Exponential,
+                    _ => AnimCurveMode::Spring,
+                };
+            },
+            reset: None,
+        },
+    },
+    Setting {
+        key: "anim.spring_duration",
+        label: "Spring Duration",
+        description: "Approximate settle time (seconds) for closed-form window springs",
+        tab: Behavior,
+        section: "Navigation & Motion",
+        kind: Kind::Float {
+            range: range(0.05, 1.5, 0.02, "s").accept(0.01, 10.0),
+            get: |c| c.anim.spring_duration,
+            set: |c, v| c.anim.spring_duration = v,
+        },
+    },
+    Setting {
+        key: "anim.spring_bounce",
+        label: "Spring Bounce",
+        description: "Spring damping (-0.95 overdamped, 0.0 critically damped, >0 underdamped bounce)",
+        tab: Behavior,
+        section: "Navigation & Motion",
+        kind: Kind::Float {
+            range: range(-0.5, 0.6, 0.05, "").accept(-0.95, 0.95),
+            get: |c| c.anim.spring_bounce,
+            set: |c, v| c.anim.spring_bounce = v,
         },
     },
     Setting {

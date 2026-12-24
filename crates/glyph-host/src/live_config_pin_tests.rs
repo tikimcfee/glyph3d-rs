@@ -45,6 +45,9 @@ fn full_file() -> Value {
             "view_snap": 1.0
         },
         "anim": {
+            "curve": "exponential",
+            "spring_duration": 0.42,
+            "spring_bounce": 0.15,
             "pose_ease_rate": 20.0,
             "opacity_ease_rate": 10.0,
             "geom_snap_px": 1.0,
@@ -137,6 +140,9 @@ fn full_expected() -> StageLiveConfig {
     w.view_ease_rate = 20.0;
     w.view_snap = 1.0;
     let a = &mut c.anim;
+    a.curve = crate::anim::AnimCurveMode::Exponential;
+    a.spring_duration = 0.42;
+    a.spring_bounce = 0.15;
     a.pose_ease_rate = 20.0;
     a.opacity_ease_rate = 10.0;
     a.geom_snap_px = 1.0;
@@ -416,6 +422,8 @@ const ACCEPTED: &[(&str, f32, f32, bool)] = &[
     ("wm.floating_z_step", 0.0, 1e5, false),
     ("wm.view_ease_rate", 0.0, 1e4, true),
     ("wm.view_snap", 0.0, 1e4, true),
+    ("anim.spring_duration", 0.01, 10.0, false),
+    ("anim.spring_bounce", -0.95, 0.95, false),
     ("anim.pose_ease_rate", 0.0, 1e4, true),
     ("anim.opacity_ease_rate", 0.0, 1e4, true),
     ("anim.camera_lerp_rate", 0.0, 1e4, true),
@@ -475,6 +483,8 @@ fn float_field<'a>(c: &'a mut StageLiveConfig, key: &str) -> &'a mut f32 {
         "wm.floating_z_step" => &mut c.wm.floating_z_step,
         "wm.view_ease_rate" => &mut c.wm.view_ease_rate,
         "wm.view_snap" => &mut c.wm.view_snap,
+        "anim.spring_duration" => &mut c.anim.spring_duration,
+        "anim.spring_bounce" => &mut c.anim.spring_bounce,
         "anim.pose_ease_rate" => &mut c.anim.pose_ease_rate,
         "anim.opacity_ease_rate" => &mut c.anim.opacity_ease_rate,
         "anim.camera_lerp_rate" => &mut c.anim.camera_lerp_rate,

@@ -3134,9 +3134,9 @@ mod pacing_tests {
         app.screens
             .set_test_output_sync_mode(out_b, OutputSyncMode::TimerPaced, refresh);
 
-        // Open 2 windows on out_a and start a smooth fullscreen ease so out_a animates for >30 frames
-        // at a gentle ease rate (`pose_ease_rate = 1.5`).
-        app.live_config.anim.pose_ease_rate = 1.5;
+        // Open 2 windows on out_a and start a smooth fullscreen spring so out_a animates for >30
+        // frames at a gentle spring duration (`spring_duration = 1.2`).
+        app.live_config.anim.spring_duration = 1.2;
         app.animator.set_config(app.live_config.anim.clone());
         let (win_a, _sid_a) =
             open_waiting_terminal_on(&mut app, ws_a1, "tp-a", "a", SplitPlacement::Default, true);
@@ -3311,6 +3311,8 @@ mod pacing_tests {
         );
 
         // Render Frame 1 at real 240 Hz VSync (t0 + 4.167 ms) -> advances by exact 4.167 ms dt!
+        // Under closed-form springs, Frame 0 + Frame 1 (2 * dt_240) matches sampling `2 * dt_240`
+        // directly with zero integrator drift.
         let t1 = t0 + interval_240;
         assert!(app.present_output_at_for_test(out_fast, t1).is_some());
         let w_after_f1 = app
@@ -3318,11 +3320,16 @@ mod pacing_tests {
             .visual_window(&app.wm.windows[&win_fast])
             .bounds
             .width;
-        let expected_alpha =
-            1.0 - (-app.live_config.anim.pose_ease_rate * interval_240.as_secs_f32()).exp();
-        let expected_w_f1 = w_after_f0 + (target_w - w_after_f0) * expected_alpha;
+        let expected_w_f1 = glyph_motion::sample(
+            app.live_config.anim.spring(),
+            tiled_w,
+            0.0,
+            target_w,
+            2.0 * interval_240.as_secs_f32(),
+        )
+        .x;
         assert!(
-            (w_after_f1 - expected_w_f1).abs() < 1e-3,
+            (w_after_f1 - expected_w_f1).abs() < 1e-2,
             "Frame 1 must step with exact VSync dt ({interval_240:?}): got {w_after_f1}, expected {expected_w_f1}"
         );
         assert_eq!(

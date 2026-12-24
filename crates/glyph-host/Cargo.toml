@@ -7,6 +7,7 @@ license.workspace = true
 description = "Thin cross-platform OS display host (winit + wgpu) wiring glyph-wm, glyph-port, glyph-ui, and glyph-compose with live terminal and 3D Repo providers."
 
 [dependencies]
+glyph-motion = { path = "../glyph-motion" }
 glyph-wm = { path = "../glyph-wm" }
 glyph-port = { path = "../glyph-port" }
 glyph-media = { path = "../glyph-media" }

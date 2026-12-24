@@ -2225,6 +2225,7 @@ dependencies = [
  "glyph-layout",
  "glyph-live-api",
  "glyph-media",
+ "glyph-motion",
  "glyph-plugin-abi",
  "glyph-port",
  "glyph-text",
@@ -2304,6 +2305,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "glyph-motion"
+version = "0.1.0"
 
 [[package]]
 name = "glyph-plugin-abi"
