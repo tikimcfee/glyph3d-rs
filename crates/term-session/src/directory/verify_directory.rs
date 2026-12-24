@@ -928,6 +928,59 @@ fn upsert_updates_fresh_non_empty_label_while_preserving_existing_and_pending() 
     );
 }
 
+/// Promise: a fresh non-empty `Edit::Upsert` that updates an existing terminal's label advances
+/// `seq` and records `label_seq`, so a subsequent stale `Edit::Replace` captured at an earlier
+/// pre-RPC `as_of` watermark cannot clobber the newer `Upsert` label.
+///
+/// Method: direct watermark check on production `NamespaceList::apply_edit(Edit::Upsert)` followed
+/// by a stale `Edit::Replace`.
+#[test]
+fn stale_replace_after_upsert_relabel_preserves_newer_upsert_label() {
+    // Case 1: terminal listed with initial label from `go_live` (no prior `label_seq` entry).
+    let mut ns = NamespaceList::new(NsState::Connecting);
+    ns.go_live(1, vec![make_term_info("t1", 1, "old-label")], 0);
+    let as_of = ns.seq();
+
+    assert!(ns.apply_edit(Edit::Upsert(make_term_info("t1", 1, "fresh-upsert"))));
+    assert_eq!(
+        ns.state(),
+        &NsState::Live(vec![make_term_info("t1", 1, "fresh-upsert")])
+    );
+
+    // Stale `Replace` snapshot captured at pre-RPC `as_of` still carries `"old-label"`.
+    ns.apply_edit(Edit::Replace {
+        list: vec![make_term_info("t1", 1, "old-label")],
+        as_of: Some(as_of),
+    });
+    assert_eq!(
+        ns.state(),
+        &NsState::Live(vec![make_term_info("t1", 1, "fresh-upsert")]),
+        "stale Replace at pre-Upsert watermark must not clobber fresh Upsert label"
+    );
+
+    // Case 2: terminal already had an older `label_seq` entry from an earlier `Relabel` before
+    // `as_of` was captured; the newer `Upsert` must bump `seq` and refresh `label_seq` past `as_of`.
+    let mut ns2 = NamespaceList::new(NsState::Connecting);
+    ns2.go_live(1, vec![make_term_info("t1", 1, "")], 0);
+    assert!(ns2.apply_edit(Edit::Relabel {
+        id: "t1".into(),
+        handle: 1,
+        label: "earlier-relabel".into(),
+    }));
+    let as_of_after_relabel = ns2.seq();
+
+    assert!(ns2.apply_edit(Edit::Upsert(make_term_info("t1", 1, "newer-upsert"))));
+    ns2.apply_edit(Edit::Replace {
+        list: vec![make_term_info("t1", 1, "earlier-relabel")],
+        as_of: Some(as_of_after_relabel),
+    });
+    assert_eq!(
+        ns2.state(),
+        &NsState::Live(vec![make_term_info("t1", 1, "newer-upsert")]),
+        "stale Replace after prior Relabel watermark must preserve newer Upsert label"
+    );
+}
+
 /// Promise: local `set_label` completions apply for unlisted terminals without a feed event, leave
 /// no phantom label on error, ignore stale replies already observed on the feed, and reject
 /// out-of-order completions whose ticket is older than an already-acked ticket (`ticket < prev`).

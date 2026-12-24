@@ -32,7 +32,7 @@ use glyph_verify::reach::{swarm_fault_mask, swarm_mask, ReachKind, ReachTracker}
 use glyph_verify::space::ExploreOptions;
 use glyph_verify::tape::Tape;
 use glyph_vt::Theme;
-use term_cells::{attrs, rgb, Screen, CLUSTER_BASE};
+use term_cells::{attrs, rgb, Cursor, CursorShape, Screen, CLUSTER_BASE};
 use termd_client::cells::{
     cells_flags, encode_cells_payload, CellsFrame, CellsHeader, ColorOverrides, ColorSpec,
     PaletteOverride, ScrollShift, WireCell, WireCursorShape, WireHyperlinks, WireLinkSpan, WireRow,
@@ -1147,6 +1147,12 @@ fn build_wire_cells_frame(
             ul: ColorSpec::Default,
             attrs: attrs::CONCEAL,
         },
+        WireStyle {
+            fg: ColorSpec::Rgb(0x33, 0x99, 0xdd),
+            bg: ColorSpec::Palette(4),
+            ul: ColorSpec::Rgb(0xff, 0x00, 0x80),
+            attrs: attrs::ITALIC | attrs::STRIKE,
+        },
     ];
 
     let mut wire_rows = Vec::new();
@@ -1259,17 +1265,23 @@ fn build_wire_cells_frame(
     };
 
     let frame_id = if full { 1 } else { frame_id.max(1) };
+    let cursor_shape = match tape.pick(3) {
+        0 => WireCursorShape::Block,
+        1 => WireCursorShape::Bar,
+        _ => WireCursorShape::Underline,
+    };
     let (cursor_col, cursor_row, cursor_flags) = if view {
+        // Wire spec requires `VIEW` frames to carry hidden cursor at (0, 0).
         (
             0,
             0,
-            CellsHeader::pack_cursor_flags(false, false, false, WireCursorShape::Block, false),
+            CellsHeader::pack_cursor_flags(false, false, false, cursor_shape, false),
         )
     } else {
         (
             (tape.pick(u64::from(cols)) as u16).min(cols.saturating_sub(1)),
             (tape.pick(u64::from(rows)) as u16).min(rows.saturating_sub(1)),
-            CellsHeader::pack_cursor_flags(true, tape.bool(), false, WireCursorShape::Block, false),
+            CellsHeader::pack_cursor_flags(tape.bool(), tape.bool(), false, cursor_shape, false),
         )
     };
     let frame = CellsFrame {
@@ -1349,39 +1361,254 @@ enum RefCellContent {
     Cluster(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RefSemanticCell {
+    content: RefCellContent,
+    fg: ColorSpec,
+    bg: ColorSpec,
+    ul: ColorSpec,
+    attrs: u16,
+    width: u8,
+}
+
+impl RefSemanticCell {
+    fn blank() -> Self {
+        Self {
+            content: RefCellContent::Blank,
+            fg: ColorSpec::Default,
+            bg: ColorSpec::Default,
+            ul: ColorSpec::Default,
+            attrs: 0,
+            width: 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RefResolvedCell {
+    content: RefCellContent,
+    fg: u32,
+    bg: u32,
+    ul: u32,
+    attrs: u16,
+    width: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RefResolvedDefaults {
+    default_fg: u32,
+    default_bg: u32,
+    cursor_color: u32,
+}
+
 /// Independent reference screen-grid oracle tracking visible cell contents (`0`/blank, scalar,
-/// or grapheme cluster), cell widths, soft-wrap flags, and hyperlink spans directly from
+/// or grapheme cluster), resolved cell styles (`fg`, `bg`, `ul`, `attrs`), cell widths, soft-wrap
+/// flags, hyperlink spans, theme/override default colors, cursor state (`col`, `row`, `visible`,
+/// `shape`, `blink`), and monotonic `Screen::generation` / per-row `row_gen` parity directly from
 /// accepted wire [`CellsFrame`]s — sharing zero code with [`CellsState`].
 #[derive(Clone, Debug)]
 struct RefGrid {
     cols: u16,
     rows: u16,
-    cells: Vec<RefCellContent>,
-    widths: Vec<u8>,
+    cells: Vec<RefSemanticCell>,
     wrapped: Vec<bool>,
     /// `(row, start_col, end_col, uri)` sorted by `(row, start_col)`.
     spans: Vec<(u16, u16, u16, String)>,
+    theme: Theme,
+    overrides: ColorOverrides,
+    reverse_video: bool,
+    cursor: Cursor,
+    resolved_cells: Vec<RefResolvedCell>,
+    resolved_defaults: RefResolvedDefaults,
+    prev_generation: u64,
+    expect_generation_advance: bool,
+    changed_rows: Vec<bool>,
 }
 
 impl RefGrid {
-    fn new(cols: u16, rows: u16) -> Self {
+    fn from_initial_screen(screen: &Screen, theme: &Theme) -> Self {
+        let cols = screen.cols;
+        let rows = screen.rows;
         let n = usize::from(cols) * usize::from(rows);
+        let resolved_cells = screen
+            .cells
+            .iter()
+            .map(|c| RefResolvedCell {
+                content: if c.content == 0 {
+                    RefCellContent::Blank
+                } else if c.content < CLUSTER_BASE {
+                    RefCellContent::Scalar(c.content)
+                } else {
+                    RefCellContent::Cluster(
+                        screen
+                            .clusters
+                            .get((c.content - CLUSTER_BASE) as usize)
+                            .cloned()
+                            .unwrap_or_default(),
+                    )
+                },
+                fg: c.fg,
+                bg: c.bg,
+                ul: c.ul,
+                attrs: c.attrs,
+                width: c.width,
+            })
+            .collect();
         Self {
             cols,
             rows,
-            cells: vec![RefCellContent::Blank; n],
-            widths: vec![1; n],
-            wrapped: vec![false; usize::from(rows)],
+            cells: vec![RefSemanticCell::blank(); n],
+            wrapped: screen.wrapped.clone(),
             spans: Vec::new(),
+            theme: theme.clone(),
+            overrides: ColorOverrides::default(),
+            reverse_video: false,
+            cursor: screen.cursor,
+            resolved_cells,
+            resolved_defaults: RefResolvedDefaults {
+                default_fg: screen.default_fg,
+                default_bg: screen.default_bg,
+                cursor_color: screen.cursor_color,
+            },
+            prev_generation: screen.generation,
+            expect_generation_advance: false,
+            changed_rows: vec![false; usize::from(rows)],
         }
+    }
+
+    fn resolve_palette(&self) -> ([u32; 256], RefResolvedDefaults) {
+        let mut palette = [0u32; 256];
+        for (i, &c) in self.theme.palette.iter().enumerate() {
+            palette[i] = c | 0xff00_0000;
+        }
+        let cube_level = |v: usize| -> u8 {
+            if v == 0 {
+                0
+            } else {
+                (v * 40 + 55) as u8
+            }
+        };
+        for r in 0..6usize {
+            for g in 0..6usize {
+                for b in 0..6usize {
+                    palette[16 + r * 36 + g * 6 + b] =
+                        rgb(cube_level(r), cube_level(g), cube_level(b));
+                }
+            }
+        }
+        for i in 0..24usize {
+            let v = (i * 10 + 8) as u8;
+            palette[232 + i] = rgb(v, v, v);
+        }
+        for p in &self.overrides.palette {
+            palette[usize::from(p.idx)] = rgb(p.r, p.g, p.b);
+        }
+
+        let base_fg = match self.overrides.fg {
+            ColorSpec::Rgb(r, g, b) => rgb(r, g, b),
+            _ => self.theme.fg | 0xff00_0000,
+        };
+        let base_bg = match self.overrides.bg {
+            ColorSpec::Rgb(r, g, b) => rgb(r, g, b),
+            _ => self.theme.bg | 0xff00_0000,
+        };
+        let (default_fg, default_bg) = if self.reverse_video {
+            (base_bg, base_fg)
+        } else {
+            (base_fg, base_bg)
+        };
+        let cursor_color = match self.overrides.cursor {
+            ColorSpec::Rgb(r, g, b) => rgb(r, g, b),
+            _ if self.theme.cursor >> 24 != 0 => self.theme.cursor | 0xff00_0000,
+            _ => 0,
+        };
+        (
+            palette,
+            RefResolvedDefaults {
+                default_fg,
+                default_bg,
+                cursor_color,
+            },
+        )
+    }
+
+    fn compute_resolved(&self) -> (Vec<RefResolvedCell>, RefResolvedDefaults) {
+        let (palette, defaults) = self.resolve_palette();
+        let lookup = |spec: ColorSpec| -> Option<u32> {
+            match spec {
+                ColorSpec::Default => None,
+                ColorSpec::Palette(i) => Some(palette[usize::from(i)]),
+                ColorSpec::Rgb(r, g, b) => Some(rgb(r, g, b)),
+            }
+        };
+
+        let cols = usize::from(self.cols);
+        let rows = usize::from(self.rows);
+        let mut out = Vec::with_capacity(cols * rows);
+        for r in 0..rows {
+            let base = r * cols;
+            for x in 0..cols {
+                let sc = &self.cells[base + x];
+                let has_ul_color = attrs::underline(sc.attrs) != attrs::UNDERLINE_NONE
+                    && sc.ul != ColorSpec::Default;
+                let mut cell_attrs = sc.attrs & !attrs::UNDERLINE_COLOR;
+                if has_ul_color {
+                    cell_attrs |= attrs::UNDERLINE_COLOR;
+                }
+                let bold = cell_attrs & attrs::BOLD != 0;
+                let mut fg = match sc.fg {
+                    ColorSpec::Palette(i) if self.theme.bold_is_bright && bold && i < 8 => {
+                        palette[usize::from(i) + 8]
+                    }
+                    spec => lookup(spec).unwrap_or(defaults.default_fg),
+                };
+                let mut bg = lookup(sc.bg).unwrap_or(0);
+                let ul = if has_ul_color {
+                    lookup(sc.ul).unwrap_or(0)
+                } else {
+                    0
+                };
+                if cell_attrs & attrs::INVERSE != 0 {
+                    let swapped_fg = if bg != 0 { bg } else { defaults.default_bg };
+                    bg = fg;
+                    fg = swapped_fg;
+                }
+                let content = if cell_attrs & attrs::CONCEAL != 0 {
+                    RefCellContent::Blank
+                } else {
+                    sc.content.clone()
+                };
+                out.push(RefResolvedCell {
+                    content,
+                    fg,
+                    bg,
+                    ul,
+                    attrs: cell_attrs,
+                    width: sc.width,
+                });
+            }
+            // Wide tail (`width == 0` following a `width == 2` head) copies its head's resolved
+            // style and carries blank content.
+            for x in 1..cols {
+                if out[base + x].width == 0 && out[base + x - 1].width == 2 {
+                    let head = out[base + x - 1].clone();
+                    out[base + x] = RefResolvedCell {
+                        content: RefCellContent::Blank,
+                        width: 0,
+                        ..head
+                    };
+                }
+            }
+        }
+        (out, defaults)
     }
 
     fn write_row(&mut self, frame: &CellsFrame, row: &WireRow) {
         let cols = usize::from(self.cols);
         let base = usize::from(row.row_y) * cols;
         for x in 0..cols {
-            let (content, width) = match row.cells.get(x) {
-                None => (RefCellContent::Blank, 1),
+            let cell = match row.cells.get(x) {
+                None => RefSemanticCell::blank(),
                 Some(wc) => {
                     let style = frame.styles[usize::from(wc.style_idx)];
                     let content = if wc.content == 0 || style.attrs & attrs::CONCEAL != 0 {
@@ -1397,17 +1624,17 @@ impl RefGrid {
                             (Some(_), Some(_)) => RefCellContent::Cluster(text.clone()),
                         }
                     };
-                    (content, wc.width)
+                    RefSemanticCell {
+                        content,
+                        fg: style.fg,
+                        bg: style.bg,
+                        ul: style.ul,
+                        attrs: style.attrs,
+                        width: wc.width,
+                    }
                 }
             };
-            self.cells[base + x] = content;
-            self.widths[base + x] = width;
-        }
-        // Wide tail (`width == 0` following a `width == 2` head) always carries blank content.
-        for x in 1..cols {
-            if self.widths[base + x] == 0 && self.widths[base + x - 1] == 2 {
-                self.cells[base + x] = RefCellContent::Blank;
-            }
+            self.cells[base + x] = cell;
         }
         self.wrapped[usize::from(row.row_y)] = row.is_soft_wrapped();
         self.spans.retain(|sp| sp.0 != row.row_y);
@@ -1422,7 +1649,6 @@ impl RefGrid {
         let bottom = i32::from(s.bottom);
         let delta = i32::from(s.delta);
         let old_cells = self.cells.clone();
-        let old_widths = self.widths.clone();
         let old_wrapped = self.wrapped.clone();
 
         for r in s.top..s.bottom {
@@ -1432,12 +1658,9 @@ impl RefGrid {
                 let src_base = src as usize * cols;
                 self.cells[dst_base..dst_base + cols]
                     .clone_from_slice(&old_cells[src_base..src_base + cols]);
-                self.widths[dst_base..dst_base + cols]
-                    .copy_from_slice(&old_widths[src_base..src_base + cols]);
                 self.wrapped[usize::from(r)] = old_wrapped[src as usize];
             } else {
-                self.cells[dst_base..dst_base + cols].fill(RefCellContent::Blank);
-                self.widths[dst_base..dst_base + cols].fill(1);
+                self.cells[dst_base..dst_base + cols].fill(RefSemanticCell::blank());
                 self.wrapped[usize::from(r)] = false;
             }
         }
@@ -1454,17 +1677,66 @@ impl RefGrid {
         });
     }
 
-    /// Applies an accepted `CellsFrame` to the reference grid.
+    /// Updates the theme before any `FULL` frame has been applied (mirrors `CellsState::re_resolve_theme`
+    /// returning `None` when `!self.mirrors(screen)`).
+    fn set_theme_unapplied(&mut self, theme: &Theme) {
+        self.theme = theme.clone();
+    }
+
+    /// Re-resolves the grid under a new [`Theme`] after a `FULL` frame has been applied, recording
+    /// expected generation and per-row `row_gen` updates.
+    fn apply_theme(&mut self, theme: &Theme, prev_gen: u64) {
+        let prev_resolved = self.resolved_cells.clone();
+        let prev_defaults = self.resolved_defaults.clone();
+        self.theme = theme.clone();
+        let (new_resolved, new_defaults) = self.compute_resolved();
+
+        let cols = usize::from(self.cols);
+        let mut changed_rows = vec![false; usize::from(self.rows)];
+        for (r, slot) in changed_rows.iter_mut().enumerate() {
+            let range = r * cols..(r + 1) * cols;
+            *slot = new_resolved[range.clone()] != prev_resolved[range];
+        }
+        let any_changed = changed_rows.iter().any(|&c| c) || new_defaults != prev_defaults;
+        self.resolved_cells = new_resolved;
+        self.resolved_defaults = new_defaults;
+        self.prev_generation = prev_gen;
+        self.expect_generation_advance = any_changed;
+        self.changed_rows = changed_rows;
+    }
+
+    /// Applies an accepted `CellsFrame` to the reference grid and computes expected style, cursor,
+    /// default color, and monotonic `generation` / `row_gen` parity relative to `prev_gen`.
     /// Note: in [`CellsState::apply`], `FULL | VIEW` scrollback frames also execute `apply_full`
-    /// and paint the viewport into `screen` (hiding the cursor), so `FULL` replaces `RefGrid`
+    /// and paint the viewport into `screen` (hiding the cursor), so `FULL` replaces cell contents
     /// unconditionally while `DELTA` applies `ScrollShift` then overwrites dirty rows.
-    fn apply(&mut self, frame: &CellsFrame) {
+    fn apply(&mut self, frame: &CellsFrame, prev_gen: u64) {
+        let prev_cols = self.cols;
+        let prev_rows = self.rows;
+        let prev_resolved = self.resolved_cells.clone();
+        let prev_wrapped = self.wrapped.clone();
+        let prev_spans = self.spans.clone();
+        let prev_cursor = self.cursor;
+        let prev_defaults = self.resolved_defaults.clone();
+
         let h = &frame.header;
         if h.is_full() {
-            *self = Self::new(h.cols, h.rows);
-        } else if let Some(s) = frame.scroll {
-            self.apply_scroll(s);
+            self.cols = h.cols;
+            self.rows = h.rows;
+            let n = usize::from(h.cols) * usize::from(h.rows);
+            self.cells = vec![RefSemanticCell::blank(); n];
+            self.wrapped = vec![false; usize::from(h.rows)];
+            self.spans.clear();
+            self.overrides = frame.colors.clone().unwrap_or_default();
+        } else {
+            if let Some(s) = frame.scroll {
+                self.apply_scroll(s);
+            }
+            if let Some(c) = &frame.colors {
+                self.overrides = c.clone();
+            }
         }
+        self.reverse_video = h.is_reverse_video();
         for row in &frame.rows {
             self.write_row(frame, row);
         }
@@ -1481,17 +1753,97 @@ impl RefGrid {
                 self.spans.sort_by_key(|sp| (sp.0, sp.1));
             }
         }
+        self.cursor = Cursor {
+            col: h.cursor_col,
+            row: h.cursor_row,
+            visible: h.cursor_visible() && !h.is_view(),
+            shape: match h.cursor_shape() {
+                Some(WireCursorShape::Bar) => CursorShape::Bar,
+                Some(WireCursorShape::Underline) => CursorShape::Underline,
+                _ => CursorShape::Block,
+            },
+            blink: h.cursor_blink(),
+        };
+
+        let (new_resolved, new_defaults) = self.compute_resolved();
+        let resized = (prev_cols, prev_rows) != (self.cols, self.rows);
+        let cols = usize::from(self.cols);
+        let mut changed_rows = vec![false; usize::from(self.rows)];
+        if resized {
+            changed_rows.fill(true);
+        } else {
+            let scroll_range = if !h.is_full() {
+                frame.scroll.map(|s| s.top..s.bottom)
+            } else {
+                None
+            };
+            for (r, slot) in changed_rows.iter_mut().enumerate() {
+                let in_scroll = scroll_range
+                    .as_ref()
+                    .is_some_and(|sr| sr.contains(&(r as u16)));
+                let range = r * cols..(r + 1) * cols;
+                *slot = in_scroll
+                    || new_resolved[range.clone()] != prev_resolved[range]
+                    || self.wrapped[r] != prev_wrapped[r];
+            }
+        }
+        let any_changed = resized
+            || changed_rows.iter().any(|&c| c)
+            || self.spans != prev_spans
+            || self.cursor != prev_cursor
+            || new_defaults != prev_defaults;
+
+        self.resolved_cells = new_resolved;
+        self.resolved_defaults = new_defaults;
+        self.prev_generation = prev_gen;
+        self.expect_generation_advance = any_changed;
+        self.changed_rows = changed_rows;
     }
 
     fn matches(&self, screen: &Screen) -> bool {
         if (screen.cols, screen.rows) != (self.cols, self.rows) {
             return false;
         }
-        if screen.cells.len() != self.cells.len() || screen.wrapped != self.wrapped {
+        // Monotonic generation parity: never regresses, advances strictly whenever any visible
+        // cell/style/cursor/default/link/size/scroll changed, and every changed row stamps
+        // `row_gen[r] > prev_generation`.
+        if screen.generation < self.prev_generation {
+            return false;
+        }
+        if self.expect_generation_advance && screen.generation <= self.prev_generation {
+            return false;
+        }
+        for (r, &row_changed) in self.changed_rows.iter().enumerate() {
+            if row_changed
+                && (screen.row_gen[r] <= self.prev_generation
+                    || screen.row_gen[r] > screen.generation)
+            {
+                return false;
+            }
+        }
+        // Panel defaults and cursor parity (position, visibility, shape, blink).
+        if screen.default_fg != self.resolved_defaults.default_fg
+            || screen.default_bg != self.resolved_defaults.default_bg
+            || screen.cursor_color != self.resolved_defaults.cursor_color
+        {
+            return false;
+        }
+        if screen.cursor != self.cursor {
+            return false;
+        }
+        // Grid content, width, style (`fg`, `bg`, `ul`, `attrs`), and soft-wrap parity.
+        if screen.cells.len() != self.resolved_cells.len() || screen.wrapped != self.wrapped {
             return false;
         }
         for (idx, cell) in screen.cells.iter().enumerate() {
-            if cell.width != self.widths[idx] {
+            let exp = &self.resolved_cells[idx];
+            if cell.width != exp.width
+                || cell.fg != exp.fg
+                || cell.bg != exp.bg
+                || cell.ul != exp.ul
+                || cell.attrs != exp.attrs
+                || cell._pad != 0
+            {
                 return false;
             }
             let actual = if cell.content == 0 {
@@ -1504,7 +1856,7 @@ impl RefGrid {
                 };
                 RefCellContent::Cluster(text.clone())
             };
-            if actual != self.cells[idx] {
+            if actual != exp.content {
                 return false;
             }
         }
@@ -1567,6 +1919,7 @@ fn cells_screen_reach_template() -> ReachTracker {
         "screen_invariants",
         "screen_content_matches_ref",
         "view_hides_cursor",
+        "applied_changed_matches_generation",
     ] {
         rt.expect(ReachKind::Always, name);
     }
@@ -1582,6 +1935,11 @@ fn cells_screen_reach_template() -> ReachTracker {
         "cluster_and_link_applied",
         "theme_reresolved",
         "resync_full_recovered",
+        "non_default_style_checked",
+        "non_block_cursor_shape_checked",
+        "hidden_live_cursor_checked",
+        "cursor_blink_and_position_varied",
+        "generation_advanced",
     ] {
         rt.expect(ReachKind::Sometimes, name);
     }
@@ -1599,9 +1957,11 @@ fn run_cells_screen_trial(
     tape.show("fault_mask", fault_mask.bits());
 
     let (mut cur_cols, mut cur_rows) = TEST_SHAPES[tape.pick(TEST_SHAPES.len() as u64) as usize];
-    let mut state = CellsState::new(&Theme::default());
+    let default_theme = Theme::default();
+    let mut state = CellsState::new(&default_theme);
     let mut screen = Screen::new(cur_cols, cur_rows);
-    let mut ref_grid: Option<RefGrid> = None;
+    let mut ref_grid = RefGrid::from_initial_screen(&screen, &default_theme);
+    let mut has_applied_frame = false;
     let mut next_frame_id = 1u64;
     let mut seq = 1u64;
     let mut theme_toggle = false;
@@ -1626,16 +1986,23 @@ fn run_cells_screen_trial(
                 seq += 10;
                 let frame = state.decode("screen-verify", &payload).expect("valid FULL");
                 let accepted_frame = frame.clone();
+                let prev_gen = screen.generation;
                 let CellsStep::Applied(ap) = state.apply("screen-verify", frame, &mut screen)
                 else {
                     return false;
                 };
-                let grid = ref_grid.get_or_insert_with(|| RefGrid::new(cur_cols, cur_rows));
-                grid.apply(&accepted_frame);
+                ref_grid.apply(&accepted_frame, prev_gen);
+                has_applied_frame = true;
                 if !rt.always("screen_invariants", check_screen_invariants(&screen)) {
                     return false;
                 }
-                if !rt.always("screen_content_matches_ref", grid.matches(&screen)) {
+                if !rt.always("screen_content_matches_ref", ref_grid.matches(&screen)) {
+                    return false;
+                }
+                if !rt.always(
+                    "applied_changed_matches_generation",
+                    ap.changed == (screen.generation > prev_gen),
+                ) {
                     return false;
                 }
                 if !rt.always("view_hides_cursor", !ap.view || !screen.cursor.visible) {
@@ -1651,6 +2018,25 @@ fn run_cells_screen_trial(
                     "cluster_and_link_applied",
                     !screen.clusters.is_empty() && !screen.link_spans.is_empty(),
                 );
+                rt.sometimes(
+                    "non_default_style_checked",
+                    screen
+                        .cells
+                        .iter()
+                        .any(|c| c.bg != 0 && c.ul != 0 && c.attrs != 0),
+                );
+                rt.sometimes(
+                    "non_block_cursor_shape_checked",
+                    screen.cursor.shape != CursorShape::Block,
+                );
+                rt.sometimes("hidden_live_cursor_checked", !screen.cursor.visible);
+                rt.sometimes(
+                    "cursor_blink_and_position_varied",
+                    screen.cursor.visible
+                        && screen.cursor.blink
+                        && (screen.cursor.col > 0 || screen.cursor.row > 0),
+                );
+                rt.sometimes("generation_advanced", screen.generation > prev_gen);
             }
             // Apply sequential live DELTA (with optional full/subregion ScrollShift, CONCEAL, clusters, links).
             2..=4 => {
@@ -1684,10 +2070,11 @@ fn run_cells_screen_trial(
                 } else {
                     None
                 };
+                let prev_gen = screen.generation;
 
                 let step = state.apply("screen-verify", frame, &mut screen);
                 if let CellsStep::Applied(ap) = step {
-                    if !rt.always("screen_content_matches_ref", ref_grid.is_some()) {
+                    if !rt.always("screen_content_matches_ref", has_applied_frame) {
                         return false;
                     }
                     // Break-gate mutant simulating broken `CellsState::apply_scroll` missing
@@ -1717,12 +2104,10 @@ fn run_cells_screen_trial(
                         }
                     }
 
-                    let scroll_moved_unwritten_diff = if let (Some(prev_ref), Some(s)) =
-                        (ref_grid.as_ref(), accepted_frame.scroll)
-                    {
+                    let scroll_moved_unwritten_diff = if let Some(s) = accepted_frame.scroll {
                         let recolor = accepted_frame.colors.is_some()
                             || accepted_frame.header.is_reverse_video() != prev_reverse;
-                        let cols = usize::from(prev_ref.cols);
+                        let cols = usize::from(ref_grid.cols);
                         let k = s.delta.unsigned_abs();
                         let dst_rows = if s.delta < 0 {
                             s.top..(s.bottom - k)
@@ -1740,8 +2125,8 @@ fn run_cells_screen_trial(
                                 }
                                 let src = (i32::from(r) - i32::from(s.delta)) as usize;
                                 let dst = usize::from(r);
-                                prev_ref.cells[src * cols..(src + 1) * cols]
-                                    != prev_ref.cells[dst * cols..(dst + 1) * cols]
+                                ref_grid.resolved_cells[src * cols..(src + 1) * cols]
+                                    != ref_grid.resolved_cells[dst * cols..(dst + 1) * cols]
                             })
                     } else {
                         false
@@ -1758,12 +2143,17 @@ fn run_cells_screen_trial(
                         })
                     });
 
-                    let grid = ref_grid.get_or_insert_with(|| RefGrid::new(cur_cols, cur_rows));
-                    grid.apply(&accepted_frame);
+                    ref_grid.apply(&accepted_frame, prev_gen);
                     if !rt.always("screen_invariants", check_screen_invariants(&screen)) {
                         return false;
                     }
-                    if !rt.always("screen_content_matches_ref", grid.matches(&screen)) {
+                    if !rt.always("screen_content_matches_ref", ref_grid.matches(&screen)) {
+                        return false;
+                    }
+                    if !rt.always(
+                        "applied_changed_matches_generation",
+                        ap.changed == (screen.generation > prev_gen),
+                    ) {
                         return false;
                     }
                     if !rt.always("view_hides_cursor", !ap.view || !screen.cursor.visible) {
@@ -1785,6 +2175,19 @@ fn run_cells_screen_trial(
                         "cluster_and_link_applied",
                         !screen.clusters.is_empty() && !screen.link_spans.is_empty(),
                     );
+                    rt.sometimes(
+                        "non_default_style_checked",
+                        screen
+                            .cells
+                            .iter()
+                            .any(|c| c.bg != 0 && c.ul != 0 && c.attrs != 0),
+                    );
+                    rt.sometimes(
+                        "non_block_cursor_shape_checked",
+                        screen.cursor.shape != CursorShape::Block,
+                    );
+                    rt.sometimes("hidden_live_cursor_checked", !screen.cursor.visible);
+                    rt.sometimes("generation_advanced", screen.generation > prev_gen);
                 }
             }
             // Apply FULL | VIEW scrollback frame: paints viewport into `Screen` and hides cursor.
@@ -1794,16 +2197,23 @@ fn run_cells_screen_trial(
                 );
                 let frame = state.decode("screen-verify", &payload).expect("valid VIEW");
                 let accepted_frame = frame.clone();
+                let prev_gen = screen.generation;
                 let CellsStep::Applied(ap) = state.apply("screen-verify", frame, &mut screen)
                 else {
                     return false;
                 };
-                let grid = ref_grid.get_or_insert_with(|| RefGrid::new(cur_cols, cur_rows));
-                grid.apply(&accepted_frame);
+                ref_grid.apply(&accepted_frame, prev_gen);
+                has_applied_frame = true;
                 if !rt.always("screen_invariants", check_screen_invariants(&screen)) {
                     return false;
                 }
-                if !rt.always("screen_content_matches_ref", grid.matches(&screen)) {
+                if !rt.always("screen_content_matches_ref", ref_grid.matches(&screen)) {
+                    return false;
+                }
+                if !rt.always(
+                    "applied_changed_matches_generation",
+                    ap.changed == (screen.generation > prev_gen),
+                ) {
                     return false;
                 }
                 if !rt.always("view_hides_cursor", !ap.view || !screen.cursor.visible) {
@@ -1811,25 +2221,48 @@ fn run_cells_screen_trial(
                 }
                 rt.sometimes("view_applied", ap.view);
             }
-            // Live 0-RTT theme re-resolution must preserve cell content, widths, clusters, and links.
+            // Live 0-RTT theme re-resolution must preserve cell content/widths/links while
+            // updating resolved colors, defaults, and monotonic generation identically to `RefGrid`.
             6 => {
                 theme_toggle = !theme_toggle;
                 let alt = if theme_toggle {
                     Theme {
                         fg: rgb(0xaa, 0xbb, 0xcc),
                         bg: rgb(0x11, 0x12, 0x13),
+                        cursor: rgb(0xee, 0x55, 0x22),
+                        bold_is_bright: !default_theme.bold_is_bright,
                         ..Theme::default()
                     }
                 } else {
                     Theme::default()
                 };
+                let prev_gen = screen.generation;
+                let mirrors_screen = state.last_frame_id.is_some();
                 let delta = state.re_resolve_theme(&alt, &mut screen);
                 rt.sometimes("theme_reresolved", delta.is_some());
-                if !rt.always("screen_invariants", check_screen_invariants(&screen)) {
-                    return false;
-                }
-                if let Some(ref grid) = ref_grid {
-                    if !rt.always("screen_content_matches_ref", grid.matches(&screen)) {
+                if mirrors_screen {
+                    ref_grid.apply_theme(&alt, prev_gen);
+                    if !rt.always("screen_invariants", check_screen_invariants(&screen)) {
+                        return false;
+                    }
+                    if !rt.always("screen_content_matches_ref", ref_grid.matches(&screen)) {
+                        return false;
+                    }
+                    if !rt.always(
+                        "applied_changed_matches_generation",
+                        delta.is_some() == (screen.generation > prev_gen),
+                    ) {
+                        return false;
+                    }
+                } else {
+                    ref_grid.set_theme_unapplied(&alt);
+                    if !rt.always("screen_invariants", check_screen_invariants(&screen)) {
+                        return false;
+                    }
+                    if !rt.always(
+                        "applied_changed_matches_generation",
+                        delta.is_none() && screen.generation == prev_gen,
+                    ) {
                         return false;
                     }
                 }

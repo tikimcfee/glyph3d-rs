@@ -105,8 +105,6 @@ pub struct OutputSyncState {
     pub dl_state: DisplayLinkState,
     /// Pending event damage waiting for the next `DisplayLink` VSync tick.
     pub dl_dirty: bool,
-    /// Whether the output is currently animating under `DisplayLink`.
-    pub dl_animating: bool,
     /// CoreAnimation media timestamp (seconds) recorded when the last frame finished presenting
     /// (used for leading-edge Frame 0 spacing and the 1.5 ms late-arrival guard).
     pub dl_last_present_t: Option<f64>,
@@ -124,7 +122,6 @@ impl OutputSyncState {
             redraw_deferred: false,
             dl_state: DisplayLinkState::Idle,
             dl_dirty: false,
-            dl_animating: false,
             dl_last_present_t: None,
             gated_redraws: 0,
         }
@@ -272,7 +269,6 @@ impl OutputSyncState {
                 )
             }
             OutputSyncMode::DisplayLink => {
-                self.dl_animating = true;
                 if already_in_flight {
                     return (SyncEffect::default(), true);
                 }
@@ -306,8 +302,9 @@ impl OutputSyncState {
                         }
                     }
                     DisplayLinkState::Active => {
-                        // Display link is already running; `dl_animating = true` keeps it ticking
-                        // on VSync without issuing a mid-interval redraw.
+                        // Display link is already running; the caller's `output_animating`
+                        // argument passed to `on_vsync` keeps it ticking on VSync without issuing
+                        // a mid-interval redraw.
                         (SyncEffect::default(), self.dl_dirty)
                     }
                 }
@@ -411,7 +408,6 @@ impl OutputSyncState {
             }
             OutputSyncMode::DisplayLink => {
                 self.dl_last_present_t = Some(media_now);
-                self.dl_animating = output_animating;
                 self.dl_dirty = false;
                 self.redraw_deferred = false;
                 if output_animating && self.dl_state == DisplayLinkState::Idle {
@@ -490,7 +486,6 @@ impl OutputSyncState {
             // or an in-flight leading-edge Frame 0.
             return (SyncEffect::default(), current_needs_redraw);
         }
-        self.dl_animating = output_animating;
         if current_needs_redraw && !self.redraw_deferred {
             // A VSync-triggered or unpaced recovery redraw is already in flight and has not
             // presented yet: stay Active without issuing a duplicate redraw (keeps FIFO depth <= 1)
@@ -500,7 +495,6 @@ impl OutputSyncState {
         if !self.dl_dirty && !output_animating {
             self.dl_state = DisplayLinkState::Idle;
             self.dl_dirty = false;
-            self.dl_animating = false;
             self.dl_last_present_t = None;
             self.redraw_deferred = false;
             return (
@@ -536,7 +530,6 @@ impl OutputSyncState {
         self.next_slot = None;
         self.redraw_deferred = false;
         self.dl_dirty = false;
-        self.dl_animating = false;
         self.dl_last_present_t = None;
         let was_active =
             self.mode == OutputSyncMode::DisplayLink && self.dl_state == DisplayLinkState::Active;

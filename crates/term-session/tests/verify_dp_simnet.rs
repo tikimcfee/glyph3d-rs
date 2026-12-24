@@ -3205,7 +3205,7 @@ fn run_inflight_window_pbt_trial(tape: &mut Tape, reach: &mut ReachTracker) -> b
         1 => {
             reach.sometimes("window_init_suspended", true);
             (
-                InflightWindow::suspended(),
+                InflightWindow::empty(),
                 InflightWindowRef::from_available(0),
             )
         }

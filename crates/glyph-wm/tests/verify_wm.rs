@@ -1268,6 +1268,92 @@ fn restoring_a_remembered_unpresented_fullscreen_window_does_not_force_present_i
     assert!(check_wm_invariants(&fresh).is_ok());
 }
 
+/// Promise: entering fullscreen on a scrolled strip saves the workspace's `target_view_offset` in
+/// `saved_view_offset`, and exiting fullscreen restores `target_view_offset` to that exact saved
+/// offset (clearing `saved_view_offset`) across both `ToggleFullscreen` and `set_window_fullscreen`.
+///
+/// Method: direct live `WmState` strip-scroll + fullscreen enter/exit verification.
+#[test]
+fn exiting_fullscreen_restores_saved_scrolled_view_offset() {
+    let mut wm = WmState::new();
+    let (_out, ws0) = wm.add_output("dp-1", (1000.0, 600.0), 1.0);
+    let mut ids = Vec::new();
+    for i in 1..=5u64 {
+        ids.push(
+            wm.open_window(WindowSpec::new(SurfaceId(i), format!("w{i}"), "term"))
+                .unwrap(),
+        );
+    }
+    // Widen the first two columns to full width so the 5-column strip overflows 1000px and
+    // focusing columns toward the right scrolls `target_view_offset` well past 0.
+    for &wid in &ids[..2] {
+        wm.dispatch(WmAction::FocusWindow(wid));
+        wm.dispatch(WmAction::ToggleFullWidth);
+    }
+
+    // 1. Scroll the strip to the far right (`w5`), then fullscreen `w1` (far left). Entering
+    //    fullscreen saves `saved_far` before `after_change(ws0, true)` pans `target_view_offset`
+    //    back toward `w1`; exiting via `ToggleFullscreen` must restore `saved_far` exactly.
+    wm.dispatch(WmAction::FocusWindow(ids[4]));
+    wm.snap_views();
+    let saved_far = wm.workspaces[&ws0].target_view_offset;
+    assert!(
+        saved_far > 100.0,
+        "expected scrolled strip to have a large positive view offset, got {saved_far}"
+    );
+
+    wm.set_window_fullscreen(ids[0], true);
+    assert_eq!(wm.workspaces[&ws0].fullscreen_window, Some(ids[0]));
+    assert_eq!(wm.workspaces[&ws0].saved_view_offset, Some(saved_far));
+    assert!(
+        (wm.workspaces[&ws0].target_view_offset - saved_far).abs() > 100.0,
+        "fullscreening w1 should shift target_view_offset away from saved_far ({} vs {saved_far})",
+        wm.workspaces[&ws0].target_view_offset
+    );
+
+    wm.dispatch(WmAction::ToggleFullscreen);
+    assert_eq!(wm.workspaces[&ws0].fullscreen_window, None);
+    assert_eq!(wm.workspaces[&ws0].saved_view_offset, None);
+    assert!(
+        (wm.workspaces[&ws0].target_view_offset - saved_far).abs() < 1e-4,
+        "ToggleFullscreen exit must restore target_view_offset to {saved_far}, got {}",
+        wm.workspaces[&ws0].target_view_offset
+    );
+    assert!(check_wm_invariants(&wm).is_ok());
+
+    // 2. Scroll to middle window (`w3`), enter fullscreen via `ToggleFullscreen`, move focus to
+    //    `w1` (moving `target_view_offset` back to the far left), then exit fullscreen via
+    //    `set_window_fullscreen(w3, false)`: `target_view_offset` must return to `saved_mid`.
+    wm.dispatch(WmAction::FocusWindow(ids[0]));
+    wm.dispatch(WmAction::FocusWindow(ids[2]));
+    wm.snap_views();
+    let saved_mid = wm.workspaces[&ws0].target_view_offset;
+    assert!(
+        saved_mid > 100.0,
+        "expected non-zero scrolled view offset for w3, got {saved_mid}"
+    );
+
+    wm.dispatch(WmAction::ToggleFullscreen);
+    assert_eq!(wm.workspaces[&ws0].fullscreen_window, Some(ids[2]));
+    assert_eq!(wm.workspaces[&ws0].saved_view_offset, Some(saved_mid));
+
+    wm.dispatch(WmAction::FocusWindow(ids[0]));
+    assert!(
+        (wm.workspaces[&ws0].target_view_offset - saved_mid).abs() > 100.0,
+        "focusing w1 while w3 is remembered fullscreen should move target_view_offset away from {saved_mid}"
+    );
+
+    wm.set_window_fullscreen(ids[2], false);
+    assert_eq!(wm.workspaces[&ws0].fullscreen_window, None);
+    assert_eq!(wm.workspaces[&ws0].saved_view_offset, None);
+    assert!(
+        (wm.workspaces[&ws0].target_view_offset - saved_mid).abs() < 1e-4,
+        "set_window_fullscreen(false) must restore target_view_offset to {saved_mid}, got {}",
+        wm.workspaces[&ws0].target_view_offset
+    );
+    assert!(check_wm_invariants(&wm).is_ok());
+}
+
 /// Promise: removing a secondary output migrates its windows cleanly to the surviving output and
 /// clears any active resize drag hosted on the removed output without leaving stale `resizing` flags.
 ///

@@ -5469,6 +5469,49 @@ mod tests {
         assert_eq!(server_sock.read(&mut buf).expect("peer read"), 0);
     }
 
+    /// Promise: once `shutdown` is set to `true`, `writer_loop` exits immediately without
+    /// transmitting a queued outbound packet onto the transport.
+    #[test]
+    fn writer_loop_exits_without_transmitting_queued_packet_after_shutdown() {
+        let (client_sock, mut server_sock) = UnixStream::pair().expect("unix socketpair");
+        let mut transport = RemoteTransport::Unix(client_sock);
+        let shutdown = AtomicBool::new(true);
+        let closed = AtomicBool::new(false);
+        let closed_emitted = AtomicBool::new(false);
+        let events = (Mutex::new(RemoteEventQueue::default()), Condvar::new());
+        let outbound = OutboundChannel::default();
+        let wake = || {};
+
+        assert!(outbound.push(RemotePacket::Visibility { visible: true }));
+        // Close outbound so even a broken writer that ignores `shutdown` terminates after popping
+        // the queued packet instead of blocking forever on a second `pop()`.
+        outbound.close();
+
+        writer_loop(
+            &mut transport,
+            &shutdown,
+            &closed,
+            &closed_emitted,
+            &events,
+            &outbound,
+            &wake,
+        );
+        // Drop the writer side so `server_sock` reaches EOF immediately after any leaked bytes.
+        drop(transport);
+        server_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set_read_timeout");
+        let mut received = Vec::new();
+        server_sock
+            .read_to_end(&mut received)
+            .expect("read server_sock to EOF");
+        assert!(
+            received.is_empty(),
+            "writer_loop must not transmit queued packets after shutdown is set (sent {} bytes)",
+            received.len()
+        );
+    }
+
     /// Promise: a real OS write error in `writer_loop` (with the peer's write half kept open so
     /// `reader_loop` stays blocked) deterministically emits `RemoteStreamEvent::Closed { reason: Some(_) }`
     /// originating from `writer_loop`, wakes the host, closes outbound, and marks `client.is_closed()`.

@@ -821,12 +821,14 @@ impl MediaGopSender {
     }
 
     /// Advance the sender's starting GOP ID (useful in tests simulating GOP #14 stall -> GOP #15).
+    #[doc(hidden)]
     pub fn set_gop_id(&mut self, gop_id: u32) {
         self.current_gop_id = gop_id;
     }
 
     /// Advance the sender's next AU frame sequence counter (useful in tests exercising
     /// `u32::MAX -> 0` wraparound without encoding 2^32 frames).
+    #[doc(hidden)]
     pub fn set_frame_seq(&mut self, frame_seq: u32) {
         self.next_frame_seq = frame_seq;
     }

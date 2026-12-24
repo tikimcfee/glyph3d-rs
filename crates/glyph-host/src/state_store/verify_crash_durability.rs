@@ -153,7 +153,7 @@ impl AtomicFs for SimAtomicFs<'_> {
     /// Models `StdAtomicFs::check_replaceable`'s symlink and non-regular-file refusal over
     /// `SimFs` so `write_atomic_with`'s early-abort path is exercised deterministically here.
     /// Real OS symlink and directory refusal through production `StdAtomicFs` is tested directly
-    /// in [`stage_state_real_disk_save_load_quarantine_and_guards`].
+    /// in [`stage_state_real_disk_refuses_symlink_and_directory_targets`].
     fn check_replaceable(&mut self, path: &Path) -> io::Result<()> {
         let p = simfs_path_str(path)?;
         match self.fs.symlink_stat(p) {
@@ -609,15 +609,13 @@ fn stage_state_atomic_save_survives_512b_subsector_crash_tears() {
 // 2. Atomic save fault injection (EIO, short write, ENOSPC, symlink, version)
 // =============================================================================
 
-/// Drives real [`save_stage_state_with`] -> [`local_sock::write_atomic_with`] over [`SimAtomicFs`]
-/// under `SimFs` fault injection: pre-rename `eio_at` on `write_fd` and `sync(tmp)`, post-rename
-/// `eio_at` on `sync_dir` (confirming real error propagation mentioning `"syncing parent
-/// directory"` while prior durable content stays uncorrupted), `short_write_at`, `space` ENOSPC,
-/// symlink/directory refusal, and unsupported schema version guard.
+/// Promise: pre-rename `EIO` during temp-file `write_fd` (op #2) or `sync(tmp)` (op #3) returns
+/// `Err`, unlinks the temp sibling, closes all file descriptors, and leaves the prior durable
+/// `StageStateFile` intact across crash recovery.
 #[test]
-fn stage_state_atomic_save_preserves_prior_state_on_eio_short_write_nospace_and_symlink() {
+fn stage_state_atomic_save_preserves_prior_state_on_pre_rename_eio() {
     let (old_state, old_bytes) = realistic_stage_state(1);
-    let (new_state, new_bytes) = realistic_stage_state(2);
+    let (new_state, _new_bytes) = realistic_stage_state(2);
 
     // Pre-rename EIO during tmp `write_fd` (op #2) and `sync(tmp)` (op #3): setup `write_atomic`
     // is op #1. Real `save_stage_state_with` returns `Err`, cleans up the temp file, closes all
@@ -658,10 +656,16 @@ fn stage_state_atomic_save_preserves_prior_state_on_eio_short_write_nospace_and_
             );
         }
     }
+}
 
-    // Post-rename EIO on `sync_dir` (op #4): real `save_stage_state_with` propagates the
-    // parent-directory sync failure (`"syncing parent directory"`), closes `dfd`, leaves prior
-    // durable content intact on disk, and never yields torn JSON across crashes.
+/// Promise: post-rename `EIO` on `sync_dir` (op #4) propagates the parent-directory sync error,
+/// closes the directory fd, leaves the prior durable snapshot uncorrupted on disk, and never
+/// yields torn JSON across crash recovery.
+#[test]
+fn stage_state_atomic_save_propagates_parent_dir_sync_eio_without_corruption() {
+    let (old_state, old_bytes) = realistic_stage_state(1);
+    let (new_state, _new_bytes) = realistic_stage_state(2);
+
     let mut dir_eio_reverted_to_old = 0usize;
     for seed in 0..16u64 {
         let mut fs = SimFs::new(SimFsFaults {
@@ -706,9 +710,15 @@ fn stage_state_atomic_save_preserves_prior_state_on_eio_short_write_nospace_and_
         dir_eio_reverted_to_old > 0,
         "expected unsynced dir-fsync EIO seeds to recover intact old_state"
     );
+}
 
-    // `short_write_at = 1`: partial prefix + EIO aborts before rename, unlinks temp, and leaves
-    // prior `old_state` 100% intact across crash.
+/// Promise: a short write (`short_write_at = 1`) aborts before rename with `EIO`, closes all fds,
+/// unlinks the temp sibling, and preserves the prior `StageStateFile` verbatim across crashes.
+#[test]
+fn stage_state_atomic_save_preserves_prior_state_on_short_write() {
+    let (old_state, old_bytes) = realistic_stage_state(1);
+    let (new_state, _new_bytes) = realistic_stage_state(2);
+
     for seed in 0..16u64 {
         let mut fs = SimFs::new(SimFsFaults {
             short_write_at: 1,
@@ -737,9 +747,15 @@ fn stage_state_atomic_save_preserves_prior_state_on_eio_short_write_nospace_and_
             serde_json::from_slice(&fs.read(SIM_STATE_PATH).unwrap()).expect("valid old state");
         assert_eq!(recovered, old_state);
     }
+}
 
-    // `space` (`NoSpace`): disk cannot hold old + full new temp -> aborts with ENOSPC, cleans up
-    // temp, and preserves prior `old_state` across crash.
+/// Promise: running out of disk space (`ENOSPC`) during atomic save aborts cleanly, closes all
+/// fds, unlinks the partial temp sibling, and preserves the prior `StageStateFile` across crashes.
+#[test]
+fn stage_state_atomic_save_preserves_prior_state_on_enospc() {
+    let (old_state, old_bytes) = realistic_stage_state(1);
+    let (new_state, new_bytes) = realistic_stage_state(2);
+
     let tight_space = old_bytes.len() as u64 + (new_bytes.len() as u64 / 2);
     for seed in 0..16u64 {
         let mut fs = SimFs::new(SimFsFaults {
@@ -769,64 +785,79 @@ fn stage_state_atomic_save_preserves_prior_state_on_eio_short_write_nospace_and_
             serde_json::from_slice(&fs.read(SIM_STATE_PATH).unwrap()).expect("valid old state");
         assert_eq!(recovered, old_state);
     }
+}
 
-    // Symlink/directory target refusal (modeled by `SimAtomicFs::check_replaceable` to verify
-    // `write_atomic_with` aborts before creating any temp file; real OS `StdAtomicFs` refusal is
-    // checked directly in `stage_state_real_disk_save_load_quarantine_and_guards`) and unsupported
-    // schema version guard through real `save_stage_state_with`.
-    {
-        let mut fs = SimFs::new(SimFsFaults::clean());
-        fs.create_dir_all(SIM_STATE_DIR).unwrap();
-        fs.write_atomic("/state/real.json", &old_bytes).unwrap();
-        fs.symlink("/state/real.json", SIM_STATE_PATH).unwrap();
+/// Promise: `write_atomic_with` aborts before staging any temp file when `check_replaceable`
+/// rejects a symlink or directory target under `SimAtomicFs` (real OS `StdAtomicFs` refusal is
+/// checked directly in [`stage_state_real_disk_refuses_symlink_and_directory_targets`]).
+#[test]
+fn stage_state_atomic_save_refuses_symlink_and_directory_targets_under_simfs() {
+    let (_old_state, old_bytes) = realistic_stage_state(1);
+    let (new_state, _new_bytes) = realistic_stage_state(2);
 
-        let err = save_stage_state_with(
-            &mut SimAtomicFs::stable(&mut fs),
-            Path::new(SIM_STATE_PATH),
-            &new_state,
-        )
-        .unwrap_err();
-        assert!(
-            err.contains("refusing to replace"),
-            "expected symlink refusal error, got: {err}"
-        );
-        assert_eq!(fs.open_fd_count(), 0);
-        assert_eq!(fs.read("/state/real.json").unwrap(), old_bytes);
-        assert_eq!(
-            fs.symlink_stat(SIM_STATE_PATH).unwrap().kind,
-            FileKind::Symlink
-        );
-        assert!(list_sim_tmp_siblings(&mut fs, SIM_STATE_DIR).is_empty());
+    let mut fs = SimFs::new(SimFsFaults::clean());
+    fs.create_dir_all(SIM_STATE_DIR).unwrap();
+    fs.write_atomic("/state/real.json", &old_bytes).unwrap();
+    fs.symlink("/state/real.json", SIM_STATE_PATH).unwrap();
 
-        fs.create_dir_all("/state/as-dir").unwrap();
-        let dir_err = save_stage_state_with(
-            &mut SimAtomicFs::stable(&mut fs),
-            Path::new("/state/as-dir"),
-            &new_state,
-        )
-        .unwrap_err();
-        assert!(
-            dir_err.contains("refusing to replace"),
-            "expected directory refusal error, got: {dir_err}"
-        );
-        assert_eq!(fs.open_fd_count(), 0);
-        assert!(list_sim_tmp_siblings(&mut fs, SIM_STATE_DIR).is_empty());
+    let err = save_stage_state_with(
+        &mut SimAtomicFs::stable(&mut fs),
+        Path::new(SIM_STATE_PATH),
+        &new_state,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("refusing to replace"),
+        "expected symlink refusal error, got: {err}"
+    );
+    assert_eq!(fs.open_fd_count(), 0);
+    assert_eq!(fs.read("/state/real.json").unwrap(), old_bytes);
+    assert_eq!(
+        fs.symlink_stat(SIM_STATE_PATH).unwrap().kind,
+        FileKind::Symlink
+    );
+    assert!(list_sim_tmp_siblings(&mut fs, SIM_STATE_DIR).is_empty());
 
-        let mut bad_ver = new_state.clone();
-        bad_ver.version = STAGE_STATE_VERSION + 98;
-        let ver_err = save_stage_state_with(
-            &mut SimAtomicFs::stable(&mut fs),
-            Path::new("/state/real.json"),
-            &bad_ver,
-        )
-        .unwrap_err();
-        assert!(
-            ver_err.contains("unsupported stage state version"),
-            "expected version guard error, got: {ver_err}"
-        );
-        assert_eq!(fs.read("/state/real.json").unwrap(), old_bytes);
-        assert!(list_sim_tmp_siblings(&mut fs, SIM_STATE_DIR).is_empty());
-    }
+    fs.create_dir_all("/state/as-dir").unwrap();
+    let dir_err = save_stage_state_with(
+        &mut SimAtomicFs::stable(&mut fs),
+        Path::new("/state/as-dir"),
+        &new_state,
+    )
+    .unwrap_err();
+    assert!(
+        dir_err.contains("refusing to replace"),
+        "expected directory refusal error, got: {dir_err}"
+    );
+    assert_eq!(fs.open_fd_count(), 0);
+    assert!(list_sim_tmp_siblings(&mut fs, SIM_STATE_DIR).is_empty());
+}
+
+/// Promise: [`save_stage_state_with`] rejects unsupported schema versions before staging any temp
+/// file or modifying the existing state file.
+#[test]
+fn stage_state_atomic_save_rejects_unsupported_version_under_simfs() {
+    let (_old_state, old_bytes) = realistic_stage_state(1);
+    let (new_state, _new_bytes) = realistic_stage_state(2);
+
+    let mut fs = SimFs::new(SimFsFaults::clean());
+    fs.create_dir_all(SIM_STATE_DIR).unwrap();
+    fs.write_atomic("/state/real.json", &old_bytes).unwrap();
+
+    let mut bad_ver = new_state;
+    bad_ver.version = STAGE_STATE_VERSION + 98;
+    let ver_err = save_stage_state_with(
+        &mut SimAtomicFs::stable(&mut fs),
+        Path::new("/state/real.json"),
+        &bad_ver,
+    )
+    .unwrap_err();
+    assert!(
+        ver_err.contains("unsupported stage state version"),
+        "expected version guard error, got: {ver_err}"
+    );
+    assert_eq!(fs.read("/state/real.json").unwrap(), old_bytes);
+    assert!(list_sim_tmp_siblings(&mut fs, SIM_STATE_DIR).is_empty());
 }
 
 /// Promise: when `AtomicFs::rename` fails inside [`local_sock::write_atomic_with`], real
@@ -885,30 +916,27 @@ fn stage_state_failed_rename_unlinks_temp_file_and_preserves_prior_state() {
 // 3. Real OS disk save / load / quarantine / permission & schema guards
 // =============================================================================
 
-/// Drives real [`save_stage_state`], [`load_stage_state_detailed`], and
-/// [`quarantine_corrupt_state`] directly against OS filesystem storage in an RAII-cleaned
-/// temporary directory, verifying missing-file load, multi-KiB overwrite round-trips, `0o600` /
-/// `0o700` permissions, inode replacement, symlink refusal, unsupported-version preservation, and
-/// corrupt-file quarantine.
+fn list_real_tmp_siblings(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .expect("read state dir")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp."))
+        .collect()
+}
+
+/// Promise: real OS [`save_stage_state`] and [`load_stage_state_detailed`] return `Ok(None)` when
+/// absent, round-trip multi-KiB snapshots with owner-only `0o700` dir / `0o600` file permissions,
+/// leave no `.tmp.*` siblings, and atomically replace inodes on overwrite.
 #[test]
-fn stage_state_real_disk_save_load_quarantine_and_guards() {
-    let guard = TempDirGuard::new("real-fs");
+fn stage_state_real_disk_round_trips_saves_with_owner_only_permissions_and_inode_replace() {
+    let guard = TempDirGuard::new("real-fs-roundtrip");
     let state_dir = guard.path().join("state");
     let state_path = state_dir.join("state-default.json");
 
     let (state_v1, bytes_v1) = realistic_stage_state(1);
     let (state_v2, bytes_v2) = realistic_stage_state(2);
     assert!(bytes_v1.len() > 4096 && bytes_v2.len() > 4096);
-
-    // Unsupported save version is rejected before creating a missing parent directory.
-    let mut bad_save = state_v1.clone();
-    bad_save.version = 99;
-    let ver_err = save_stage_state(&state_path, &bad_save).unwrap_err();
-    assert!(ver_err.contains("99"));
-    assert!(
-        !state_dir.exists(),
-        "rejected save version must not create parent directory"
-    );
 
     // Missing file returns `Ok(None)`.
     assert_eq!(
@@ -921,19 +949,10 @@ fn stage_state_real_disk_save_load_quarantine_and_guards() {
     save_stage_state(&state_path, &state_v1).expect("save v1");
     assert_eq!(
         load_stage_state_detailed(&state_path).expect("load v1"),
-        Some(state_v1.clone())
+        Some(state_v1)
     );
-
-    let list_tmp_siblings = |dir: &Path| -> Vec<String> {
-        fs::read_dir(dir)
-            .expect("read state dir")
-            .filter_map(Result::ok)
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.contains(".tmp."))
-            .collect()
-    };
     assert!(
-        list_tmp_siblings(&state_dir).is_empty(),
+        list_real_tmp_siblings(&state_dir).is_empty(),
         "no leftover .tmp.* siblings after save v1"
     );
 
@@ -959,16 +978,16 @@ fn stage_state_real_disk_save_load_quarantine_and_guards() {
     save_stage_state(&state_path, &state_v2).expect("save v2");
     assert_eq!(
         load_stage_state_detailed(&state_path).expect("load v2"),
-        Some(state_v2.clone())
+        Some(state_v2)
     );
     assert!(
-        list_tmp_siblings(&state_dir).is_empty(),
+        list_real_tmp_siblings(&state_dir).is_empty(),
         "no leftover .tmp.* siblings after save v2"
     );
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let meta_v2 = fs::metadata(&state_path).expect("stat v2");
         assert_eq!(
             meta_v2.permissions().mode() & 0o777,
@@ -980,7 +999,21 @@ fn stage_state_real_disk_save_load_quarantine_and_guards() {
             ino_v1,
             "atomic temp+rename must replace inode rather than truncating in place"
         );
+    }
+}
 
+/// Promise: real OS [`save_stage_state`] (`StdAtomicFs::check_replaceable`) refuses symlink and
+/// directory targets without modifying the target or leaving `.tmp.*` siblings behind.
+#[test]
+fn stage_state_real_disk_refuses_symlink_and_directory_targets() {
+    let guard = TempDirGuard::new("real-fs-nonregular");
+    let state_dir = guard.path().join("state");
+    fs::create_dir_all(&state_dir).expect("create state dir");
+    let (state_v1, _bytes_v1) = realistic_stage_state(1);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
         // Symlink at the target path must be refused without modifying the symlink target.
         let victim = state_dir.join("victim.json");
         let sentinel = b"untouched-symlink-target\n";
@@ -1005,7 +1038,7 @@ fn stage_state_real_disk_save_load_quarantine_and_guards() {
             "symlink itself must remain intact"
         );
         assert!(
-            list_tmp_siblings(&state_dir).is_empty(),
+            list_real_tmp_siblings(&state_dir).is_empty(),
             "failed symlink save must not leave .tmp.* siblings"
         );
     }
@@ -1019,14 +1052,25 @@ fn stage_state_real_disk_save_load_quarantine_and_guards() {
     );
     assert!(dir_target.is_dir(), "directory target must remain intact");
     assert!(
-        list_tmp_siblings(&state_dir).is_empty(),
+        list_real_tmp_siblings(&state_dir).is_empty(),
         "failed directory save must not leave .tmp.* siblings"
     );
+}
 
-    // Truncated / corrupt JSON returns `LoadStateError::Corrupt`, and `quarantine_corrupt_state`
-    // moves it aside so a subsequent load cleanly returns `Ok(None)`.
+/// Promise: truncated/corrupt JSON on real disk returns [`LoadStateError::Corrupt`], and
+/// [`quarantine_corrupt_state`] moves it aside verbatim so subsequent loads cleanly return
+/// `Ok(None)`.
+#[test]
+fn stage_state_real_disk_quarantines_corrupt_json_preserving_bytes() {
+    let guard = TempDirGuard::new("real-fs-quarantine");
+    let state_dir = guard.path().join("state");
+    fs::create_dir_all(&state_dir).expect("create state dir");
+    let state_path = state_dir.join("state-default.json");
+
+    let (_state_v2, bytes_v2) = realistic_stage_state(2);
     let truncated = &bytes_v2[..bytes_v2.len() / 2];
     fs::write(&state_path, truncated).expect("write truncated json");
+
     assert!(matches!(
         load_stage_state_detailed(&state_path),
         Err(LoadStateError::Corrupt { ref path, .. }) if path == &state_path
@@ -1046,9 +1090,33 @@ fn stage_state_real_disk_save_load_quarantine_and_guards() {
         load_stage_state_detailed(&state_path).expect("load after quarantine"),
         None
     );
+}
+
+/// Promise: real OS [`save_stage_state`] rejects unsupported schema versions before creating a
+/// missing parent directory, and [`load_stage_state_detailed`] returns
+/// [`LoadStateError::UnsupportedVersion`] while leaving the future-schema file untouched on disk.
+#[test]
+fn stage_state_real_disk_rejects_unsupported_schema_version_on_save_and_load() {
+    let guard = TempDirGuard::new("real-fs-version");
+    let state_dir = guard.path().join("state");
+    let state_path = state_dir.join("state-default.json");
+
+    let (state_v1, _bytes_v1) = realistic_stage_state(1);
+    let (state_v2, _bytes_v2) = realistic_stage_state(2);
+
+    // Unsupported save version is rejected before creating a missing parent directory.
+    let mut bad_save = state_v1;
+    bad_save.version = 99;
+    let ver_err = save_stage_state(&state_path, &bad_save).unwrap_err();
+    assert!(ver_err.contains("99"));
+    assert!(
+        !state_dir.exists(),
+        "rejected save version must not create parent directory"
+    );
 
     // Unsupported schema version (`version: 99`) returns `LoadStateError::UnsupportedVersion` and
     // leaves the file completely untouched on disk.
+    fs::create_dir_all(&state_dir).expect("create state dir");
     let mut future_val = serde_json::to_value(&state_v2).expect("to_value");
     future_val["version"] = serde_json::json!(99);
     let future_bytes = serde_json::to_vec_pretty(&future_val).expect("serialize future version");
