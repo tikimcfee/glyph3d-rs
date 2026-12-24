@@ -1017,3 +1017,73 @@ fn data_socket_is_none_when_omitted_and_exposed_when_advertised_in_hello() {
     wakes.wait_for("down preserves data_socket", || !fleet.snapshot().connected);
     assert_eq!(fleet.data_socket(), Some(expected_data));
 }
+
+#[test]
+fn spawn_agent_validates_routes_and_decodes_replies() {
+    let bus = FakeBus::start("node-1");
+    bus.set_view(fake_view(Vec::new()));
+    bus.set_reply(
+        OP_SPAWN,
+        Ok(serde_json::json!({
+            "name": "worker-1",
+            "host": "node-1",
+            "status": "idle",
+        })),
+    );
+    let wakes = Arc::new(Wakes::default());
+    let fleet = Fleet::start(
+        bus.control_path(),
+        "test",
+        wakes.callback(),
+        &[Slice::Agents, Slice::Roster],
+    )
+    .expect("start");
+    wakes.wait_for("connected", || fleet.snapshot().connected);
+
+    // Invalid request rejected before reaching the bus.
+    let bad = SpawnRequest {
+        name: "send".into(),
+        backend: "claude".into(),
+        ..Default::default()
+    };
+    assert!(fleet.spawn_agent(&bad).is_err());
+    assert!(bus.requests_of(OP_SPAWN).is_empty());
+
+    // Local spawn preserves trust_workspace/skip_permissions and targets "".
+    let local_req = SpawnRequest {
+        name: "worker-1".into(),
+        host: Some("node-1".into()),
+        backend: "claude".into(),
+        model: Some("opus".into()),
+        effort: Some("high".into()),
+        cwd: Some("~/dev".into()),
+        trust_workspace: true,
+        skip_permissions: true,
+        ..Default::default()
+    };
+    let ticket = fleet.spawn_agent(&local_req).expect("local spawn");
+    wakes.wait_for("local spawn reply", || fleet.has_replies());
+    let replies = fleet.take_replies();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].ticket, ticket);
+    let resp = decode_spawn_reply(&replies[0]).expect("decode spawn reply");
+    assert_eq!(resp.name, "worker-1");
+    assert_eq!(resp.host, "node-1");
+    let sent = bus.requests_of(OP_SPAWN);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].target, "");
+    assert_eq!(sent[0].payload["trust_workspace"], true);
+    assert_eq!(sent[0].payload["skip_permissions"], true);
+
+    // Error & malformed replies decode cleanly to Err.
+    assert!(decode_spawn_reply(&Reply {
+        ticket: 99,
+        result: Err("agent already exists".into()),
+    })
+    .is_err());
+    assert!(decode_spawn_reply(&Reply {
+        ticket: 100,
+        result: Ok(String::new()),
+    })
+    .is_err());
+}

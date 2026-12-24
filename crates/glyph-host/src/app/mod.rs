@@ -72,7 +72,7 @@ use crate::dock::{
 };
 use crate::drag::DragController;
 use crate::fleet_bridge::{match_terminal_to_agent, sanitize_badge_name, status_pill, FleetBridge};
-use crate::fleet_spawn::FleetSpawnManager;
+use crate::fleet_spawn::PendingAgentSpawn;
 use crate::guide::GuideWindow;
 use crate::input::{HostKeyCommand, HoverOwner, ModifierTracker, PointerRouter, PopupHitRegion};
 use crate::keybinds::{KeybindAction, KeybindRegistry};
@@ -292,7 +292,7 @@ pub struct StageApp {
     spawn_modal: SpawnModalWindow,
     spawn_modal_layer: LayerSurfaceId,
     spawn_modal_pointer_captured: bool,
-    fleet_spawn: FleetSpawnManager,
+    pending_agent_spawns: HashMap<u64, PendingAgentSpawn>,
     hovered_link: Option<links::HoveredTerminalLink>,
     hovered_link_gen: u64,
     /// Cached link-underlined `Arc<Screen>` keyed by `(screen_id, screen.generation, hovered_link_gen, config_gen)`.
@@ -474,7 +474,7 @@ impl StageApp {
             spawn_modal: SpawnModalWindow::new(),
             spawn_modal_layer: LayerSurfaceId(u64::MAX - 7),
             spawn_modal_pointer_captured: false,
-            fleet_spawn: FleetSpawnManager::new(),
+            pending_agent_spawns: HashMap::new(),
             hovered_link: None,
             hovered_link_gen: 0,
             hovered_link_screen: None,

@@ -20,7 +20,7 @@ use winit::window::CursorIcon;
 
 use crate::fleet_bridge::FleetHostInfo;
 use crate::fleet_spawn::{
-    build_agent_spawn_cmd, AgentModelSelection, AgentSpawnRequest, BuiltAgentSpawnCmd,
+    build_spawn_request_for_stage, AgentModelSelection, AgentSpawnRequest, PreparedAgentSpawn,
     RosterSnapshot,
 };
 use crate::state_store::{
@@ -44,7 +44,7 @@ pub enum SpawnModalOutcome {
     Redraw,
     Closed,
     RefreshRoster,
-    SubmitAgent(BuiltAgentSpawnCmd),
+    SubmitAgent(PreparedAgentSpawn),
     SubmitShell(ShellSpawnSubmit),
 }
 
@@ -673,6 +673,7 @@ impl SpawnModalWindow {
         code: Option<KeyCode>,
         text: Option<&str>,
         mods: Modifiers,
+        roster: &RosterSnapshot,
     ) -> SpawnModalOutcome {
         if !self.open {
             return SpawnModalOutcome::Ignored;
@@ -687,7 +688,7 @@ impl SpawnModalWindow {
                 return SpawnModalOutcome::Redraw;
             }
             Some(KeyCode::Enter | KeyCode::NumpadEnter) => {
-                return self.submit();
+                return self.submit(roster);
             }
             Some(KeyCode::ArrowLeft) => {
                 self.active_field_mut().move_left();
@@ -872,7 +873,7 @@ impl SpawnModalWindow {
                 return SpawnModalOutcome::RefreshRoster;
             }
             "spawn:submit" => {
-                return self.submit();
+                return self.submit(roster);
             }
             _ => {}
         }
@@ -1002,7 +1003,7 @@ impl SpawnModalWindow {
         });
     }
 
-    fn submit(&mut self) -> SpawnModalOutcome {
+    fn submit(&mut self, roster: &RosterSnapshot) -> SpawnModalOutcome {
         let Some(host_info) = self.selected_host_info().cloned() else {
             self.error = Some("No host selected".to_owned());
             return SpawnModalOutcome::Redraw;
@@ -1070,8 +1071,8 @@ impl SpawnModalWindow {
                     trust_workspace: host_info.is_local && self.trust_workspace,
                     skip_permissions: host_info.is_local && self.skip_permissions,
                 };
-                match build_agent_spawn_cmd(&req) {
-                    Ok(built) => {
+                match build_spawn_request_for_stage(&req, roster) {
+                    Ok(prepared) => {
                         if let AgentModelSelection::Explicit {
                             backend,
                             model,
@@ -1085,7 +1086,7 @@ impl SpawnModalWindow {
                             );
                         }
                         self.close();
-                        SpawnModalOutcome::SubmitAgent(built)
+                        SpawnModalOutcome::SubmitAgent(prepared)
                     }
                     Err(err) => {
                         self.error = Some(err);
@@ -1175,8 +1176,9 @@ pub fn split_shell_command(raw: &str) -> Result<Option<Vec<String>>, String> {
 
 #[cfg(test)]
 mod tests {
+    use fleet_client::{RosterView, RosterViewEntry};
+
     use super::*;
-    use crate::fleet_spawn::parse_roster_json;
 
     fn sample_hosts() -> Vec<FleetHostInfo> {
         vec![
@@ -1202,27 +1204,59 @@ mod tests {
     }
 
     fn sample_roster() -> RosterSnapshot {
-        parse_roster_json(
-            r#"{
-              "hosts": [
-                {
-                  "host": "workstation",
-                  "entries": [
-                    {"key":"claude/claude-opus-5-5","harness":"claude","model":"claude-opus-5-5","enabled":true,"available":true},
-                    {"key":"claude/claude-sonnet-5-5","harness":"claude","model":"claude-sonnet-5-5","enabled":true,"available":true},
-                    {"key":"agy/gemini-4-neon@high","harness":"agy","model":"gemini-4-neon","effort":"high","enabled":true,"available":true},
-                    {"key":"agy/gemini-4-neon@xhigh","harness":"agy","model":"gemini-4-neon","effort":"xhigh","enabled":true,"available":true},
-                    {"key":"agy/gemini-4-carbon@high","harness":"agy","model":"gemini-4-carbon","effort":"high","enabled":false,"available":false,"unavailable":"disabled"}
-                  ]
-                },
-                {
-                  "host": "laptop",
-                  "entries": []
-                }
-              ]
-            }"#,
-        )
-        .unwrap()
+        let mut views = BTreeMap::new();
+        views.insert(
+            "workstation".to_owned(),
+            RosterView {
+                harnesses: vec!["claude".into(), "agy".into(), "shell".into()],
+                entries: vec![
+                    RosterViewEntry {
+                        key: "claude/claude-opus-5-5".into(),
+                        harness: "claude".into(),
+                        model: "claude-opus-5-5".into(),
+                        available: true,
+                        tasks: vec!["review".into()],
+                        ..Default::default()
+                    },
+                    RosterViewEntry {
+                        key: "claude/claude-sonnet-5-5".into(),
+                        harness: "claude".into(),
+                        model: "claude-sonnet-5-5".into(),
+                        available: true,
+                        ..Default::default()
+                    },
+                    RosterViewEntry {
+                        key: "agy/gemini-4-neon@high".into(),
+                        harness: "agy".into(),
+                        model: "gemini-4-neon".into(),
+                        effort: Some("high".into()),
+                        available: true,
+                        tasks: vec!["feature".into()],
+                        ..Default::default()
+                    },
+                    RosterViewEntry {
+                        key: "agy/gemini-4-neon@xhigh".into(),
+                        harness: "agy".into(),
+                        model: "gemini-4-neon".into(),
+                        effort: Some("xhigh".into()),
+                        available: true,
+                        ..Default::default()
+                    },
+                    RosterViewEntry {
+                        key: "agy/gemini-4-carbon@high".into(),
+                        harness: "agy".into(),
+                        model: "gemini-4-carbon".into(),
+                        effort: Some("high".into()),
+                        available: false,
+                        unavailable: Some("disabled".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        views.insert("laptop".to_owned(), RosterView::default());
+        RosterSnapshot::from_roster_views(views)
     }
 
     #[test]
@@ -1254,11 +1288,11 @@ mod tests {
         assert_eq!(initial.model_input, "claude-opus-5-5");
 
         // Typing into Name field + Tab cycles Name -> Model -> Cwd.
-        modal.handle_key_event(None, Some("dev-worker"), Modifiers::default());
+        modal.handle_key_event(None, Some("dev-worker"), Modifiers::default(), &roster);
         assert_eq!(modal.active_text(), "dev-worker");
-        modal.handle_key_event(Some(KeyCode::Tab), None, Modifiers::default());
+        modal.handle_key_event(Some(KeyCode::Tab), None, Modifiers::default(), &roster);
         assert_eq!(modal.focused_field, SpawnField::Model);
-        modal.handle_key_event(Some(KeyCode::Tab), None, Modifiers::default());
+        modal.handle_key_event(Some(KeyCode::Tab), None, Modifiers::default(), &roster);
         assert_eq!(modal.focused_field, SpawnField::Cwd);
         assert_eq!(modal.active_text(), dir.display().to_string());
 
@@ -1269,26 +1303,23 @@ mod tests {
         assert_eq!(agy_m.model_input, "gemini-4-neon");
         assert_eq!(agy_m.selected_effort.as_deref(), Some("high"));
         assert_eq!(agy_m.selected_model, Some(1));
-        // Override effort to `xhigh` and submit locally -> includes BOTH `--trust-workspace` and `--skip-permissions`!
+        // Override effort to `xhigh` and submit locally -> sets BOTH `trust_workspace` and `skip_permissions`!
         modal.apply_hit_id("spawn:effort:xhigh", &roster);
         let SpawnModalOutcome::SubmitAgent(built) = modal.apply_hit_id("spawn:submit", &roster)
         else {
             panic!("expected SubmitAgent");
         };
-        assert_eq!(built.name, "dev-worker");
+        assert_eq!(built.request.name, "dev-worker");
         assert!(built.is_local);
-        assert!(built.argv.contains(&"--trust-workspace".to_owned()));
-        assert!(built.argv.contains(&"--skip-permissions".to_owned()));
-        assert!(built.argv.windows(2).any(|w| w == ["--backend", "agy"]));
-        assert!(built
-            .argv
-            .windows(2)
-            .any(|w| w == ["--model", "gemini-4-neon"]));
-        assert!(built.argv.windows(2).any(|w| w == ["--effort", "xhigh"]));
+        assert!(built.request.trust_workspace);
+        assert!(built.request.skip_permissions);
+        assert_eq!(built.request.backend, "agy");
+        assert_eq!(built.request.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(built.request.effort.as_deref(), Some("xhigh"));
         assert!(!modal.is_open());
 
         // Re-opening remembers last choice (`agy` / `gemini-4-neon` / `xhigh`), and toggling off
-        // `--skip-permissions` omits only that flag while keeping `--trust-workspace`!
+        // `skip_permissions` clears only that flag while keeping `trust_workspace`!
         modal.open(
             SpawnMode::Agent,
             None,
@@ -1311,8 +1342,8 @@ mod tests {
         else {
             panic!("expected SubmitAgent");
         };
-        assert!(built_safe.argv.contains(&"--trust-workspace".to_owned()));
-        assert!(!built_safe.argv.contains(&"--skip-permissions".to_owned()));
+        assert!(built_safe.request.trust_workspace);
+        assert!(!built_safe.request.skip_permissions);
     }
 
     #[test]
@@ -1346,12 +1377,9 @@ mod tests {
         else {
             panic!("expected SubmitAgent");
         };
-        assert!(built.argv.windows(2).any(|w| w == ["--backend", "agy"]));
-        assert!(built
-            .argv
-            .windows(2)
-            .any(|w| w == ["--model", "gemini-4-helium"]));
-        assert!(built.argv.windows(2).any(|w| w == ["--effort", "max"]));
+        assert_eq!(built.request.backend, "agy");
+        assert_eq!(built.request.model.as_deref(), Some("gemini-4-helium"));
+        assert_eq!(built.request.effort.as_deref(), Some("max"));
         assert_eq!(
             modal.recent_models().get("agy").map(Vec::as_slice),
             Some(&["gemini-4-helium".to_owned()][..])
@@ -1373,7 +1401,7 @@ mod tests {
         modal.apply_hit_id("spawn:harness:custom", &roster);
         assert_eq!(modal.focused_field, SpawnField::Backend);
         modal.insert_text("codex");
-        modal.handle_key_event(Some(KeyCode::Tab), None, Modifiers::default());
+        modal.handle_key_event(Some(KeyCode::Tab), None, Modifiers::default(), &roster);
         assert_eq!(modal.focused_field, SpawnField::Model);
         modal.clear_active_field();
         modal.insert_text("gpt-5.4");
@@ -1382,15 +1410,9 @@ mod tests {
         else {
             panic!("expected custom harness SubmitAgent");
         };
-        assert!(codex_cmd
-            .argv
-            .windows(2)
-            .any(|w| w == ["--backend", "codex"]));
-        assert!(codex_cmd
-            .argv
-            .windows(2)
-            .any(|w| w == ["--model", "gpt-5.4"]));
-        assert!(codex_cmd.argv.windows(2).any(|w| w == ["--effort", "high"]));
+        assert_eq!(codex_cmd.request.backend, "codex");
+        assert_eq!(codex_cmd.request.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(codex_cmd.request.effort.as_deref(), Some("high"));
         assert_eq!(
             modal.last_choice(),
             Some(&SavedSpawnChoice {
@@ -1429,7 +1451,8 @@ mod tests {
         let roster = sample_roster();
         let mut modal = SpawnModalWindow::new();
 
-        // Remote host `laptop` + Auto (--pick feature) omits both `--trust-workspace` and `--skip-permissions`.
+        // Remote host `laptop` + Auto (`review`) resolves via `resolve_auto_pick` and omits both
+        // local-only security flags.
         modal.open(
             SpawnMode::Agent,
             None,
@@ -1447,17 +1470,18 @@ mod tests {
         assert!(modal.model(&roster).auto_pick_active);
         modal.apply_hit_id("spawn:pick:review", &roster);
         let SpawnModalOutcome::SubmitAgent(built) =
-            modal.handle_key_event(Some(KeyCode::Enter), None, Modifiers::default())
+            modal.handle_key_event(Some(KeyCode::Enter), None, Modifiers::default(), &roster)
         else {
             panic!("expected remote SubmitAgent");
         };
-        assert_eq!(built.name, "glyph-2");
+        assert_eq!(built.request.name, "glyph-2");
         assert!(!built.is_local);
-        assert!(built.argv.windows(2).any(|w| w == ["--host", "laptop"]));
-        assert!(built.argv.windows(2).any(|w| w == ["--pick", "review"]));
-        assert!(built.argv.windows(2).any(|w| w == ["--cwd", "~"]));
-        assert!(!built.argv.contains(&"--trust-workspace".to_owned()));
-        assert!(!built.argv.contains(&"--skip-permissions".to_owned()));
+        assert_eq!(built.request.host.as_deref(), Some("laptop"));
+        assert_eq!(built.request.backend, "claude");
+        assert_eq!(built.request.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(built.request.cwd.as_deref(), Some("~"));
+        assert!(!built.request.trust_workspace);
+        assert!(!built.request.skip_permissions);
 
         // Selecting offline host rejects cleanly with inline error and keeps modal open.
         modal.open(
@@ -1512,10 +1536,7 @@ mod tests {
         else {
             panic!("disabled roster model must still be spawnable when explicitly selected");
         };
-        assert!(built
-            .argv
-            .windows(2)
-            .any(|w| w == ["--model", "gemini-4-carbon"]));
+        assert_eq!(built.request.model.as_deref(), Some("gemini-4-carbon"));
     }
 
     #[test]
@@ -1539,8 +1560,8 @@ mod tests {
         assert_eq!(m.cwd, "");
         assert!(m.cwd_chips.is_empty());
 
-        modal.handle_key_event(Some(KeyCode::Tab), None, Modifiers::default());
-        modal.handle_key_event(Some(KeyCode::Tab), None, Modifiers::default());
+        modal.handle_key_event(Some(KeyCode::Tab), None, Modifiers::default(), &roster);
+        modal.handle_key_event(Some(KeyCode::Tab), None, Modifiers::default(), &roster);
         modal.insert_text("bash -lc \"echo hi\"");
         let out = modal.apply_hit_id("spawn:submit", &roster);
         let SpawnModalOutcome::SubmitShell(shell) = out else {

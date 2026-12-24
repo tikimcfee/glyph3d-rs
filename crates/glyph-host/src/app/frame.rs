@@ -1591,7 +1591,6 @@ impl StageApp {
         // final batches before `0 bps` idle render on THIS SAME tick without stranding.
         let _pixels_uploaded = self.upload_provider_pixels(override_gpu);
         let mut providers_damaged = self.poll_providers(dt);
-        let fleet_spawn_dirty = self.drain_fleet_spawn_events();
         let repo_loads_dirty = self.drain_pending_repo_loads();
         self.drain_wm_effects();
         let (terminals_dirty, attached_any) = self.sync_terminals_with_attached();
@@ -1737,7 +1736,6 @@ impl StageApp {
         // offscreen renders, and animations have already scheduled their exact owning output(s).
         let global_event_redraw = clipboard_reads_dirty
             || fleet_dirty
-            || fleet_spawn_dirty
             || watchers_dirty
             || terminals_dirty
             || live_phase_dirty

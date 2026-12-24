@@ -18,8 +18,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use agent_manager_core::{Slice, View};
-use fleet_client::Fleet;
+use fleet_client::{Fleet, SpawnRequest};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::fleet_spawn::{fleet_disabled_by_env, RosterSnapshot};
 
 /// Client name this bridge sends in `hello`.
 const CLIENT_NAME: &str = "stage";
@@ -328,6 +330,10 @@ struct Seen {
     host_groups: Vec<(String, Vec<String>)>,
     /// Full host inventory (local host first, then all linked peer hosts including offline ones).
     hosts: Vec<FleetHostInfo>,
+    /// Live per-host `Slice::Roster` snapshot projected from the bus view.
+    roster: Arc<RosterSnapshot>,
+    /// True once at least one connected view with hosts has been projected.
+    roster_loaded: bool,
 }
 
 fn project_hosts(snap: &fleet_client::Snapshot) -> Vec<FleetHostInfo> {
@@ -454,6 +460,14 @@ fn reproject(
     generation: &AtomicU64,
     snap: &fleet_client::Snapshot,
 ) -> bool {
+    let roster = RosterSnapshot::from_view(&snap.model.view);
+    let roster_loaded = snap.connected && !snap.model.view.hosts.is_empty();
+    let mut seen_guard = seen.lock().unwrap_or_else(|e| e.into_inner());
+    let roster_arc = if *seen_guard.roster == roster {
+        Arc::clone(&seen_guard.roster)
+    } else {
+        Arc::new(roster)
+    };
     let next = Seen {
         agents: project_agents(&snap.model.view, snap.local_host.as_deref()),
         local_host: snap.local_host.clone(),
@@ -466,12 +480,13 @@ fn reproject(
             .map(|h| (h.host, h.groups))
             .collect(),
         hosts: project_hosts(snap),
+        roster: roster_arc,
+        roster_loaded,
     };
-    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
-    if **seen == next {
+    if **seen_guard == next {
         return false;
     }
-    *seen = Arc::new(next);
+    *seen_guard = Arc::new(next);
     generation.fetch_add(1, Ordering::Release);
     true
 }
@@ -508,7 +523,12 @@ impl FleetBridge {
                 w_wake();
             }
         });
-        match Fleet::start(socket_path, CLIENT_NAME, on_publish, &[Slice::Agents]) {
+        match Fleet::start(
+            socket_path,
+            CLIENT_NAME,
+            on_publish,
+            &[Slice::Agents, Slice::Roster],
+        ) {
             Ok(fleet) => {
                 let fleet = Arc::new(fleet);
                 let _ = me.set(Arc::downgrade(&fleet));
@@ -648,11 +668,65 @@ impl FleetBridge {
         }
     }
 
-    /// Ask the fleet to read the agents slice again. A bus that is down reconnects on its own.
+    /// Live per-host `Slice::Roster` snapshot (zero-copy `Arc`).
+    #[must_use]
+    pub fn roster(&self) -> Arc<RosterSnapshot> {
+        Arc::clone(&self.seen().roster)
+    }
+
+    /// True while connected to the live bus and awaiting the initial `Slice::Roster` view.
+    #[must_use]
+    pub fn roster_loading(&self) -> bool {
+        let seen = self.seen();
+        self.fleet.is_some() && seen.connected && !seen.roster_loaded && seen.last_error.is_none()
+    }
+
+    /// Human-readable roster status error when fleet is disabled, disconnected, or errored.
+    #[must_use]
+    pub fn roster_error(&self) -> Option<String> {
+        if !self.is_enabled() || fleet_disabled_by_env() {
+            return Some("Fleet disabled".to_owned());
+        }
+        let seen = self.seen();
+        if !seen.connected {
+            return seen
+                .last_error
+                .clone()
+                .or_else(|| Some("Connecting to fleet bus…".to_owned()));
+        }
+        seen.last_error.clone()
+    }
+
+    #[cfg(test)]
+    pub fn set_roster_for_test(&self, snapshot: RosterSnapshot) {
+        let mut guard = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = (**guard).clone();
+        next.roster = Arc::new(snapshot);
+        next.roster_loaded = true;
+        *guard = Arc::new(next);
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Ask the fleet to read the agents and roster slices again. A bus that is down reconnects on
+    /// its own.
     pub fn request_refresh(&self) {
         if let Some(fleet) = &self.fleet {
             fleet.refresh();
         }
+    }
+
+    /// Spawn a fleet agent over `control.sock` (`OP_SPAWN`, local or remote).
+    pub fn spawn_agent(&self, req: &SpawnRequest) -> Result<u64, String> {
+        if !self.is_enabled() || fleet_disabled_by_env() {
+            return Err(format!("fleet disabled: skipped spawn '{}'", req.name));
+        }
+        let Some(fleet) = self.fleet.as_deref() else {
+            return Err(format!(
+                "fleet bus unavailable: skipped spawn '{}'",
+                req.name
+            ));
+        };
+        fleet.spawn_agent(req)
     }
 
     /// Request one bounded regular-file read from `host` over the fleet bus (`OP_READ_FILE`).
@@ -1165,7 +1239,10 @@ mod tests {
         assert_eq!(q["agents"][0]["name"], "builder");
         assert_eq!(q["agents"][0]["status"], "processing");
         let reads = bus.requests_of(OP_VIEW);
-        assert_eq!(reads[0].payload["only"], serde_json::json!(["agents"]));
+        assert_eq!(
+            reads[0].payload["only"],
+            serde_json::json!(["agents", "roster"])
+        );
         assert_eq!(bus.subscriber_count(), 1);
 
         // An in-place status event updates the pill without a read.
@@ -1236,5 +1313,69 @@ mod tests {
         });
         drop(bridge);
         bus.wait_subscribers(0);
+    }
+
+    #[test]
+    fn fake_bus_projects_live_roster_and_dispatches_op_spawn() {
+        use fleet_client::{RosterView, RosterViewEntry, OP_SPAWN};
+
+        let bus = FakeBus::start("node-1");
+        let mut view = fake_view(Vec::new());
+        view.hosts[0].roster = Some(RosterView {
+            harnesses: vec!["claude".into(), "agy".into()],
+            entries: vec![RosterViewEntry {
+                key: "claude/opus@high".into(),
+                harness: "claude".into(),
+                model: "opus".into(),
+                effort: Some("high".into()),
+                available: true,
+                tasks: vec!["review".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        bus.set_view(view);
+        bus.set_reply(
+            OP_SPAWN,
+            Ok(serde_json::json!({
+                "name": "rev-1",
+                "host": "node-1",
+                "status": "idle",
+            })),
+        );
+        let wakes = Arc::new(Wakes::default());
+        let bridge = FleetBridge::start_with_socket(bus.control_path(), wakes.callback());
+        wakes.wait_for("roster loaded", || {
+            bridge.roster().usable_count_for_host("node-1") == 1
+        });
+        assert_eq!(
+            bridge.roster().resolve_auto_pick("node-1", "review"),
+            Some(("claude".into(), "opus".into(), Some("high".into())))
+        );
+
+        let ticket = bridge
+            .spawn_agent(&SpawnRequest {
+                name: "rev-1".into(),
+                backend: "claude".into(),
+                model: Some("opus".into()),
+                effort: Some("high".into()),
+                trust_workspace: true,
+                ..Default::default()
+            })
+            .expect("spawn_agent");
+        let mut replies = Vec::new();
+        wakes.wait_for("spawn reply", || {
+            replies = bridge.take_replies();
+            !replies.is_empty()
+        });
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].ticket, ticket);
+        let resp = fleet_client::decode_spawn_reply(&replies[0]).expect("decode spawn reply");
+        assert_eq!(resp.name, "rev-1");
+        assert_eq!(resp.host, "node-1");
+        let sent = bus.requests_of(OP_SPAWN);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].payload["name"], "rev-1");
+        assert_eq!(sent[0].payload["trust_workspace"], true);
     }
 }

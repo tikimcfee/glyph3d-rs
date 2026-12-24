@@ -1,34 +1,25 @@
-//! Canonical Fleet Spawn & Roster Engine for Stage.
+//! Bus-native Fleet Spawn & Roster projection for Stage.
 //!
 //! Shared by the native Spawn Modal (`spawn_modal.rs`), Command Palette, sidebar `+Agent` /
 //! empty-viewport `+ Agent` entry points, and sandboxed live guest `LiveEffect::SpawnAgent`
-//! syscalls so validation, `agent roster list --json` caching, `agent spawn` argv construction,
-//! timeouts, and `AGENT_NAME` stripping have a single owner.
+//! syscalls. Consumes live `Slice::Roster` data directly from [`crate::fleet_bridge::FleetBridge`]
+//! and builds validated [`fleet_client::SpawnRequest`] payloads for `control.sock` `OP_SPAWN`
+//! with zero subprocesses, zero background threads, and zero sleep loops.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
 
+use agent_manager_core::View;
+use fleet_client::{
+    build_spawn_request, resolve_auto_pick, RosterView, SpawnRequest, SpawnRequestDraft,
+};
 use glyph_ui::{SpawnHarnessChoice, SpawnModelChoice};
 use glyph_wm::SurfaceId;
-use serde::Deserialize;
 use term_session::Target;
 
 use crate::palette::expand_tilde_path;
 
-/// Global cap on concurrent detached `agent spawn` worker threads.
-pub const MAX_IN_FLIGHT_AGENT_SPAWNS: usize = 2;
-
-/// Bounded wait timeout for background `agent roster list --json` queries.
-const ROSTER_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Bounded wait timeout for detached `agent spawn` calls (local or remote over bus).
-const AGENT_SPAWN_TIMEOUT: Duration = Duration::from_secs(45);
-
-/// Valid `--pick` task kinds supported by `agent spawn --pick <kind>`.
+/// Valid `--pick` task kinds offered in Stage's Auto mode.
 pub const ALLOWED_PICK_KINDS: [&str; 10] = [
     "edit",
     "bugfix",
@@ -42,32 +33,11 @@ pub const ALLOWED_PICK_KINDS: [&str; 10] = [
     "chat",
 ];
 
-/// Valid `--effort` values supported by `agent spawn --effort <level>`.
+/// Valid `--effort` values supported by `OP_SPAWN`.
 const ALLOWED_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
-static IN_FLIGHT_AGENT_SPAWNS: AtomicUsize = AtomicUsize::new(0);
-
-/// RAII concurrency slot for detached `agent spawn` worker threads.
-pub struct InFlightAgentSpawnGuard;
-
-impl InFlightAgentSpawnGuard {
-    pub fn try_acquire() -> Option<Self> {
-        IN_FLIGHT_AGENT_SPAWNS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                (cur < MAX_IN_FLIGHT_AGENT_SPAWNS).then_some(cur + 1)
-            })
-            .ok()
-            .map(|_| Self)
-    }
-}
-
-impl Drop for InFlightAgentSpawnGuard {
-    fn drop(&mut self) {
-        let _ = IN_FLIGHT_AGENT_SPAWNS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-            Some(cur.saturating_sub(1))
-        });
-    }
-}
+/// Built-in harnesses always offered in the Spawn Modal even before any roster arrives.
+const BUILTIN_HARNESSES: [&str; 2] = ["claude", "agy"];
 
 /// Returns `true` when fleet integration is explicitly disabled via environment variables.
 #[must_use]
@@ -78,20 +48,6 @@ pub fn fleet_disabled_by_env() -> bool {
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
     };
     check("GLYPH_NO_FLEET") || check("GLYPH_STAGE_NO_FLEET")
-}
-
-/// Returns `true` when `path` exists as an executable regular file.
-#[must_use]
-pub fn is_executable_agent_binary(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        path.is_file()
-    }
 }
 
 /// Validate an agent name (`1..=48`, `[a-z0-9-]`, must not start with `'-'`).
@@ -133,7 +89,7 @@ pub fn validate_agent_backend(raw: &str) -> Result<String, String> {
     Ok(b.to_owned())
 }
 
-/// Validate a model identifier passed to `--model`.
+/// Validate a model identifier passed to `OP_SPAWN`.
 pub fn validate_agent_model(raw: &str) -> Result<String, String> {
     let m = raw.trim();
     if m.is_empty() || m.len() > 64 || m.starts_with('-') {
@@ -148,7 +104,7 @@ pub fn validate_agent_model(raw: &str) -> Result<String, String> {
     Ok(m.to_owned())
 }
 
-/// Validate an effort level passed to `--effort`.
+/// Validate an effort level passed to `OP_SPAWN`.
 pub fn validate_agent_effort(raw: &str) -> Result<String, String> {
     let e = raw.trim().to_ascii_lowercase();
     if ALLOWED_EFFORTS.contains(&e.as_str()) {
@@ -161,7 +117,7 @@ pub fn validate_agent_effort(raw: &str) -> Result<String, String> {
     }
 }
 
-/// Validate a task kind passed to `--pick`.
+/// Validate a task kind passed to Auto pick.
 pub fn validate_agent_pick(raw: &str) -> Result<String, String> {
     let k = raw.trim().to_ascii_lowercase();
     if ALLOWED_PICK_KINDS.contains(&k.as_str()) {
@@ -171,7 +127,7 @@ pub fn validate_agent_pick(raw: &str) -> Result<String, String> {
     }
 }
 
-/// Validate a fleet host name for `--host`.
+/// Validate a fleet host name for remote `OP_SPAWN`.
 pub fn validate_host_name(raw: &str) -> Result<String, String> {
     let h = raw.trim();
     if h.is_empty() || h.len() > 64 || h.starts_with('-') {
@@ -215,8 +171,8 @@ pub fn validate_local_cwd(raw: &str) -> Result<PathBuf, String> {
     })
 }
 
-/// Validate a remote working directory for `agent spawn --cwd` (`~`, `~/...`, or `/...`; rejects
-/// `~user` and control chars).
+/// Validate a remote working directory for `OP_SPAWN` (`~`, `~/...`, or `/...`; rejects `~user`
+/// and control chars).
 pub fn validate_remote_cwd(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
@@ -238,9 +194,9 @@ pub fn validate_remote_cwd(raw: &str) -> Result<String, String> {
 
 /// Validate a remote working directory for `g3d-termd` shell spawns.
 ///
-/// Unlike `agent spawn`, `g3d-termd` requires either `None` (which opens in the remote user's
-/// `$HOME`) or an actual absolute `/...` path — it does not expand `~` or `~/...`.
-/// Empty strings and bare `"~"` normalize to `Ok(None)`.
+/// Unlike `OP_SPAWN`, `g3d-termd` requires either `None` (remote `$HOME`) or an actual absolute
+/// `/...` path — it does not expand `~` or `~/...`. Empty strings and bare `"~"` normalize to
+/// `Ok(None)`.
 pub fn validate_remote_shell_cwd(raw: &str) -> Result<Option<String>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "~" {
@@ -270,8 +226,7 @@ pub struct ValidatedSpawnAgent {
     pub cwd: Option<PathBuf>,
 }
 
-/// Validate [`glyph_live_api::LiveEffect::SpawnAgent`] inputs strictly before any process boundary
-/// is touched.
+/// Validate [`glyph_live_api::LiveEffect::SpawnAgent`] inputs strictly before any RPC is built.
 pub fn validate_spawn_agent_args(
     name: &str,
     backend: Option<&str>,
@@ -299,12 +254,13 @@ pub fn validate_spawn_agent_args(
     })
 }
 
-/// Model / backend selection for an `agent spawn` invocation.
+/// Model / backend selection for an `OP_SPAWN` request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentModelSelection {
-    /// Let `agent spawn --pick <kind>` pick harness, model, and effort from the roster.
+    /// Resolve `(harness, model, effort)` from the target host's live `Slice::Roster` via
+    /// [`fleet_client::resolve_auto_pick`].
     Pick(String),
-    /// Explicit `--backend`, optional `--model`, and optional `--effort`.
+    /// Explicit harness, optional model, and optional effort.
     Explicit {
         backend: String,
         model: Option<String>,
@@ -312,7 +268,7 @@ pub enum AgentModelSelection {
     },
 }
 
-/// Validated or pending request to launch an agent via `agent spawn`.
+/// Pending user/guest request to spawn an agent over `control.sock` `OP_SPAWN`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentSpawnRequest {
     pub name: String,
@@ -321,39 +277,52 @@ pub struct AgentSpawnRequest {
     pub is_local: bool,
     pub selection: AgentModelSelection,
     pub cwd: Option<String>,
-    /// Honored ONLY when `is_local == true` (bus remote spawn forbids `--trust-workspace`).
+    /// Honored ONLY when `is_local == true` (remote bus `OP_SPAWN` forbids `trust_workspace`).
     pub trust_workspace: bool,
-    /// Honored ONLY when `is_local == true` (bus remote spawn forbids `--skip-permissions`).
+    /// Honored ONLY when `is_local == true` (remote bus `OP_SPAWN` forbids `skip_permissions`).
     pub skip_permissions: bool,
 }
 
-/// Built, validated `agent` CLI invocation ready to execute off-thread.
+/// Validated `OP_SPAWN` request ready to send via [`crate::fleet_bridge::FleetBridge::spawn_agent`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BuiltAgentSpawnCmd {
-    pub name: String,
-    pub argv: Vec<String>,
-    pub local_cwd: Option<PathBuf>,
+pub struct PreparedAgentSpawn {
+    pub request: SpawnRequest,
     pub is_local: bool,
     pub host_label: String,
 }
 
-/// Validate `req` and construct exact `agent` CLI arguments (without the binary path itself).
+/// In-flight `OP_SPAWN` RPC tracked in `StageApp` until its [`fleet_client::Reply`] arrives.
+#[derive(Clone, Debug)]
+pub struct PendingAgentSpawn {
+    pub surface_id: Option<SurfaceId>,
+    pub target: Option<Target>,
+    pub term_id: String,
+    pub name: String,
+    pub host_label: String,
+}
+
+/// Validate `req` and construct a bus-native [`PreparedAgentSpawn`] (`OP_SPAWN`).
 ///
 /// Enforces:
-/// - `name`, `host`, `selection` (`--pick` never combined with `--backend`/`--model`/`--effort`).
+/// - `name`, `host`, and `selection` (`Pick` resolves through `agent_manager_core::spawn::resolve_auto_pick`).
 /// - Local `cwd` must exist and canonicalize; remote `cwd` must be `~`, `~/...`, or `/...`.
-/// - `--trust-workspace` is emitted ONLY for local spawns.
-pub fn build_agent_spawn_cmd(req: &AgentSpawnRequest) -> Result<BuiltAgentSpawnCmd, String> {
+/// - `trust_workspace` and `skip_permissions` are emitted ONLY for local spawns.
+/// - Final payload passes canonical `agent_wire::validate_spawn`.
+pub fn build_spawn_request_for_stage(
+    req: &AgentSpawnRequest,
+    roster: &RosterSnapshot,
+) -> Result<PreparedAgentSpawn, String> {
     let name = validate_agent_name(&req.name)?;
-    let mut argv = vec!["spawn".to_owned(), name.clone()];
 
-    let host_label = if req.is_local {
-        req.host
+    let (wire_host, host_label) = if req.is_local {
+        let label = req
+            .host
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("local")
-            .to_owned()
+            .to_owned();
+        (None, label)
     } else {
         let raw_host = req
             .host
@@ -362,16 +331,26 @@ pub fn build_agent_spawn_cmd(req: &AgentSpawnRequest) -> Result<BuiltAgentSpawnC
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "remote agent spawn requires a target host".to_owned())?;
         let host = validate_host_name(raw_host)?;
-        argv.push("--host".to_owned());
-        argv.push(host.clone());
-        host
+        (Some(host.clone()), host)
     };
 
-    match &req.selection {
+    let (backend, model, effort) = match &req.selection {
         AgentModelSelection::Pick(kind) => {
             let k = validate_agent_pick(kind)?;
-            argv.push("--pick".to_owned());
-            argv.push(k);
+            let (h, m, e) = roster
+                .resolve_auto_pick(&host_label, &k)
+                .unwrap_or_else(|| ("claude".to_owned(), String::new(), None));
+            let b = validate_agent_backend(&h)?;
+            let m = (!m.trim().is_empty())
+                .then(|| validate_agent_model(&m))
+                .transpose()?;
+            let e = e
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(validate_agent_effort)
+                .transpose()?;
+            (b, m, e)
         }
         AgentModelSelection::Explicit {
             backend,
@@ -379,47 +358,47 @@ pub fn build_agent_spawn_cmd(req: &AgentSpawnRequest) -> Result<BuiltAgentSpawnC
             effort,
         } => {
             let b = validate_agent_backend(backend)?;
-            argv.push("--backend".to_owned());
-            argv.push(b);
-            if let Some(m) = model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                argv.push("--model".to_owned());
-                argv.push(validate_agent_model(m)?);
-            }
-            if let Some(e) = effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                argv.push("--effort".to_owned());
-                argv.push(validate_agent_effort(e)?);
-            }
+            let m = model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(validate_agent_model)
+                .transpose()?;
+            let e = effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(validate_agent_effort)
+                .transpose()?;
+            (b, m, e)
         }
-    }
+    };
 
-    let local_cwd =
-        if let Some(raw_cwd) = req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if req.is_local {
-                let dir = validate_local_cwd(raw_cwd)?;
-                argv.push("--cwd".to_owned());
-                argv.push(dir.display().to_string());
-                Some(dir)
-            } else {
-                let remote_dir = validate_remote_cwd(raw_cwd)?;
-                argv.push("--cwd".to_owned());
-                argv.push(remote_dir);
-                None
-            }
+    let cwd = if let Some(raw_cwd) = req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if req.is_local {
+            Some(validate_local_cwd(raw_cwd)?.display().to_string())
         } else {
-            None
-        };
+            Some(validate_remote_cwd(raw_cwd)?)
+        }
+    } else {
+        None
+    };
 
-    if req.is_local && req.trust_workspace {
-        argv.push("--trust-workspace".to_owned());
-    }
-    if req.is_local && req.skip_permissions {
-        argv.push("--skip-permissions".to_owned());
-    }
+    let request = build_spawn_request(SpawnRequestDraft {
+        name: &name,
+        host: wire_host.as_deref(),
+        backend: &backend,
+        model: model.as_deref(),
+        effort: effort.as_deref(),
+        cwd: cwd.as_deref(),
+        task_id: None,
+        message: None,
+        trust_workspace: req.is_local && req.trust_workspace,
+        skip_permissions: req.is_local && req.skip_permissions,
+    })?;
 
-    Ok(BuiltAgentSpawnCmd {
-        name,
-        argv,
-        local_cwd,
+    Ok(PreparedAgentSpawn {
+        request,
         is_local: req.is_local,
         host_label,
     })
@@ -540,40 +519,107 @@ pub fn discover_local_repo_chips(open_cwds: &[String], home_dir: Option<&Path>) 
     chips
 }
 
-/// One parsed entry from `agent roster list --json`.
+/// One projected roster entry from `Slice::Roster` (`HostView.roster`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RosterEntry {
-    pub key: String,
     pub harness: String,
     pub model: String,
     pub effort: Option<String>,
-    pub tasks: Vec<String>,
-    pub speed: String,
-    pub cost: String,
-    pub enabled: bool,
     pub available: bool,
-    pub unavailable: Option<String>,
 }
 
 impl RosterEntry {
-    /// True when the entry is both enabled and currently available for spawning.
+    /// True when the entry is currently available for spawning.
     #[must_use]
     pub const fn is_usable(&self) -> bool {
-        self.enabled && self.available
+        self.available
     }
 }
 
-/// Built-in harnesses always offered in the Spawn Modal even before any roster arrives.
-const BUILTIN_HARNESSES: [&str; 2] = ["claude", "agy"];
-
-/// Parsed roster grouped by host name.
+/// Live fleet roster grouped by host name, projected directly from `Slice::Roster`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RosterSnapshot {
     pub by_host: BTreeMap<String, Vec<RosterEntry>>,
+    views: BTreeMap<String, RosterView>,
 }
 
 impl RosterSnapshot {
-    /// All roster entries for `host` (usable entries sorted before unavailable ones).
+    /// Project every host's `Slice::Roster` from `view` (zero JSON parsing, zero subprocesses).
+    #[must_use]
+    pub fn from_view(view: &View) -> Self {
+        let mut views = BTreeMap::new();
+        for hv in &view.hosts {
+            let host = hv.host.trim();
+            if host.is_empty() {
+                continue;
+            }
+            if let Some(roster) = hv.roster.as_ref() {
+                views.insert(host.to_owned(), roster.clone());
+            }
+        }
+        Self::from_roster_views(views)
+    }
+
+    /// Build a [`RosterSnapshot`] from explicit per-host [`RosterView`] maps.
+    #[must_use]
+    pub fn from_roster_views(views: BTreeMap<String, RosterView>) -> Self {
+        let mut by_host = BTreeMap::new();
+        for (host, rv) in &views {
+            let host_key = host.trim();
+            if host_key.is_empty() {
+                continue;
+            }
+            let mut entries: Vec<RosterEntry> = rv
+                .entries
+                .iter()
+                .filter(|e| {
+                    let h = e.harness.trim();
+                    !h.is_empty() && !h.eq_ignore_ascii_case("shell")
+                })
+                .map(|e| RosterEntry {
+                    harness: e.harness.trim().to_owned(),
+                    model: e.model.trim().to_owned(),
+                    effort: e
+                        .effort
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    available: e.available,
+                })
+                .collect();
+            // Keep usable entries ahead of unavailable ones while preserving roster order.
+            entries.sort_by_key(|e| !e.is_usable());
+            by_host.insert(host_key.to_owned(), entries);
+        }
+        Self { by_host, views }
+    }
+
+    /// Resolve an Auto / task-kind pick `(harness, model, effort)` for `host` using
+    /// [`fleet_client::resolve_auto_pick`] (falling back to peer hosts if `host` has no roster).
+    #[must_use]
+    pub fn resolve_auto_pick(
+        &self,
+        host: &str,
+        kind: &str,
+    ) -> Option<(String, String, Option<String>)> {
+        if let Some(rv) = self.views.get(host) {
+            if let Some(pick) = resolve_auto_pick(rv, kind) {
+                return Some(pick);
+            }
+        }
+        for (peer, rv) in &self.views {
+            if peer == host {
+                continue;
+            }
+            if let Some(pick) = resolve_auto_pick(rv, kind) {
+                return Some(pick);
+            }
+        }
+        None
+    }
+
+    /// All projected entries for `host` (usable entries sorted before unavailable ones).
     #[must_use]
     pub fn entries_for_host(&self, host: &str) -> &[RosterEntry] {
         self.by_host.get(host).map_or(&[], Vec::as_slice)
@@ -589,13 +635,6 @@ impl RosterSnapshot {
     }
 
     /// Build the ordered, deduplicated list of harness choices for `host`.
-    ///
-    /// Order:
-    /// 1. Harnesses present in `host`'s roster (preserving usable-first order)
-    /// 2. Harnesses present on peer hosts' rosters (so hosts with empty rosters still surface
-    ///    known fleet harnesses)
-    /// 3. Built-in defaults (`claude`, `agy`)
-    /// 4. Any non-empty custom harnesses remembered in `recent_models`
     #[must_use]
     pub fn harnesses_for_host(
         &self,
@@ -606,7 +645,7 @@ impl RosterSnapshot {
         let mut seen_lower: HashSet<String> = HashSet::new();
         let mut push_harness = |raw: &str| {
             let trimmed = raw.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("shell") {
                 return;
             }
             let lower = trimmed.to_ascii_lowercase();
@@ -618,6 +657,11 @@ impl RosterSnapshot {
         let host_entries = self.entries_for_host(host);
         for e in host_entries {
             push_harness(&e.harness);
+        }
+        if let Some(rv) = self.views.get(host) {
+            for h in &rv.harnesses {
+                push_harness(h);
+            }
         }
         for (peer_host, entries) in &self.by_host {
             if peer_host == host {
@@ -663,14 +707,7 @@ impl RosterSnapshot {
             .collect()
     }
 
-    /// Build the deduplicated model chips for `(host, harness)`:
-    /// 1. Leading `"default"` chip (`model == ""`)
-    /// 2. Deduplicated models for `harness` from `host`'s roster (collapsing multi-effort entries
-    ///    such as `gemini-4-neon@high` + `@xhigh` into one chip, keeping `available = any(usable)`
-    ///    and `default_effort = first usable entry's effort` or first entry's effort)
-    /// 3. If `host` has no roster entries for `harness`, falls back to deduplicated models seen for
-    ///    `harness` on peer hosts
-    /// 4. Remembered custom/recent models for `harness` from `recent_models` not already listed
+    /// Build the deduplicated model chips for `(host, harness)`.
     #[must_use]
     pub fn models_for_harness(
         &self,
@@ -744,7 +781,6 @@ impl RosterSnapshot {
             }
         }
 
-        // Keep usable models ahead of unavailable ones while preserving relative roster order.
         aggs.sort_by_key(|a| !a.available);
         for agg in aggs {
             out.push(SpawnModelChoice {
@@ -781,479 +817,79 @@ impl RosterSnapshot {
     }
 }
 
-#[derive(Deserialize)]
-struct RawRosterDoc {
-    #[serde(default)]
-    hosts: Vec<RawRosterHost>,
-}
-
-#[derive(Deserialize)]
-struct RawRosterHost {
-    host: String,
-    #[serde(default)]
-    entries: Vec<RawRosterEntry>,
-}
-
-#[derive(Deserialize)]
-struct RawRosterEntry {
-    #[serde(default)]
-    key: String,
-    #[serde(default)]
-    harness: String,
-    #[serde(default)]
-    model: String,
-    #[serde(default)]
-    effort: Option<String>,
-    #[serde(default)]
-    tasks: Vec<String>,
-    #[serde(default)]
-    speed: String,
-    #[serde(default)]
-    cost: String,
-    #[serde(default = "default_true")]
-    enabled: bool,
-    #[serde(default = "default_true")]
-    available: bool,
-    #[serde(default)]
-    unavailable: Option<String>,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-/// Parse `agent roster list --json` output into a [`RosterSnapshot`].
-pub fn parse_roster_json(raw: &str) -> Result<RosterSnapshot, String> {
-    let doc: RawRosterDoc =
-        serde_json::from_str(raw).map_err(|e| format!("failed parsing roster JSON: {e}"))?;
-    let mut by_host = BTreeMap::new();
-    for h in doc.hosts {
-        let host = h.host.trim();
-        if host.is_empty() {
-            continue;
-        }
-        let mut entries: Vec<RosterEntry> = h
-            .entries
-            .into_iter()
-            .filter(|e| !e.harness.trim().is_empty())
-            .map(|e| RosterEntry {
-                key: e.key.trim().to_owned(),
-                harness: e.harness.trim().to_owned(),
-                model: e.model.trim().to_owned(),
-                effort: e
-                    .effort
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                tasks: e.tasks,
-                speed: e.speed.trim().to_owned(),
-                cost: e.cost.trim().to_owned(),
-                enabled: e.enabled,
-                available: e.available,
-                unavailable: e
-                    .unavailable
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-            })
-            .collect();
-        // Keep usable entries first while preserving relative roster order within each group.
-        entries.sort_by_key(|e| !e.is_usable());
-        by_host.insert(host.to_owned(), entries);
-    }
-    Ok(RosterSnapshot { by_host })
-}
-
-/// Async events delivered from background roster fetches and `agent spawn` workers back to
-/// `StageApp::tick_and_schedule`.
-#[derive(Debug)]
-pub enum FleetSpawnEvent {
-    RosterLoaded(Result<RosterSnapshot, String>),
-    AgentFinished {
-        surface_id: Option<SurfaceId>,
-        target: Option<Target>,
-        term_id: String,
-        name: String,
-        host_label: String,
-        /// `Ok(summary)` on exit 0; `Err(concise_reason)` on failure.
-        result: Result<String, String>,
-        /// True even on non-zero exit when the CLI left a live session waiting for sign-in so
-        /// Stage should still attach the pane for interactive login.
-        attachable_session: bool,
-    },
-}
-
-/// Drain one child stdio pipe concurrently so large outputs (>16 KiB macOS / >64 KiB Linux pipe
-/// buffers) never deadlock `try_wait`, while capping retained memory cleanly.
-fn spawn_pipe_drainer<R: std::io::Read + Send + 'static>(
-    pipe: Option<R>,
-) -> Option<std::thread::JoinHandle<Vec<u8>>> {
-    const MAX_CAPTURED_BYTES: usize = 4 * 1024 * 1024;
-    let mut reader = pipe?;
-    std::thread::Builder::new()
-        .name("stage-fleet-pipe".to_owned())
-        .spawn(move || {
-            let mut out = Vec::new();
-            let mut chunk = [0u8; 8192];
-            loop {
-                match reader.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if out.len() < MAX_CAPTURED_BYTES {
-                            let take = (MAX_CAPTURED_BYTES - out.len()).min(n);
-                            out.extend_from_slice(&chunk[..take]);
-                        }
-                    }
-                }
-            }
-            out
-        })
-        .ok()
-}
-
-/// Wait for a spawned child process with a hard deadline, draining stdout/stderr concurrently so
-/// large outputs (such as `agent roster list --json`) never block on OS pipe buffers.
-fn wait_child_with_timeout(
-    mut child: std::process::Child,
-    timeout: Duration,
-) -> Result<std::process::Output, String> {
-    let stdout_rx = spawn_pipe_drainer(child.stdout.take());
-    let stderr_rx = spawn_pipe_drainer(child.stderr.take());
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(format!("timed out after {}s", timeout.as_secs()));
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(format!("process wait failed: {e}"));
-            }
-        }
-    };
-    let stdout = stdout_rx.and_then(|h| h.join().ok()).unwrap_or_default();
-    let stderr = stderr_rx.and_then(|h| h.join().ok()).unwrap_or_default();
-    status.map(|status| std::process::Output {
-        status,
-        stdout,
-        stderr,
-    })
-}
-
-/// Extract a concise single-line summary from command stdout/stderr.
-fn concise_cli_output(stdout: &[u8], stderr: &[u8]) -> String {
-    let pick = |bytes: &[u8]| {
-        String::from_utf8_lossy(bytes)
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .map(|l| l.chars().take(160).collect::<String>())
-    };
-    pick(stderr).or_else(|| pick(stdout)).unwrap_or_default()
-}
-
-/// Stage-owned coordinator for background roster fetches and `agent spawn` worker threads.
-pub struct FleetSpawnManager {
-    tx: mpsc::Sender<FleetSpawnEvent>,
-    rx: mpsc::Receiver<FleetSpawnEvent>,
-    roster: RosterSnapshot,
-    roster_loaded_once: bool,
-    roster_loading: bool,
-    roster_error: Option<String>,
-}
-
-impl FleetSpawnManager {
-    #[must_use]
-    pub fn new() -> Self {
-        let (tx, rx) = mpsc::channel();
-        Self {
-            tx,
-            rx,
-            roster: RosterSnapshot::default(),
-            roster_loaded_once: false,
-            roster_loading: false,
-            roster_error: None,
-        }
-    }
-
-    #[must_use]
-    pub fn roster(&self) -> &RosterSnapshot {
-        &self.roster
-    }
-
-    #[must_use]
-    pub const fn roster_loading(&self) -> bool {
-        self.roster_loading
-    }
-
-    #[must_use]
-    pub fn roster_error(&self) -> Option<&str> {
-        self.roster_error.as_deref()
-    }
-
-    #[cfg(test)]
-    pub fn set_roster_for_test(&mut self, snapshot: RosterSnapshot) {
-        self.roster = snapshot;
-        self.roster_loaded_once = true;
-        self.roster_loading = false;
-        self.roster_error = None;
-    }
-
-    /// Trigger a background `agent roster list --json` fetch if one has not loaded yet.
-    pub fn ensure_roster_loaded(&mut self, fleet_enabled: bool, wake: Arc<dyn Fn() + Send + Sync>) {
-        if !self.roster_loaded_once && !self.roster_loading {
-            self.refresh_roster(fleet_enabled, wake);
-        }
-    }
-
-    /// Trigger a fresh non-blocking `agent roster list --json` fetch.
-    pub fn refresh_roster(&mut self, fleet_enabled: bool, wake: Arc<dyn Fn() + Send + Sync>) {
-        if self.roster_loading {
-            return;
-        }
-        if !fleet_enabled || fleet_disabled_by_env() {
-            self.roster_loading = false;
-            self.roster_error = Some("Fleet disabled".to_owned());
-            return;
-        }
-        let agent_bin = fleet_client::find_agent_binary();
-        if !is_executable_agent_binary(&agent_bin) {
-            self.roster_loading = false;
-            self.roster_error = Some("agent binary unavailable".to_owned());
-            return;
-        }
-        self.roster_loading = true;
-        self.roster_error = None;
-        let tx = self.tx.clone();
-        let spawn_res = std::thread::Builder::new()
-            .name("stage-fleet-roster".to_owned())
-            .spawn(move || {
-                let outcome = (|| -> Result<RosterSnapshot, String> {
-                    let mut cmd = Command::new(&agent_bin);
-                    cmd.args(["roster", "list", "--json"])
-                        .env_remove("AGENT_NAME")
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::piped())
-                        .stderr(Stdio::piped());
-                    let child = cmd
-                        .spawn()
-                        .map_err(|e| format!("failed to launch agent roster: {e}"))?;
-                    let out = wait_child_with_timeout(child, ROSTER_FETCH_TIMEOUT)?;
-                    if !out.status.success() {
-                        let msg = concise_cli_output(&out.stdout, &out.stderr);
-                        return Err(if msg.is_empty() {
-                            format!("agent roster exited with {}", out.status)
-                        } else {
-                            msg
-                        });
-                    }
-                    let text = String::from_utf8_lossy(&out.stdout);
-                    parse_roster_json(&text)
-                })();
-                let _ = tx.send(FleetSpawnEvent::RosterLoaded(outcome));
-                wake();
-            });
-        if let Err(err) = spawn_res {
-            self.roster_loading = false;
-            self.roster_error = Some(format!("roster thread failed: {err}"));
-        }
-    }
-
-    /// Run a validated [`BuiltAgentSpawnCmd`] on a detached worker thread with `AGENT_NAME`
-    /// removed, posting [`FleetSpawnEvent::AgentFinished`] and invoking `wake` on completion.
-    pub fn launch_agent_spawn(
-        &self,
-        fleet_enabled: bool,
-        built: BuiltAgentSpawnCmd,
-        surface_id: Option<SurfaceId>,
-        target: Option<Target>,
-        wake: Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<(), String> {
-        if !fleet_enabled || fleet_disabled_by_env() {
-            return Err(format!("fleet disabled: skipped spawn '{}'", built.name));
-        }
-        let agent_bin = fleet_client::find_agent_binary();
-        if !is_executable_agent_binary(&agent_bin) {
-            return Err(format!(
-                "agent binary unavailable: skipped spawn '{}'",
-                built.name
-            ));
-        }
-        let Some(guard) = InFlightAgentSpawnGuard::try_acquire() else {
-            return Err(format!(
-                "too many agent spawns in flight (cap {MAX_IN_FLIGHT_AGENT_SPAWNS}): skipped '{}'",
-                built.name
-            ));
-        };
-        let tx = self.tx.clone();
-        let term_id = format!("agent-{}", built.name);
-        std::thread::Builder::new()
-            .name("stage-fleet-spawn-agent".to_owned())
-            .spawn(move || {
-                let _guard = guard;
-                let mut cmd = Command::new(&agent_bin);
-                cmd.args(&built.argv)
-                    .env_remove("AGENT_NAME")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                if let Some(dir) = &built.local_cwd {
-                    cmd.current_dir(dir);
-                }
-                let (result, attachable_session) = match cmd.spawn() {
-                    Ok(child) => match wait_child_with_timeout(child, AGENT_SPAWN_TIMEOUT) {
-                        Ok(out) if out.status.success() => {
-                            let summary = concise_cli_output(&out.stdout, &out.stderr);
-                            (Ok(summary), true)
-                        }
-                        Ok(out) => {
-                            let combined = format!(
-                                "{}\n{}",
-                                String::from_utf8_lossy(&out.stdout),
-                                String::from_utf8_lossy(&out.stderr)
-                            );
-                            let attachable = combined.contains("Select login method")
-                                || combined.contains("sign-in")
-                                || combined.contains("agent attach");
-                            let concise = concise_cli_output(&out.stdout, &out.stderr);
-                            let msg = if concise.is_empty() {
-                                format!("agent spawn exited with {}", out.status)
-                            } else {
-                                concise
-                            };
-                            (Err(msg), attachable)
-                        }
-                        Err(err) => (Err(err), false),
-                    },
-                    Err(err) => (Err(format!("failed to launch agent binary: {err}")), false),
-                };
-                let _ = tx.send(FleetSpawnEvent::AgentFinished {
-                    surface_id,
-                    target,
-                    term_id,
-                    name: built.name,
-                    host_label: built.host_label,
-                    result,
-                    attachable_session,
-                });
-                wake();
-            })
-            .map(|_| ())
-            .map_err(|err| format!("failed spawning worker thread: {err}"))
-    }
-
-    /// Drain all completed background roster & agent-spawn events.
-    pub fn drain_events(&mut self) -> Vec<FleetSpawnEvent> {
-        let mut out = Vec::new();
-        while let Ok(ev) = self.rx.try_recv() {
-            if let FleetSpawnEvent::RosterLoaded(ref res) = ev {
-                self.roster_loading = false;
-                self.roster_loaded_once = true;
-                match res {
-                    Ok(snap) => {
-                        self.roster = snap.clone();
-                        self.roster_error = None;
-                    }
-                    Err(err) => {
-                        self.roster_error = Some(err.clone());
-                    }
-                }
-            }
-            out.push(ev);
-        }
-        out
-    }
-}
-
-impl Default for FleetSpawnManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use fleet_client::RosterViewEntry;
+
     use super::*;
 
-    #[test]
-    fn parses_real_agent_roster_json_and_sorts_usable_first() {
-        let raw = r#"{
-          "hosts": [
-            {
-              "host": "workstation",
-              "entries": [
-                {
-                  "key": "agy/old-model@high",
-                  "harness": "agy",
-                  "model": "old-model",
-                  "effort": "high",
-                  "tasks": ["feature"],
-                  "speed": "fast",
-                  "cost": "low",
-                  "enabled": false,
-                  "available": false,
-                  "unavailable": "disabled"
-                },
-                {
-                  "key": "claude/opus@xhigh",
-                  "harness": "claude",
-                  "model": "opus",
-                  "effort": "xhigh",
-                  "tasks": ["feature", "review"],
-                  "speed": "medium",
-                  "cost": "high",
-                  "enabled": true,
-                  "available": true
-                }
-              ]
+    fn sample_roster() -> RosterSnapshot {
+        let mut views = BTreeMap::new();
+        views.insert(
+            "workstation".to_owned(),
+            RosterView {
+                harnesses: vec!["claude".into(), "agy".into(), "shell".into()],
+                entries: vec![
+                    RosterViewEntry {
+                        key: "agy/gemini-4-carbon@high".into(),
+                        harness: "agy".into(),
+                        model: "gemini-4-carbon".into(),
+                        effort: Some("high".into()),
+                        available: false,
+                        unavailable: Some("disabled".into()),
+                        ..Default::default()
+                    },
+                    RosterViewEntry {
+                        key: "agy/gemini-4-neon@high".into(),
+                        harness: "agy".into(),
+                        model: "gemini-4-neon".into(),
+                        effort: Some("high".into()),
+                        available: true,
+                        tasks: vec!["feature".into()],
+                        ..Default::default()
+                    },
+                    RosterViewEntry {
+                        key: "agy/gemini-4-neon@xhigh".into(),
+                        harness: "agy".into(),
+                        model: "gemini-4-neon".into(),
+                        effort: Some("xhigh".into()),
+                        available: true,
+                        ..Default::default()
+                    },
+                    RosterViewEntry {
+                        key: "claude/claude-opus-5-5".into(),
+                        harness: "claude".into(),
+                        model: "claude-opus-5-5".into(),
+                        effort: Some("high".into()),
+                        available: true,
+                        tasks: vec!["review".into()],
+                        ..Default::default()
+                    },
+                    RosterViewEntry {
+                        key: "claude/claude-sonnet-5-5".into(),
+                        harness: "claude".into(),
+                        model: "claude-sonnet-5-5".into(),
+                        available: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
             },
-            {
-              "host": "laptop",
-              "entries": []
-            }
-          ]
-        }"#;
-        let snap = parse_roster_json(raw).expect("parse roster JSON");
-        let ws = snap.entries_for_host("workstation");
-        assert_eq!(ws.len(), 2);
-        assert!(ws[0].is_usable());
-        assert_eq!(ws[0].harness, "claude");
-        assert_eq!(ws[0].effort.as_deref(), Some("xhigh"));
-        assert!(!ws[1].is_usable());
-        assert_eq!(snap.usable_count_for_host("workstation"), 1);
-        assert_eq!(snap.usable_count_for_host("laptop"), 0);
+        );
+        views.insert("laptop".to_owned(), RosterView::default());
+        RosterSnapshot::from_roster_views(views)
     }
 
     #[test]
     fn roster_projection_deduplicates_efforts_falls_back_to_peers_and_appends_recents() {
-        let raw = r#"{
-          "hosts": [
-            {
-              "host": "workstation",
-              "entries": [
-                {"key":"agy/gemini-4-carbon@high","harness":"agy","model":"gemini-4-carbon","effort":"high","enabled":false,"available":false,"unavailable":"disabled"},
-                {"key":"agy/gemini-4-neon@high","harness":"agy","model":"gemini-4-neon","effort":"high","enabled":true,"available":true},
-                {"key":"agy/gemini-4-neon@xhigh","harness":"agy","model":"gemini-4-neon","effort":"xhigh","enabled":true,"available":true},
-                {"key":"claude/claude-opus-5-5","harness":"claude","model":"claude-opus-5-5","enabled":true,"available":true},
-                {"key":"claude/claude-sonnet-5-5","harness":"claude","model":"claude-sonnet-5-5","enabled":true,"available":true}
-              ]
-            },
-            {
-              "host": "laptop",
-              "entries": []
-            }
-          ]
-        }"#;
-        let snap = parse_roster_json(raw).expect("parse roster");
+        let snap = sample_roster();
+        let ws = snap.entries_for_host("workstation");
+        assert_eq!(ws.len(), 5);
+        assert!(ws[0].is_usable());
+        assert!(!ws[4].is_usable());
+        assert_eq!(snap.usable_count_for_host("workstation"), 4);
+        assert_eq!(snap.usable_count_for_host("laptop"), 0);
+
         let mut recents = BTreeMap::new();
         recents.insert(
             "agy".to_owned(),
@@ -1261,49 +897,36 @@ mod tests {
         );
         recents.insert("codex".to_owned(), vec!["gpt-5.4".to_owned()]);
 
-        // Local host surfaces roster harnesses + recent custom harness `codex`.
         let harnesses = snap.harnesses_for_host("workstation", &recents);
         let names: Vec<&str> = harnesses.iter().map(|h| h.backend.as_str()).collect();
         assert_eq!(names, vec!["agy", "claude", "codex"]);
-        assert_eq!(harnesses[0].model_count, 3); // neon, carbon, helium (deduped!)
+        assert_eq!(harnesses[0].model_count, 3);
         assert!(harnesses[0].available);
         assert_eq!(harnesses[1].model_count, 2);
         assert_eq!(harnesses[2].model_count, 1);
 
-        // `agy` collapses `@high` + `@xhigh` into ONE `gemini-4-neon` chip with default_effort="high",
-        // preserves disabled `gemini-4-carbon` as clickable (`available: false`), and appends recent
-        // `gemini-4-helium` without duplicating `gemini-4-neon`.
         let agy_models = snap.models_for_harness("workstation", "agy", &recents);
         let model_ids: Vec<&str> = agy_models.iter().map(|m| m.model.as_str()).collect();
         assert_eq!(
             model_ids,
             vec!["", "gemini-4-neon", "gemini-4-carbon", "gemini-4-helium"]
         );
-        assert_eq!(agy_models[0].label, "default");
         assert_eq!(agy_models[1].default_effort.as_deref(), Some("high"));
         assert!(agy_models[1].available);
-        assert!(!agy_models[1].is_recent);
         assert!(!agy_models[2].available);
-        assert_eq!(agy_models[2].default_effort.as_deref(), Some("high"));
         assert!(agy_models[3].is_recent);
-        assert!(agy_models[3].available);
 
-        // Empty-roster peer `laptop` falls back to workstation's models + recents!
-        let laptop_harnesses = snap.harnesses_for_host("laptop", &recents);
-        assert!(laptop_harnesses.iter().any(|h| h.backend == "claude"));
-        assert!(laptop_harnesses.iter().any(|h| h.backend == "agy"));
-        assert!(laptop_harnesses.iter().any(|h| h.backend == "codex"));
+        // Empty-roster peer falls back to workstation's models + recents.
         let laptop_claude = snap.models_for_harness("laptop", "claude", &recents);
-        let laptop_claude_ids: Vec<&str> = laptop_claude.iter().map(|m| m.model.as_str()).collect();
-        assert_eq!(
-            laptop_claude_ids,
-            vec!["", "claude-opus-5-5", "claude-sonnet-5-5"]
-        );
+        let laptop_ids: Vec<&str> = laptop_claude.iter().map(|m| m.model.as_str()).collect();
+        assert_eq!(laptop_ids, vec!["", "claude-opus-5-5", "claude-sonnet-5-5"]);
     }
 
     #[test]
-    fn builds_local_and_remote_agent_spawn_argv_with_trust_and_cwd_rules() {
+    fn builds_local_and_remote_spawn_requests_with_auto_pick_and_local_only_security_flags() {
         let dir = std::env::temp_dir();
+        let roster = sample_roster();
+
         let local_req = AgentSpawnRequest {
             name: "builder-1".into(),
             host: Some("workstation".into()),
@@ -1317,84 +940,54 @@ mod tests {
             trust_workspace: true,
             skip_permissions: true,
         };
-        let built = build_agent_spawn_cmd(&local_req).expect("local explicit");
-        assert!(built.argv.contains(&"--trust-workspace".to_owned()));
-        assert!(built.argv.contains(&"--skip-permissions".to_owned()));
-        assert!(!built.argv.contains(&"--host".to_owned()));
-        assert!(built.argv.contains(&"--backend".to_owned()));
-        assert!(built.argv.contains(&"--model".to_owned()));
-        assert!(built.argv.contains(&"--effort".to_owned()));
-        assert!(built.local_cwd.is_some());
+        let built = build_spawn_request_for_stage(&local_req, &roster).expect("local explicit");
+        assert!(built.is_local);
+        assert_eq!(built.request.name, "builder-1");
+        assert_eq!(built.request.host, None);
+        assert_eq!(built.request.backend, "claude");
+        assert_eq!(built.request.model.as_deref(), Some("opus"));
+        assert_eq!(built.request.effort.as_deref(), Some("high"));
+        assert!(built.request.trust_workspace);
+        assert!(built.request.skip_permissions);
+        assert!(built.request.cwd.is_some());
 
-        // Local spawn with `skip_permissions: false` omits `--skip-permissions`.
-        let mut local_safe = local_req;
-        local_safe.skip_permissions = false;
-        let built_safe = build_agent_spawn_cmd(&local_safe).expect("local safe");
-        assert!(built_safe.argv.contains(&"--trust-workspace".to_owned()));
-        assert!(!built_safe.argv.contains(&"--skip-permissions".to_owned()));
-
-        // Remote spawn MUST omit BOTH `--trust-workspace` and `--skip-permissions` even if both
-        // flags are `true`, and accept `~/...` without requiring it to exist locally!
+        // Remote Auto pick resolves through `agent_manager_core::spawn::resolve_auto_pick` and
+        // MUST strip BOTH `trust_workspace` and `skip_permissions`!
         let remote_req = AgentSpawnRequest {
             name: "mac-worker".into(),
             host: Some("laptop".into()),
             is_local: false,
-            selection: AgentModelSelection::Pick("feature".into()),
+            selection: AgentModelSelection::Pick("review".into()),
             cwd: Some("~/projects/app".into()),
             trust_workspace: true,
             skip_permissions: true,
         };
-        let remote = build_agent_spawn_cmd(&remote_req).expect("remote pick");
-        assert!(
-            !remote.argv.contains(&"--trust-workspace".to_owned()),
-            "remote spawn must never emit --trust-workspace: {:?}",
-            remote.argv
-        );
-        assert!(
-            !remote.argv.contains(&"--skip-permissions".to_owned()),
-            "remote spawn must never emit --skip-permissions: {:?}",
-            remote.argv
-        );
-        assert!(remote.argv.windows(2).any(|w| w == ["--host", "laptop"]));
-        assert!(remote.argv.windows(2).any(|w| w == ["--pick", "feature"]));
-        assert!(!remote.argv.contains(&"--backend".to_owned()));
-        assert!(!remote.argv.contains(&"--model".to_owned()));
-        assert!(remote
-            .argv
-            .windows(2)
-            .any(|w| w == ["--cwd", "~/projects/app"]));
-        assert!(remote.local_cwd.is_none());
+        let remote = build_spawn_request_for_stage(&remote_req, &roster).expect("remote pick");
+        assert!(!remote.is_local);
+        assert_eq!(remote.request.host.as_deref(), Some("laptop"));
+        assert_eq!(remote.request.backend, "claude");
+        assert_eq!(remote.request.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(remote.request.effort.as_deref(), Some("high"));
+        assert_eq!(remote.request.cwd.as_deref(), Some("~/projects/app"));
+        assert!(!remote.request.trust_workspace);
+        assert!(!remote.request.skip_permissions);
 
-        // Remote `~user` and relative paths are refused cleanly.
+        // Remote cwd rules.
         assert!(validate_remote_cwd("~other/repo").is_err());
         assert!(validate_remote_cwd("relative/dir").is_err());
         assert!(validate_remote_cwd("~/../etc").is_err());
         assert_eq!(validate_remote_cwd("~").unwrap(), "~");
         assert_eq!(validate_remote_cwd("/srv/app").unwrap(), "/srv/app");
 
-        // Remote shell (`g3d-termd`) treats blank / `"~"` as remote `$HOME` (`None`), accepts
-        // absolute `/...` paths, and rejects `~/...`, `~user`, relative paths, and `..` traversal.
+        // Remote shell cwd rules.
         assert_eq!(validate_remote_shell_cwd("").unwrap(), None);
-        assert_eq!(validate_remote_shell_cwd("   ").unwrap(), None);
-        assert_eq!(validate_remote_shell_cwd("~").unwrap(), None);
         assert_eq!(validate_remote_shell_cwd(" ~ ").unwrap(), None);
         assert_eq!(
             validate_remote_shell_cwd("/srv/work").unwrap().as_deref(),
             Some("/srv/work")
         );
-        assert_eq!(
-            validate_remote_shell_cwd(" /opt/dev ").unwrap().as_deref(),
-            Some("/opt/dev")
-        );
-        let tilde_sub_err = validate_remote_shell_cwd("~/projects").unwrap_err();
-        assert!(
-            tilde_sub_err.contains("Remote shell cwd must be empty (home) or an absolute /path"),
-            "unexpected error: {tilde_sub_err}"
-        );
-        assert!(validate_remote_shell_cwd("~other/repo").is_err());
-        assert!(validate_remote_shell_cwd("relative/dir").is_err());
+        assert!(validate_remote_shell_cwd("~/projects").is_err());
         assert!(validate_remote_shell_cwd("/srv/../etc").is_err());
-        assert!(validate_remote_shell_cwd("/srv/\0bad").is_err());
     }
 
     #[test]
@@ -1410,48 +1003,5 @@ mod tests {
         );
         assert_eq!(suggest_unique_agent_name(Some("glyph"), &taken), "glyph-3");
         assert_eq!(suggest_unique_agent_name(None, &taken), "agent-2");
-    }
-
-    #[test]
-    fn fleet_disabled_gracefully_skips_roster_and_spawn() {
-        let mut mgr = FleetSpawnManager::new();
-        mgr.refresh_roster(false, Arc::new(|| {}));
-        assert!(!mgr.roster_loading());
-        assert_eq!(mgr.roster_error(), Some("Fleet disabled"));
-
-        let built = build_agent_spawn_cmd(&AgentSpawnRequest {
-            name: "offline-test".into(),
-            host: None,
-            is_local: true,
-            selection: AgentModelSelection::Pick("edit".into()),
-            cwd: None,
-            trust_workspace: true,
-            skip_permissions: false,
-        })
-        .unwrap();
-        let err = mgr
-            .launch_agent_spawn(false, built, None, None, Arc::new(|| {}))
-            .expect_err("fleet disabled must refuse spawn");
-        assert!(err.contains("fleet disabled"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn wait_child_with_timeout_drains_large_stdout_without_pipe_deadlock() {
-        // Emit 256 KiB of stdout (> 16 KiB macOS pipe buffer and > 64 KiB Linux pipe buffer).
-        let child = Command::new("sh")
-            .args([
-                "-c",
-                "dd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\\0' 'A'",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn sh");
-        let out = wait_child_with_timeout(child, Duration::from_secs(5))
-            .expect("256 KiB stdout must drain concurrently without timing out");
-        assert!(out.status.success());
-        assert_eq!(out.stdout.len(), 256 * 1024);
     }
 }

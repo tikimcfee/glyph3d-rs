@@ -6,11 +6,9 @@ use super::output::{
 use super::render::PreparedWindow;
 use super::terminals::local_terminal_badge_with_view;
 use super::*;
-#[cfg(test)]
-use crate::fleet_spawn::InFlightAgentSpawnGuard;
 use crate::fleet_spawn::{
-    build_agent_spawn_cmd, validate_local_cwd as validate_safe_cwd, validate_spawn_agent_args,
-    AgentModelSelection, AgentSpawnRequest, BuiltAgentSpawnCmd,
+    build_spawn_request_for_stage, validate_local_cwd as validate_safe_cwd,
+    validate_spawn_agent_args, AgentModelSelection, AgentSpawnRequest, PendingAgentSpawn,
 };
 use crate::metrics::{NOTICE_ACTION_ERROR_COLOR, NOTICE_ACTION_WARN_COLOR};
 use glyph_live_api::{
@@ -404,7 +402,7 @@ impl StageApp {
                 .hosts()
                 .iter()
                 .any(|h| h.is_local && h.name.eq_ignore_ascii_case(host));
-        let has_roster = !self.fleet_spawn.roster().entries_for_host(host).is_empty();
+        let has_roster = !self.fleet.roster().entries_for_host(host).is_empty();
         if is_local || has_roster {
             glyph_ui::SpawnMode::Agent
         } else {
@@ -1335,11 +1333,10 @@ impl StageApp {
 
         // Native Fleet Spawn Modal (`+Agent` / Command Palette: "Spawn Agent…").
         if self.spawn_modal.is_open() && active_output == Some(output_id) {
-            let (rect, dl) = self.spawn_modal.build_draw_list(
-                logical_size,
-                &self.live_config.theme,
-                self.fleet_spawn.roster(),
-            );
+            let roster = self.fleet.roster();
+            let (rect, dl) =
+                self.spawn_modal
+                    .build_draw_list(logical_size, &self.live_config.theme, &roster);
             built.push((self.spawn_modal_layer, rect, Arc::new(dl)));
         }
 
@@ -2239,63 +2236,81 @@ impl StageApp {
                 return;
             }
         };
-        let built = match validated.backend {
-            Some(ref b) => match build_agent_spawn_cmd(&AgentSpawnRequest {
+        const MAX_IN_FLIGHT_LIVE_SPAWNS: usize = 2;
+        if self.pending_agent_spawns.len() >= MAX_IN_FLIGHT_LIVE_SPAWNS {
+            let err = format!(
+                "too many agent spawns in flight (cap {MAX_IN_FLIGHT_LIVE_SPAWNS}): skipped '{}'",
+                validated.name
+            );
+            self.record_diagnostic_notice(
+                "warn",
+                "live",
+                "spawn_agent in-flight cap",
+                err,
+                NOTICE_ACTION_WARN_COLOR,
+            );
+            return;
+        }
+        let roster = self.fleet.roster();
+        let local_host = self.fleet.local_host();
+        let host_label = local_host.as_deref().unwrap_or("local");
+        let selection = match validated.backend {
+            Some(ref b) => AgentModelSelection::Explicit {
+                backend: b.clone(),
+                model: validated.model.clone(),
+                effort: None,
+            },
+            None => match validated.model.clone() {
+                Some(explicit_model) => {
+                    let backend = roster
+                        .resolve_auto_pick(host_label, "")
+                        .map_or_else(|| "claude".to_owned(), |(h, _, _)| h);
+                    AgentModelSelection::Explicit {
+                        backend,
+                        model: Some(explicit_model),
+                        effort: None,
+                    }
+                }
+                None => AgentModelSelection::Pick("edit".to_owned()),
+            },
+        };
+        let prepared = match build_spawn_request_for_stage(
+            &AgentSpawnRequest {
                 name: validated.name.clone(),
-                host: self.fleet.local_host(),
+                host: local_host,
                 is_local: true,
-                selection: AgentModelSelection::Explicit {
-                    backend: b.clone(),
-                    model: validated.model.clone(),
-                    effort: None,
-                },
+                selection,
                 cwd: validated.cwd.as_ref().map(|p| p.display().to_string()),
                 trust_workspace: false,
                 skip_permissions: false,
-            }) {
-                Ok(cmd) => cmd,
-                Err(err) => {
-                    self.record_diagnostic_notice(
-                        "warn",
-                        "live",
-                        format!("spawn_agent rejected: {err}"),
-                        err,
-                        NOTICE_ACTION_WARN_COLOR,
-                    );
-                    return;
-                }
             },
-            None => {
-                let mut argv = vec!["spawn".to_owned(), validated.name.clone()];
-                if let Some(m) = &validated.model {
-                    argv.push("--model".to_owned());
-                    argv.push(m.clone());
-                }
-                if let Some(dir) = &validated.cwd {
-                    argv.push("--cwd".to_owned());
-                    argv.push(dir.display().to_string());
-                }
-                BuiltAgentSpawnCmd {
-                    name: validated.name.clone(),
-                    argv,
-                    local_cwd: validated.cwd.clone(),
-                    is_local: true,
-                    host_label: self
-                        .fleet
-                        .local_host()
-                        .unwrap_or_else(|| "local".to_owned()),
-                }
+            &roster,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                self.record_diagnostic_notice(
+                    "warn",
+                    "live",
+                    format!("spawn_agent rejected: {err}"),
+                    err,
+                    NOTICE_ACTION_WARN_COLOR,
+                );
+                return;
             }
         };
-        let agent_name = built.name.clone();
-        match self.fleet_spawn.launch_agent_spawn(
-            self.fleet.is_enabled(),
-            built,
-            None,
-            None,
-            self.make_wake_fn(),
-        ) {
-            Ok(()) => {
+        let agent_name = prepared.request.name.clone();
+        match self.fleet.spawn_agent(&prepared.request) {
+            Ok(ticket) => {
+                self.pending_agent_spawns.insert(
+                    ticket,
+                    PendingAgentSpawn {
+                        surface_id: None,
+                        target: None,
+                        term_id: format!("agent-{agent_name}"),
+                        name: agent_name.clone(),
+                        host_label: prepared.host_label,
+                    },
+                );
                 let spawn_label = format!("spawning agent '{agent_name}'...");
                 self.record_diagnostic_notice(
                     "info",
@@ -2886,17 +2901,26 @@ pub fn hud(h: Host<LiveCtx>) {
             "expected spawn_agent cap notice, got: {cap_notice}"
         );
 
-        // Global in-flight concurrency guard enforces MAX_IN_FLIGHT_AGENT_SPAWNS and releases on Drop.
-        let g1 = InFlightAgentSpawnGuard::try_acquire().expect("slot 1");
-        let g2 = InFlightAgentSpawnGuard::try_acquire().expect("slot 2");
+        // Per-app pending RPC cap refuses a third live spawn when 2 are already in flight.
+        for ticket in 1..=2u64 {
+            app.pending_agent_spawns.insert(
+                ticket,
+                PendingAgentSpawn {
+                    surface_id: None,
+                    target: None,
+                    term_id: format!("agent-busy-{ticket}"),
+                    name: format!("busy-{ticket}"),
+                    host_label: "local".into(),
+                },
+            );
+        }
+        app.apply_live_spawn_agent("third-worker", Some("claude"), None, None);
+        let (inflight_notice, _) = app.status_bar_notice().expect("in-flight cap notice");
         assert!(
-            InFlightAgentSpawnGuard::try_acquire().is_none(),
-            "third concurrent spawn must be refused"
+            inflight_notice.contains("spawn_agent in-flight cap"),
+            "expected in-flight cap notice, got: {inflight_notice}"
         );
-        drop(g1);
-        let g3 = InFlightAgentSpawnGuard::try_acquire().expect("slot released after Drop");
-        drop(g2);
-        drop(g3);
+        app.pending_agent_spawns.clear();
     }
 
     #[test]

@@ -1865,9 +1865,13 @@ impl StageApp {
             }
             KeyRoute::SpawnModal => {
                 if pressed {
-                    let outcome =
-                        self.spawn_modal
-                            .handle_key_event(code, event.text.as_deref(), mods);
+                    let roster = self.fleet.roster();
+                    let outcome = self.spawn_modal.handle_key_event(
+                        code,
+                        event.text.as_deref(),
+                        mods,
+                        &roster,
+                    );
                     self.apply_spawn_modal_outcome(outcome);
                 }
             }

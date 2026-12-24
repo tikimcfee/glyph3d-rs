@@ -617,14 +617,17 @@ impl StageApp {
         }
     }
 
-    /// Drain pending fleet bus RPC replies (e.g., `OP_READ_FILE` responses) and open loaded
-    /// documents or oversized-file confirmation prompts in the File Viewer.
+    /// Drain pending fleet bus RPC replies (`OP_READ_FILE` and `OP_SPAWN`).
     pub(super) fn drain_fleet_replies(&mut self) {
         let replies = self.fleet.take_replies();
         if replies.is_empty() {
             return;
         }
         for reply in replies {
+            if let Some(pending_spawn) = self.pending_agent_spawns.remove(&reply.ticket) {
+                self.handle_agent_spawn_reply(pending_spawn, &reply);
+                continue;
+            }
             let Some(pending) = self.pending_remote_files.remove(&reply.ticket) else {
                 continue;
             };

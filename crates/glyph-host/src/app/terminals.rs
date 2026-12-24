@@ -5,7 +5,7 @@ use super::*;
 use crate::fleet_bridge::FleetHostInfo;
 use crate::fleet_spawn::{
     discover_local_repo_chips, suggest_unique_agent_name, validate_remote_shell_cwd,
-    BuiltAgentSpawnCmd, FleetSpawnEvent,
+    PendingAgentSpawn, PreparedAgentSpawn,
 };
 use crate::metrics::NOTICE_ACTION_WARN_COLOR;
 use crate::providers::repo_scene::{validate_stage_repo_path, STAGE_REPO_WALK_LIMITS};
@@ -390,8 +390,6 @@ impl StageApp {
         self.dismiss_grabbing_popups_except(None);
         self.leave_hover();
         self.fleet.request_refresh();
-        self.fleet_spawn
-            .ensure_roster_loaded(self.fleet.is_enabled(), self.make_wake_fn());
 
         let home_dir = std::env::var_os("HOME").map(PathBuf::from);
         let focused_cwd = self.focused_terminal_cwd();
@@ -429,13 +427,14 @@ impl StageApp {
         let hosts = self.collect_spawn_modal_hosts();
         let local_default_ns = group_key(&self.terms.local);
 
+        let roster = self.fleet.roster();
         self.spawn_modal.open(
             mode,
             initial_host,
             hosts,
-            self.fleet_spawn.roster(),
-            self.fleet_spawn.roster_loading(),
-            self.fleet_spawn.roster_error().map(str::to_owned),
+            &roster,
+            self.fleet.roster_loading(),
+            self.fleet.roster_error(),
             local_default_cwd,
             cwd_chips,
             local_default_ns,
@@ -501,11 +500,12 @@ impl StageApp {
             return;
         }
         let hosts = self.collect_spawn_modal_hosts();
+        let roster = self.fleet.roster();
         self.spawn_modal.sync_live_data(
             hosts,
-            self.fleet_spawn.roster(),
-            self.fleet_spawn.roster_loading(),
-            self.fleet_spawn.roster_error().map(str::to_owned),
+            &roster,
+            self.fleet.roster_loading(),
+            self.fleet.roster_error(),
         );
         self.screens.mark_redraw_all();
     }
@@ -523,14 +523,12 @@ impl StageApp {
             }
             SpawnModalOutcome::RefreshRoster => {
                 self.fleet.request_refresh();
-                self.fleet_spawn
-                    .refresh_roster(self.fleet.is_enabled(), self.make_wake_fn());
                 self.sync_spawn_modal_live_data();
             }
-            SpawnModalOutcome::SubmitAgent(built) => {
+            SpawnModalOutcome::SubmitAgent(prepared) => {
                 self.sync_macos_option_as_alt();
                 self.mark_state_dirty();
-                self.spawn_fleet_agent_into_viewport(built);
+                self.spawn_fleet_agent_into_viewport(prepared);
                 self.drain_wm_effects();
                 self.screens.mark_redraw_all();
             }
@@ -562,10 +560,10 @@ impl StageApp {
         }
     }
 
-    /// Spawn a fleet agent (`agent spawn`) directly into a focused waiting pane in the active
-    /// viewport, seamlessly attaching `agent-<name>` once `g3d-termd` creates it.
-    pub(super) fn spawn_fleet_agent_into_viewport(&mut self, built: BuiltAgentSpawnCmd) {
-        let target = if built.is_local {
+    /// Spawn a fleet agent (`OP_SPAWN` over `control.sock`) directly into a focused waiting pane
+    /// in the active viewport, seamlessly attaching `agent-<name>` once `g3d-termd` creates it.
+    pub(super) fn spawn_fleet_agent_into_viewport(&mut self, prepared: PreparedAgentSpawn) {
+        let target = if prepared.is_local {
             Target::namespace("agents")
         } else {
             let Some(sock) = resolve_bus_stream_socket(self.fleet.stream_socket()) else {
@@ -576,9 +574,10 @@ impl StageApp {
                 );
                 return;
             };
-            Target::bus_stream(sock, &built.host_label, "agents")
+            Target::bus_stream(sock, &prepared.host_label, "agents")
         };
-        let term_id = format!("agent-{}", built.name);
+        let agent_name = prepared.request.name.clone();
+        let term_id = format!("agent-{agent_name}");
 
         // Deduplicate if an open pane for `(target, agent-<name>)` already exists.
         if let Some(existing_sid) = self.terminal_surface(&target, &term_id) {
@@ -588,22 +587,22 @@ impl StageApp {
             self.record_diagnostic_notice(
                 "warn",
                 "fleet",
-                format!("{} already open", built.name),
-                format!("agent '{}' already has an open pane", built.name),
+                format!("{agent_name} already open"),
+                format!("agent '{agent_name}' already has an open pane"),
                 NOTICE_ACTION_WARN_COLOR,
             );
             return;
         }
 
-        let title = if built.is_local {
-            built.name.clone()
+        let title = if prepared.is_local {
+            agent_name.clone()
         } else {
-            format!("{}@{}", built.name, built.host_label)
+            format!("{agent_name}@{}", prepared.host_label)
         };
-        let why = format!("Spawning {} on {}...", built.name, built.host_label);
+        let why = format!("Spawning {agent_name} on {}...", prepared.host_label);
         let Some((_, sid)) = self.open_terminal_window(
             target.clone(),
-            term_id,
+            term_id.clone(),
             Some(title),
             &why,
             SplitPlacement::Default,
@@ -617,7 +616,7 @@ impl StageApp {
             return;
         };
         self.terms.pending_agent_spawns.insert(sid);
-        let label = format!("spawning {}@{}...", built.name, built.host_label);
+        let label = format!("spawning {agent_name}@{}...", prepared.host_label);
         self.record_diagnostic_notice(
             "info",
             "fleet",
@@ -626,104 +625,105 @@ impl StageApp {
             [0.24, 0.78, 0.96, 1.0],
         );
 
-        if let Err(err) = self.fleet_spawn.launch_agent_spawn(
-            self.fleet.is_enabled(),
-            built,
-            Some(sid),
-            Some(target),
-            self.make_wake_fn(),
-        ) {
-            self.terms.pending_agent_spawns.remove(&sid);
-            self.terms.failed_agent_spawns.insert(sid);
-            if let Some(term) = self.terminal_mut(sid) {
-                term.wait(&format!("Spawn failed: {err}"));
+        match self.fleet.spawn_agent(&prepared.request) {
+            Ok(ticket) => {
+                self.pending_agent_spawns.insert(
+                    ticket,
+                    PendingAgentSpawn {
+                        surface_id: Some(sid),
+                        target: Some(target),
+                        term_id,
+                        name: agent_name,
+                        host_label: prepared.host_label,
+                    },
+                );
             }
-            self.record_diagnostic_error("fleet", "SPAWN ERR", err);
+            Err(err) => {
+                self.terms.pending_agent_spawns.remove(&sid);
+                self.terms.failed_agent_spawns.insert(sid);
+                if let Some(term) = self.terminal_mut(sid) {
+                    term.wait(&format!("Spawn failed: {err}"));
+                }
+                self.record_diagnostic_error("fleet", "SPAWN ERR", err);
+            }
         }
     }
 
-    /// Drain background roster fetch & `agent spawn` completion events.
-    pub(super) fn drain_fleet_spawn_events(&mut self) -> bool {
-        let events = self.fleet_spawn.drain_events();
-        if events.is_empty() {
-            return false;
+    /// Handle one completed `OP_SPAWN` RPC reply received through `FleetBridge::take_replies`.
+    pub(super) fn handle_agent_spawn_reply(
+        &mut self,
+        pending: PendingAgentSpawn,
+        reply: &fleet_client::Reply,
+    ) {
+        let PendingAgentSpawn {
+            surface_id,
+            target,
+            term_id,
+            name,
+            host_label,
+        } = pending;
+        if let Some(sid) = surface_id {
+            self.terms.pending_agent_spawns.remove(&sid);
         }
-        for ev in events {
-            match ev {
-                FleetSpawnEvent::RosterLoaded(_) => {
-                    self.sync_spawn_modal_live_data();
+        match fleet_client::decode_spawn_reply(reply) {
+            Ok(_resp) => {
+                if let (Some(sid), Some(target)) = (surface_id, target) {
+                    if self.providers.contains_key(&sid) {
+                        if let Some(term) = self.terminal_mut(sid) {
+                            term.wait("attaching");
+                        }
+                        let pace_hz = Some(self.pace_hz_for_surface(sid));
+                        let ticket = self.terms.dir.attach_with_pace(&target, &term_id, pace_hz);
+                        self.terms.requests.insert(ticket, sid);
+                    }
                 }
-                FleetSpawnEvent::AgentFinished {
-                    surface_id,
-                    target,
-                    term_id,
-                    name,
-                    host_label,
-                    result,
-                    attachable_session,
-                } => {
+                self.terms.dir.refresh();
+                self.fleet.request_refresh();
+                self.dismiss_transient_notice_on_user_action();
+            }
+            Err(err) => {
+                let attachable = err.contains("Select login method")
+                    || err.contains("sign-in")
+                    || err.contains("agent attach");
+                if attachable {
+                    if let (Some(sid), Some(target)) = (surface_id, target) {
+                        if self.providers.contains_key(&sid) {
+                            if let Some(term) = self.terminal_mut(sid) {
+                                term.wait("attaching (sign-in required)");
+                            }
+                            let pace_hz = Some(self.pace_hz_for_surface(sid));
+                            let ticket =
+                                self.terms.dir.attach_with_pace(&target, &term_id, pace_hz);
+                            self.terms.requests.insert(ticket, sid);
+                        }
+                    }
+                    self.terms.dir.refresh();
+                    self.fleet.request_refresh();
+                    self.record_diagnostic_notice(
+                        "warn",
+                        "fleet",
+                        format!("{name}: sign-in needed"),
+                        format!("spawned {name}@{host_label} (sign-in needed): {err}"),
+                        NOTICE_ACTION_WARN_COLOR,
+                    );
+                } else {
                     if let Some(sid) = surface_id {
-                        self.terms.pending_agent_spawns.remove(&sid);
-                    }
-                    match result {
-                        Ok(_summary) => {
-                            if let (Some(sid), Some(target)) = (surface_id, target) {
-                                if self.providers.contains_key(&sid) {
-                                    if let Some(term) = self.terminal_mut(sid) {
-                                        term.wait("attaching");
-                                    }
-                                    let pace_hz = Some(self.pace_hz_for_surface(sid));
-                                    let ticket =
-                                        self.terms.dir.attach_with_pace(&target, &term_id, pace_hz);
-                                    self.terms.requests.insert(ticket, sid);
-                                }
+                        if self.providers.contains_key(&sid) {
+                            self.terms.failed_agent_spawns.insert(sid);
+                            if let Some(term) = self.terminal_mut(sid) {
+                                term.wait(&format!("Spawn failed: {err}"));
                             }
-                            self.terms.dir.refresh();
-                            self.fleet.request_refresh();
-                            self.dismiss_transient_notice_on_user_action();
-                        }
-                        Err(err) if attachable_session => {
-                            if let (Some(sid), Some(target)) = (surface_id, target) {
-                                if self.providers.contains_key(&sid) {
-                                    if let Some(term) = self.terminal_mut(sid) {
-                                        term.wait("attaching (sign-in required)");
-                                    }
-                                    let pace_hz = Some(self.pace_hz_for_surface(sid));
-                                    let ticket =
-                                        self.terms.dir.attach_with_pace(&target, &term_id, pace_hz);
-                                    self.terms.requests.insert(ticket, sid);
-                                }
-                            }
-                            self.terms.dir.refresh();
-                            self.fleet.request_refresh();
-                            self.record_diagnostic_notice(
-                                "warn",
-                                "fleet",
-                                format!("{name}: sign-in needed"),
-                                format!("spawned {name}@{host_label} (sign-in needed): {err}"),
-                                NOTICE_ACTION_WARN_COLOR,
-                            );
-                        }
-                        Err(err) => {
-                            if let Some(sid) = surface_id {
-                                if self.providers.contains_key(&sid) {
-                                    self.terms.failed_agent_spawns.insert(sid);
-                                    if let Some(term) = self.terminal_mut(sid) {
-                                        term.wait(&format!("Spawn failed: {err}"));
-                                    }
-                                }
-                            }
-                            self.record_diagnostic_error(
-                                "fleet",
-                                "SPAWN ERR",
-                                format!("spawn {name}@{host_label} failed: {err}"),
-                            );
                         }
                     }
+                    self.record_diagnostic_error(
+                        "fleet",
+                        "SPAWN ERR",
+                        format!("spawn {name}@{host_label} failed: {err}"),
+                    );
                 }
             }
         }
-        true
+        self.screens.mark_redraw_all();
     }
 
     /// Remote groups: `host` serves `groups` (its `termd_namespaces` in the fleet model) while

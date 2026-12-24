@@ -1334,8 +1334,10 @@ fn spawn_modal_control_fleet_gating_group_plus_and_waiting_pane_dedup() {
     use crate::dock::{parse_dock_hit_action, DockAction};
     use crate::fleet_bridge::{FleetBridge, FleetHostInfo};
     use crate::fleet_spawn::{
-        build_agent_spawn_cmd, parse_roster_json, AgentModelSelection, AgentSpawnRequest,
+        build_spawn_request_for_stage, AgentModelSelection, AgentSpawnRequest, RosterSnapshot,
     };
+    use fleet_client::{RosterView, RosterViewEntry};
+    use std::collections::BTreeMap;
     use term_session::{NsState, Snapshot, Target, TermInfo};
 
     let dir = private_dir("fspn-integration");
@@ -1386,12 +1388,25 @@ fn spawn_modal_control_fleet_gating_group_plus_and_waiting_pane_dedup() {
         ],
         Vec::new(),
     );
-    app.fleet_spawn.set_roster_for_test(
-        parse_roster_json(
-            r#"{"hosts":[{"host":"workstation","entries":[{"key":"claude/opus@high","harness":"claude","model":"opus","effort":"high","speed":"med","cost":"high","enabled":true,"available":true}]}]}"#,
-        )
-        .unwrap(),
+    let mut views = BTreeMap::new();
+    views.insert(
+        "workstation".to_owned(),
+        RosterView {
+            harnesses: vec!["claude".into()],
+            entries: vec![RosterViewEntry {
+                key: "claude/opus@high".into(),
+                harness: "claude".into(),
+                model: "opus".into(),
+                effort: Some("high".into()),
+                available: true,
+                tasks: vec!["feature".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
     );
+    app.fleet
+        .set_roster_for_test(RosterSnapshot::from_roster_views(views));
 
     let hud_on = app.build_hud_for_output(out, None);
     let cue_on = hud_on
@@ -1537,15 +1552,19 @@ fn spawn_modal_control_fleet_gating_group_plus_and_waiting_pane_dedup() {
     );
 
     // Calling `spawn_fleet_agent_into_viewport` for the same agent deduplicates to the open pane!
-    let built = build_agent_spawn_cmd(&AgentSpawnRequest {
-        name: "helper-1".into(),
-        host: Some("workstation".into()),
-        is_local: true,
-        selection: AgentModelSelection::Pick("feature".into()),
-        cwd: None,
-        trust_workspace: true,
-        skip_permissions: true,
-    })
+    let roster = app.fleet.roster();
+    let built = build_spawn_request_for_stage(
+        &AgentSpawnRequest {
+            name: "helper-1".into(),
+            host: Some("workstation".into()),
+            is_local: true,
+            selection: AgentModelSelection::Pick("feature".into()),
+            cwd: None,
+            trust_workspace: true,
+            skip_permissions: true,
+        },
+        &roster,
+    )
     .unwrap();
     let count_before = app.wm.windows.len();
     app.spawn_fleet_agent_into_viewport(built);

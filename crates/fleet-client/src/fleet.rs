@@ -26,9 +26,9 @@ use agent_manager_core::{Model, Slice, TaskReply, View};
 use agent_wire::{
     CleanupRequest, ControlEvent, ControlHelloData, ControlOp, ControlResponse, KindedEvent,
     ManageRequest, ManageTrackRequest, ManageUntrackRequest, ManageViewRequest, ReadFileRequest,
-    ReadFileResponse, RespondRequest, ResumeRequest, ReviveRequest, TranscriptRequest, OP_CLEANUP,
-    OP_MANAGE_TRACK, OP_MANAGE_UNTRACK, OP_READ_FILE, OP_RESPOND, OP_RESUME, OP_REVIVE,
-    OP_TRANSCRIPT, OP_VIEW,
+    ReadFileResponse, RespondRequest, ResumeRequest, ReviveRequest, SpawnRequest, SpawnResponse,
+    TranscriptRequest, OP_CLEANUP, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK, OP_READ_FILE, OP_RESPOND,
+    OP_RESUME, OP_REVIVE, OP_SEND, OP_SPAWN, OP_TRANSCRIPT, OP_VIEW,
 };
 
 use crate::control::{ControlClient, ControlNote, ControlSink};
@@ -36,9 +36,6 @@ use crate::transcript::RespondKind;
 
 /// Default byte cap for [`Fleet::request_transcript`] tail fetches (`192 KiB`).
 pub const DEFAULT_TRANSCRIPT_MAX_BYTES: usize = 192 * 1024;
-
-/// Wire RPC op name for delivering a message to an agent via `agent-busd`.
-pub const OP_SEND: &str = "send";
 
 /// Most `rpc`s in flight on the connection at once (the bus refuses the 17th concurrent one on a
 /// connection).
@@ -715,6 +712,16 @@ pub fn decode_send_reply(reply: &Reply) -> Result<SendOutcome, String> {
     })
 }
 
+/// Decodes a [`Reply`] returned for [`Fleet::spawn_agent`] (`OP_SPAWN`).
+pub fn decode_spawn_reply(reply: &Reply) -> Result<SpawnResponse, String> {
+    let raw = match &reply.result {
+        Ok(raw) if !raw.is_empty() => raw,
+        Ok(_) => return Err("empty spawn reply".to_owned()),
+        Err(err) => return Err(err.clone()),
+    };
+    serde_json::from_str::<SpawnResponse>(raw).map_err(|e| format!("bad spawn reply: {e}"))
+}
+
 /// Decoded outcome of one `OP_READ_FILE` [`Reply`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReadFileOutcome {
@@ -935,6 +942,19 @@ impl Fleet {
             "now": now,
         });
         self.rpc(host, OP_SEND, payload)
+    }
+
+    /// Spawns a new fleet agent over `control.sock` (`OP_SPAWN`, local or remote).
+    ///
+    /// Validates `req` through [`agent_manager_core::spawn::validate_spawn`] before enqueueing.
+    /// Local-only flags (`trust_workspace`, `skip_permissions`) are honored only when targeting
+    /// the local host (`req.host` is `None`/empty or matches the bus's `local_host`). Replies
+    /// decode via [`decode_spawn_reply`].
+    pub fn spawn_agent(&self, req: &SpawnRequest) -> Result<u64, String> {
+        agent_manager_core::spawn::validate_spawn(req)?;
+        let target = req.host.as_deref().unwrap_or("");
+        let payload = serde_json::to_value(req).expect("SpawnRequest serializes");
+        Ok(self.rpc(target, OP_SPAWN, payload))
     }
 
     /// Reads one bounded regular file on `host` (`OP_READ_FILE`, empty `host` = local bus).

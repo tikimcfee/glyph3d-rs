@@ -556,9 +556,8 @@ impl StageApp {
                     }
                     self.dismiss_grabbing_popups_except(None);
                     self.leave_hover();
-                    let outcome =
-                        self.spawn_modal
-                            .handle_mouse_press(pt, btn, self.fleet_spawn.roster());
+                    let roster = self.fleet.roster();
+                    let outcome = self.spawn_modal.handle_mouse_press(pt, btn, &roster);
                     self.apply_spawn_modal_outcome(outcome);
                 } else if btn == MouseButton::Left {
                     self.spawn_modal_pointer_captured = false;

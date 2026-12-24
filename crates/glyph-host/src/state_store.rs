@@ -54,84 +54,9 @@ impl std::fmt::Display for LoadStateError {
 
 impl std::error::Error for LoadStateError {}
 
-/// Maximum remembered custom/recent models kept per harness in [`StageStateFile::recent_spawn_models`].
-pub const MAX_RECENT_SPAWN_MODELS_PER_HARNESS: usize = 8;
-
-/// Maximum distinct harnesses tracked in [`StageStateFile::recent_spawn_models`].
-pub const MAX_RECENT_SPAWN_HARNESSES: usize = 12;
-
-/// Persisted last-used agent harness/model/effort choice for Stage's Fleet Spawn Modal.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SavedSpawnChoice {
-    pub harness: String,
-    #[serde(default)]
-    pub model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-}
-
-/// Record `(harness, model)` at the head of `recent` in MRU order, enforcing the
-/// [`MAX_RECENT_SPAWN_MODELS_PER_HARNESS`] and [`MAX_RECENT_SPAWN_HARNESSES`] caps.
-pub fn record_recent_spawn_model(
-    recent: &mut BTreeMap<String, Vec<String>>,
-    harness: &str,
-    model: &str,
-) {
-    let harness = harness.trim();
-    let model = model.trim();
-    if harness.is_empty() || model.is_empty() {
-        return;
-    }
-    if !recent.contains_key(harness) && recent.len() >= MAX_RECENT_SPAWN_HARNESSES {
-        let evict_key = recent
-            .keys()
-            .find(|k| !matches!(k.as_str(), "claude" | "agy"))
-            .or_else(|| recent.keys().next_back())
-            .cloned();
-        if let Some(key) = evict_key {
-            recent.remove(&key);
-        }
-    }
-    let list = recent.entry(harness.to_owned()).or_default();
-    list.retain(|m| !m.eq_ignore_ascii_case(model));
-    list.insert(0, model.to_owned());
-    list.truncate(MAX_RECENT_SPAWN_MODELS_PER_HARNESS);
-}
-
-/// Normalize loaded `recent_spawn_models` (trimming blanks, deduplicating, and applying caps).
-#[must_use]
-pub fn sanitize_recent_spawn_models(
-    raw: BTreeMap<String, Vec<String>>,
-) -> BTreeMap<String, Vec<String>> {
-    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (raw_harness, raw_models) in raw {
-        let harness = raw_harness.trim();
-        if harness.is_empty() {
-            continue;
-        }
-        if !out.contains_key(harness) && out.len() >= MAX_RECENT_SPAWN_HARNESSES {
-            continue;
-        }
-        let mut dedup = Vec::new();
-        for m in raw_models {
-            let trimmed = m.trim();
-            if !trimmed.is_empty()
-                && !dedup
-                    .iter()
-                    .any(|x: &String| x.eq_ignore_ascii_case(trimmed))
-            {
-                dedup.push(trimmed.to_owned());
-                if dedup.len() >= MAX_RECENT_SPAWN_MODELS_PER_HARNESS {
-                    break;
-                }
-            }
-        }
-        if !dedup.is_empty() {
-            out.insert(harness.to_owned(), dedup);
-        }
-    }
-    out
-}
+pub use fleet_client::{record_recent_spawn_model, sanitize_recent_spawn_models, SavedSpawnChoice};
+#[cfg(test)]
+use fleet_client::{MAX_RECENT_SPAWN_HARNESSES, MAX_RECENT_SPAWN_MODELS_PER_HARNESS};
 
 /// Persistent Stage WM + provider session state written to disk as v1 JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
