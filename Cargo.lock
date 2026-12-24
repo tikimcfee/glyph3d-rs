@@ -2064,6 +2064,7 @@ dependencies = [
  "libc",
  "local-sock",
  "png",
+ "push-scan",
  "regex",
  "serde",
  "serde_json",
@@ -4074,6 +4075,14 @@ name = "pulp-wasm-simd-flag"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d8f70e07b9c3962945a74e59ca1c511bba65b6419468acc217c457d93f3c740"
+
+[[package]]
+name = "push-scan"
+version = "0.2.0"
+source = "git+https://github.com/tikimcfee/rmuxai?rev=1dcf64f8cf2afd93a9391b918ddb07f1fb325154#1dcf64f8cf2afd93a9391b918ddb07f1fb325154"
+dependencies = [
+ "regex",
+]
 
 [[package]]
 name = "pxfm"

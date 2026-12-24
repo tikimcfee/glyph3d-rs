@@ -31,7 +31,9 @@ serde_json = "1"
 # and aborts the bottom ones for a core's stacks first. Already in the lock.
 libc = "0.2"
 local-sock = { path = "../crates/local-sock" }
-# Tracked private-name scan and seed-refresh path-leak scan. Already in the lock.
+# Canonical tracked private-name scanner (regex-only crate from rmuxai).
+push-scan = { workspace = true }
+# Seed-refresh path-leak scan (`worktree.rs`). Already in the lock.
 regex = "1"
 
 

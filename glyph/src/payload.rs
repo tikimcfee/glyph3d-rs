@@ -183,7 +183,10 @@ pub fn checkout_stamp(repo: &Path) -> String {
     };
     format!(
         "{} {} {}",
-        line(git(&["describe", "--always", "--dirty"]), "unknown"),
+        line(
+            git(&["describe", "--always", "--long", "--dirty"]),
+            "unknown"
+        ),
         line(git(&["rev-parse", "--abbrev-ref", "HEAD"]), "?"),
         line(
             capture(Command::new("date").arg("+%Y-%m-%d %H:%M")).ok(),
@@ -354,7 +357,7 @@ pub fn stage_binaries(repo: &Path, profile: &str, build: bool) -> Result<PathBuf
             .current_dir(repo)
             .env_remove("CARGO_TARGET_DIR")
             .args(["build", "--profile", profile])
-            .args(["-p", "glyph-host", "-p", "glyph-port"])
+            .args(["-p", "glyph-host", "-p", "glyph-port", "-p", "glyph-desk"])
             .args(bins.iter().map(|bin| format!("--bin={bin}"))))?;
     }
     let dir = repo.join("target").join(profile_dir(profile));
@@ -445,6 +448,23 @@ mod tests {
             "{fonts:?}"
         );
         assert_eq!(mode(&out.0.join("stage-guide.md")), 0o644);
+    }
+
+    #[test]
+    fn checkout_stamp_always_includes_commit_hash() {
+        let stamp = checkout_stamp(&root());
+        let first = stamp.split_whitespace().next().unwrap_or("");
+        // `git describe --always --long --dirty` yields either `<tag>-<n>-g<hex>[-dirty]` or `<hex>[-dirty]`.
+        let rev_part = first
+            .strip_suffix("-dirty")
+            .unwrap_or(first)
+            .rsplit("-g")
+            .next()
+            .unwrap_or("");
+        assert!(
+            rev_part.len() >= 7 && rev_part.bytes().all(|b| b.is_ascii_hexdigit()),
+            "checkout_stamp must carry a commit hash even on exact tags; got {stamp:?}"
+        );
     }
 
     #[test]

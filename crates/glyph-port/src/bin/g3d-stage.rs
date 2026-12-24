@@ -58,7 +58,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Ask {
             args.remove(0);
             Ask::Foreground(args)
         }
-        Some("-h" | "--help") => Ask::Foreground(args),
+        Some("-h" | "--help" | "-V" | "--version") => Ask::Foreground(args),
         _ => Ask::Detached(args),
     }
 }
@@ -169,6 +169,9 @@ mod tests {
             Ask::Foreground(own(&["--stage-ns", "a b"]))
         );
         assert_eq!(ask(&["--help"]), Ask::Foreground(own(&["--help"])));
+        assert_eq!(ask(&["-h"]), Ask::Foreground(own(&["-h"])));
+        assert_eq!(ask(&["--version"]), Ask::Foreground(own(&["--version"])));
+        assert_eq!(ask(&["-V"]), Ask::Foreground(own(&["-V"])));
         assert_eq!(ask(&[]), Ask::Detached(vec![]));
         assert_eq!(
             ask(&["--stage-ns", "--fg"]),

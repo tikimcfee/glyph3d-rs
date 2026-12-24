@@ -2,12 +2,13 @@
 //!
 //! ```text
 //! Linux, under --prefix (default ~/.local):
-//!   bin/glyph3d-stage bin/stagectl bin/g3d-stage
+//!   bin/glyph3d-stage bin/stagectl bin/g3d-stage bin/g3d-desk
 //!   share/glyph3d/        atlas, fonts, user guide and the BUILD stamp
 //!   share/applications/   the desktop entry
+//!   ~/.config/systemd/user/g3d-desk.service  (default prefix; <prefix>/lib/systemd/user/ otherwise)
 //! macOS:
 //!   <--app-dir, default ~/Applications>/Glyph3D Stage.app   (cargo glyph bundle makes it)
-//!   <--prefix>/bin/{g3d-stage,stagectl}                     links into the app
+//!   <--prefix>/bin/{g3d-stage,stagectl,g3d-desk}            links into the app
 //! ```
 //!
 //! Each file is written beside its destination and renamed over it, and the app is swapped as
@@ -60,25 +61,89 @@ pub struct InstallArgs {
 
 const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
 
+/// Name of the persistent Linux user systemd unit for `g3d-desk`.
+pub const DESK_SERVICE_NAME: &str = "g3d-desk.service";
+
 /// Where an install goes.
 struct Places {
     bin: PathBuf,
     share: PathBuf,
     desktop: PathBuf,
+    systemd_unit: PathBuf,
+    /// True when installing into the user's default prefix (so live `systemctl --user` applies).
+    manage_systemd: bool,
     app: PathBuf,
 }
 
 impl Places {
-    fn new(home: &Path, prefix: Option<&Path>, app_dir: Option<&Path>) -> Self {
+    fn new(
+        home: &Path,
+        config_home: Option<&Path>,
+        prefix: Option<&Path>,
+        app_dir: Option<&Path>,
+    ) -> Self {
+        let custom_prefix = prefix.is_some();
         let prefix = prefix.map_or_else(|| home.join(".local"), payload::absolutize);
         let app_dir = app_dir.map_or_else(|| home.join("Applications"), payload::absolutize);
+        let systemd_unit = if custom_prefix {
+            prefix.join("lib/systemd/user").join(DESK_SERVICE_NAME)
+        } else {
+            config_home
+                .map(payload::absolutize)
+                .unwrap_or_else(|| home.join(".config"))
+                .join("systemd/user")
+                .join(DESK_SERVICE_NAME)
+        };
         Self {
             bin: prefix.join("bin"),
             share: prefix.join("share/glyph3d"),
             desktop: prefix.join("share/applications/glyph3d-stage.desktop"),
+            systemd_unit,
+            manage_systemd: !custom_prefix,
             app: app_dir.join(format!("{APP_NAME}.app")),
         }
     }
+}
+
+/// Format a path as one safe `ExecStart=` argv token for a systemd unit (escaping `%` specifiers
+/// and double-quoting whenever whitespace, quotes, or backslashes appear).
+fn systemd_exec_arg(path: &Path) -> String {
+    let raw = path.display().to_string();
+    let escaped = raw.replace('%', "%%");
+    let needs_quotes = escaped.is_empty()
+        || escaped
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | ';'));
+    if needs_quotes {
+        let quoted = escaped.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{quoted}\"")
+    } else {
+        escaped
+    }
+}
+
+/// Render the persistent user systemd unit for `g3d-desk serve` under `graphical-session.target`.
+pub fn render_desk_service(desk_bin: &Path) -> String {
+    let bin = systemd_exec_arg(desk_bin);
+    format!(
+        "[Unit]\n\
+         Description=Glyph3D Stage zero-idle desktop KVM and snapshot host daemon (g3d-desk)\n\
+         PartOf=graphical-session.target\n\
+         After=graphical-session.target pipewire.service xdg-desktop-portal.service rmuxai-bus.service\n\
+         Wants=rmuxai-bus.service\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart={bin} serve\n\
+         Restart=on-failure\n\
+         RestartSec=2\n\
+         KillMode=mixed\n\
+         TimeoutStopSec=5\n\
+         MemoryHigh=256M\n\
+         \n\
+         [Install]\n\
+         WantedBy=graphical-session.target\n"
+    )
 }
 
 /// The desktop entry with the installed program's full path: a menu does not search `~/.local`.
@@ -106,7 +171,49 @@ fn install_linux(repo: &Path, built: &Path, profile: &str, to: &Places) -> Resul
         &desktop_entry(&template, &to.bin.join("glyph3d-stage")),
         &to.desktop,
         0o644,
+    )?;
+    install_text(
+        &render_desk_service(&to.bin.join("g3d-desk")),
+        &to.systemd_unit,
+        0o644,
     )
+}
+
+/// Best-effort user systemd activation for `g3d-desk.service` on default-prefix Linux installs:
+/// reloads unit files, enables the unit for future graphical logins, and restarts it if already
+/// running (or starts it now when `graphical-session.target` is active and no transient
+/// `g3d-desk-live.service` holds the capability).
+fn sync_desk_systemd_unit(to: &Places) {
+    if !to.manage_systemd {
+        return;
+    }
+    if let Err(e) = capture(Command::new("systemctl").args(["--user", "daemon-reload"])) {
+        println!("note  systemd user daemon-reload skipped ({e})");
+        return;
+    }
+    if let Err(e) = capture(Command::new("systemctl").args(["--user", "enable", DESK_SERVICE_NAME]))
+    {
+        eprintln!("WARN  could not enable {DESK_SERVICE_NAME}: {e}");
+    }
+    let is_active = |unit: &str| {
+        Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", unit])
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    if is_active(DESK_SERVICE_NAME) {
+        if let Err(e) =
+            capture(Command::new("systemctl").args(["--user", "restart", DESK_SERVICE_NAME]))
+        {
+            eprintln!("WARN  could not restart {DESK_SERVICE_NAME}: {e}");
+        }
+    } else if is_active("graphical-session.target") && !is_active("g3d-desk-live.service") {
+        if let Err(e) =
+            capture(Command::new("systemctl").args(["--user", "start", DESK_SERVICE_NAME]))
+        {
+            eprintln!("WARN  could not start {DESK_SERVICE_NAME}: {e}");
+        }
+    }
 }
 
 /// Links `name` in the bin directory to the program inside the app.
@@ -156,7 +263,8 @@ fn install_macos(
         eprintln!("WARN  LaunchServices was not told of the new app: {e}");
     }
     link_into_app(to, "g3d-stage")?;
-    link_into_app(to, "stagectl")
+    link_into_app(to, "stagectl")?;
+    link_into_app(to, "g3d-desk")
 }
 
 fn remove(path: &Path) -> Result<bool, String> {
@@ -179,12 +287,24 @@ fn uninstall(to: &Places, macos: bool) -> Result<(), String> {
         }
         paths.push(to.app.clone());
     } else {
+        if to.manage_systemd && to.systemd_unit.exists() {
+            let _ = capture(Command::new("systemctl").args([
+                "--user",
+                "disable",
+                "--now",
+                DESK_SERVICE_NAME,
+            ]));
+        }
         paths.push(to.desktop.clone());
+        paths.push(to.systemd_unit.clone());
     }
     for path in &paths {
         if remove(path)? {
             println!("removed {}", path.display());
         }
+    }
+    if !macos && to.manage_systemd {
+        let _ = capture(Command::new("systemctl").args(["--user", "daemon-reload"]));
     }
     println!("Saved state and running daemons are left alone.");
     Ok(())
@@ -197,7 +317,15 @@ fn install(repo: &Path, args: &InstallArgs) -> Result<(), String> {
         other => return Err(format!("Stage installs on macOS and Linux, not {other}")),
     };
     let home = crate::dist::home_dir().ok_or("HOME is unset: nowhere to install to")?;
-    let to = Places::new(&home, args.prefix.as_deref(), args.app_dir.as_deref());
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let to = Places::new(
+        &home,
+        config_home.as_deref(),
+        args.prefix.as_deref(),
+        args.app_dir.as_deref(),
+    );
     if args.uninstall {
         return uninstall(&to, macos);
     }
@@ -208,11 +336,13 @@ fn install(repo: &Path, args: &InstallArgs) -> Result<(), String> {
     } else {
         let built = payload::stage_binaries(repo, profile, !args.no_build)?;
         install_linux(repo, &built, profile, &to)?;
+        sync_desk_systemd_unit(&to);
         if let Some(dir) = to.desktop.parent() {
             // Optional: a desktop without it reads the entry itself.
             let _ = capture(Command::new("update-desktop-database").arg(dir));
         }
         println!("==> Installed Stage's assets in {}", to.share.display());
+        println!("    desk service: {}", to.systemd_unit.display());
         match Termd::find(None) {
             Ok(termd) => println!("    g3d-termd: {}", termd.bin.display()),
             Err(_) => println!(
@@ -222,7 +352,7 @@ fn install(repo: &Path, args: &InstallArgs) -> Result<(), String> {
         }
     }
     println!(
-        "    commands: g3d-stage, stagectl (in {})",
+        "    commands: g3d-stage, stagectl, g3d-desk (in {})",
         to.bin.display()
     );
     let on_path = std::env::var_os("PATH")
@@ -258,12 +388,50 @@ mod tests {
     #[test]
     fn places_default_to_the_home_and_follow_the_flags() {
         let home = Path::new("/srv/h");
-        let to = Places::new(home, None, None);
+        let to = Places::new(home, None, None, None);
         assert_eq!(to.bin, Path::new("/srv/h/.local/bin"));
+        assert_eq!(
+            to.systemd_unit,
+            Path::new("/srv/h/.config/systemd/user/g3d-desk.service")
+        );
+        assert!(to.manage_systemd);
         assert_eq!(to.app, Path::new("/srv/h/Applications/Glyph3D Stage.app"));
-        let to = Places::new(home, Some(Path::new("/opt/x")), Some(Path::new("/apps")));
+
+        let xdg = Places::new(home, Some(Path::new("/srv/cfg")), None, None);
+        assert_eq!(
+            xdg.systemd_unit,
+            Path::new("/srv/cfg/systemd/user/g3d-desk.service")
+        );
+        assert!(xdg.manage_systemd);
+
+        let to = Places::new(
+            home,
+            None,
+            Some(Path::new("/opt/x")),
+            Some(Path::new("/apps")),
+        );
         assert_eq!(to.share, Path::new("/opt/x/share/glyph3d"));
+        assert_eq!(
+            to.systemd_unit,
+            Path::new("/opt/x/lib/systemd/user/g3d-desk.service")
+        );
+        assert!(!to.manage_systemd);
         assert_eq!(to.app, Path::new("/apps/Glyph3D Stage.app"));
+    }
+
+    #[test]
+    fn desk_service_quotes_spaces_and_escapes_specifiers() {
+        let plain = render_desk_service(Path::new("/srv/bin/g3d-desk"));
+        assert!(plain.contains("\nExecStart=/srv/bin/g3d-desk serve\n"));
+        assert!(plain.contains("\nPartOf=graphical-session.target\n"));
+        assert!(plain.contains("\nWantedBy=graphical-session.target\n"));
+        assert!(plain.contains("\nMemoryHigh=256M\n"));
+
+        let spaced = render_desk_service(Path::new("/srv/my 100% dir/g3d-desk"));
+        assert!(
+            spaced.contains("\nExecStart=\"/srv/my 100%% dir/g3d-desk\" serve\n"),
+            "{spaced}"
+        );
     }
 
     /// The Linux install, whole, into a scratch prefix with stand-in programs; then its removal,
@@ -275,7 +443,7 @@ mod tests {
         for bin in DIST_BINS {
             install_text(bin, &built.join(bin), 0o755).unwrap();
         }
-        let to = Places::new(&dir.0, Some(&dir.0.join("p x")), None);
+        let to = Places::new(&dir.0, None, Some(&dir.0.join("p x")), None);
         let stranger = to.bin.join("g3d-termd");
         install_text("theirs", &stranger, 0o755).unwrap();
         let repo = workspace_root();
@@ -294,10 +462,18 @@ mod tests {
             entry.contains("\nStartupWMClass=glyph3d-stage\n"),
             "{entry}"
         );
+        let unit = fs::read_to_string(&to.systemd_unit).unwrap();
+        assert!(
+            unit.contains(&format!(
+                "\nExecStart=\"{}\" serve\n",
+                to.bin.join("g3d-desk").display()
+            )),
+            "{unit}"
+        );
         assert!(to.share.join("atlas/curves.bin").is_file());
 
         uninstall(&to, false).unwrap();
-        assert!(!to.share.exists() && !to.desktop.exists());
+        assert!(!to.share.exists() && !to.desktop.exists() && !to.systemd_unit.exists());
         assert_eq!(fs::read_to_string(&stranger).unwrap(), "theirs");
         assert_eq!(fs::read_dir(&to.bin).unwrap().count(), 1);
         uninstall(&to, false).expect("nothing left to remove is not an error");
@@ -306,7 +482,7 @@ mod tests {
     #[test]
     fn a_link_into_the_app_replaces_the_script_that_was_there() {
         let dir = Scratch::new("install-link");
-        let to = Places::new(&dir.0, None, None);
+        let to = Places::new(&dir.0, None, None, None);
         install_text("#!/bin/sh\n", &to.bin.join("g3d-stage"), 0o755).unwrap();
         link_into_app(&to, "g3d-stage").unwrap();
         assert_eq!(

@@ -40,11 +40,21 @@ pub const NOTICES_FILE: &str = "THIRD-PARTY-NOTICES.txt";
 /// `make notices` writes beside the binaries, and the name a release carries them under.
 pub const TERMD_NOTICES_FILE: &str = "g3d-termd-THIRD-PARTY-NOTICES.txt";
 
-/// The manifest whose graph the notices cover: `glyph3d-stage`'s, which contains `stagectl`'s.
-const NOTICES_ROOT: &str = "crates/glyph-host/Cargo.toml";
+/// The manifests whose graphs the notices cover: `glyph3d-stage`/`stagectl`/`g3d-stage`
+/// (`crates/glyph-host`) plus `g3d-desk` (`crates/glyph-desk`, which adds Linux PipeWire/EIS/zbus
+/// dependencies not in `glyph-host`).
+const NOTICES_ROOTS: [&str; 2] = [
+    "crates/glyph-host/Cargo.toml",
+    "crates/glyph-desk/Cargo.toml",
+];
 
 /// How `about.hbs` starts the line of each crate, which is how they are counted.
 const CRATE_LINE: &str = "  - ";
+
+const SECTION_BAR: &str =
+    "================================================================================";
+const TEXT_BAR: &str =
+    "--------------------------------------------------------------------------------";
 
 /// CLI flags for `cargo glyph notices`.
 #[derive(Args, Debug, Clone)]
@@ -104,8 +114,150 @@ pub fn termd_notices_beside(termd_bin: &Path) -> Option<PathBuf> {
     beside(termd_bin).or_else(|| beside(&fs::canonicalize(termd_bin).ok()?))
 }
 
-/// Writes the third-party notices of the Stage built on this host to `out`, and returns how
-/// many crates they list. Nothing listed is an error: a release would carry an empty promise.
+struct ParsedNotices {
+    preamble: String,
+    sections: Vec<LicenseSection>,
+}
+
+struct LicenseSection {
+    name: String,
+    crates: std::collections::BTreeSet<String>,
+    text: String,
+}
+
+fn parse_notices(raw: &str) -> Result<ParsedNotices, String> {
+    let first_bar = raw
+        .find(&format!("\n{SECTION_BAR}\n"))
+        .ok_or_else(|| "notices output has no license section separator".to_owned())?;
+    let head = &raw[..first_bar];
+    // Strip the generated `overview` block (lines starting with two spaces after the intro
+    // paragraph) so merge can recompute accurate counts for the combined crate set.
+    let preamble = head
+        .split("\n\n")
+        .take_while(|para| !para.lines().all(|l| l.starts_with("  ")))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+
+    let mut sections = Vec::new();
+    let rest = &raw[first_bar + 1..];
+    for chunk in rest.split(&format!("{SECTION_BAR}\n")).skip(1) {
+        let Some((header, text)) = chunk.split_once(&format!("\n{TEXT_BAR}\n")) else {
+            return Err("malformed license section in cargo-about output".to_owned());
+        };
+        let mut lines = header.lines();
+        let name = lines
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "license section missing name".to_owned())?
+            .to_owned();
+        let crates: std::collections::BTreeSet<String> = lines
+            .filter(|l| l.starts_with(CRATE_LINE))
+            .map(str::to_owned)
+            .collect();
+        sections.push(LicenseSection {
+            name,
+            crates,
+            text: text.trim_end_matches('\n').to_owned(),
+        });
+    }
+    if sections.is_empty() {
+        return Err("notices output contains zero license sections".to_owned());
+    }
+    Ok(ParsedNotices { preamble, sections })
+}
+
+/// Merge two or more `cargo-about` outputs rendered with `about.hbs` into one deduplicated
+/// notices document: identical `(name, text)` license sections union their `Used by:` crate
+/// lists, distinct license texts stay separate, and overview counts reflect the merged union.
+pub fn merge_notices(docs: &[&str]) -> Result<String, String> {
+    let first = docs
+        .first()
+        .ok_or_else(|| "no notices documents to merge".to_owned())?;
+    let mut base = parse_notices(first)?;
+    for doc in &docs[1..] {
+        let parsed = parse_notices(doc)?;
+        for sec in parsed.sections {
+            if let Some(existing) = base
+                .sections
+                .iter_mut()
+                .find(|s| s.name == sec.name && s.text == sec.text)
+            {
+                existing.crates.extend(sec.crates);
+            } else {
+                base.sections.push(sec);
+            }
+        }
+    }
+
+    // Overview counts unique crates per license name, preserving first-seen license order.
+    let mut order: Vec<String> = Vec::new();
+    let mut by_name: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
+        std::collections::HashMap::new();
+    for sec in &base.sections {
+        if !by_name.contains_key(&sec.name) {
+            order.push(sec.name.clone());
+        }
+        by_name
+            .entry(sec.name.clone())
+            .or_default()
+            .extend(sec.crates.iter().cloned());
+    }
+
+    let mut out = String::new();
+    out.push_str(base.preamble.trim_end());
+    out.push_str("\n\n");
+    for name in &order {
+        let count = by_name.get(name).map_or(0, std::collections::BTreeSet::len);
+        out.push_str(&format!("  {name} ({count})\n"));
+    }
+    out.push('\n');
+    for sec in &base.sections {
+        out.push_str(SECTION_BAR);
+        out.push('\n');
+        out.push_str(&sec.name);
+        out.push_str("\nUsed by:\n");
+        for line in &sec.crates {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str(TEXT_BAR);
+        out.push('\n');
+        out.push_str(&sec.text);
+        out.push_str("\n\n");
+    }
+    Ok(out)
+}
+
+fn generate_for_manifest(
+    repo: &Path,
+    tool: &Path,
+    manifest: &str,
+    host: &str,
+    out: &Path,
+) -> Result<String, String> {
+    let status = Command::new(tool)
+        .current_dir(repo)
+        .env_remove("CARGO_TARGET_DIR")
+        .args(["generate", "about.hbs", "--config", "about.toml"])
+        .args(["--manifest-path", manifest, "--target", host])
+        .args(["--frozen", "--fail", "--output-file"])
+        .arg(out)
+        .status()
+        .map_err(|e| format!("failed to run {}: {e}", tool.display()))?;
+    if !status.success() {
+        return Err(format!(
+            "cargo-about could not write the notices for {manifest} ({host}): a crate above has \
+             a licence about.toml does not accept or that it could not find, or the registry \
+             sources are not fetched (build once first)"
+        ));
+    }
+    fs::read_to_string(out).map_err(|e| format!("failed to read back {}: {e}", out.display()))
+}
+
+/// Writes the combined third-party notices of all Stage binaries (`glyph-host` + `glyph-desk`)
+/// built on this host to `out`, and returns how many unique crates they list. Nothing listed is
+/// an error: a release would carry an empty promise.
 pub fn write_notices(repo: &Path, out: &Path) -> Result<usize, String> {
     let tool = find_tool(repo, "cargo-about", std::env::var_os("PATH").as_deref())?;
     let host = crate::dist::rustc_verbose(repo)
@@ -116,26 +268,19 @@ pub fn write_notices(repo: &Path, out: &Path) -> Result<usize, String> {
     if let Some(dir) = out.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
     }
-    let status = Command::new(&tool)
-        .current_dir(repo)
-        .env_remove("CARGO_TARGET_DIR")
-        .args(["generate", "about.hbs", "--config", "about.toml"])
-        .args(["--manifest-path", NOTICES_ROOT, "--target", &host])
-        .args(["--frozen", "--fail", "--output-file"])
-        .arg(out)
-        .status()
-        .map_err(|e| format!("failed to run {}: {e}", tool.display()))?;
-    if !status.success() {
-        return Err(format!(
-            "cargo-about could not write the notices for {host}: a crate above has a licence \
-             about.toml does not accept or that it could not find, or the registry sources are \
-             not fetched (build once first)"
-        ));
+    let pid = std::process::id();
+    let mut rendered = Vec::with_capacity(NOTICES_ROOTS.len());
+    for (idx, manifest) in NOTICES_ROOTS.iter().enumerate() {
+        let tmp = out.with_file_name(format!(".notices-{pid}-{idx}.tmp"));
+        let res = generate_for_manifest(repo, &tool, manifest, &host, &tmp);
+        let _ = fs::remove_file(&tmp);
+        rendered.push(res?);
     }
+    let refs: Vec<&str> = rendered.iter().map(String::as_str).collect();
+    let merged = merge_notices(&refs)?;
+    crate::payload::install_text(&merged, out, 0o644)?;
     make_readable(out)?;
-    let text = fs::read_to_string(out)
-        .map_err(|e| format!("failed to read back {}: {e}", out.display()))?;
-    match crates_listed(&text) {
+    match crates_listed(&merged) {
         0 => Err(format!("{} lists no crate", out.display())),
         n => Ok(n),
     }
@@ -244,6 +389,31 @@ mod tests {
                        Apache License\nUsed by:\n  - a 1.0.0  https://example.org/a\n";
         assert_eq!(crates_listed(notices), 2);
         assert_eq!(crates_listed("Third-party notices\n\n"), 0);
+    }
+
+    #[test]
+    fn merge_notices_unions_identical_sections_preserves_distinct_texts_and_recounts() {
+        let host = format!(
+            "Third-party notices\n===================\n\nIntro.\n\n  MIT (1)\n\n\
+             {SECTION_BAR}\nMIT\nUsed by:\n  - a 1.0.0\n{TEXT_BAR}\nMIT text 1\n\n"
+        );
+        let desk = format!(
+            "Third-party notices\n===================\n\nIntro.\n\n  MIT (2)\n  Apache-2.0 (1)\n\n\
+             {SECTION_BAR}\nMIT\nUsed by:\n  - a 1.0.0\n  - pipewire 0.10.1\n{TEXT_BAR}\nMIT text 1\n\n\
+             {SECTION_BAR}\nMIT\nUsed by:\n  - reis 0.7.1\n{TEXT_BAR}\nMIT text 2\n\n\
+             {SECTION_BAR}\nApache-2.0\nUsed by:\n  - zbus 5.19.0\n{TEXT_BAR}\nApache text\n\n"
+        );
+        let merged = merge_notices(&[&host, &desk]).expect("merge");
+        assert_eq!(crates_listed(&merged), 4);
+        assert!(merged.contains("  MIT (3)\n"), "{merged}");
+        assert!(merged.contains("  Apache-2.0 (1)\n"), "{merged}");
+        // Identical MIT text 1 appears once with deduplicated crates; distinct MIT text 2 stays.
+        assert_eq!(merged.matches("MIT text 1").count(), 1);
+        assert_eq!(merged.matches("MIT text 2").count(), 1);
+        assert_eq!(merged.matches("  - a 1.0.0\n").count(), 1);
+        assert!(merged.contains("  - pipewire 0.10.1\n"));
+        assert!(merged.contains("  - reis 0.7.1\n"));
+        assert!(merged.contains("  - zbus 5.19.0\n"));
     }
 
     #[test]

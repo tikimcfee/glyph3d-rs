@@ -3,7 +3,7 @@
 //! ```text
 //! <out>/Glyph3D Stage.app/Contents/
 //!   Info.plist  PkgInfo
-//!   MacOS/      glyph3d-stage stagectl g3d-stage [g3d-termd [g3d]]
+//!   MacOS/      glyph3d-stage stagectl g3d-stage g3d-desk [g3d-termd [g3d]]
 //!   Resources/  AppIcon.icns BUILD stage-guide.md atlas/ fonts/
 //!               THIRD-PARTY-NOTICES.txt            (--portable)
 //!               g3d-termd-THIRD-PARTY-NOTICES.txt  (when found beside g3d-termd)
@@ -119,7 +119,72 @@ impl Identity {
         if !self.is_ad_hoc() {
             cmd.args(["--options", "runtime", "--timestamp"]);
         }
-        run(cmd.args(["--sign", &self.id]).arg(target))
+        run(cmd.args(["--sign", &self.id]).arg(target)).map_err(|e| {
+            let hint = if self.is_ad_hoc() {
+                String::new()
+            } else {
+                aqua_session_hint(&launchctl_managername())
+            };
+            format!(
+                "{e} on {} with identity {}{hint}",
+                target.display(),
+                self.label
+            )
+        })
+    }
+}
+
+/// The login session this shell belongs to on macOS; `"Aqua"` is the GUI session whose login
+/// keychain is unlocked.
+fn launchctl_managername() -> String {
+    capture(Command::new("/bin/launchctl").arg("managername"))
+        .map_or_else(|_| "unknown".to_owned(), |name| name.trim().to_owned())
+}
+
+/// Actionable hint appended to a codesign failure when the shell is not in the GUI `Aqua` session.
+fn aqua_session_hint(session: &str) -> String {
+    if session == "Aqua" {
+        String::new()
+    } else {
+        format!(
+            "\nThis shell is not in the Mac's GUI login session (launchctl managername: {session}), \
+             and only there is the login keychain unlocked. Build in a terminal on the Mac or in a \
+             g3d-termd daemon started from an Aqua LaunchAgent."
+        )
+    }
+}
+
+/// Diagnose why `security find-identity -v -p codesigning` found no valid Developer ID identity,
+/// inspecting the unfiltered listing (`-p codesigning`) for expired or revoked certificates.
+fn diagnose_missing_developer_id(all_listed: &str) -> String {
+    let invalid: Vec<&str> = all_listed
+        .lines()
+        .filter_map(|line| {
+            let (number, rest) = line.trim().split_once(") ")?;
+            number.parse::<u32>().ok()?;
+            let (_, name) = rest.split_once(' ')?;
+            name.contains("Developer ID Application:").then_some(name)
+        })
+        .collect();
+    if invalid.is_empty() {
+        return "no Developer ID Application identity in this keychain".to_owned();
+    }
+    let names: String = invalid.iter().map(|n| format!("\n  {n}")).collect();
+    if names.contains("CERT_EXPIRED") {
+        format!(
+            "the Developer ID Application certificate has expired:{names}\nRenew it in Xcode \
+             (Settings > Accounts > Manage Certificates), then try again."
+        )
+    } else if names.contains("CERT_REVOKED") {
+        format!(
+            "the Developer ID Application certificate has been revoked:{names}\nReplace it in \
+             Xcode (Settings > Accounts > Manage Certificates), then try again."
+        )
+    } else {
+        format!(
+            "no valid Developer ID Application identity; the keychain has these, which are not:\
+             {names}\nFix or replace the certificate in Xcode, or pass --sign IDENTITY."
+        )
     }
 }
 
@@ -335,8 +400,9 @@ Install
 Optional command-line tools
 ---------------------------
 The application carries `g3d-stage` (starts Stage), `stagectl` (controls a running
-one) and, when packaged with them, `g3d-termd` and `g3d`. To have one on your PATH,
-link it from a directory that is on it:
+one), `g3d-desk` (desktop KVM/snapshot host daemon) and, when packaged with them,
+`g3d-termd` and `g3d`. To have one on your PATH, link it from a directory that is
+on it:
 
   ln -sfn "/Applications/Glyph3D Stage.app/Contents/MacOS/stagectl" ~/.local/bin/stagectl
 
@@ -414,9 +480,13 @@ pub fn bundle(repo: &Path, args: &BundleArgs) -> Result<PathBuf, String> {
     let arch = arch.trim();
     let identity = Identity::resolve(&args.sign)?;
     if let Some(profile) = args.notarize.as_deref().filter(|_| identity.is_ad_hoc()) {
+        let reason =
+            capture(Command::new("/usr/bin/security").args(["find-identity", "-p", "codesigning"]))
+                .map(|all| diagnose_missing_developer_id(&all))
+                .unwrap_or_else(|_| "found none in this keychain".to_owned());
         return Err(format!(
             "--notarize {profile} needs a \"Developer ID Application\" identity, and --sign {} \
-             found none in this keychain",
+             failed: {reason}",
             args.sign
         ));
     }
@@ -621,6 +691,28 @@ mod tests {
             })
         );
         assert_eq!(developer_id("     0 valid identities found\n"), None);
+    }
+
+    #[test]
+    fn signing_diagnostics_name_expired_revoked_and_non_aqua_sessions() {
+        let hex = "0123456789ABCDEF0123456789ABCDEF01234567";
+        let expired = format!(
+            "  1) {hex} \"Developer ID Application: Someone (TEAM)\" (CSSMERR_TP_CERT_EXPIRED)\n"
+        );
+        let msg = diagnose_missing_developer_id(&expired);
+        assert!(msg.contains("has expired") && msg.contains("Developer ID Application:"));
+        assert!(!msg.contains(hex));
+
+        let revoked = format!(
+            "  1) {hex} \"Developer ID Application: Someone (TEAM)\" (CSSMERR_TP_CERT_REVOKED)\n"
+        );
+        assert!(diagnose_missing_developer_id(&revoked).contains("has been revoked"));
+        assert!(diagnose_missing_developer_id("     0 identities found\n")
+            .contains("no Developer ID Application identity"));
+
+        assert_eq!(aqua_session_hint("Aqua"), "");
+        let bg = aqua_session_hint("Background");
+        assert!(bg.contains("Background") && bg.contains("Aqua"));
     }
 
     #[test]

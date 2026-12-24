@@ -74,7 +74,9 @@ An arrow means "is used by". Each line ends with what the crate must not depend 
 - `glyph-desk`: zero-idle-VRAM host desktop KVM supervisor and ephemeral `--worker` binary
   (`g3d-desk`), serving `stage.desk.screen/v1`, `stage.desk.virtual/v1`, `stage.desk.rt/v1`,
   and `stage.desk.snapshot/v1` over `<bus_dir>/data.sock`, plus `shot` and `audio-test` CLIs.
-  No `wgpu`, `winit`, `glyph-compose`, `glyph-wm` or `egui`.
+  Built and packaged by `cargo glyph dist`/`install`/`bundle`/`release` alongside Stage (with a
+  persistent Linux user unit `g3d-desk.service` under `graphical-session.target` and macOS
+  `.app` bundling). No `wgpu`, `winit`, `glyph-compose`, `glyph-wm` or `egui`.
 - `glyph-ui`: draw lists for chrome, dock, palette, settings, templates. No GPU or window.
 - `glyph-compose`: the `wgpu` compositor: cameras, slabs, Slug text cells, HUD layers.
   No window, termd or agents.
@@ -101,7 +103,7 @@ No crate here depends on `egui`. `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-co
 | Windows and layout | `glyph-host` (`WmState`), saved by `state_store.rs` | the state file |
 | Dock | `glyph-host/src/dock.rs`, saved in stage.json (group folds in the state file) | none |
 | Settings | `glyph-host/src/live_config.rs`, saved in stage.json | none |
-| Fleet (agents, tasks) | the rmuxai bus | `fleet_client::Fleet` snapshot (read-only) |
+| Fleet (agents, rosters, spawn) | the rmuxai bus | `fleet_client::Fleet` snapshot (`Slice::Agents`, `Slice::Roster`, `OP_SPAWN`) |
 
 - A group is one `g3d-termd` and its terminals. Stage starts in group `default` (`--stage-ns`).
   A window is named by (host or local, group, terminal id) everywhere, the saved layout

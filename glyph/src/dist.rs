@@ -36,14 +36,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-/// What a dist build makes when no `--bin` names one: Stage, its control client and its
-/// launcher.
-pub const DIST_BINS: [&str; 3] = ["glyph3d-stage", "stagectl", "g3d-stage"];
+/// What a dist build makes when no `--bin` names one: Stage, its control client, its launcher,
+/// and its zero-idle desktop KVM daemon.
+pub const DIST_BINS: [&str; 4] = ["glyph3d-stage", "stagectl", "g3d-stage", "g3d-desk"];
 
 /// CLI flags for `cargo glyph dist`.
 #[derive(Args, Debug, Clone)]
 pub struct DistArgs {
-    /// Binary to build; repeat for several (default: glyph3d-stage, stagectl and g3d-stage).
+    /// Binary to build; repeat for several (default: glyph3d-stage, stagectl, g3d-stage and g3d-desk).
     #[arg(long = "bin", value_name = "NAME", conflicts_with = "check")]
     pub bins: Vec<String>,
     /// Build nothing: read these files and exit 1 if one names this machine's home
@@ -253,6 +253,8 @@ pub fn build(repo: &Path, bins: &[String]) -> Result<Vec<PathBuf>, String> {
             "glyph-host",
             "-p",
             "glyph-port",
+            "-p",
+            "glyph-desk",
         ])
         .args(bins.iter().map(|bin| format!("--bin={bin}")))
         .arg("--config")

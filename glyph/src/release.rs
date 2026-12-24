@@ -124,13 +124,20 @@ pub fn normalize_version(raw: &str) -> Result<(String, String), String> {
 }
 
 /// Build a portable `BUILD` stamp with no local checkout paths or hostnames.
+///
+/// Line 1 matches `git describe --always --long` (`v<version>-0-g<commit>`) so line-2 readers
+/// (such as `g3d-stage --installed | awk 'NR==2'`) see the exact commit revision consistently
+/// across both local installs and portable release tarballs.
 pub fn format_portable_build_stamp(
     version: &str,
     commit: &str,
     profile: &str,
     termd_version: Option<&str>,
 ) -> String {
-    let mut out = format!("version {version}\ncommit {commit}\nprofile {profile}\n");
+    let bare_ver = version.trim().strip_prefix('v').unwrap_or(version.trim());
+    let mut out = format!(
+        "v{bare_ver}-0-g{commit}\nversion {bare_ver}\ncommit {commit}\nprofile {profile}\n"
+    );
     if let Some(tv) = termd_version.map(str::trim).filter(|s| !s.is_empty()) {
         out.push_str(&format!("termd {tv}\n"));
     }
@@ -758,6 +765,7 @@ mod tests {
             "dist",
             Some("g3d-termd 0.1.0 fb687f5"),
         );
+        assert!(stamp.starts_with("v0.1.0-0-gabc1234\n"));
         assert!(stamp.contains("version 0.1.0\n"));
         assert!(stamp.contains("commit abc1234\n"));
         assert!(stamp.contains("profile dist\n"));
