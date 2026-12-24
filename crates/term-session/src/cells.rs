@@ -2338,3 +2338,5 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) mod fuzz;
+#[cfg(test)]
+mod verify_cells;

@@ -16,6 +16,10 @@ serde_json = "1"
 term-cells = { path = "../term-cells" }
 termd-client = { path = "../termd-client" }
 
+[dev-dependencies]
+glyph-sim = { path = "../glyph-sim" }
+glyph-verify = { path = "../glyph-verify" }
+
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
 

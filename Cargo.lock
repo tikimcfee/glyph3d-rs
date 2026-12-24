@@ -2228,8 +2228,10 @@ dependencies = [
  "glyph-motion",
  "glyph-plugin-abi",
  "glyph-port",
+ "glyph-sim",
  "glyph-text",
  "glyph-ui",
+ "glyph-verify",
  "glyph-wayland",
  "glyph-wm",
  "image",
@@ -4942,6 +4944,8 @@ name = "term-session"
 version = "0.1.0"
 dependencies = [
  "agent-dp-wire",
+ "glyph-sim",
+ "glyph-verify",
  "glyph-vt",
  "libc",
  "local-sock",
