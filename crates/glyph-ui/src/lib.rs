@@ -4,6 +4,7 @@
 //! used by both screen-space HUD layer surfaces and in-world window chrome/panels.
 
 pub mod chrome;
+pub mod color_space;
 pub mod context_menu;
 pub mod display_width;
 pub mod dock;
@@ -25,6 +26,10 @@ pub use chrome::{
     build_empty_viewport_cue, build_minimap, build_perf_hud, build_title_bar,
     EmptyViewportCueModel, MinimapModel, MinimapWindow, MinimapWorkspace, PerfHudModel,
     TitleBarModel, EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID, EMPTY_VIEWPORT_SPAWN_HIT_ID,
+};
+pub use color_space::{
+    convert_space, from_srgb_u8, to_srgb_u8, white_balance, ColorMatrix, ColorSpace, LinearRgb,
+    Oklab, Oklch, PerceptualAdjust, Primaries, Transfer,
 };
 pub use context_menu::{
     build_context_menu, context_menu_rect, context_menu_size, parse_context_menu_hit,

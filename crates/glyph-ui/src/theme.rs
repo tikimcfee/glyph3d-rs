@@ -2,6 +2,10 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::color_space::{
+    convert_space, ColorSpace, LinearRgb, Oklab, Oklch, PerceptualAdjust, Transfer,
+};
+
 /// sRGB 0..1 RGBA color for GPU shaders.
 ///
 /// Deserializes from either `[r, g, b, a]` floats or a `#rrggbb` / `#rrggbbaa` hex string.
@@ -148,6 +152,140 @@ impl Color {
         };
         let s = if max <= 1e-6 { 0.0 } else { d / max };
         [h, s, max]
+    }
+
+    /// Decode this sRGB [`Color`] into linear-light RGB (`Transfer::Srgb`).
+    #[inline]
+    #[must_use]
+    pub fn to_linear_rgb(self) -> LinearRgb {
+        Transfer::Srgb.decode_rgb(LinearRgb::new(self.0[0], self.0[1], self.0[2]))
+    }
+
+    /// Encode linear-light sRGB back into a clamped sRGB [`Color`] with alpha `a`.
+    #[inline]
+    #[must_use]
+    pub fn from_linear_rgb(rgb: LinearRgb, a: f32) -> Self {
+        let enc = Transfer::Srgb.encode_rgb(rgb.clean());
+        let clamp = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        let alpha = if a.is_finite() {
+            a.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        Self([clamp(enc.r), clamp(enc.g), clamp(enc.b), alpha])
+    }
+
+    /// Convert this sRGB [`Color`] to Ottosson's perceptually uniform [`Oklab`].
+    #[inline]
+    #[must_use]
+    pub fn to_oklab(self) -> Oklab {
+        Oklab::from_linear_srgb(self.to_linear_rgb())
+    }
+
+    /// Convert [`Oklab`] back into a clamped sRGB [`Color`] with alpha `a`.
+    #[inline]
+    #[must_use]
+    pub fn from_oklab(lab: Oklab, a: f32) -> Self {
+        Self::from_linear_rgb(lab.to_linear_srgb(), a)
+    }
+
+    /// Convert this sRGB [`Color`] to polar [`Oklch`].
+    #[inline]
+    #[must_use]
+    pub fn to_oklch(self) -> Oklch {
+        self.to_oklab().to_oklch()
+    }
+
+    /// Convert polar [`Oklch`] back into a clamped sRGB [`Color`] with alpha `a`.
+    #[inline]
+    #[must_use]
+    pub fn from_oklch(lch: Oklch, a: f32) -> Self {
+        Self::from_oklab(lch.to_oklab(), a)
+    }
+
+    /// Perceptually uniform interpolation between `self` and `other` in OKLab space
+    /// (`t` clamped to `0..=1`; alpha interpolated linearly).
+    #[inline]
+    #[must_use]
+    pub fn mix_oklab(self, other: Self, t: f32) -> Self {
+        let t = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let lab = self.to_oklab().lerp(other.to_oklab(), t);
+        let a0 = if self.0[3].is_finite() {
+            self.0[3].clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let a1 = if other.0[3].is_finite() {
+            other.0[3].clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        Self::from_oklab(lab, a0 + (a1 - a0) * t)
+    }
+
+    /// Adjust perceptual lightness (`-1..=1`), chroma scale (`0..=4`), and hue shift (degrees)
+    /// in a single zero-allocation OKLab round-trip.
+    #[inline]
+    #[must_use]
+    pub fn adjust_oklab(self, delta_l: f32, chroma_scale: f32, hue_shift_deg: f32) -> Self {
+        let adjusted = PerceptualAdjust {
+            hue_deg: hue_shift_deg,
+            saturation: chroma_scale,
+            lightness: delta_l,
+            vibrance: 0.0,
+        }
+        .apply(self.to_linear_rgb());
+        Self::from_linear_rgb(adjusted, self.0[3])
+    }
+
+    /// Convert this sRGB [`Color`] to linear Display P3 without gamut clipping.
+    #[inline]
+    #[must_use]
+    pub fn to_display_p3_linear(self) -> LinearRgb {
+        convert_space(
+            self.to_linear_rgb(),
+            ColorSpace::LinearSrgb,
+            ColorSpace::LinearDisplayP3,
+        )
+    }
+
+    /// Convert linear Display P3 back to a clamped sRGB [`Color`] with alpha `a`.
+    #[inline]
+    #[must_use]
+    pub fn from_display_p3_linear(rgb: LinearRgb, a: f32) -> Self {
+        Self::from_linear_rgb(
+            convert_space(rgb, ColorSpace::LinearDisplayP3, ColorSpace::LinearSrgb),
+            a,
+        )
+    }
+
+    /// CIE relative luminance `Y` (`0.0` black .. `1.0` white) in linear sRGB.
+    #[inline]
+    #[must_use]
+    pub fn relative_luminance(self) -> f32 {
+        self.to_linear_rgb()
+            .relative_luminance_srgb()
+            .clamp(0.0, 1.0)
+    }
+
+    /// WCAG 2.1 contrast ratio (`1.0..=21.0`) between `self` and `other`.
+    #[inline]
+    #[must_use]
+    pub fn contrast_ratio(self, other: Self) -> f32 {
+        let l1 = self.relative_luminance();
+        let l2 = other.relative_luminance();
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
     }
 }
 
@@ -692,5 +830,62 @@ mod tests {
                 assert_ne!(a.name, b.name);
             }
         }
+    }
+
+    #[test]
+    fn oklab_oklch_display_p3_and_contrast_round_trip_across_all_presets() {
+        for preset in THEME_PRESETS {
+            let tokens = (preset.build_tokens)();
+            for sample in [
+                tokens.bg_panel,
+                tokens.border_focused,
+                tokens.border_urgent,
+                tokens.text_primary,
+                tokens.accent,
+            ] {
+                let back = Color::from_oklab(sample.to_oklab(), sample.0[3]);
+                let back_lch = Color::from_oklch(sample.to_oklch(), sample.0[3]);
+                let back_p3 =
+                    Color::from_display_p3_linear(sample.to_display_p3_linear(), sample.0[3]);
+                for i in 0..4 {
+                    assert!(
+                        (back.0[i] - sample.0[i]).abs() < 1e-4,
+                        "{} oklab round-trip drifted on ch {i}",
+                        preset.name
+                    );
+                    assert!(
+                        (back_lch.0[i] - sample.0[i]).abs() < 1e-4,
+                        "{} oklch round-trip drifted on ch {i}",
+                        preset.name
+                    );
+                    assert!(
+                        (back_p3.0[i] - sample.0[i]).abs() < 1e-4,
+                        "{} p3 round-trip drifted on ch {i}",
+                        preset.name
+                    );
+                }
+            }
+            // Text primary must retain strong contrast over panel background across presets.
+            assert!(
+                tokens.text_primary.contrast_ratio(tokens.bg_panel) > 4.5,
+                "{} text/panel contrast unexpectedly low",
+                preset.name
+            );
+        }
+
+        // Perceptual OKLab mix endpoints and lightness monotonicity.
+        let a = Color::rgb_hex(0x1e1e2e, 0.5);
+        let b = Color::rgb_hex(0x89b4fa, 1.0);
+        let mid = a.mix_oklab(b, 0.5);
+        assert!((mid.0[3] - 0.75).abs() < 1e-5);
+        assert!(mid.to_oklab().l > a.to_oklab().l && mid.to_oklab().l < b.to_oklab().l);
+
+        // Brighter adjustment increases OKLab lightness cleanly.
+        let hover = a.adjust_oklab(0.08, 1.0, 0.0);
+        assert!(hover.to_oklab().l > a.to_oklab().l + 0.05);
+
+        // Black vs white contrast ratio is 21.0.
+        let ratio = Color::rgba(1.0, 1.0, 1.0, 1.0).contrast_ratio(Color::rgba(0.0, 0.0, 0.0, 1.0));
+        assert!((ratio - 21.0).abs() < 1e-4, "bw contrast={ratio}");
     }
 }
