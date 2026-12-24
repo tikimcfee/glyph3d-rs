@@ -12,6 +12,10 @@ use crate::error::{SimIoError, SimIoKind, SimResult};
 /// Sector granularity (in bytes) used for sector-subset reordering and intra-sector tear cuts.
 pub const SIMFS_SECTOR: usize = 512;
 
+/// Safe virtual per-file byte cap applied when [`SimFsFaults::space`] is `0` (unlimited),
+/// preventing host OOM aborts on huge sparse offsets or `truncate` lengths.
+pub const SIMFS_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Maximum symlink expansions allowed during path resolution before failing with [`SimIoKind::Loop`].
 const MAX_SYMLINKS: usize = 40;
 
@@ -358,6 +362,13 @@ impl MemTree {
 }
 
 #[derive(Clone, Debug)]
+struct DeferredDir {
+    path: String,
+    id: u64,
+    required_targets: Vec<(String, u64)>,
+}
+
+#[derive(Clone, Debug)]
 struct SimBarrier {
     live: MemTree,
     ino: BTreeMap<String, u64>,
@@ -365,6 +376,7 @@ struct SimBarrier {
     pending_exchanges: Vec<SimExchange>,
     same_parent_origins: Vec<SimOrigin>,
     next_seq: u64,
+    next_id: u64,
     dir: String,
     id: u64,
     bytes: Vec<u8>,
@@ -419,6 +431,7 @@ pub struct SimFs {
     write_ops: u64,
     ordered_epoch: u64,
     barriers: Vec<SimBarrier>,
+    deferred_dirs: Vec<DeferredDir>,
     edges: u64,
     cut_at: u64,
     cut_before: bool,
@@ -469,6 +482,7 @@ impl SimFs {
             write_ops: 0,
             ordered_epoch: 0,
             barriers: Vec::new(),
+            deferred_dirs: Vec::new(),
             edges: 0,
             cut_at: 0,
             cut_before: false,
@@ -689,6 +703,7 @@ impl SimFs {
                 store_mtime(&mut fs.mtime_by_id, id, fs.clock_ns);
             }
             fs.dirs_land();
+            fs.record_deferred_dir(&p, id);
             fs.edge_done()?;
             Ok(())
         })
@@ -702,13 +717,18 @@ impl SimFs {
             fs.edge()?;
             fs.check_meta_fault(path)?;
             let created = mem_tree_make_dir_all(&mut fs.live, path)?;
+            let mut created_ids = Vec::with_capacity(created.len());
             for dir in created {
                 let id = fs.bind(&dir);
                 if fs.clock_ns != 0 {
                     store_mtime(&mut fs.mtime_by_id, id, fs.clock_ns);
                 }
+                created_ids.push((dir, id));
             }
             fs.dirs_land();
+            for (dir, id) in created_ids {
+                fs.record_deferred_dir(&dir, id);
+            }
             fs.edge_done()?;
             Ok(())
         })
@@ -1390,6 +1410,7 @@ impl SimFs {
                     pending_exchanges: fs.pending_exchanges.clone(),
                     same_parent_origins: fs.same_parent_origins.clone(),
                     next_seq: fs.next_seq,
+                    next_id: fs.next_id,
                     dir,
                     id: if d.dir { 0 } else { d.id },
                     bytes,
@@ -1597,14 +1618,14 @@ impl SimFs {
                 self.sync_dir_with(&d, None, SimMtimeMode::Skip);
             }
         }
-        let disk_keys: Vec<String> = self.disk.files.keys().cloned().collect();
-        for k in disk_keys {
-            let id = self.disk_ino.get(&k).copied().unwrap_or(0);
-            if let Some(cur) = self.live_bytes_of(&k, id) {
-                if let Some(base) = self.dirty_base(&k, &cur) {
+        for (id, aliases) in self.dirty_disk_inodes() {
+            if let Some(cur) = self.live_bytes_of(&aliases[0], id) {
+                if let Some(base) = self.dirty_base(&aliases[0], &cur) {
                     r = mix64(r.wrapping_add(SIMFS_MIX));
                     let torn = simfs_cut(base, cur, r, subsector);
-                    self.disk.files.insert(k, torn);
+                    for k in aliases {
+                        self.disk.files.insert(k, torn.clone());
+                    }
                 }
             }
         }
@@ -1628,13 +1649,13 @@ impl SimFs {
                 self.sync_dir_with(&d, None, SimMtimeMode::Skip);
             }
         }
-        let disk_keys: Vec<String> = self.disk.files.keys().cloned().collect();
-        for k in disk_keys {
-            let id = self.disk_ino.get(&k).copied().unwrap_or(0);
-            if let Some(cur) = self.live_bytes_of(&k, id) {
-                if let Some(base) = self.dirty_base(&k, &cur) {
+        for (id, aliases) in self.dirty_disk_inodes() {
+            if let Some(cur) = self.live_bytes_of(&aliases[0], id) {
+                if let Some(base) = self.dirty_base(&aliases[0], &cur) {
                     let torn = simfs_cut_with(base, cur, subsector, |n| choices.pick(n));
-                    self.disk.files.insert(k, torn);
+                    for k in aliases {
+                        self.disk.files.insert(k, torn.clone());
+                    }
                 }
             }
         }
@@ -1728,6 +1749,14 @@ impl SimFs {
         self.ops += 1;
         if self.faults.eio_at != 0 && self.ops == self.faults.eio_at {
             return Err(SimIoError::new(SimIoKind::Io, path));
+        }
+        let max_allowed = if self.faults.space > 0 {
+            self.faults.space.min(SIMFS_MAX_FILE_BYTES)
+        } else {
+            SIMFS_MAX_FILE_BYTES
+        };
+        if new_size > max_allowed {
+            return Err(SimIoError::new(SimIoKind::NoSpace, path));
         }
         if self.faults.space > 0 {
             let mut used: u64 = 0;
@@ -2159,6 +2188,10 @@ impl SimFs {
             self.disk_link_ino
                 .get(p)
                 .is_some_and(|&d| d != id && self.ino.get(p) == Some(&d))
+        } else if self.disk.dirs.contains(p) && self.live.dirs.contains(p) {
+            self.disk_dir_ino
+                .get(p)
+                .is_some_and(|&d| d != id && self.ino.get(p) == Some(&d))
         } else {
             false
         }
@@ -2200,10 +2233,36 @@ impl SimFs {
         })
     }
 
+    fn clear_disk_leaf(&mut self, k: &str) {
+        self.disk.files.remove(k);
+        self.disk_ino.remove(k);
+        self.disk.links.remove(k);
+        self.disk_link_ino.remove(k);
+    }
+
+    fn is_post_barrier_dir(&self, k: &str, cutoff_id: Option<u64>) -> bool {
+        cutoff_id.is_some_and(|c| {
+            self.disk.dirs.contains(k) && self.disk_dir_ino.get(k).is_some_and(|&id| id > c)
+        })
+    }
+
+    fn pending_dir_targets(&self) -> Vec<String> {
+        let mut targets = Vec::with_capacity(self.pending.len());
+        for r in &self.pending {
+            if let Some(to) = self.key_of_ino(r.id) {
+                if self.live.dirs.contains(&to) {
+                    targets.push(to);
+                }
+            }
+        }
+        targets
+    }
+
     fn ensure_disk_dir_ancestors(&mut self, dir: &str) {
         let mut cur = dir.to_owned();
         loop {
             if self.live.dirs.contains(&cur) && self.disk.dirs.insert(cur.clone()) {
+                self.clear_disk_leaf(&cur);
                 let id = self.bind(&cur);
                 self.disk_dir_ino.insert(cur.clone(), id);
             }
@@ -2233,6 +2292,9 @@ impl SimFs {
 
     fn land_file(&mut self, k: &str) {
         let id = self.bind(k);
+        if !is_root(k) && self.disk.dirs.contains(k) {
+            self.land_drop(k);
+        }
         self.disk.links.remove(k);
         self.disk_link_ino.remove(k);
         let bytes = self.synced.get(&id).cloned().unwrap_or_default();
@@ -2242,6 +2304,9 @@ impl SimFs {
 
     fn land_link(&mut self, k: &str, mtime_mode: SimMtimeMode) {
         let id = self.bind(k);
+        if !is_root(k) && self.disk.dirs.contains(k) {
+            self.land_drop(k);
+        }
         self.disk.files.remove(k);
         self.disk_ino.remove(k);
         let target = self.live.links.get(k).cloned().unwrap_or_default();
@@ -2270,6 +2335,7 @@ impl SimFs {
     }
 
     fn land_dir_id(&mut self, k: &str, id: u64) {
+        self.clear_disk_leaf(k);
         self.disk.dirs.insert(k.to_owned());
         let replaced = self.disk_dir_ino.get(k).is_some_and(|&prev| prev != id);
         if replaced {
@@ -2284,8 +2350,8 @@ impl SimFs {
         self.land_dir_id(k, id);
     }
 
-    fn rename_place_one(&mut self, to: &str, mtime_mode: SimMtimeMode) {
-        if !self.live.has_entry(to) {
+    fn rename_place_one(&mut self, to: &str, mtime_mode: SimMtimeMode, cutoff_id: Option<u64>) {
+        if !self.live.has_entry(to) || self.is_post_barrier_dir(to, cutoff_id) {
             return;
         }
         let parent = parent_of(to).to_owned();
@@ -2329,34 +2395,41 @@ impl SimFs {
         }
     }
 
-    fn rename_place(&mut self, id: u64, mtime_mode: SimMtimeMode) {
+    fn rename_place(&mut self, id: u64, mtime_mode: SimMtimeMode, cutoff_id: Option<u64>) {
         for to in self.keys_of_ino(id) {
-            self.rename_place_one(&to, mtime_mode);
+            self.rename_place_one(&to, mtime_mode, cutoff_id);
         }
     }
 
-    fn dirs_land(&mut self) {
-        if self.pending.is_empty() {
-            let dirs: Vec<String> = self.live.dirs.iter().cloned().collect();
-            for d in dirs {
-                if self.disk.dirs.insert(d.clone()) {
-                    let id = self.bind(&d);
-                    self.disk_dir_ino.insert(d, id);
-                }
-            }
+    fn record_deferred_dir(&mut self, d: &str, id: u64) {
+        if self.barriers.is_empty() || is_root(d) || self.disk_dir_ino.get(d) == Some(&id) {
             return;
         }
-        let mut targets = Vec::with_capacity(self.pending.len());
-        for r in &self.pending {
-            if let Some(to) = self.key_of_ino(r.id) {
-                if self.live.dirs.contains(&to) {
-                    targets.push(to);
+        let mut required_targets = Vec::new();
+        for t in self.pending_dir_targets() {
+            if simfs_under(d, &t) {
+                if let Some(&tid) = self.ino.get(&t) {
+                    required_targets.push((t, tid));
                 }
             }
         }
+        self.deferred_dirs.push(DeferredDir {
+            path: d.to_owned(),
+            id,
+            required_targets,
+        });
+    }
+
+    fn dirs_land(&mut self) {
+        let targets = if self.pending.is_empty() {
+            Vec::new()
+        } else {
+            self.pending_dir_targets()
+        };
         let dirs: Vec<String> = self.live.dirs.iter().cloned().collect();
         for d in dirs {
             if !targets.iter().any(|t| simfs_under(&d, t)) && self.disk.dirs.insert(d.clone()) {
+                self.clear_disk_leaf(&d);
                 let id = self.bind(&d);
                 self.disk_dir_ino.insert(d, id);
             }
@@ -2364,10 +2437,20 @@ impl SimFs {
     }
 
     fn sync_dir(&mut self, dir: &str) {
-        self.sync_dir_with(dir, None, SimMtimeMode::Sync);
+        self.sync_dir_with_cutoff(dir, None, SimMtimeMode::Sync, None);
     }
 
     fn sync_dir_with(&mut self, dir: &str, displaced_id: Option<u64>, mtime_mode: SimMtimeMode) {
+        self.sync_dir_with_cutoff(dir, displaced_id, mtime_mode, None);
+    }
+
+    fn sync_dir_with_cutoff(
+        &mut self,
+        dir: &str,
+        displaced_id: Option<u64>,
+        mtime_mode: SimMtimeMode,
+        cutoff_id: Option<u64>,
+    ) {
         let mut rs = std::mem::take(&mut self.pending);
         let exs = std::mem::take(&mut self.pending_exchanges);
         let mut ids = BTreeSet::new();
@@ -2406,7 +2489,11 @@ impl SimFs {
                     }
                 }
                 for k in &self.disk.dirs {
-                    if !is_root(k) && parent_of(k) == sd && !self.live.dirs.contains(k) {
+                    if !is_root(k)
+                        && parent_of(k) == sd
+                        && !self.live.dirs.contains(k)
+                        && !self.is_post_barrier_dir(k, cutoff_id)
+                    {
                         for r in &rs {
                             if self.rename_active(r)
                                 && !ids.contains(&r.id)
@@ -2557,7 +2644,9 @@ impl SimFs {
                     unlanded_origins.push(r);
                 }
             } else if ids.contains(&rid) {
-                if !self.disk_matches_other_live(&r.from, rid) {
+                if !self.disk_matches_other_live(&r.from, rid)
+                    && !self.is_post_barrier_dir(&r.from, cutoff_id)
+                {
                     self.land_drop(&r.from);
                 }
                 if landed_seen.insert(rid) {
@@ -2579,7 +2668,7 @@ impl SimFs {
         }
 
         for id in landed_ids {
-            self.rename_place(id, mtime_mode);
+            self.rename_place(id, mtime_mode, cutoff_id);
         }
         self.dirs_land();
 
@@ -2599,7 +2688,12 @@ impl SimFs {
                 .disk
                 .dirs
                 .iter()
-                .filter(|k| !is_root(k) && parent_of(k) == sd && !self.live.dirs.contains(*k))
+                .filter(|k| {
+                    !is_root(k)
+                        && parent_of(k) == sd
+                        && !self.live.dirs.contains(*k)
+                        && !self.is_post_barrier_dir(k, cutoff_id)
+                })
                 .cloned()
                 .collect();
             for k in stale_dirs {
@@ -2613,7 +2707,9 @@ impl SimFs {
                 .cloned()
                 .collect();
             for k in live_files {
-                self.land_file(&k);
+                if !self.is_post_barrier_dir(&k, cutoff_id) {
+                    self.land_file(&k);
+                }
             }
             let live_dirs: Vec<String> = self
                 .live
@@ -2623,7 +2719,9 @@ impl SimFs {
                 .cloned()
                 .collect();
             for k in live_dirs {
-                self.land_dir(&k);
+                if !self.is_post_barrier_dir(&k, cutoff_id) {
+                    self.land_dir(&k);
+                }
             }
             self.disk_link_ino.retain(|k, _| {
                 !(parent_of(k) == sd
@@ -2641,7 +2739,9 @@ impl SimFs {
                 .cloned()
                 .collect();
             for k in live_links {
-                self.land_link(&k, mtime_mode);
+                if !self.is_post_barrier_dir(&k, cutoff_id) {
+                    self.land_link(&k, mtime_mode);
+                }
             }
         }
 
@@ -2677,6 +2777,13 @@ impl SimFs {
 
     fn apply_barrier(&mut self, b: SimBarrier) {
         if !b.dir.is_empty() {
+            let cutoff = b.next_id;
+            let post_dirs: Vec<(String, u64)> = self
+                .disk_dir_ino
+                .iter()
+                .filter(|(d, &id)| id > cutoff && self.disk.dirs.contains(*d))
+                .map(|(d, &id)| (d.clone(), id))
+                .collect();
             let saved_live = self.live.clone();
             let saved_ino = self.ino.clone();
             let saved_pending = self.pending.clone();
@@ -2711,9 +2818,11 @@ impl SimFs {
             self.same_parent_origins = active_origins.clone();
             self.mtime_by_id = b.mtime_by_id;
 
-            self.sync_dir(&b.dir);
+            self.sync_dir_with_cutoff(&b.dir, None, SimMtimeMode::Sync, Some(cutoff));
             if let Some(ns) = b.dir_mtime {
-                if self.disk.dirs.contains(&b.dir) {
+                if self.disk.dirs.contains(&b.dir)
+                    && !self.is_post_barrier_dir(&b.dir, Some(cutoff))
+                {
                     if let Some(&id) = b.ino.get(&b.dir) {
                         self.land_dir_id(&b.dir, id);
                         self.apply_disk_mtime(id, Some(ns));
@@ -2745,6 +2854,31 @@ impl SimFs {
                 .into_iter()
                 .filter(|o| !has_origin(&active_origins, o) || has_origin(&still_origins, o))
                 .collect();
+
+            // Re-land post-barrier directories created over (or under) a pre-barrier directory
+            // that this barrier just removed or renamed away.
+            let deferred_snapshot = self.deferred_dirs.clone();
+            for entry in &deferred_snapshot {
+                if entry.id > cutoff
+                    && !self.disk.dirs.contains(&entry.path)
+                    && self.disk.dirs.contains(parent_of(&entry.path))
+                    && entry
+                        .required_targets
+                        .iter()
+                        .all(|(t, tid)| self.disk_dir_ino.get(t) == Some(tid))
+                {
+                    self.clear_disk_leaf(&entry.path);
+                    self.disk.dirs.insert(entry.path.clone());
+                    self.disk_dir_ino.insert(entry.path.clone(), entry.id);
+                }
+            }
+            for (d, id) in post_dirs {
+                if !self.disk.dirs.contains(&d) && self.disk.dirs.contains(parent_of(&d)) {
+                    self.clear_disk_leaf(&d);
+                    self.disk.dirs.insert(d.clone());
+                    self.disk_dir_ino.insert(d, id);
+                }
+            }
         } else if b.id != 0 {
             self.synced.insert(b.id, b.bytes.clone());
             store_aliases(&mut self.disk.files, &self.disk_ino, b.id, &b.bytes);
@@ -2760,6 +2894,7 @@ impl SimFs {
         for b in bars {
             self.apply_barrier(b);
         }
+        self.deferred_dirs.clear();
         self.prune();
     }
 
@@ -2814,6 +2949,7 @@ impl SimFs {
         for b in bars.into_iter().take(keep) {
             self.apply_barrier(b);
         }
+        self.deferred_dirs.clear();
     }
 
     fn prune(&mut self) {
@@ -2865,6 +3001,17 @@ impl SimFs {
         }
     }
 
+    fn dirty_disk_inodes(&self) -> BTreeMap<u64, Vec<String>> {
+        let mut by_ino: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+        for k in self.disk.files.keys() {
+            let id = self.disk_ino.get(k).copied().unwrap_or(0);
+            if id != 0 {
+                by_ino.entry(id).or_default().push(k.clone());
+            }
+        }
+        by_ino
+    }
+
     fn live_bytes_of(&self, k: &str, id: u64) -> Option<Vec<u8>> {
         if id != 0 && self.ino.get(k) == Some(&id) {
             return Some(self.live.files.get(k).cloned().unwrap_or_default());
@@ -2903,11 +3050,14 @@ impl SimFs {
         self.files_by_id.clear();
         self.diverged_inodes.clear();
         for (k, &id) in &self.ino {
-            if self.files_by_id.contains_key(&id) {
-                self.diverged_inodes.insert(id);
-            }
             let bytes = self.disk.files.get(k).cloned().unwrap_or_default();
-            self.files_by_id.insert(id, bytes);
+            if let Some(prev) = self.files_by_id.get(&id) {
+                if prev != &bytes {
+                    self.diverged_inodes.insert(id);
+                }
+            } else {
+                self.files_by_id.insert(id, bytes);
+            }
         }
         self.disk_dir_ino.retain(|k, _| self.disk.dirs.contains(k));
         let dirs: Vec<String> = self.live.dirs.iter().cloned().collect();
@@ -2936,6 +3086,7 @@ impl SimFs {
         }
         self.mtime_by_id = self.disk_mtime.clone();
         self.barriers.clear();
+        self.deferred_dirs.clear();
         self.pending.clear();
         self.pending_exchanges.clear();
         self.same_parent_origins.clear();
@@ -2955,7 +3106,7 @@ impl SimFs {
 /// 2. Replays a post-completion crash for every seed in `crash_seeds` (catching unsynced writes
 ///    or directory entries even after `workload` returned `Ok(())`).
 /// 3. For every `(edge in 1..=N, before in [true, false], seed in crash_seeds)`, replays `workload`
-///    with `arm_cut(edge, before)`, crashes with `seed`, and verifies `check_recovered(&fs)`.
+///    with `arm_cut(edge, before)`, crashes with `seed`, and verifies `check_recovered(&mut fs)`.
 pub fn run_cut_sweep<W, C>(
     faults: SimFsFaults,
     crash_seeds: &[u64],
@@ -2964,7 +3115,7 @@ pub fn run_cut_sweep<W, C>(
 ) -> CutSweepResult
 where
     W: FnMut(&mut SimFs) -> SimResult<()>,
-    C: FnMut(&SimFs) -> Result<(), String>,
+    C: FnMut(&mut SimFs) -> Result<(), String>,
 {
     let mut base_fs = SimFs::new(faults);
     base_fs.arm_cut(0, false);
@@ -3002,7 +3153,7 @@ where
             }
             Ok(()) => {
                 fs.crash(seed);
-                if let Err(msg) = check_recovered(&fs) {
+                if let Err(msg) = check_recovered(&mut fs) {
                     passed = false;
                     if first_failure.is_none() {
                         first_failure = Some((0, true, seed, msg));
@@ -3033,7 +3184,7 @@ where
                     }
                 } else {
                     fs.crash(seed);
-                    if let Err(msg) = check_recovered(&fs) {
+                    if let Err(msg) = check_recovered(&mut fs) {
                         passed = false;
                         if first_failure.is_none() {
                             first_failure = Some((edge, before, seed, msg));
@@ -3087,7 +3238,7 @@ fn simfs_first_diff(base: &[u8], cur: &[u8], lo: usize, hi: usize) -> usize {
 /// - `2`: prefix tear at `[first_diff..=cur.len()]` over `base` tail
 /// - `3`: random 512 B sector subset of differing sectors
 /// - `4` (when `subsector_tear == true`): pick one differing 512 B sector and tear mid-sector at
-///   `[first_diff + 1..=hi]`
+///   `first + 1..hi` when `span > 1` (or `hi` when `span == 1`)
 /// - last mode (when `cur.len() > base.len()`): zero-extend `base` to `cur.len()`
 fn simfs_cut_with<F: FnMut(u64) -> u64>(
     base: Vec<u8>,

@@ -203,9 +203,11 @@ fn sim_host_combined_fs_net_clock_replays_bit_for_bit_strict() {
     assert!(summary_explore.final_now_ns > 0);
 
     let draws = explore.draws().to_vec();
+    let bounds = explore.bounds().to_vec();
     assert!(!draws.is_empty());
+    assert_eq!(draws.len(), bounds.len());
 
-    let mut strict = SimHost::replaying_strict(draws);
+    let mut strict = SimHost::replaying_strict_with_bounds(draws, bounds);
     let summary_replay = run_distributed_wal_scenario(&mut strict);
 
     assert_eq!(summary_explore, summary_replay);
@@ -279,8 +281,17 @@ fn sim_io_error_converts_cleanly_to_std_io_error() {
         assert_eq!(io_err.kind(), expected_io_kind);
     }
 
-    // Verify reset_seeded clears all subsystems cleanly.
-    let mut host = SimHost::seeded(1);
+    // Verify reset_seeded clears state across all subsystems while preserving BOTH FS & Net faults (D4).
+    let fs_faults = SimFsFaults {
+        subsector_tear: true,
+        ..SimFsFaults::clean()
+    };
+    let net_faults = NetFaults {
+        short_io: true,
+        base_delay_ns: 500,
+        ..NetFaults::none()
+    };
+    let mut host = SimHost::with_faults(SimTape::fresh(1), fs_faults, net_faults);
     host.advance_ms(42);
     host.fs.write_atomic("/x", b"hi").unwrap();
     let _ = host.net.socketpair(true);
@@ -292,5 +303,7 @@ fn sim_io_error_converts_cleanly_to_std_io_error() {
     assert_eq!(host.net.open_socket_count(), 0);
     assert_eq!(host.env.get("K"), None);
     assert!(host.draws().is_empty());
+    assert_eq!(host.fs.faults(), fs_faults);
+    assert_eq!(host.net.faults(), net_faults);
     let _ = SimTape::fresh(0);
 }

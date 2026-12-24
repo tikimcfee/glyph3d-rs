@@ -5,14 +5,14 @@
 //! (`std/sim/{env,fs,net}.blood`; see `NOTICE`).
 //!
 //! ## Architecture
-//! - [`mod@env`]: [`ChoiceSource`] trait (choice `0` = healthy, for automatic ShortLex shrinking with
-//!   `glyph-verify::Tape`), built-in [`SimTape`], monotonic virtual [`SimClock`], and [`SimEnv`].
+//! - [`mod@env`]: [`ChoiceSource`] trait (choice `0` = healthy, for automatic ShortLex shrinking),
+//!   built-in [`SimTape`], monotonic virtual [`SimClock`], and [`SimEnv`].
 //! - [`fs`]: two-tier crash-consistent virtual filesystem ([`SimFs`]) with `fsync`/dir-fsync
 //!   durability barriers, volatile ordered write barriers, file/byte-range locks, deterministic
 //!   mutating-edge cuts ([`run_cut_sweep`]), and **intra-512 B subsector write tears**.
 //! - [`net`]: deterministic virtual IPv4/IPv6/local stream & datagram network ([`SimNet`]) plus
 //!   virtual-clock level/edge-triggered [`SimPoll`] with directional/symmetric partitions and
-//!   tape-driven short-I/O (`I10`), `EAGAIN`, drop, delay/jitter, reorder, and reset faults.
+//!   tape-driven partial-I/O, `EAGAIN`, datagram drop/reorder, delay/jitter, and reset faults.
 //! - [`SimHost`]: single-owner bundle wiring one [`SimTape`] + one [`SimClock`] across [`SimFs`],
 //!   [`SimNet`], and [`SimEnv`] so entire distributed FS + network + clock scenarios replay
 //!   bit-for-bit from one recorded draw sequence.
@@ -30,7 +30,7 @@ pub use env::{mix64, ChoiceSource, SimClock, SimEnv, SimTape, TapeMode, SPLITMIX
 pub use error::{SimIoError, SimIoKind, SimResult};
 pub use fs::{
     run_cut_sweep, CutSweepResult, DirEntry, FileKind, FlockMode, OpenHow, SimFs, SimFsFaults,
-    SimStat, SyncMode, SIMFS_SECTOR,
+    SimStat, SyncMode, SIMFS_MAX_FILE_BYTES, SIMFS_SECTOR,
 };
 pub use net::{
     DatagramInfo, Endpoint, Interest, LocalPartition, NetFaults, Partition, PollEvent, ReadySet,
@@ -78,6 +78,16 @@ impl SimHost {
     pub fn replaying_strict(draws: Vec<u64>) -> Self {
         Self::with_faults(
             SimTape::replaying_strict(draws),
+            SimFsFaults::clean(),
+            NetFaults::none(),
+        )
+    }
+
+    /// Create a strict-replay simulation host verifying both draw values and draw bounds.
+    #[must_use]
+    pub fn replaying_strict_with_bounds(draws: Vec<u64>, bounds: Vec<u64>) -> Self {
+        Self::with_faults(
+            SimTape::replaying_strict_with_bounds(draws, bounds),
             SimFsFaults::clean(),
             NetFaults::none(),
         )
@@ -154,6 +164,30 @@ impl SimHost {
         self.net.connect(addr, now, &mut self.tape)
     }
 
+    /// Initiate a nonblocking connect to `addr` using this host's clock and shared tape.
+    pub fn net_connect_nonblocking(&mut self, addr: SimAddr) -> SimResult<(i32, bool)> {
+        let now = self.clock.now_ns();
+        self.net.connect_nonblocking(addr, now, &mut self.tape)
+    }
+
+    /// Finish a pending nonblocking connect using this host's clock.
+    pub fn net_connect_finish(&mut self, fd: i32) -> SimResult<()> {
+        let now = self.clock.now_ns();
+        self.net.connect_finish(fd, now)
+    }
+
+    /// Close a virtual socket using this host's clock.
+    pub fn net_close(&mut self, fd: i32) -> SimResult<()> {
+        let now = self.clock.now_ns();
+        self.net.close(fd, now)
+    }
+
+    /// Query buffered readable bytes on a stream socket at this host's current virtual time.
+    pub fn net_readable_bytes(&mut self, fd: i32) -> SimResult<usize> {
+        let now = self.clock.now_ns();
+        self.net.readable_bytes(fd, now)
+    }
+
     /// Send bytes on a stream socket using this host's clock and shared tape.
     pub fn net_send(&mut self, fd: i32, bytes: &[u8]) -> SimResult<usize> {
         let now = self.clock.now_ns();
@@ -201,6 +235,12 @@ impl SimHost {
         self.tape.draws()
     }
 
+    /// Recorded draw bounds from exploration mode.
+    #[must_use]
+    pub fn bounds(&self) -> &[u64] {
+        self.tape.bounds()
+    }
+
     /// Strict replay drift diagnostic from [`Self::tape`].
     #[must_use]
     pub fn check_exact(&self) -> Option<String> {
@@ -208,6 +248,7 @@ impl SimHost {
     }
 
     /// Reset clock, env, fs, and net while re-seeding the tape with `seed`.
+    /// Preserves both [`SimFsFaults`] and [`NetFaults`] policies so seed loops reuse one host.
     pub fn reset_seeded(&mut self, seed: u64) {
         self.tape.reset_seed(seed);
         self.clock.reset();

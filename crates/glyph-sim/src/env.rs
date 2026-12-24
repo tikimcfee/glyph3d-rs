@@ -29,8 +29,8 @@ pub const fn mix64(mut x: u64) -> u64 {
 /// - `pick(bound)` returns a value in `0..bound` (when `bound == 0`, clamps to `1` and returns `0`).
 /// - **Choice `0` always selects the healthy / minimal / no-fault outcome** so ShortLex shrinking
 ///   eliminates irrelevant faults automatically.
-/// - External verification crates (e.g. `glyph-verify::Tape`) implement this trait in 3 lines to
-///   drive and shrink `SimFs` + `SimNet` runs directly.
+/// - External verification crates (e.g. a ShortLex tape shrinker) implement this trait in 3 lines
+///   to drive and shrink `SimFs` + `SimNet` runs directly.
 pub trait ChoiceSource {
     /// Draw one uniform-or-replayed choice in `0..bound` (`bound == 0` returns `0`).
     fn pick(&mut self, bound: u64) -> u64;
@@ -94,6 +94,8 @@ pub struct SimTape {
     seed: u64,
     rng_state: u64,
     draws: Vec<u64>,
+    recorded_bounds: Vec<u64>,
+    expected_bounds: Option<Vec<u64>>,
     cursor: usize,
     strict_drift: Option<String>,
 }
@@ -107,6 +109,8 @@ impl SimTape {
             seed,
             rng_state: seed,
             draws: Vec::new(),
+            recorded_bounds: Vec::new(),
+            expected_bounds: None,
             cursor: 0,
             strict_drift: None,
         }
@@ -120,6 +124,8 @@ impl SimTape {
             seed: 0,
             rng_state: 0,
             draws,
+            recorded_bounds: Vec::new(),
+            expected_bounds: None,
             cursor: 0,
             strict_drift: None,
         }
@@ -134,8 +140,33 @@ impl SimTape {
             seed: 0,
             rng_state: 0,
             draws,
+            recorded_bounds: Vec::new(),
+            expected_bounds: None,
             cursor: 0,
             strict_drift: None,
+        }
+    }
+
+    /// Create a strict replay tape over `(draws, bounds)` that also flags any caller whose
+    /// `pick(bound)` argument differs from the recorded bound at the same draw index.
+    #[must_use]
+    pub fn replaying_strict_with_bounds(draws: Vec<u64>, bounds: Vec<u64>) -> Self {
+        let len_mismatch = (draws.len() != bounds.len()).then(|| {
+            format!(
+                "strict tape bounds length {} does not match draws length {}",
+                bounds.len(),
+                draws.len()
+            )
+        });
+        Self {
+            mode: TapeMode::ReplayStrict,
+            seed: 0,
+            rng_state: 0,
+            draws,
+            recorded_bounds: Vec::new(),
+            expected_bounds: Some(bounds),
+            cursor: 0,
+            strict_drift: len_mismatch,
         }
     }
 
@@ -145,6 +176,8 @@ impl SimTape {
         self.seed = seed;
         self.rng_state = seed;
         self.draws.clear();
+        self.recorded_bounds.clear();
+        self.expected_bounds = None;
         self.cursor = 0;
         self.strict_drift = None;
     }
@@ -155,6 +188,8 @@ impl SimTape {
         self.seed = 0;
         self.rng_state = 0;
         self.draws = draws;
+        self.recorded_bounds.clear();
+        self.expected_bounds = None;
         self.cursor = 0;
         self.strict_drift = None;
     }
@@ -165,8 +200,15 @@ impl SimTape {
         self.seed = 0;
         self.rng_state = 0;
         self.draws = draws;
+        self.recorded_bounds.clear();
+        self.expected_bounds = None;
         self.cursor = 0;
         self.strict_drift = None;
+    }
+
+    /// Replace this tape with a strict replay stream checking both draw values and draw bounds.
+    pub fn load_strict_with_bounds(&mut self, draws: Vec<u64>, bounds: Vec<u64>) {
+        *self = Self::replaying_strict_with_bounds(draws, bounds);
     }
 
     /// Current operating mode.
@@ -185,6 +227,12 @@ impl SimTape {
     #[must_use]
     pub fn draws(&self) -> &[u64] {
         &self.draws
+    }
+
+    /// Bounds passed to each `pick` call during exploration (normalized with `0 -> 1`).
+    #[must_use]
+    pub fn bounds(&self) -> &[u64] {
+        &self.recorded_bounds
     }
 
     /// Number of draws consumed so far.
@@ -245,6 +293,7 @@ impl ChoiceSource for SimTape {
             TapeMode::Explore => {
                 let v = self.next_bounded(b);
                 self.draws.push(v);
+                self.recorded_bounds.push(b);
                 self.cursor = self.draws.len();
                 v
             }
@@ -275,6 +324,15 @@ impl ChoiceSource for SimTape {
                 }
                 let raw = self.draws[idx];
                 self.cursor += 1;
+                if let Some(exp_bounds) = &self.expected_bounds {
+                    if let Some(&exp_b) = exp_bounds.get(idx) {
+                        if exp_b != b && self.strict_drift.is_none() {
+                            self.strict_drift = Some(format!(
+                                "strict tape replay bound drift at draw #{idx}: expected bound {exp_b}, got {b}"
+                            ));
+                        }
+                    }
+                }
                 if raw >= b {
                     if self.strict_drift.is_none() {
                         self.strict_drift = Some(format!(
@@ -471,6 +529,37 @@ mod tests {
         let mut t = SimTape::replaying_strict(vec![0, 1]);
         assert_eq!(t.pick(2), 0);
         assert!(t.check_exact().unwrap().contains("unread"));
+
+        // Bound drift caught by strict_with_bounds (D10)
+        let mut explore = SimTape::fresh(42);
+        let v = explore.pick(10);
+        assert!(v < 10);
+        let mut bound_strict = SimTape::replaying_strict_with_bounds(
+            explore.draws().to_vec(),
+            explore.bounds().to_vec(),
+        );
+        assert_eq!(bound_strict.pick(u64::MAX), v);
+        assert!(bound_strict.check_exact().unwrap().contains("bound drift"));
+
+        // Matching bounds pass strict_with_bounds cleanly
+        let mut ok_strict = SimTape::replaying_strict_with_bounds(
+            explore.draws().to_vec(),
+            explore.bounds().to_vec(),
+        );
+        assert_eq!(ok_strict.pick(10), v);
+        assert_eq!(ok_strict.check_exact(), None);
+    }
+
+    #[test]
+    fn uint_span_covers_inclusive_bounds_and_extremes() {
+        let mut t = SimTape::replaying(vec![0, 5]);
+        assert_eq!(t.uint_span(10, 15), 10);
+        assert_eq!(t.uint_span(10, 15), 15);
+
+        let mut extreme = SimTape::replaying(vec![0, 1, (1u64 << 32) - 1, (1u64 << 32) - 1]);
+        assert_eq!(extreme.uint_span(u64::MAX - 1, u64::MAX), u64::MAX - 1);
+        assert_eq!(extreme.uint_span(u64::MAX - 1, u64::MAX), u64::MAX);
+        assert_eq!(extreme.uint_span(0, u64::MAX), u64::MAX);
     }
 
     #[test]

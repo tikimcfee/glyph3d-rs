@@ -204,8 +204,9 @@ pub struct LocalPartition {
 /// healthy / full-I/O / zero-jitter / in-order / no-fault path.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NetFaults {
-    /// When `true`, caps individual stream/datagram transfers via `0 => full`, `1 => 1 byte`,
-    /// `2 => half`, `3 => 1 + pick(avail)`.
+    /// When `true`, caps individual stream transfers (`send` / `recv`) via `0 => full`,
+    /// `1 => 1 byte`, `2 => half`, `3 => 1 + pick(avail)`. Never truncates datagrams (datagram
+    /// `send_to` is atomic and `recv_from` only truncates on caller `max_len`).
     pub short_io: bool,
     /// Injects transient [`SimIoKind::WouldBlock`] on nonblocking operations (`0` = off, `1` =
     /// always, `>= 2` = 1-in-N with choice `0` healthy).
@@ -217,7 +218,9 @@ pub struct NetFaults {
     pub base_delay_ns: u64,
     /// Maximum uniform delivery jitter added to `base_delay_ns` (choice `0` = zero jitter).
     pub max_jitter_ns: u64,
-    /// Drops sent chunks/datagrams on the wire (`0` = off, `1` = always, `>= 2` = 1-in-N).
+    /// Drops sent datagrams on the wire (`0` = off, `1` = always, `>= 2` = 1-in-N with choice `0`
+    /// healthy). Applies ONLY to datagram sockets (`send_to` / connected datagram `send`), never
+    /// to TCP stream `send`.
     pub drop_one_in: u64,
     /// Forces [`SimIoKind::TimedOut`] on stream `connect` / `connect_nonblocking`.
     pub connect_timeout_one_in: u64,
@@ -303,6 +306,13 @@ impl ReadySet {
     #[must_use]
     pub const fn is_empty(self) -> bool {
         !self.readable && !self.writable && !self.hangup && !self.error
+    }
+
+    const fn has_rising_edge(self, prev: Self) -> bool {
+        (self.readable && !prev.readable)
+            || (self.writable && !prev.writable)
+            || (self.hangup && !prev.hangup)
+            || (self.error && !prev.error)
     }
 }
 
@@ -495,14 +505,16 @@ struct SimSocket {
     gen: u64,
     role: SockRole,
     nonblocking: bool,
-    rev: u64,
+    rx_edge_rev: u64,
+    tx_edge_rev: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct EdgeMark {
     gen: u64,
     ready: ReadySet,
-    rev: u64,
+    rx_edge_rev: u64,
+    tx_edge_rev: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -711,22 +723,32 @@ impl SimNet {
         self.partitions.len() + self.local_partitions.len()
     }
 
-    /// Reset all sockets, in-flight traffic, partitions, pollers, and faults while preserving
-    /// monotonic generation and poller-ID counters so stale handles can never collide.
+    /// Reset all sockets, in-flight traffic, partitions, and pollers while preserving the
+    /// configured [`NetFaults`] policy (matching [`crate::SimFs::reset`]) and monotonic
+    /// generation / poller-ID counters so stale handles can never collide.
     pub fn reset(&mut self) {
         let next_gen = self.next_gen;
         let next_poller_id = self.next_poller_id;
+        let faults = self.faults;
         *self = Self::new();
         self.next_gen = next_gen;
         self.next_poller_id = next_poller_id;
+        self.faults = faults;
     }
 
-    /// Earliest virtual delivery timestamp among in-flight chunks targeting live sockets.
+    /// Earliest virtual delivery timestamp among deliverable in-flight chunks targeting live
+    /// sockets. Stream chunks (`Data` / `Eof`) stalled behind an active partition are skipped so
+    /// polling never spins while partitioned.
     #[must_use]
     pub fn next_delivery_ns(&self) -> Option<u64> {
         let mut best: Option<u64> = None;
         for chunk in &self.in_flight {
             if !self.slot_matches(chunk.dst_fd, chunk.dst_gen) {
+                continue;
+            }
+            if matches!(chunk.kind, InFlightKind::Data(_) | InFlightKind::Eof)
+                && self.is_partitioned(&chunk.src_addr, &chunk.dst_addr)
+            {
                 continue;
             }
             best = Some(match best {
@@ -739,6 +761,11 @@ impl SimNet {
 
     /// Deliver all in-flight chunks whose `deliver_at_ns <= now_ns` in deterministic
     /// `(deliver_at_ns, seq)` order.
+    ///
+    /// Stream `Data` / `Eof` chunks encountering an active partition are held in `in_flight`
+    /// (preserving strict TCP FIFO without byte holes) and flush automatically once healed.
+    /// Datagrams are dropped when partitioned; pending `ConnectComplete` handshakes resolve to
+    /// [`SimIoKind::TimedOut`] when either direction is partitioned.
     pub fn deliver_due(&mut self, now_ns: u64) {
         if self.in_flight.is_empty() || now_ns < self.min_deliver_at_ns {
             return;
@@ -761,15 +788,30 @@ impl SimNet {
         self.min_deliver_at_ns = next_min;
         due.sort_by_key(|c| (c.deliver_at_ns, c.seq));
 
+        let mut stalled_streams: Vec<(i32, u64)> = Vec::new();
+
         for chunk in due {
-            if self.is_partitioned(&chunk.src_addr, &chunk.dst_addr) {
-                continue;
-            }
             if !self.slot_matches(chunk.dst_fd, chunk.dst_gen) {
                 continue;
             }
             if matches!(chunk.kind, InFlightKind::ConnectComplete) {
                 self.finish_pending_connect(chunk.dst_fd, chunk.dst_gen, now_ns);
+                continue;
+            }
+            let partitioned = self.is_partitioned(&chunk.src_addr, &chunk.dst_addr);
+            if matches!(chunk.kind, InFlightKind::Data(_) | InFlightKind::Eof) {
+                let dst_key = (chunk.dst_fd, chunk.dst_gen);
+                if partitioned || stalled_streams.contains(&dst_key) {
+                    if !stalled_streams.contains(&dst_key) {
+                        stalled_streams.push(dst_key);
+                    }
+                    if chunk.deliver_at_ns < self.min_deliver_at_ns {
+                        self.min_deliver_at_ns = chunk.deliver_at_ns;
+                    }
+                    self.in_flight.push(chunk);
+                    continue;
+                }
+            } else if partitioned {
                 continue;
             }
             let Some(idx) = self.slot_idx(chunk.dst_fd) else {
@@ -884,12 +926,10 @@ impl SimNet {
                     "accept on non-listening socket",
                 ));
             };
-            let peer = state
+            state
                 .pending
                 .pop_front()
-                .ok_or_else(|| SimIoError::new(SimIoKind::WouldBlock, "accept"))?;
-            sock.rev += 1;
-            peer
+                .ok_or_else(|| SimIoError::new(SimIoKind::WouldBlock, "accept"))?
         };
 
         if !self.slot_matches(accepted.fd, accepted.gen) {
@@ -1090,7 +1130,9 @@ impl SimNet {
     ///
     /// Preserves strict TCP FIFO delivery order via per-connection `last_tx_deliver_ns` even
     /// under `base_delay_ns` + `max_jitter_ns`, and honors `short_io`, `eagain_one_in`,
-    /// `reset_one_in`, `drop_one_in`, `shutdown_write` (`BrokenPipe`), and partitions.
+    /// `reset_one_in`, `shutdown_write` (`BrokenPipe`), and partitions (stalling stream bytes in
+    /// order until healed rather than dropping bytes mid-stream). `drop_one_in` applies only when
+    /// delegating to a connected datagram socket.
     pub fn send(
         &mut self,
         fd: i32,
@@ -1146,8 +1188,9 @@ impl SimNet {
                 if !conn.reset {
                     conn.reset = true;
                     reset_emit = make_reset_emit(conn, now_ns, dec.delay_ns, false);
+                    sock.rx_edge_rev += 1;
+                    sock.tx_edge_rev += 1;
                 }
-                sock.rev += 1;
                 None
             } else if conn.connect_pending {
                 return Err(SimIoError::new(
@@ -1192,22 +1235,23 @@ impl SimNet {
             return Err(SimIoError::new(SimIoKind::ConnectionReset, "send"));
         };
 
-        let drop_wire = dec.drop_chunk || self.is_partitioned(&plan.src_addr, &plan.dst_addr);
-        if !drop_wire {
-            if plan.deliver_at <= now_ns {
-                self.next_seq += 1;
-                self.deliver_stream_data_now(plan.dst_fd, plan.dst_gen, &bytes[..plan.moved]);
-            } else {
-                self.enqueue_or_deliver(
-                    plan.dst_fd,
-                    plan.dst_gen,
-                    plan.src_addr,
-                    plan.dst_addr,
-                    plan.deliver_at,
-                    now_ns,
-                    InFlightKind::Data(bytes[..plan.moved].to_vec()),
-                );
-            }
+        let partitioned = self.is_partitioned(&plan.src_addr, &plan.dst_addr);
+        if !partitioned
+            && plan.deliver_at <= now_ns
+            && (self.in_flight.is_empty() || !self.has_in_flight_for(plan.dst_fd, plan.dst_gen))
+        {
+            self.next_seq += 1;
+            self.deliver_stream_data_now(plan.dst_fd, plan.dst_gen, &bytes[..plan.moved]);
+        } else {
+            self.enqueue_or_deliver(
+                plan.dst_fd,
+                plan.dst_gen,
+                plan.src_addr,
+                plan.dst_addr,
+                plan.deliver_at,
+                now_ns,
+                InFlightKind::Data(bytes[..plan.moved].to_vec()),
+            );
         }
         Ok(plan.moved)
     }
@@ -1251,7 +1295,7 @@ impl SimNet {
         }
 
         let bound = avail.min(max_len);
-        let dec = draw_recv_decision(self.faults, bound, avail > 0, nonblocking, choices);
+        let dec = draw_recv_decision(self.faults, bound, avail > 0, nonblocking, true, choices);
         let mut reset_emit: Option<ResetEmit> = None;
 
         let result: SimResult<Vec<u8>> = {
@@ -1264,8 +1308,9 @@ impl SimNet {
                 if !conn.reset {
                     conn.reset = true;
                     reset_emit = make_reset_emit(conn, now_ns, 0, false);
+                    sock.rx_edge_rev += 1;
+                    sock.tx_edge_rev += 1;
                 }
-                sock.rev += 1;
                 Err(SimIoError::new(SimIoKind::ConnectionReset, "recv"))
             } else if conn.connect_pending {
                 Err(SimIoError::new(
@@ -1289,9 +1334,7 @@ impl SimNet {
                 if dec.short_limit > 0 && dec.short_limit < want {
                     want = dec.short_limit;
                 }
-                let out = conn.take_rx(want);
-                sock.rev += 1;
-                Ok(out)
+                Ok(conn.take_rx(want))
             }
         };
 
@@ -1344,7 +1387,7 @@ impl SimNet {
                 None
             } else {
                 conn.write_shut = true;
-                sock.rev += 1;
+                sock.tx_edge_rev += 1;
                 conn.peer.map(|p| {
                     let deliver_at = now_ns.saturating_add(delay_ns).max(conn.last_tx_deliver_ns);
                     conn.last_tx_deliver_ns = deliver_at;
@@ -1359,17 +1402,15 @@ impl SimNet {
         };
 
         if let Some((peer, src_addr, dst_addr, deliver_at)) = eof_emit {
-            if !self.is_partitioned(&src_addr, &dst_addr) {
-                self.enqueue_or_deliver(
-                    peer.fd,
-                    peer.gen,
-                    src_addr,
-                    dst_addr,
-                    deliver_at,
-                    now_ns,
-                    InFlightKind::Eof,
-                );
-            }
+            self.enqueue_or_deliver(
+                peer.fd,
+                peer.gen,
+                src_addr,
+                dst_addr,
+                deliver_at,
+                now_ns,
+                InFlightKind::Eof,
+            );
         }
         Ok(())
     }
@@ -1382,14 +1423,14 @@ impl SimNet {
             let sock = self.sockets[idx].as_mut().ok_or_else(|| badf(fd))?;
             match &mut sock.role {
                 SockRole::Connected(conn) => {
-                    let emit = if !conn.reset {
+                    if !conn.reset {
                         conn.reset = true;
+                        sock.rx_edge_rev += 1;
+                        sock.tx_edge_rev += 1;
                         make_reset_emit(conn, 0, 0, true)
                     } else {
                         None
-                    };
-                    sock.rev += 1;
-                    emit
+                    }
                 }
                 SockRole::Listening(_) | SockRole::Datagram(_) => None,
             }
@@ -1432,8 +1473,7 @@ impl SimNet {
                 if let Some(peer) = conn.peer {
                     let self_peer = SimPeer { fd, gen: sock.gen };
                     self.detach_peer(peer, self_peer, false);
-                    let partitioned = self.is_partitioned(&conn.local_addr, &conn.peer_addr);
-                    if !conn.write_shut && !conn.reset && !partitioned {
+                    if !conn.write_shut && !conn.reset {
                         let deliver_at = conn.last_tx_deliver_ns.max(now_ns);
                         self.enqueue_or_deliver(
                             peer.fd,
@@ -1526,13 +1566,12 @@ impl SimNet {
             }
         }
         dgram.peer = Some(addr);
-        sock.rev += 1;
         Ok(())
     }
 
-    /// Send a datagram from `fd` to `addr`, honoring partitions, `drop_one_in`,
-    /// `base_delay_ns` + `max_jitter_ns`, `reorder_one_in`, `short_io`, `eagain_one_in`, and
-    /// `reset_one_in`.
+    /// Send a datagram atomically from `fd` to `addr`, honoring partitions, `drop_one_in`,
+    /// `base_delay_ns` + `max_jitter_ns`, `reorder_one_in`, `eagain_one_in`, and `reset_one_in`.
+    /// Never applies `short_io` truncation to datagram sends.
     pub fn send_to(
         &mut self,
         fd: i32,
@@ -1580,11 +1619,7 @@ impl SimNet {
             return Err(SimIoError::new(SimIoKind::WouldBlock, "send_to"));
         }
 
-        let sent_len = if dec.short_limit > 0 && dec.short_limit < bytes.len() {
-            dec.short_limit
-        } else {
-            bytes.len()
-        };
+        let sent_len = bytes.len();
 
         let (src_addr, from_wildcard) = resolve_dgram_source(&local_addr, &addr);
         let drop_wire = dec.drop_chunk || self.is_partitioned(&src_addr, &addr);
@@ -1612,7 +1647,7 @@ impl SimNet {
                     InFlightKind::Datagram {
                         src: src_addr,
                         from_wildcard,
-                        bytes: bytes[..sent_len].to_vec(),
+                        bytes: bytes.to_vec(),
                         reorder_on_deliver,
                     },
                 );
@@ -1648,7 +1683,7 @@ impl SimNet {
         };
 
         let bound = front_len.min(max_len);
-        let dec = draw_recv_decision(self.faults, bound, qlen > 0, nonblocking, choices);
+        let dec = draw_recv_decision(self.faults, bound, qlen > 0, nonblocking, false, choices);
         if dec.inject_reset {
             return Err(SimIoError::new(SimIoKind::ConnectionReset, "recv_from"));
         }
@@ -1664,15 +1699,9 @@ impl SimNet {
             .rx_queue
             .pop_front()
             .ok_or_else(|| SimIoError::new(SimIoKind::WouldBlock, "recv_from"))?;
-        sock.rev += 1;
 
         let orig_len = pkt.bytes.len();
-        let whole = orig_len.min(max_len);
-        let read = if dec.short_limit > 0 && dec.short_limit < whole {
-            dec.short_limit
-        } else {
-            whole
-        };
+        let read = orig_len.min(max_len);
         let truncated = read < orig_len;
         let out = pkt.bytes[..read].to_vec();
         Ok((
@@ -1910,7 +1939,8 @@ impl SimNet {
             gen,
             role,
             nonblocking,
-            rev: 1,
+            rx_edge_rev: 1,
+            tx_edge_rev: 1,
         };
         let start = self.first_free.min(self.sockets.len());
         for i in start..self.sockets.len() {
@@ -2346,7 +2376,7 @@ impl SimNet {
                         conn.connect_err = None;
                     }
                     if bump_client_rev {
-                        sock.rev += 1;
+                        sock.tx_edge_rev += 1;
                     }
                 }
             }
@@ -2355,7 +2385,7 @@ impl SimNet {
         if let Some(lsock) = self.sockets[lidx].as_mut() {
             if let SockRole::Listening(state) = &mut lsock.role {
                 state.pending.push_back(server_peer);
-                lsock.rev += 1;
+                lsock.rx_edge_rev += 1;
             }
         }
     }
@@ -2374,8 +2404,19 @@ impl SimNet {
             _ => return,
         };
 
-        // Reverse direction check (SYN-ACK blocked by partition leaves connect pending).
-        if self.is_partitioned(&peer_addr, &local_addr) {
+        // Partition in either direction (SYN or SYN-ACK blocked) resolves to TimedOut.
+        if self.is_partitioned(&local_addr, &peer_addr)
+            || self.is_partitioned(&peer_addr, &local_addr)
+        {
+            if let Some(sock) = self.sockets[cidx].as_mut() {
+                if sock.gen == client_gen {
+                    if let SockRole::Connected(conn) = &mut sock.role {
+                        conn.connect_pending = false;
+                        conn.connect_err = Some(SimIoKind::TimedOut);
+                    }
+                    sock.tx_edge_rev += 1;
+                }
+            }
             return;
         }
 
@@ -2389,7 +2430,7 @@ impl SimNet {
                         conn.connect_pending = false;
                         conn.connect_err = Some(SimIoKind::ConnectionRefused);
                     }
-                    sock.rev += 1;
+                    sock.tx_edge_rev += 1;
                 }
             }
             return;
@@ -2398,6 +2439,12 @@ impl SimNet {
         self.pair_with_listener(
             client_fd, client_gen, local_addr, peer_addr, lidx, now_ns, true,
         );
+    }
+
+    fn has_in_flight_for(&self, dst_fd: i32, dst_gen: u64) -> bool {
+        self.in_flight
+            .iter()
+            .any(|chunk| chunk.dst_fd == dst_fd && chunk.dst_gen == dst_gen)
     }
 
     #[expect(
@@ -2419,6 +2466,8 @@ impl SimNet {
         if deliver_at_ns < self.min_deliver_at_ns {
             self.min_deliver_at_ns = deliver_at_ns;
         }
+        let stalled_stream = matches!(kind, InFlightKind::Data(_) | InFlightKind::Eof)
+            && self.is_partitioned(&src_addr, &dst_addr);
         self.in_flight.push(InFlightChunk {
             dst_fd,
             dst_gen,
@@ -2428,12 +2477,15 @@ impl SimNet {
             seq,
             kind,
         });
-        if deliver_at_ns <= now_ns {
+        if deliver_at_ns <= now_ns && !stalled_stream {
             self.deliver_due(now_ns);
         }
     }
 
     fn deliver_stream_data_now(&mut self, dst_fd: i32, dst_gen: u64, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
         let Some(idx) = self.slot_idx(dst_fd) else {
             return;
         };
@@ -2442,7 +2494,7 @@ impl SimNet {
                 if let SockRole::Connected(conn) = &mut sock.role {
                     if !conn.reset {
                         conn.rx.extend_from_slice(data);
-                        sock.rev += 1;
+                        sock.rx_edge_rev += 1;
                     }
                 }
             }
@@ -2480,7 +2532,8 @@ impl SimNet {
                         conn.peer = None;
                         if reset_peer {
                             conn.reset = true;
-                            sock.rev += 1;
+                            sock.rx_edge_rev += 1;
+                            sock.tx_edge_rev += 1;
                         }
                     }
                 }
@@ -2514,7 +2567,7 @@ impl SimNet {
         }
     }
 
-    fn raw_ready(&self, fd: i32, interest: Interest) -> Option<(ReadySet, u64, u64)> {
+    fn raw_ready(&self, fd: i32, interest: Interest) -> Option<(ReadySet, u64, u64, u64)> {
         let idx = self.slot_idx(fd)?;
         let sock = self.sockets[idx].as_ref()?;
         let mut ready = ReadySet::default();
@@ -2554,7 +2607,7 @@ impl SimNet {
                     if interest.readable && (conn.rx_available() > 0 || conn.peer_eof) {
                         ready.readable = true;
                     }
-                    if conn.peer_eof {
+                    if conn.peer_eof && conn.write_shut {
                         ready.hangup = true;
                     }
                     if interest.writable && !conn.write_shut && conn.peer.is_some() {
@@ -2563,7 +2616,7 @@ impl SimNet {
                 }
             }
         }
-        Some((ready, sock.rev, sock.gen))
+        Some((ready, sock.rx_edge_rev, sock.tx_edge_rev, sock.gen))
     }
 
     fn scan_poller(&mut self, poller_id: u64) -> Vec<PollEvent> {
@@ -2578,7 +2631,9 @@ impl SimNet {
         let mut stale_fds: Vec<i32> = Vec::new();
 
         for (fd, entry) in snapshot {
-            let Some((ready, rev, live_gen)) = self.raw_ready(fd, entry.interest) else {
+            let Some((ready, rx_edge_rev, tx_edge_rev, live_gen)) =
+                self.raw_ready(fd, entry.interest)
+            else {
                 stale_fds.push(fd);
                 continue;
             };
@@ -2594,8 +2649,17 @@ impl SimNet {
                 let changed = match entry.last_edge {
                     None => !ready.is_empty(),
                     Some(prev) => {
-                        !ready.is_empty()
-                            && (prev.gen != live_gen || prev.ready != ready || prev.rev != rev)
+                        if ready.is_empty() {
+                            false
+                        } else if prev.gen != live_gen || ready.has_rising_edge(prev.ready) {
+                            true
+                        } else {
+                            let rx_arrived = (ready.readable || ready.hangup || ready.error)
+                                && prev.rx_edge_rev != rx_edge_rev;
+                            let tx_event = (ready.writable || ready.hangup || ready.error)
+                                && prev.tx_edge_rev != tx_edge_rev;
+                            rx_arrived || tx_event
+                        }
                     }
                 };
                 edge_updates.push((
@@ -2603,7 +2667,8 @@ impl SimNet {
                     EdgeMark {
                         gen: live_gen,
                         ready,
-                        rev,
+                        rx_edge_rev,
+                        tx_edge_rev,
                     },
                 ));
                 if changed {
@@ -2734,21 +2799,22 @@ fn dgram_deliver_src(
 fn deliver_into_socket(sock: &mut SimSocket, kind: InFlightKind) {
     match (&mut sock.role, kind) {
         (SockRole::Connected(conn), InFlightKind::Data(bytes)) => {
-            if !conn.reset {
+            if !conn.reset && !bytes.is_empty() {
                 conn.rx.extend_from_slice(&bytes);
-                sock.rev += 1;
+                sock.rx_edge_rev += 1;
             }
         }
         (SockRole::Connected(conn), InFlightKind::Eof) => {
             if !conn.reset {
                 conn.peer_eof = true;
-                sock.rev += 1;
+                sock.rx_edge_rev += 1;
             }
         }
         (SockRole::Connected(conn), InFlightKind::Reset) => {
             if !conn.reset {
                 conn.reset = true;
-                sock.rev += 1;
+                sock.rx_edge_rev += 1;
+                sock.tx_edge_rev += 1;
             }
         }
         (
@@ -2803,7 +2869,7 @@ fn deliver_into_socket(sock: &mut SimSocket, kind: InFlightKind) {
                         defer_one: false,
                     });
                 }
-                sock.rev += 1;
+                sock.rx_edge_rev += 1;
             }
         }
         _ => {}
@@ -2864,7 +2930,7 @@ fn draw_send_decision(
     faults: NetFaults,
     avail: usize,
     allow_eagain: bool,
-    allow_reorder: bool,
+    is_datagram: bool,
     choices: &mut impl ChoiceSource,
 ) -> SendDecision {
     let inject_reset = choices.roll_one_in(faults.reset_one_in);
@@ -2873,14 +2939,18 @@ fn draw_send_decision(
     } else {
         false
     };
-    let drop_chunk = choices.roll_one_in(faults.drop_one_in);
-    let short_limit = if faults.short_io && avail > 1 {
+    let drop_chunk = if is_datagram {
+        choices.roll_one_in(faults.drop_one_in)
+    } else {
+        false
+    };
+    let short_limit = if !is_datagram && faults.short_io && avail > 1 {
         draw_short_cap(avail, choices)
     } else {
         0
     };
     let delay_ns = draw_delay(faults, choices);
-    let reorder = if allow_reorder {
+    let reorder = if is_datagram {
         choices.roll_one_in(faults.reorder_one_in)
     } else {
         false
@@ -2900,6 +2970,7 @@ fn draw_recv_decision(
     bound: usize,
     has_data: bool,
     nonblocking: bool,
+    allow_short_io: bool,
     choices: &mut impl ChoiceSource,
 ) -> RecvDecision {
     let inject_reset = choices.roll_one_in(faults.reset_one_in);
@@ -2908,7 +2979,7 @@ fn draw_recv_decision(
     } else {
         false
     };
-    let short_limit = if faults.short_io && bound > 1 {
+    let short_limit = if allow_short_io && faults.short_io && bound > 1 {
         draw_short_cap(bound, choices)
     } else {
         0

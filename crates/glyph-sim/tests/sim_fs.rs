@@ -3,7 +3,8 @@
 use glyph_sim::env::SimTape;
 use glyph_sim::error::{SimIoKind, SimResult};
 use glyph_sim::fs::{
-    run_cut_sweep, FileKind, FlockMode, OpenHow, SimFs, SimFsFaults, SyncMode, SIMFS_SECTOR,
+    run_cut_sweep, FileKind, FlockMode, OpenHow, SimFs, SimFsFaults, SyncMode,
+    SIMFS_MAX_FILE_BYTES, SIMFS_SECTOR,
 };
 
 fn put_file(fs: &mut SimFs, path: &str, how: OpenHow, bytes: &[u8], flush: bool) -> SimResult<()> {
@@ -1141,12 +1142,15 @@ fn cut_sweep_catches_buggy_writers_and_passes_durable_atomic_writer() {
         ..SimFsFaults::clean()
     };
 
-    let check_state = |fs: &SimFs| -> Result<(), String> {
-        let snap = fs.live_snapshot();
-        match snap.get("/db/state") {
-            None => Ok(()), // before initial durable OLD write
-            Some(bytes) if bytes == b"OLD-STATE-000" || bytes == b"NEW-STATE-999" => Ok(()),
-            Some(other) => Err(format!("corrupt /db/state: {other:?}")),
+    let check_state = |fs: &mut SimFs| -> Result<(), String> {
+        if !fs.exists("/db/state").map_err(|e| e.to_string())? {
+            return Ok(()); // before initial durable OLD write
+        }
+        let bytes = fs.read("/db/state").map_err(|e| e.to_string())?;
+        if bytes == b"OLD-STATE-000" || bytes == b"NEW-STATE-999" {
+            Ok(())
+        } else {
+            Err(format!("corrupt /db/state: {bytes:?}"))
         }
     };
 
@@ -1462,4 +1466,747 @@ fn write_atomic_retires_displaced_pending_cross_dir_rename_without_touching_unre
     assert_eq!(dur.get("/u/p").unwrap(), &[9]);
     assert!(!dur.contains_key("/a/x"));
     assert!(!dur.contains_key("/v/q"));
+}
+
+// =============================================================================
+// 11. Regression tests for t608 review defects (D1, D3, D8, D9)
+// =============================================================================
+
+#[test]
+fn d1_replacing_durable_file_or_symlink_with_dir_preserves_posix_disjointness() {
+    // 1. Nested durable file -> unsynced unlink -> create_dir_all -> write_atomic child -> crash.
+    {
+        let mut fs = SimFs::clean();
+        fs.write_atomic("/p", b"durable-file").unwrap();
+        fs.remove_file("/p").unwrap(); // parent "/" never fsynced
+        fs.create_dir_all("/p/q").unwrap();
+        fs.write_atomic("/p/q/f", b"child").unwrap();
+
+        let mut zero = SimTape::replaying(vec![]);
+        fs.crash_from(&mut zero);
+
+        let entries = fs.list("/").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "p");
+        assert_eq!(entries[0].kind, FileKind::Dir);
+        assert_eq!(fs.stat("/p").unwrap().kind, FileKind::Dir);
+        assert_eq!(fs.read("/p").unwrap_err().kind, SimIoKind::IsADirectory);
+        assert_eq!(fs.read("/p/q/f").unwrap(), b"child");
+        assert!(!fs.durable_snapshot().contains_key("/p"));
+    }
+
+    // 2. Two-line form across 32 crash seeds (file replaced by dir).
+    for seed in 0..32u64 {
+        let mut fs = SimFs::clean();
+        fs.write_atomic("/p", b"durable-file").unwrap();
+        fs.remove_file("/p").unwrap();
+        fs.create_dir("/p").unwrap();
+        fs.crash(seed);
+
+        let entries = fs.list("/").unwrap();
+        assert_eq!(
+            entries.len(),
+            1,
+            "seed {seed}: duplicate entries {entries:?}"
+        );
+        assert_eq!(entries[0].kind, FileKind::Dir);
+        assert_eq!(fs.list("/p").unwrap(), vec![]);
+        assert!(!fs.durable_snapshot().contains_key("/p"));
+    }
+
+    // 3. Symlink replaced by dir (zero tape + 32 seeds).
+    for seed in 0..32u64 {
+        let mut fs = SimFs::clean();
+        fs.write_atomic("/t", b"target").unwrap();
+        fs.symlink("/t", "/p").unwrap();
+        sync_dir(&mut fs, "/").unwrap();
+        fs.remove_file("/p").unwrap();
+        fs.create_dir("/p").unwrap();
+        if seed == 0 {
+            let mut zero = SimTape::replaying(vec![]);
+            fs.crash_from(&mut zero);
+        } else {
+            fs.crash(seed);
+        }
+
+        let entries = fs.list("/").unwrap();
+        let names: Vec<(&str, FileKind)> =
+            entries.iter().map(|e| (e.name.as_str(), e.kind)).collect();
+        assert_eq!(
+            names,
+            vec![("p", FileKind::Dir), ("t", FileKind::File)],
+            "seed {seed}"
+        );
+        assert_eq!(
+            fs.read_link("/p").unwrap_err().kind,
+            SimIoKind::InvalidInput
+        );
+        assert_eq!(fs.list("/p").unwrap(), vec![]);
+    }
+
+    // 4. Cross-dir file rename + create_dir at old source + durable child + sync destination dir
+    //    must keep BOTH the moved file and the newly created directory subtree.
+    for seed in 0..16u64 {
+        let mut fs = SimFs::clean();
+        fs.create_dir("/d1").unwrap();
+        fs.create_dir("/d2").unwrap();
+        fs.write_atomic("/d1/x", b"moved").unwrap();
+        fs.rename("/d1/x", "/d2/y").unwrap();
+        fs.create_dir("/d1/x").unwrap();
+        fs.write_atomic("/d1/x/child", b"keep-child").unwrap();
+        sync_dir(&mut fs, "/d2").unwrap();
+        fs.crash(seed);
+
+        assert_eq!(fs.read("/d2/y").unwrap(), b"moved");
+        assert_eq!(fs.stat("/d1/x").unwrap().kind, FileKind::Dir);
+        assert_eq!(fs.read("/d1/x/child").unwrap(), b"keep-child");
+    }
+
+    // 5. Converse: durable directory removed and replaced by a file or symlink.
+    {
+        let mut fs = SimFs::clean();
+        fs.create_dir("/p").unwrap();
+        fs.remove_dir("/p").unwrap();
+        fs.write_atomic("/p", b"now-file").unwrap();
+        let mut zero = SimTape::replaying(vec![]);
+        fs.crash_from(&mut zero);
+        assert_eq!(fs.list("/").unwrap().len(), 1);
+        assert_eq!(fs.stat("/p").unwrap().kind, FileKind::File);
+        assert_eq!(fs.read("/p").unwrap(), b"now-file");
+    }
+    {
+        let mut fs = SimFs::clean();
+        fs.create_dir("/p").unwrap();
+        fs.write_atomic("/t", b"t").unwrap();
+        fs.remove_dir("/p").unwrap();
+        fs.symlink("/t", "/p").unwrap();
+        sync_dir(&mut fs, "/").unwrap();
+        let mut zero = SimTape::replaying(vec![]);
+        fs.crash_from(&mut zero);
+        let entries = fs.list("/").unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(fs.symlink_stat("/p").unwrap().kind, FileKind::Symlink);
+        assert_eq!(fs.read_link("/p").unwrap(), "/t");
+    }
+}
+
+#[test]
+fn d3_hard_link_aliases_share_exact_torn_bytes_and_second_crash_is_noop() {
+    for subsector_tear in [false, true] {
+        let faults = SimFsFaults {
+            subsector_tear,
+            ..SimFsFaults::clean()
+        };
+        let base = vec![1u8; 2048];
+        let cur = vec![2u8; 2048];
+        let mut saw_torn = false;
+
+        for seed in 0..64u64 {
+            let mut fs = SimFs::new(faults);
+            fs.write_atomic("/a", &base).unwrap();
+            fs.hard_link("/a", "/b").unwrap();
+            sync_dir(&mut fs, "/").unwrap();
+            let fd = fs.open("/a", OpenHow::read_write()).unwrap();
+            fs.write_at(fd, 0, &cur).unwrap();
+            fs.close(fd).unwrap();
+
+            fs.crash(seed);
+
+            let a = fs.read("/a").unwrap();
+            let b = fs.read("/b").unwrap();
+            assert_eq!(
+                a, b,
+                "subsector={subsector_tear} seed={seed}: hard-link aliases diverged"
+            );
+            let st_a = fs.stat("/a").unwrap();
+            let st_b = fs.stat("/b").unwrap();
+            assert_eq!(st_a.ino, st_b.ino);
+            assert_eq!(st_a.nlink, 2);
+            assert_eq!(st_b.nlink, 2);
+
+            let rfd = fs.open("/a", OpenHow::read_only()).unwrap();
+            let via_fd = fs.read_at(rfd, 0, 4096).unwrap();
+            fs.close(rfd).unwrap();
+            assert_eq!(
+                via_fd, a,
+                "seed={seed}: open(/a) read differed from read(/a)"
+            );
+
+            if a != base && a != cur {
+                saw_torn = true;
+            }
+
+            // A second crash with any other seed must be a strict no-op.
+            let snap_before = fs.durable_snapshot();
+            fs.crash(seed ^ 0xA5A5_5A5A);
+            assert_eq!(
+                fs.durable_snapshot(),
+                snap_before,
+                "seed={seed}: second crash mutated disk"
+            );
+            assert_eq!(fs.live_snapshot(), snap_before);
+            assert_eq!(fs.read("/a").unwrap(), a);
+            assert_eq!(fs.read("/b").unwrap(), a);
+        }
+        assert!(
+            saw_torn,
+            "subsector={subsector_tear}: expected at least one torn outcome across 64 seeds"
+        );
+    }
+
+    // Also verify crash_from + strict SimTape replay keeps hard-link aliases identical.
+    for seed in 0..32u64 {
+        let make = || {
+            let mut fs = SimFs::new(SimFsFaults {
+                subsector_tear: true,
+                ..SimFsFaults::clean()
+            });
+            fs.write_atomic("/a", &vec![0x11u8; 2048]).unwrap();
+            fs.hard_link("/a", "/b").unwrap();
+            sync_dir(&mut fs, "/").unwrap();
+            let fd = fs.open("/b", OpenHow::read_write()).unwrap();
+            fs.write_at(fd, 0, &vec![0x22u8; 2048]).unwrap();
+            fs.close(fd).unwrap();
+            fs
+        };
+        let mut fs1 = make();
+        let mut explore = SimTape::fresh(seed + 1000);
+        fs1.crash_from(&mut explore);
+        let a1 = fs1.read("/a").unwrap();
+        assert_eq!(a1, fs1.read("/b").unwrap());
+
+        let mut fs2 = make();
+        let mut strict = SimTape::replaying_strict(explore.draws().to_vec());
+        fs2.crash_from(&mut strict);
+        assert_eq!(strict.check_exact(), None);
+        assert_eq!(fs2.read("/a").unwrap(), a1);
+        assert_eq!(fs2.read("/b").unwrap(), a1);
+    }
+}
+
+#[test]
+fn d8_dir_created_after_ordered_barrier_survives_barrier_replay() {
+    // 1. Exact Opus repro: Ordered root barrier -> create_dir("/newdir") -> Stable sync on /x ->
+    //    all-zero crash. Must match ordered_volatile = false.
+    for vol in [false, true] {
+        let mut fs = SimFs::new(SimFsFaults {
+            ordered_volatile: vol,
+            ..SimFsFaults::clean()
+        });
+        fs.write_atomic("/x", b"x").unwrap();
+        let d = fs.open("/", OpenHow::dir()).unwrap();
+        fs.sync_as(d, SyncMode::Ordered).unwrap();
+        fs.close(d).unwrap();
+
+        fs.create_dir("/newdir").unwrap();
+
+        let x = fs.open("/x", OpenHow::read_write()).unwrap();
+        fs.sync(x).unwrap();
+        fs.close(x).unwrap();
+
+        let mut zero = SimTape::replaying(vec![]);
+        fs.crash_from(&mut zero);
+        assert!(
+            fs.exists("/newdir").unwrap(),
+            "ordered_volatile={vol}: /newdir disappeared after crash"
+        );
+        assert_eq!(fs.stat("/newdir").unwrap().kind, FileKind::Dir);
+    }
+
+    // 2. Crash selecting the Ordered barrier directly (keep = 1) also keeps /newdir.
+    {
+        let mut fs = SimFs::new(SimFsFaults {
+            ordered_volatile: true,
+            ..SimFsFaults::clean()
+        });
+        let d = fs.open("/", OpenHow::dir()).unwrap();
+        fs.sync_as(d, SyncMode::Ordered).unwrap();
+        fs.close(d).unwrap();
+        fs.create_dir_all("/newdir/sub").unwrap();
+
+        let mut tape = SimTape::replaying(vec![1]);
+        fs.crash_from(&mut tape);
+        assert!(fs.exists("/newdir").unwrap());
+        assert!(fs.exists("/newdir/sub").unwrap());
+    }
+
+    // 3. Dir created after b0 and then removed before b1:
+    //    keep=0 -> survives, keep=1 -> survives, keep=2 -> removed by b1.
+    for (keep, expect_exists) in [(0u64, true), (1, true), (2, false)] {
+        let mut fs = SimFs::new(SimFsFaults {
+            ordered_volatile: true,
+            ..SimFsFaults::clean()
+        });
+        let root = fs.open("/", OpenHow::dir()).unwrap();
+        fs.sync_as(root, SyncMode::Ordered).unwrap(); // b0
+        fs.create_dir("/ephemeral").unwrap();
+        fs.remove_dir("/ephemeral").unwrap();
+        fs.sync_as(root, SyncMode::Ordered).unwrap(); // b1
+        fs.close(root).unwrap();
+
+        let mut tape = SimTape::replaying(vec![keep]);
+        fs.crash_from(&mut tape);
+        assert_eq!(
+            fs.exists("/ephemeral").unwrap(),
+            expect_exists,
+            "keep={keep}"
+        );
+    }
+
+    // 4. Pre-barrier removed dir tree recreated after b0: old contents drop, new dir survives!
+    {
+        let mut fs = SimFs::new(SimFsFaults {
+            ordered_volatile: true,
+            ..SimFsFaults::clean()
+        });
+        fs.create_dir("/d").unwrap();
+        fs.write_atomic("/d/old", b"stale").unwrap();
+        fs.remove_tree("/d").unwrap();
+        let root = fs.open("/", OpenHow::dir()).unwrap();
+        fs.sync_as(root, SyncMode::Ordered).unwrap();
+        fs.close(root).unwrap();
+        fs.create_dir("/d").unwrap();
+        fs.write_atomic("/x", b"trigger-drain").unwrap();
+
+        let mut zero = SimTape::replaying(vec![]);
+        fs.crash_from(&mut zero);
+        assert_eq!(fs.stat("/d").unwrap().kind, FileKind::Dir);
+        assert!(!fs.exists("/d/old").unwrap());
+    }
+
+    // 5. Pre-barrier file replaced by post-barrier dir before Ordered barrier drains:
+    //    remains a Dir (no D1 collision, no revert to File).
+    {
+        let mut fs = SimFs::new(SimFsFaults {
+            ordered_volatile: true,
+            ..SimFsFaults::clean()
+        });
+        fs.write_atomic("/p", b"old-file").unwrap();
+        fs.write_atomic("/x", b"x").unwrap();
+        let root = fs.open("/", OpenHow::dir()).unwrap();
+        fs.sync_as(root, SyncMode::Ordered).unwrap();
+        fs.close(root).unwrap();
+        fs.remove_file("/p").unwrap();
+        fs.create_dir("/p").unwrap();
+        let x = fs.open("/x", OpenHow::read_write()).unwrap();
+        fs.sync(x).unwrap();
+        fs.close(x).unwrap();
+
+        let mut zero = SimTape::replaying(vec![]);
+        fs.crash_from(&mut zero);
+        let entries = fs.list("/").unwrap();
+        let names: Vec<(&str, FileKind)> =
+            entries.iter().map(|e| (e.name.as_str(), e.kind)).collect();
+        assert_eq!(names, vec![("p", FileKind::Dir), ("x", FileKind::File)]);
+        assert_eq!(fs.stat("/p").unwrap().kind, FileKind::Dir);
+    }
+
+    // 6. Recreating a nested subdir under a parent whose removal is unsynced while an Ordered
+    //    barrier drops the old subdir must still preserve the recreated subdir and its children.
+    {
+        let mut fs = SimFs::new(SimFsFaults {
+            ordered_volatile: true,
+            ..SimFsFaults::clean()
+        });
+        fs.create_dir_all("/d1/t").unwrap();
+        fs.remove_tree("/d1/t").unwrap();
+        let d1 = fs.open("/d1", OpenHow::dir()).unwrap();
+        fs.sync_as(d1, SyncMode::Ordered).unwrap();
+        fs.close(d1).unwrap();
+        fs.remove_dir("/d1").unwrap();
+        fs.create_dir_all("/d1/t/a").unwrap();
+
+        let mut tape = SimTape::replaying(vec![1]);
+        fs.crash_from(&mut tape);
+        assert!(fs.exists("/d1/t").unwrap());
+        assert!(fs.exists("/d1/t/a").unwrap());
+    }
+
+    // 7. A renamed directory created AFTER a dropped barrier must NOT leak when an unrelated
+    //    directory is created afterward and only the earlier barrier is kept.
+    {
+        let mut fs = SimFs::new(SimFsFaults {
+            ordered_volatile: true,
+            ..SimFsFaults::clean()
+        });
+        fs.create_dir_all("/d0/s").unwrap();
+        let ds = fs.open("/d0/s", OpenHow::dir()).unwrap();
+        fs.sync_as(ds, SyncMode::Ordered).unwrap(); // b0
+        fs.close(ds).unwrap();
+        fs.create_dir("/d0/b").unwrap();
+        let root = fs.open("/", OpenHow::dir()).unwrap();
+        fs.sync_as(root, SyncMode::Ordered).unwrap(); // b1
+        fs.close(root).unwrap();
+        fs.rename("/d0/b", "/d0/s/s").unwrap();
+        fs.create_dir("/a").unwrap();
+
+        let mut tape = SimTape::replaying(vec![1]);
+        fs.crash_from(&mut tape);
+        assert!(fs.exists("/a").unwrap());
+        assert!(fs.exists("/d0/b").unwrap());
+        assert!(!fs.exists("/d0/s/s").unwrap());
+    }
+}
+
+#[test]
+fn d9_huge_truncate_and_write_at_return_nospace_without_oom() {
+    let mut fs = SimFs::clean();
+    fs.write_atomic("/f", b"seed").unwrap();
+    let fd = fs.open("/f", OpenHow::read_write()).unwrap();
+
+    // i64::MAX truncate and write_at near i64::MAX must return NoSpace, not abort with OOM.
+    assert_eq!(
+        fs.truncate(fd, i64::MAX as u64).unwrap_err().kind,
+        SimIoKind::NoSpace
+    );
+    assert_eq!(
+        fs.write_at(fd, (i64::MAX as u64) - 1, b"x")
+            .unwrap_err()
+            .kind,
+        SimIoKind::NoSpace
+    );
+    assert_eq!(
+        fs.truncate(fd, SIMFS_MAX_FILE_BYTES + 1).unwrap_err().kind,
+        SimIoKind::NoSpace
+    );
+    assert_eq!(
+        fs.write_at(fd, SIMFS_MAX_FILE_BYTES, b"x")
+            .unwrap_err()
+            .kind,
+        SimIoKind::NoSpace
+    );
+    assert_eq!(
+        fs.write_at(fd, SIMFS_MAX_FILE_BYTES - 1, b"xy")
+            .unwrap_err()
+            .kind,
+        SimIoKind::NoSpace
+    );
+
+    // File contents remain intact and normal writes still succeed.
+    assert_eq!(fs.read("/f").unwrap(), b"seed");
+    fs.write_at(fd, 4, b"!").unwrap();
+    assert_eq!(fs.read("/f").unwrap(), b"seed!");
+    fs.close(fd).unwrap();
+
+    // Even if `space` is configured above SIMFS_MAX_FILE_BYTES, the virtual cap still prevents OOM.
+    let mut huge_space = SimFs::new(SimFsFaults {
+        space: u64::MAX,
+        ..SimFsFaults::clean()
+    });
+    huge_space.write_atomic("/g", b"ok").unwrap();
+    let gfd = huge_space.open("/g", OpenHow::read_write()).unwrap();
+    assert_eq!(
+        huge_space.truncate(gfd, i64::MAX as u64).unwrap_err().kind,
+        SimIoKind::NoSpace
+    );
+    assert_eq!(
+        huge_space
+            .write_at(gfd, (i64::MAX as u64) - 1, b"x")
+            .unwrap_err()
+            .kind,
+        SimIoKind::NoSpace
+    );
+    huge_space.close(gfd).unwrap();
+}
+
+#[test]
+fn fuzzed_post_crash_invariants_and_ordered_volatile_equivalence() {
+    use glyph_sim::env::{mix64, SPLITMIX_GAMMA};
+    use std::collections::BTreeMap;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self, bound: u64) -> u64 {
+            self.0 = self.0.wrapping_add(SPLITMIX_GAMMA);
+            mix64(self.0) % bound.max(1)
+        }
+    }
+
+    #[derive(Clone)]
+    enum Op {
+        Mkdir(String),
+        Put(String, Vec<u8>, bool),
+        WriteAt(String, u64, Vec<u8>),
+        Trunc(String, u64),
+        Rename(String, String),
+        Exch(String, String),
+        Link(String, String),
+        Sym(String, String),
+        Rm(String),
+        Rmdir(String),
+        RmTree(String),
+        SyncF(String, bool),
+        SyncD(String, bool),
+        Atomic(String, Vec<u8>),
+    }
+
+    const DIRS: [&str; 5] = ["/", "/d0", "/d1", "/d0/s", "/d1/t"];
+    const NAMES: [&str; 4] = ["a", "b", "c", "s"];
+
+    fn rpath(r: &mut Rng) -> String {
+        let d = DIRS[r.next(5) as usize];
+        let n = NAMES[r.next(4) as usize];
+        if d == "/" {
+            format!("/{n}")
+        } else {
+            format!("{d}/{n}")
+        }
+    }
+    fn rdir(r: &mut Rng) -> String {
+        DIRS[r.next(5) as usize].to_owned()
+    }
+    fn rbytes(r: &mut Rng) -> Vec<u8> {
+        let n = r.next(1100) as usize;
+        let b = 1 + r.next(250) as u8;
+        vec![b; n]
+    }
+    fn gen(r: &mut Rng, ordered_only: bool) -> Op {
+        loop {
+            let op = match r.next(14) {
+                0 => Op::Mkdir(if r.next(2) == 0 { rdir(r) } else { rpath(r) }),
+                1 => Op::Put(rpath(r), rbytes(r), r.next(2) == 0),
+                2 => Op::WriteAt(rpath(r), r.next(800), rbytes(r)),
+                3 => Op::Trunc(rpath(r), r.next(1100)),
+                4 => Op::Rename(
+                    if r.next(4) == 0 { rdir(r) } else { rpath(r) },
+                    if r.next(4) == 0 { rdir(r) } else { rpath(r) },
+                ),
+                5 => Op::Exch(
+                    if r.next(4) == 0 { rdir(r) } else { rpath(r) },
+                    if r.next(4) == 0 { rdir(r) } else { rpath(r) },
+                ),
+                6 => Op::Link(rpath(r), rpath(r)),
+                7 => Op::Sym(if r.next(2) == 0 { rdir(r) } else { rpath(r) }, rpath(r)),
+                8 => Op::Rm(rpath(r)),
+                9 => Op::Rmdir(rdir(r)),
+                10 => Op::RmTree(if r.next(2) == 0 { rdir(r) } else { rpath(r) }),
+                11 => Op::SyncF(rpath(r), ordered_only || r.next(2) == 0),
+                12 => Op::SyncD(rdir(r), ordered_only || r.next(2) == 0),
+                _ => Op::Atomic(rpath(r), rbytes(r)),
+            };
+            if ordered_only && matches!(op, Op::Atomic(..) | Op::Put(_, _, true)) {
+                continue;
+            }
+            return op;
+        }
+    }
+    fn apply(fs: &mut SimFs, op: &Op, skip_sync: bool) -> bool {
+        match op {
+            Op::Mkdir(p) => {
+                let _ = fs.create_dir_all(p);
+            }
+            Op::Put(p, b, sync) => {
+                if let Ok(fd) = fs.open(p, OpenHow::write_create_trunc()) {
+                    let _ = fs.write_fd(fd, b);
+                    if *sync {
+                        let _ = fs.sync(fd);
+                    }
+                    let _ = fs.close(fd);
+                }
+            }
+            Op::WriteAt(p, o, b) => {
+                if let Ok(fd) = fs.open(p, OpenHow::read_write()) {
+                    let _ = fs.write_at(fd, *o, b);
+                    let _ = fs.close(fd);
+                }
+            }
+            Op::Trunc(p, l) => {
+                if let Ok(fd) = fs.open(p, OpenHow::read_write()) {
+                    let _ = fs.truncate(fd, *l);
+                    let _ = fs.close(fd);
+                }
+            }
+            Op::Rename(a, b) => {
+                let _ = fs.rename(a, b);
+            }
+            Op::Exch(a, b) => {
+                let _ = fs.exchange(a, b);
+            }
+            Op::Link(a, b) => {
+                let _ = fs.hard_link(a, b);
+            }
+            Op::Sym(t, l) => {
+                let _ = fs.symlink(t, l);
+            }
+            Op::Rm(p) => {
+                let _ = fs.remove_file(p);
+            }
+            Op::Rmdir(p) => {
+                let _ = fs.remove_dir(p);
+            }
+            Op::RmTree(p) => {
+                if p != "/" {
+                    let _ = fs.remove_tree(p);
+                }
+            }
+            Op::SyncF(p, ordered) => {
+                if let Ok(fd) = fs.open(p, OpenHow::read_write()) {
+                    let mut ok = false;
+                    if !skip_sync {
+                        ok = fs
+                            .sync_as(
+                                fd,
+                                if *ordered {
+                                    SyncMode::Ordered
+                                } else {
+                                    SyncMode::Stable
+                                },
+                            )
+                            .is_ok();
+                    }
+                    let _ = fs.close(fd);
+                    return ok || skip_sync;
+                }
+            }
+            Op::SyncD(p, ordered) => {
+                if let Ok(fd) = fs.open(p, OpenHow::dir()) {
+                    let mut ok = false;
+                    if !skip_sync {
+                        ok = fs
+                            .sync_as(
+                                fd,
+                                if *ordered {
+                                    SyncMode::Ordered
+                                } else {
+                                    SyncMode::Stable
+                                },
+                            )
+                            .is_ok();
+                    }
+                    let _ = fs.close(fd);
+                    return ok || skip_sync;
+                }
+            }
+            Op::Atomic(p, b) => {
+                let _ = fs.write_atomic(p, b);
+            }
+        }
+        false
+    }
+    fn dump_and_verify(fs: &mut SimFs) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        let mut by_ino: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+        let mut stack = vec!["/".to_owned()];
+        while let Some(d) = stack.pop() {
+            out.insert(d.clone(), "DIR".to_owned());
+            let ents = fs.list(&d).unwrap();
+            let mut seen_names = std::collections::BTreeSet::new();
+            for e in ents {
+                assert!(
+                    seen_names.insert(e.name.clone()),
+                    "duplicate entry {:?} in {d}",
+                    e.name
+                );
+                let p = if d == "/" {
+                    format!("/{}", e.name)
+                } else {
+                    format!("{d}/{}", e.name)
+                };
+                match e.kind {
+                    FileKind::Dir => stack.push(p),
+                    FileKind::File => {
+                        let st = fs.symlink_stat(&p).unwrap();
+                        let b = fs.read(&p).unwrap();
+                        if let Some(prev) = by_ino.get(&st.ino) {
+                            assert_eq!(prev, &b, "hard-link inode {} diverged at {p}", st.ino);
+                        } else {
+                            by_ino.insert(st.ino, b.clone());
+                        }
+                        out.insert(
+                            p,
+                            format!("FILE nlink={} len={} {:?}", st.nlink, b.len(), b),
+                        );
+                    }
+                    FileKind::Symlink => {
+                        let t = fs.read_link(&p).unwrap();
+                        out.insert(p, format!("LINK {t}"));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    // Part A: Post-crash well-formedness + hard-link consistency + second-crash idempotence (D1 & D3).
+    for seed in 0..120u64 {
+        let mut r = Rng(seed * 31337 + 5);
+        let vol = seed % 2 == 0;
+        let mut fs = SimFs::new(SimFsFaults {
+            subsector_tear: true,
+            ordered_volatile: vol,
+            ..SimFsFaults::clean()
+        });
+        fs.create_dir_all("/d0/s").unwrap();
+        fs.create_dir_all("/d1/t").unwrap();
+        for _ in 0..6 {
+            let op = Op::Put(rpath(&mut r), rbytes(&mut r), false);
+            apply(&mut fs, &op, false);
+        }
+        for _ in 0..25 {
+            let op = gen(&mut r, false);
+            apply(&mut fs, &op, false);
+        }
+
+        fs.crash(seed);
+        let d1 = dump_and_verify(&mut fs);
+        assert_eq!(fs.live_snapshot(), fs.durable_snapshot());
+        fs.crash(seed ^ 0xABCD_EF01);
+        let d2 = dump_and_verify(&mut fs);
+        assert_eq!(
+            d1, d2,
+            "seed {seed} (vol={vol}): second crash changed state"
+        );
+    }
+
+    // Part B: Ordered-volatile prefix k == first k syncs Stable, WITHOUT front-loading mkdir (D8).
+    for seed in 0..120u64 {
+        let mut r = Rng(seed * 15485863 + 11);
+        let mut ops = vec![Op::Mkdir("/d0/s".to_owned()), Op::Mkdir("/d1/t".to_owned())];
+        for _ in 0..6 {
+            ops.push(Op::Put(rpath(&mut r), rbytes(&mut r), false));
+        }
+        for _ in 0..14 {
+            ops.push(gen(&mut r, true));
+        }
+        let mut a = SimFs::new(SimFsFaults {
+            ordered_volatile: true,
+            ..SimFsFaults::clean()
+        });
+        for op in &ops {
+            apply(&mut a, op, false);
+        }
+        let n = a.ordered_epoch();
+        for keep in 0..=n {
+            let mut a2 = a.clone();
+            let mut t = SimTape::replaying(vec![keep]);
+            a2.crash_from(&mut t);
+            let got = dump_and_verify(&mut a2);
+
+            let mut b = SimFs::clean();
+            let mut seen = 0u64;
+            for op in &ops {
+                let is_sync = matches!(op, Op::SyncF(..) | Op::SyncD(..));
+                let skip = is_sync && seen >= keep;
+                if is_sync {
+                    let before = b.clone();
+                    let did = apply(&mut b, op, skip);
+                    if did {
+                        seen += 1;
+                    } else {
+                        b = before;
+                        apply(&mut b, op, skip);
+                    }
+                } else {
+                    apply(&mut b, op, false);
+                }
+            }
+            let mut z = SimTape::replaying(vec![]);
+            b.crash_from(&mut z);
+            let want = dump_and_verify(&mut b);
+            assert_eq!(
+                got, want,
+                "seed {seed} keep={keep}/{n}: ordered_volatile diverged from stable"
+            );
+        }
+    }
 }

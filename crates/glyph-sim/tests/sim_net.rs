@@ -519,17 +519,20 @@ fn fault_injection_eagain_reset_half_close_and_connect_timeout() {
     assert!(evs[0].ready.error && evs[0].ready.hangup);
     net.close_poller(p);
 
-    // drop_one_in = 1 blackholes stream bytes cleanly.
+    // drop_one_in = 1 NEVER drops stream bytes (TCP never drops mid-stream bytes).
     let (a, b) = net.socketpair(false);
     net.set_faults(NetFaults {
         drop_one_in: 1,
         ..NetFaults::none()
     });
     assert_eq!(
-        net.send(a, b"vanish", clock.now_ns(), &mut tape).unwrap(),
+        net.send(a, b"intact", clock.now_ns(), &mut tape).unwrap(),
         6
     );
-    assert_eq!(net.readable_bytes(b, clock.now_ns()).unwrap(), 0);
+    assert_eq!(
+        net.recv(b, 16, clock.now_ns(), &mut tape).unwrap(),
+        b"intact"
+    );
 }
 
 #[test]
@@ -609,16 +612,16 @@ fn directional_and_symmetric_partitions_for_endpoint_and_local_addresses() {
     assert!(net.is_partitioned(&c4_addr, &s4_addr));
     assert!(!net.is_partitioned(&s4_addr, &c4_addr));
 
-    assert_eq!(net.send(c4, b"blocked", 0, &mut tape).unwrap(), 7);
+    assert_eq!(net.send(c4, b"blocked-", 0, &mut tape).unwrap(), 8);
     assert_eq!(net.readable_bytes(s4, 0).unwrap(), 0);
     assert_eq!(net.send(s4, b"flows", 0, &mut tape).unwrap(), 5);
     assert_eq!(net.recv(c4, 16, 0, &mut tape).unwrap(), b"flows");
 
-    // Heal A -> B restores delivery.
+    // Heal A -> B flushes stalled stream bytes in strict FIFO order ahead of new writes.
     net.heal(ep_c, ep_s);
     assert_eq!(net.partition_count(), 0);
     assert_eq!(net.send(c4, b"healed", 0, &mut tape).unwrap(), 6);
-    assert_eq!(net.recv(s4, 16, 0, &mut tape).unwrap(), b"healed");
+    assert_eq!(net.recv(s4, 32, 0, &mut tape).unwrap(), b"blocked-healed");
 
     // Symmetric partition blocks both directions and prevents new connects with TimedOut.
     net.partition_both(Endpoint::host(SIMNET_LOOPBACK), ep_s);
@@ -666,14 +669,14 @@ fn directional_and_symmetric_partitions_for_endpoint_and_local_addresses() {
     assert!(net.is_partitioned(&cl_addr, &sl_addr));
     assert!(!net.is_partitioned(&sl_addr, &cl_addr));
 
-    assert_eq!(net.send(cl, b"drop-me", 0, &mut tape).unwrap(), 7);
+    assert_eq!(net.send(cl, b"stalled-", 0, &mut tape).unwrap(), 8);
     assert_eq!(net.readable_bytes(sl, 0).unwrap(), 0);
     assert_eq!(net.send(sl, b"back-ok", 0, &mut tape).unwrap(), 7);
     assert_eq!(net.recv(cl, 16, 0, &mut tape).unwrap(), b"back-ok");
 
     net.heal_local(&cl_name, "bus.sock");
     assert_eq!(net.send(cl, b"now-ok", 0, &mut tape).unwrap(), 6);
-    assert_eq!(net.recv(sl, 16, 0, &mut tape).unwrap(), b"now-ok");
+    assert_eq!(net.recv(sl, 32, 0, &mut tape).unwrap(), b"stalled-now-ok");
 
     // Wildcard local partition blocks new connects with TimedOut until heal_all().
     net.partition_local("", "bus.sock");
@@ -1117,7 +1120,7 @@ fn simpoll_level_edge_virtual_clock_and_fd_reuse_generation_safety() {
     );
     assert_eq!(net.poll(p1, &mut clock, Some(0)).unwrap().len(), 1);
 
-    // Bounded poll when all in-flight chunks are dropped by a partition (both timeout=None & Some).
+    // Bounded poll when all in-flight stream chunks are stalled by a partition (timeout=None).
     let (pa, pb) = net.socketpair(true);
     let SimAddr::Local(pa_name) = net.local_addr(pa).unwrap() else {
         panic!("expected local");
@@ -1130,14 +1133,24 @@ fn simpoll_level_edge_virtual_clock_and_fd_reuse_generation_safety() {
         ..NetFaults::none()
     });
     assert_eq!(
-        net.send(pa, b"doomed", clock.now_ns(), &mut tape).unwrap(),
-        6
+        net.send(pa, b"stalled", clock.now_ns(), &mut tape).unwrap(),
+        7
     );
     net.partition_local(&pa_name, &pb_name);
     let p3 = net.create_poller();
     net.poll_register(p3, pb, Interest::READABLE).unwrap();
-    // timeout = None must NOT loop forever even though in-flight chunk gets dropped by partition!
+    // timeout = None must NOT loop forever while in-flight stream chunk is stalled by partition!
     assert!(net.poll(p3, &mut clock, None).unwrap().is_empty());
+    assert_eq!(net.in_flight_count(), 1);
+    // Healing releases the stalled chunk on the next virtual-clock poll.
+    net.heal_local(&pa_name, &pb_name);
+    let evs = net.poll(p3, &mut clock, None).unwrap();
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].fd, pb);
+    assert_eq!(
+        net.recv(pb, 16, clock.now_ns(), &mut tape).unwrap(),
+        b"stalled"
+    );
     assert_eq!(net.in_flight_count(), 0);
 
     // Closed poller returns InvalidInput without advancing clock.
@@ -1411,10 +1424,13 @@ fn simnet_reset_clears_state_and_keeps_poller_ids_monotonic() {
     let p1 = net.create_poller();
     let (a, b) = net.socketpair(true);
     net.poll_register(p1, b, Interest::READABLE).unwrap();
-    net.set_faults(NetFaults {
+    let configured_faults = NetFaults {
+        short_io: true,
+        drop_one_in: 5,
         base_delay_ns: 10_000_000,
         ..NetFaults::none()
-    });
+    };
+    net.set_faults(configured_faults);
     net.send(a, b"hi", 0, &mut tape).unwrap();
     net.partition(Endpoint::any(), Endpoint::any());
     net.partition_local("x", "y");
@@ -1426,7 +1442,8 @@ fn simnet_reset_clears_state_and_keeps_poller_ids_monotonic() {
     assert_eq!(net.open_socket_count(), 0);
     assert_eq!(net.in_flight_count(), 0);
     assert_eq!(net.partition_count(), 0);
-    assert_eq!(net.faults(), NetFaults::none());
+    // D4: reset preserves configured NetFaults (matching SimFs::reset).
+    assert_eq!(net.faults(), configured_faults);
     // Old poller id is invalid after reset and new poller gets a strictly larger id.
     assert_eq!(
         net.poll(p1, &mut clock, Some(0)).unwrap_err().kind,
@@ -1493,4 +1510,400 @@ fn simpoll_returns_events_in_ascending_fd_order_and_types_match_spec() {
     let fds: Vec<i32> = evs.iter().map(|e| e.fd).collect();
     assert_eq!(fds, vec![b1, b2, b3]);
     poller.close(&mut net);
+}
+
+#[test]
+fn d2_stream_never_drops_bytes_under_drop_one_in_or_partition() {
+    let mut zero = SimTape::replaying(vec![]);
+
+    // Case 1: drop_one_in: 2 on a stream sending AAAA, BBBB, CCCC delivers AAAABBBBCCCC intact.
+    {
+        let mut net = SimNet::new();
+        let (a, b) = net.socketpair(true);
+        net.set_faults(NetFaults {
+            drop_one_in: 2,
+            ..NetFaults::none()
+        });
+        let mut tape = SimTape::replaying(vec![0, 1, 0]);
+        assert_eq!(net.send(a, b"AAAA", 0, &mut tape).unwrap(), 4);
+        assert_eq!(net.send(a, b"BBBB", 0, &mut tape).unwrap(), 4);
+        assert_eq!(net.send(a, b"CCCC", 0, &mut tape).unwrap(), 4);
+        assert_eq!(
+            net.recv(b, 100, 0, &mut zero).unwrap(),
+            b"AAAABBBBCCCC",
+            "drop_one_in must never drop TCP stream bytes"
+        );
+    }
+
+    // Case 2: send("one-") -> partition -> send("TWO-") -> heal -> send("three") => "one-TWO-three".
+    {
+        let mut net = SimNet::new();
+        let l = net.listen(SimAddr::loopback_v4(80), 0).unwrap();
+        let c = net.connect(SimAddr::loopback_v4(80), 0, &mut zero).unwrap();
+        let s = net.accept(l, false, 0, &mut zero).unwrap();
+
+        assert_eq!(net.send(c, b"one-", 0, &mut zero).unwrap(), 4);
+        net.partition_both(Endpoint::loopback(0), Endpoint::loopback(80));
+        assert_eq!(net.send(c, b"TWO-", 0, &mut zero).unwrap(), 4);
+        // While partitioned, "TWO-" is held in flight and not yet visible on `s`.
+        assert_eq!(net.recv(s, 100, 0, &mut zero).unwrap(), b"one-");
+        assert_eq!(
+            net.recv(s, 100, 0, &mut zero).unwrap_err().kind,
+            SimIoKind::WouldBlock
+        );
+        assert_eq!(net.in_flight_count(), 1);
+
+        net.heal_all();
+        assert_eq!(net.send(c, b"three", 0, &mut zero).unwrap(), 5);
+        assert_eq!(
+            net.recv(s, 100, 0, &mut zero).unwrap(),
+            b"TWO-three",
+            "stalled stream bytes must flush in strict FIFO order after heal"
+        );
+        assert_eq!(net.in_flight_count(), 0);
+    }
+
+    // Case 2b: Same exact sequence without intermediate recv delivers "one-TWO-three" in one read.
+    {
+        let mut net = SimNet::new();
+        let l = net.listen(SimAddr::loopback_v4(80), 0).unwrap();
+        let c = net.connect(SimAddr::loopback_v4(80), 0, &mut zero).unwrap();
+        let s = net.accept(l, false, 0, &mut zero).unwrap();
+
+        assert_eq!(net.send(c, b"one-", 0, &mut zero).unwrap(), 4);
+        net.partition_both(Endpoint::loopback(0), Endpoint::loopback(80));
+        assert_eq!(net.send(c, b"TWO-", 0, &mut zero).unwrap(), 4);
+        net.heal_all();
+        assert_eq!(net.send(c, b"three", 0, &mut zero).unwrap(), 5);
+        assert_eq!(net.recv(s, 100, 0, &mut zero).unwrap(), b"one-TWO-three");
+    }
+
+    // Case 3: base_delay_ns: 100 with chunk "11" in flight when partition activates -> held, not lost -> "112233".
+    {
+        let mut net = SimNet::new();
+        net.set_faults(NetFaults {
+            base_delay_ns: 100,
+            ..NetFaults::none()
+        });
+        let l = net.listen(SimAddr::loopback_v4(80), 0).unwrap();
+        let c = net.connect(SimAddr::loopback_v4(80), 0, &mut zero).unwrap();
+        let s = net.accept(l, false, 0, &mut zero).unwrap();
+
+        assert_eq!(net.send(c, b"11", 0, &mut zero).unwrap(), 2);
+        assert_eq!(net.send(c, b"22", 50, &mut zero).unwrap(), 2);
+        net.partition_both(Endpoint::loopback(0), Endpoint::loopback(80));
+        net.deliver_due(120);
+        // Chunk "11" reached its delivery timestamp during partition and must be held, not lost!
+        assert_eq!(net.readable_bytes(s, 120).unwrap(), 0);
+        assert_eq!(net.in_flight_count(), 2);
+
+        net.heal_all();
+        assert_eq!(net.send(c, b"33", 130, &mut zero).unwrap(), 2);
+        assert_eq!(
+            net.recv(s, 100, 1000, &mut zero).unwrap(),
+            b"112233",
+            "held in-flight chunk must arrive ahead of later chunks in exact FIFO order"
+        );
+        assert_eq!(net.in_flight_count(), 0);
+    }
+
+    // Case 4: Stream Eof queued during partition is held behind Data and delivered in FIFO order after heal.
+    {
+        let mut net = SimNet::new();
+        let l = net.listen(SimAddr::loopback_v4(81), 0).unwrap();
+        let c = net.connect(SimAddr::loopback_v4(81), 0, &mut zero).unwrap();
+        let s = net.accept(l, false, 0, &mut zero).unwrap();
+
+        net.partition_both(Endpoint::loopback(0), Endpoint::loopback(81));
+        assert_eq!(net.send(c, b"fin-tail", 0, &mut zero).unwrap(), 8);
+        net.shutdown_write(c, 0, &mut zero).unwrap();
+        assert_eq!(
+            net.recv(s, 32, 0, &mut zero).unwrap_err().kind,
+            SimIoKind::WouldBlock
+        );
+
+        net.heal_all();
+        assert_eq!(net.recv(s, 32, 0, &mut zero).unwrap(), b"fin-tail");
+        assert_eq!(net.recv(s, 32, 0, &mut zero).unwrap(), b"");
+    }
+}
+
+#[test]
+fn d5_nonblocking_connect_across_partition_resolves_timed_out() {
+    let mut zero = SimTape::replaying(vec![]);
+
+    // Exact D5 repro: base_delay_ns: 1000 + symmetric partition -> poll wakes with error+writable,
+    // connect_finish returns Err(TimedOut), and no zombie in-flight entry remains.
+    {
+        let mut net = SimNet::new();
+        let mut clk = SimClock::new();
+        net.set_faults(NetFaults {
+            base_delay_ns: 1000,
+            ..NetFaults::none()
+        });
+        let _l = net.listen(SimAddr::loopback_v4(80), 0).unwrap();
+        net.partition_both(Endpoint::loopback(0), Endpoint::loopback(80));
+
+        assert_eq!(
+            net.connect(SimAddr::loopback_v4(80), 0, &mut zero)
+                .unwrap_err()
+                .kind,
+            SimIoKind::TimedOut
+        );
+
+        let (fd, done) = net
+            .connect_nonblocking(SimAddr::loopback_v4(80), 0, &mut zero)
+            .unwrap();
+        assert!(!done);
+
+        let p = SimPoll::new(&mut net);
+        p.register(&mut net, fd, Interest::WRITABLE).unwrap();
+        let evs = p.poll(&mut net, &mut clk, Some(10_000_000_000)).unwrap();
+        assert_eq!(clk.now_ns(), 1000);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].fd, fd);
+        assert!(evs[0].ready.writable && evs[0].ready.error && evs[0].ready.hangup);
+        assert_eq!(
+            net.connect_finish(fd, clk.now_ns()).unwrap_err().kind,
+            SimIoKind::TimedOut
+        );
+        assert_eq!(net.in_flight_count(), 0);
+        p.close(&mut net);
+    }
+
+    // Reverse-only directional partition (SYN-ACK blocked) also resolves to TimedOut.
+    {
+        let mut net = SimNet::new();
+        let mut clk = SimClock::new();
+        net.set_faults(NetFaults {
+            base_delay_ns: 1000,
+            ..NetFaults::none()
+        });
+        let _l = net.listen(SimAddr::loopback_v4(80), 0).unwrap();
+        net.partition(Endpoint::loopback(80), Endpoint::loopback(0));
+
+        let (fd, done) = net
+            .connect_nonblocking(SimAddr::loopback_v4(80), 0, &mut zero)
+            .unwrap();
+        assert!(!done);
+        let p = SimPoll::new(&mut net);
+        p.register(&mut net, fd, Interest::WRITABLE.edge()).unwrap();
+        let evs = p.poll(&mut net, &mut clk, None).unwrap();
+        assert_eq!(clk.now_ns(), 1000);
+        assert_eq!(evs.len(), 1);
+        assert!(evs[0].ready.writable && evs[0].ready.error);
+        assert_eq!(
+            net.connect_finish(fd, clk.now_ns()).unwrap_err().kind,
+            SimIoKind::TimedOut
+        );
+        p.close(&mut net);
+    }
+
+    // Zero-delay nonblocking connect across partition fails immediately with TimedOut.
+    {
+        let mut net = SimNet::new();
+        let _l = net.listen(SimAddr::loopback_v4(80), 0).unwrap();
+        net.partition_both(Endpoint::loopback(0), Endpoint::loopback(80));
+        assert_eq!(
+            net.connect_nonblocking(SimAddr::loopback_v4(80), 0, &mut zero)
+                .unwrap_err()
+                .kind,
+            SimIoKind::TimedOut
+        );
+    }
+}
+
+#[test]
+fn d6_edge_triggered_poll_does_not_refire_after_partial_read() {
+    let mut zero = SimTape::replaying(vec![]);
+    let mut net = SimNet::new();
+    let mut clk = SimClock::new();
+
+    // Exact D6 sequence: send 10 -> ET poll (1) -> ET poll (0) -> recv 4 -> ET poll (0) -> send 2 -> ET poll (1).
+    let (a, b) = net.socketpair(true);
+    let p = SimPoll::new(&mut net);
+    p.register(&mut net, b, Interest::READABLE.edge()).unwrap();
+
+    assert_eq!(net.send(a, b"0123456789", 0, &mut zero).unwrap(), 10);
+    assert_eq!(p.poll(&mut net, &mut clk, Some(0)).unwrap().len(), 1);
+    assert_eq!(p.poll(&mut net, &mut clk, Some(0)).unwrap().len(), 0);
+    assert_eq!(net.recv(b, 4, 0, &mut zero).unwrap(), b"0123");
+    assert_eq!(
+        p.poll(&mut net, &mut clk, Some(0)).unwrap().len(),
+        0,
+        "partial read with no new arrival must not re-fire edge-triggered poll"
+    );
+    assert_eq!(net.send(a, b"XY", 0, &mut zero).unwrap(), 2);
+    assert_eq!(
+        p.poll(&mut net, &mut clk, Some(0)).unwrap().len(),
+        1,
+        "new byte arrival must fire a fresh edge"
+    );
+    assert_eq!(net.recv(b, 16, 0, &mut zero).unwrap(), b"456789XY");
+    assert_eq!(p.poll(&mut net, &mut clk, Some(0)).unwrap().len(), 0);
+
+    // Interest::BOTH.edge(): draining RX completely must NOT spuriously re-fire WRITABLE.
+    let (c, d) = net.socketpair(true);
+    p.register(&mut net, d, Interest::BOTH.edge()).unwrap();
+    assert_eq!(net.send(c, b"hello", 0, &mut zero).unwrap(), 5);
+    let evs = p.poll(&mut net, &mut clk, Some(0)).unwrap();
+    assert_eq!(evs.len(), 1);
+    assert!(evs[0].ready.readable && evs[0].ready.writable);
+    assert_eq!(net.recv(d, 5, 0, &mut zero).unwrap(), b"hello");
+    assert_eq!(
+        p.poll(&mut net, &mut clk, Some(0)).unwrap().len(),
+        0,
+        "falling readable edge must not spuriously re-fire writable"
+    );
+
+    // Datagram ET: popping 1 of 2 queued datagrams must NOT re-fire until a new datagram arrives.
+    let du_srv = net.bind_dgram(SimAddr::loopback_v4(9920)).unwrap();
+    let du_cli = net.bind_dgram(SimAddr::loopback_v4(0)).unwrap();
+    p.register(&mut net, du_srv, Interest::READABLE.edge())
+        .unwrap();
+    net.send_to(du_cli, SimAddr::loopback_v4(9920), b"d1", 0, &mut zero)
+        .unwrap();
+    net.send_to(du_cli, SimAddr::loopback_v4(9920), b"d2", 0, &mut zero)
+        .unwrap();
+    assert_eq!(p.poll(&mut net, &mut clk, Some(0)).unwrap().len(), 1);
+    assert_eq!(net.recv_from(du_srv, 16, 0, &mut zero).unwrap().1, b"d1");
+    assert_eq!(p.poll(&mut net, &mut clk, Some(0)).unwrap().len(), 0);
+    net.send_to(du_cli, SimAddr::loopback_v4(9920), b"d3", 0, &mut zero)
+        .unwrap();
+    assert_eq!(p.poll(&mut net, &mut clk, Some(0)).unwrap().len(), 1);
+
+    p.close(&mut net);
+}
+
+#[test]
+fn d7_short_io_does_not_truncate_datagram_send_to() {
+    let mut net = SimNet::new();
+    net.set_faults(NetFaults {
+        short_io: true,
+        ..NetFaults::none()
+    });
+    let u1 = net.bind_dgram(SimAddr::loopback_v4(9930)).unwrap();
+    let u2 = net.bind_dgram(SimAddr::loopback_v4(9931)).unwrap();
+
+    // Choice 1 forces 1-byte cap on stream short_io, but datagram send_to/recv_from must stay atomic!
+    let mut short_tape = SimTape::replaying(vec![1, 1, 1, 1]);
+    let sent = net
+        .send_to(
+            u1,
+            SimAddr::loopback_v4(9931),
+            b"WHOLE-DATAGRAM",
+            0,
+            &mut short_tape,
+        )
+        .unwrap();
+    assert_eq!(sent, 14);
+    let (info, payload) = net.recv_from(u2, 100, 0, &mut short_tape).unwrap();
+    assert_eq!(payload, b"WHOLE-DATAGRAM");
+    assert!(!info.truncated);
+
+    // Receive-side max_len truncation still truncates and sets truncated == true.
+    let mut tape = SimTape::fresh(42);
+    assert_eq!(
+        net.send_to(
+            u1,
+            SimAddr::loopback_v4(9931),
+            b"WHOLE-DATAGRAM",
+            0,
+            &mut tape
+        )
+        .unwrap(),
+        14
+    );
+    let (info_trunc, payload_trunc) = net.recv_from(u2, 5, 0, &mut tape).unwrap();
+    assert_eq!(payload_trunc, b"WHOLE");
+    assert!(info_trunc.truncated);
+}
+
+#[test]
+fn half_open_peer_eof_reports_hangup_only_when_both_directions_closed() {
+    let mut zero = SimTape::replaying(vec![]);
+    let mut net = SimNet::new();
+    let mut clk = SimClock::new();
+
+    let (a, b) = net.socketpair(true);
+    let p = SimPoll::new(&mut net);
+    p.register(&mut net, b, Interest::READABLE).unwrap();
+
+    // Peer half-closes write side: b sees readable=true, hangup=false (can still write to a!).
+    net.shutdown_write(a, 0, &mut zero).unwrap();
+    let evs = p.poll(&mut net, &mut clk, Some(0)).unwrap();
+    assert_eq!(evs.len(), 1);
+    assert!(evs[0].ready.readable);
+    assert!(!evs[0].ready.hangup);
+    assert!(!evs[0].ready.error);
+
+    // Consuming EOF still leaves half-open socket writable without hangup.
+    assert_eq!(net.recv(b, 16, 0, &mut zero).unwrap(), b"");
+    let evs_after = p.poll(&mut net, &mut clk, Some(0)).unwrap();
+    assert_eq!(evs_after.len(), 1);
+    assert!(evs_after[0].ready.readable && !evs_after[0].ready.hangup);
+    assert_eq!(net.send(b, b"reply", 0, &mut zero).unwrap(), 5);
+    assert_eq!(net.recv(a, 16, 0, &mut zero).unwrap(), b"reply");
+
+    // Once b ALSO closes its write side, BOTH directions are closed -> hangup=true!
+    net.shutdown_write(b, 0, &mut zero).unwrap();
+    let evs_hup = p.poll(&mut net, &mut clk, Some(0)).unwrap();
+    assert_eq!(evs_hup.len(), 1);
+    assert!(evs_hup[0].ready.hangup);
+
+    // Reset still reports error=true + hangup=true immediately.
+    let (r1, r2) = net.socketpair(true);
+    p.register(&mut net, r2, Interest::READABLE).unwrap();
+    net.reset_socket(r1).unwrap();
+    let evs_rst = p.poll(&mut net, &mut clk, Some(0)).unwrap();
+    let r2_ev = evs_rst.iter().find(|e| e.fd == r2).unwrap();
+    assert!(r2_ev.ready.error && r2_ev.ready.hangup);
+
+    p.close(&mut net);
+}
+
+#[test]
+fn ephemeral_port_allocation_wraps_past_u16_max() {
+    let span = 65_536usize - usize::from(SIMNET_EPHEMERAL_BASE);
+
+    // UDP v4: allocate through u16::MAX while holding SIMNET_EPHEMERAL_BASE open, then verify
+    // wraparound skips the held port and lands on SIMNET_EPHEMERAL_BASE + 1.
+    let mut net = SimNet::new();
+    let held_fd = net.bind_dgram(SimAddr::loopback_v4(0)).unwrap();
+    assert_eq!(
+        net.local_addr(held_fd).unwrap().port(),
+        SIMNET_EPHEMERAL_BASE
+    );
+    let mut last_port = SIMNET_EPHEMERAL_BASE;
+    for i in 1..span {
+        let fd = net.bind_dgram(SimAddr::loopback_v4(0)).unwrap();
+        let port = net.local_addr(fd).unwrap().port();
+        assert_eq!(port, SIMNET_EPHEMERAL_BASE + i as u16);
+        last_port = port;
+        net.close(fd, 0).unwrap();
+    }
+    assert_eq!(last_port, u16::MAX);
+
+    let wrapped_skip_fd = net.bind_dgram(SimAddr::loopback_v4(0)).unwrap();
+    assert_eq!(
+        net.local_addr(wrapped_skip_fd).unwrap().port(),
+        SIMNET_EPHEMERAL_BASE + 1
+    );
+    net.close(held_fd, 0).unwrap();
+    net.close(wrapped_skip_fd, 0).unwrap();
+
+    // TCP v4: sweep full ephemeral range and verify exact wrap back to SIMNET_EPHEMERAL_BASE.
+    for i in 0..span {
+        let fd = net.listen(SimAddr::loopback_v4(0), 1).unwrap();
+        let port = net.local_addr(fd).unwrap().port();
+        assert_eq!(port, SIMNET_EPHEMERAL_BASE + i as u16);
+        net.close(fd, 0).unwrap();
+    }
+    let wrapped_tcp_fd = net.listen(SimAddr::loopback_v4(0), 1).unwrap();
+    assert_eq!(
+        net.local_addr(wrapped_tcp_fd).unwrap().port(),
+        SIMNET_EPHEMERAL_BASE
+    );
+    net.close(wrapped_tcp_fd, 0).unwrap();
+    assert_eq!(net.open_socket_count(), 0);
 }
