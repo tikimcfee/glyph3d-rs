@@ -462,6 +462,9 @@ impl OutputSyncState {
     /// Returns `(effect, next_needs_redraw)`:
     /// - Updates cached `refresh_interval = duration`.
     /// - Non-renderable or stale-while-`Idle` ticks never request a redraw (and pause if active).
+    /// - In-flight redraw (`current_needs_redraw && !redraw_deferred`): stays `Active`, emits no
+    ///   effect, and preserves `needs_redraw = true` so FIFO depth stays `<= 1` and
+    ///   `already_in_flight` is never clobbered before `on_presented()`.
     /// - First clean tick (`!dirty && !animating`): transitions `Active -> Idle`, clears
     ///   `dl_last_present_t = None`, and returns `display_link_paused: Some(true)` (true 0 Hz).
     /// - Late-arrival guard (`timestamp <= last_present_t + 1.5 ms`): skips drawing on `D_1`
@@ -488,6 +491,12 @@ impl OutputSyncState {
             return (SyncEffect::default(), current_needs_redraw);
         }
         self.dl_animating = output_animating;
+        if current_needs_redraw && !self.redraw_deferred {
+            // A VSync-triggered or unpaced recovery redraw is already in flight and has not
+            // presented yet: stay Active without issuing a duplicate redraw (keeps FIFO depth <= 1)
+            // and without clobbering `needs_redraw` / `dl_last_present_t`.
+            return (SyncEffect::default(), true);
+        }
         if !self.dl_dirty && !output_animating {
             self.dl_state = DisplayLinkState::Idle;
             self.dl_dirty = false;
@@ -581,6 +590,9 @@ impl OutputSyncState {
         std::mem::take(&mut self.gated_redraws)
     }
 }
+
+#[cfg(test)]
+mod verify_pacing;
 
 #[cfg(test)]
 mod tests {

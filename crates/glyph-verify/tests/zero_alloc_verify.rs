@@ -100,7 +100,7 @@ fn hot_verify_primitives_run_with_zero_heap_allocations() {
     rt.expect(ReachKind::Sometimes, "saturated");
     rt.expect(ReachKind::Reachable, "drained");
     rt.maximize("in_flight", 0);
-    rt.minimize("credits", 3);
+    rt.minimize("slots_free", 3);
 
     let mut tape = Tape::fresh_with_capacity(7, 256);
     let mask = SwarmMask::from_bits(0b101101, 6);
@@ -115,7 +115,7 @@ fn hot_verify_primitives_run_with_zero_heap_allocations() {
             let _ = black_box(rt.sometimes("saturated", i == 3));
             rt.reachable("drained");
             let _ = black_box(rt.maximize("in_flight", (i % 4) as i64));
-            let _ = black_box(rt.minimize("credits", (3 - (i % 4)) as i64));
+            let _ = black_box(rt.minimize("slots_free", (3 - (i % 4)) as i64));
             let _ = black_box(mask.enabled((i % 6) as u8));
             let _ = black_box(mask.active_count());
             let _ = black_box(tape.pick(8));
@@ -145,65 +145,65 @@ fn hot_verify_primitives_run_with_zero_heap_allocations() {
     });
 }
 
-// ── End-to-end bounded credit-window protocol model (W = 3, mirroring FRAME_ACK sliding window) ─
+// ── Self-test bounded frame-window model (W = 3, exercising all `glyph-verify` engines) ────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct CreditState {
+struct WindowState {
     in_flight: u8,
     pending_acks: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CreditAct {
+enum WindowAct {
     SendFrame,
     DeliverFrame,
     RecvAck,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CreditPred {
+enum WindowPred {
     Quiescent,
     FullWindow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CreditLaw {
+enum WindowLaw {
     Deliver,
     Ack,
 }
 
 #[derive(Clone, Copy)]
-struct CreditWindowModel {
+struct FrameWindowModel {
     window: u8,
     bug_overflow_window: bool,
     bug_drop_ack_deadlock: bool,
 }
 
-impl Model<CreditState, CreditAct> for CreditWindowModel {
-    fn init(&self, out: &mut Vec<CreditState>) {
-        out.push(CreditState {
+impl Model<WindowState, WindowAct> for FrameWindowModel {
+    fn init(&self, out: &mut Vec<WindowState>) {
+        out.push(WindowState {
             in_flight: 0,
             pending_acks: 0,
         });
     }
 
-    fn actions(&self, _s: &CreditState, out: &mut Vec<CreditAct>) {
-        out.push(CreditAct::SendFrame);
-        out.push(CreditAct::DeliverFrame);
-        out.push(CreditAct::RecvAck);
+    fn actions(&self, _s: &WindowState, out: &mut Vec<WindowAct>) {
+        out.push(WindowAct::SendFrame);
+        out.push(WindowAct::DeliverFrame);
+        out.push(WindowAct::RecvAck);
     }
 
-    fn step(&self, s: &CreditState, a: &CreditAct) -> Option<CreditState> {
+    fn step(&self, s: &WindowState, a: &WindowAct) -> Option<WindowState> {
         let total = s.in_flight + s.pending_acks;
         match a {
-            CreditAct::SendFrame => {
+            WindowAct::SendFrame => {
                 let cap = if self.bug_overflow_window {
                     self.window + 1
                 } else {
                     self.window
                 };
                 if total < cap {
-                    Some(CreditState {
+                    Some(WindowState {
                         in_flight: s.in_flight + 1,
                         pending_acks: s.pending_acks,
                     })
@@ -211,12 +211,12 @@ impl Model<CreditState, CreditAct> for CreditWindowModel {
                     None
                 }
             }
-            CreditAct::DeliverFrame if s.in_flight > 0 => Some(CreditState {
+            WindowAct::DeliverFrame if s.in_flight > 0 => Some(WindowState {
                 in_flight: s.in_flight - 1,
                 pending_acks: s.pending_acks + 1,
             }),
-            CreditAct::RecvAck if s.pending_acks > 0 && !self.bug_drop_ack_deadlock => {
-                Some(CreditState {
+            WindowAct::RecvAck if s.pending_acks > 0 && !self.bug_drop_ack_deadlock => {
+                Some(WindowState {
                     in_flight: s.in_flight,
                     pending_acks: s.pending_acks - 1,
                 })
@@ -225,100 +225,100 @@ impl Model<CreditState, CreditAct> for CreditWindowModel {
         }
     }
 
-    fn check(&self, s: &CreditState, out: &mut Vec<FailureId>) {
+    fn check(&self, s: &WindowState, out: &mut Vec<FailureId>) {
         if s.in_flight + s.pending_acks > self.window {
-            out.push(FailureId::custom("window", "credit_overflow"));
+            out.push(FailureId::custom("window", "window_overflow"));
         }
     }
 }
 
-impl Named<CreditAct> for CreditWindowModel {
-    fn action_name(&self, a: &CreditAct) -> String {
+impl Named<WindowAct> for FrameWindowModel {
+    fn action_name(&self, a: &WindowAct) -> String {
         match a {
-            CreditAct::SendFrame => "send_frame".to_owned(),
-            CreditAct::DeliverFrame => "deliver_frame".to_owned(),
-            CreditAct::RecvAck => "recv_ack".to_owned(),
+            WindowAct::SendFrame => "send_frame".to_owned(),
+            WindowAct::DeliverFrame => "deliver_frame".to_owned(),
+            WindowAct::RecvAck => "recv_ack".to_owned(),
         }
     }
 }
 
-impl Symmetric<CreditState> for CreditWindowModel {
-    fn canonical(&self, s: &CreditState) -> CreditState {
+impl Symmetric<WindowState> for FrameWindowModel {
+    fn canonical(&self, s: &WindowState) -> WindowState {
         *s
     }
 }
 
-impl Temporal<CreditState, CreditAct, CreditPred, CreditLaw> for CreditWindowModel {
-    fn holds(&self, p: &CreditPred, s: &CreditState) -> bool {
+impl Temporal<WindowState, WindowAct, WindowPred, WindowLaw> for FrameWindowModel {
+    fn holds(&self, p: &WindowPred, s: &WindowState) -> bool {
         match p {
-            CreditPred::Quiescent => s.in_flight == 0 && s.pending_acks == 0,
-            CreditPred::FullWindow => s.in_flight + s.pending_acks == self.window,
+            WindowPred::Quiescent => s.in_flight == 0 && s.pending_acks == 0,
+            WindowPred::FullWindow => s.in_flight + s.pending_acks == self.window,
         }
     }
 
-    fn law(&self, a: &CreditAct) -> Option<CreditLaw> {
+    fn law(&self, a: &WindowAct) -> Option<WindowLaw> {
         match a {
-            CreditAct::DeliverFrame => Some(CreditLaw::Deliver),
-            CreditAct::RecvAck => Some(CreditLaw::Ack),
-            CreditAct::SendFrame => None,
+            WindowAct::DeliverFrame => Some(WindowLaw::Deliver),
+            WindowAct::RecvAck => Some(WindowLaw::Ack),
+            WindowAct::SendFrame => None,
         }
     }
 
-    fn law_bit(&self, law: &CreditLaw) -> u8 {
+    fn law_bit(&self, law: &WindowLaw) -> u8 {
         match law {
-            CreditLaw::Deliver => 0,
-            CreditLaw::Ack => 1,
+            WindowLaw::Deliver => 0,
+            WindowLaw::Ack => 1,
         }
     }
 
     fn properties(
         &self,
-        props: &mut Vec<Property<CreditPred>>,
-        fair: &mut Vec<Fairness<CreditLaw>>,
+        props: &mut Vec<Property<WindowPred>>,
+        fair: &mut Vec<Fairness<WindowLaw>>,
     ) {
         // Under Strong fairness on Deliver and Ack, a full window always eventually receives an
         // ack/drain (cannot permanently wedge at FullWindow).
         props.push(Property::LeadsTo {
-            trigger: CreditPred::FullWindow,
-            response: CreditPred::Quiescent,
+            trigger: WindowPred::FullWindow,
+            response: WindowPred::Quiescent,
         });
         fair.push(Fairness::Strong {
-            law: CreditLaw::Deliver,
+            law: WindowLaw::Deliver,
         });
         fair.push(Fairness::Strong {
-            law: CreditLaw::Ack,
+            law: WindowLaw::Ack,
         });
     }
 }
 
-struct CreditSut {
+struct FrameWindowSut {
     in_flight: u8,
     pending_acks: u8,
     window: u8,
     last_total: u8,
 }
 
-impl Sut<CreditState, CreditAct> for CreditSut {
+impl Sut<WindowState, WindowAct> for FrameWindowSut {
     fn reset(&mut self) {
         self.in_flight = 0;
         self.pending_acks = 0;
         self.last_total = 0;
     }
 
-    fn apply(&mut self, a: &CreditAct) -> Result<(), Refused> {
+    fn apply(&mut self, a: &WindowAct) -> Result<(), Refused> {
         match a {
-            CreditAct::SendFrame if self.in_flight + self.pending_acks < self.window => {
+            WindowAct::SendFrame if self.in_flight + self.pending_acks < self.window => {
                 self.in_flight += 1;
                 self.last_total = self.in_flight + self.pending_acks;
                 Ok(())
             }
-            CreditAct::DeliverFrame if self.in_flight > 0 => {
+            WindowAct::DeliverFrame if self.in_flight > 0 => {
                 self.in_flight -= 1;
                 self.pending_acks += 1;
                 self.last_total = self.in_flight + self.pending_acks;
                 Ok(())
             }
-            CreditAct::RecvAck if self.pending_acks > 0 => {
+            WindowAct::RecvAck if self.pending_acks > 0 => {
                 self.pending_acks -= 1;
                 self.last_total = self.in_flight + self.pending_acks;
                 Ok(())
@@ -327,27 +327,27 @@ impl Sut<CreditState, CreditAct> for CreditSut {
         }
     }
 
-    fn observe(&self) -> CreditState {
-        CreditState {
+    fn observe(&self) -> WindowState {
+        WindowState {
             in_flight: self.in_flight,
             pending_acks: self.pending_acks,
         }
     }
 }
 
-impl Snapshot<CreditState> for CreditSut {
-    fn save(&self) -> CreditState {
+impl Snapshot<WindowState> for FrameWindowSut {
+    fn save(&self) -> WindowState {
         self.observe()
     }
-    fn restore(&mut self, snap: CreditState) {
+    fn restore(&mut self, snap: WindowState) {
         self.in_flight = snap.in_flight;
         self.pending_acks = snap.pending_acks;
     }
 }
 
 #[test]
-fn end_to_end_credit_window_protocol_exercises_all_engines_and_mutation_gates() {
-    let good = CreditWindowModel {
+fn end_to_end_frame_window_self_test_exercises_all_verify_engines() {
+    let good = FrameWindowModel {
         window: 3,
         bug_overflow_window: false,
         bug_drop_ack_deadlock: false,
@@ -356,7 +356,7 @@ fn end_to_end_credit_window_protocol_exercises_all_engines_and_mutation_gates() 
 
     // 1. Exact BFS + deadlock freedom + Mermaid statechart.
     let space = sp.explore(&ExploreOptions {
-        name: "credit_w3".to_owned(),
+        name: "window_w3".to_owned(),
         deadlock: true,
         ..ExploreOptions::default()
     });
@@ -368,14 +368,14 @@ fn end_to_end_credit_window_protocol_exercises_all_engines_and_mutation_gates() 
 
     // 2. Folded symmetry exploration.
     let folded = sp.fold().try_explore(&ExploreOptions {
-        name: "credit_w3_fold".to_owned(),
+        name: "window_w3_fold".to_owned(),
         deadlock: true,
         ..ExploreOptions::default()
     });
     folded.verdict.assert_proved();
 
     // 3. SUT snapshot refinement + per-step output verification.
-    let mut sut = CreditSut {
+    let mut sut = FrameWindowSut {
         in_flight: 0,
         pending_acks: 0,
         window: 3,
@@ -385,7 +385,7 @@ fn end_to_end_credit_window_protocol_exercises_all_engines_and_mutation_gates() 
         &space,
         &mut sut,
         &RefineOptions {
-            name: "credit_w3_sut".to_owned(),
+            name: "window_w3_sut".to_owned(),
             ..RefineOptions::default()
         },
         |s| *s,
@@ -394,40 +394,38 @@ fn end_to_end_credit_window_protocol_exercises_all_engines_and_mutation_gates() 
 
     // 4. Linearizability of a valid concurrent send/deliver/ack history.
     let calls = vec![
-        Call::completed(0, 0, 5, 1, CreditAct::SendFrame),
-        Call::completed(1, 2, 8, 1, CreditAct::DeliverFrame),
-        Call::completed(0, 6, 12, 1, CreditAct::RecvAck),
+        Call::completed(0, 0, 5, 1, WindowAct::SendFrame),
+        Call::completed(1, 2, 8, 1, WindowAct::DeliverFrame),
+        Call::completed(0, 6, 12, 1, WindowAct::RecvAck),
     ];
     sp.linearizable(
         &calls,
         &LinearOptions {
-            name: "credit_w3_lin".to_owned(),
+            name: "window_w3_lin".to_owned(),
             ..LinearOptions::default()
         },
     );
 
-    // 5. Temporal liveness: under Strong fairness, FullWindow can still loop with SendFrame
-    //    unless SendFrame pauses -> check `[]<>RecvAck_enabled_or_drained` via explicit LeadsTo on
-    //    a non-stalling mutant and verify break_gate catches BOTH planted bugs!
-    let m_overflow = spec(CreditWindowModel {
+    // 5. Temporal liveness + counterfactual break_gate self-test.
+    let m_overflow = spec(FrameWindowModel {
         window: 3,
         bug_overflow_window: true,
         bug_drop_ack_deadlock: false,
     })
     .try_explore(&ExploreOptions {
-        name: "credit_w3".to_owned(),
+        name: "window_w3".to_owned(),
         deadlock: true,
         ..ExploreOptions::default()
     })
     .verdict;
 
-    let m_deadlock = spec(CreditWindowModel {
+    let m_deadlock = spec(FrameWindowModel {
         window: 3,
         bug_overflow_window: false,
         bug_drop_ack_deadlock: true,
     })
     .try_explore(&ExploreOptions {
-        name: "credit_w3".to_owned(),
+        name: "window_w3".to_owned(),
         deadlock: true,
         ..ExploreOptions::default()
     })
@@ -441,7 +439,7 @@ fn end_to_end_credit_window_protocol_exercises_all_engines_and_mutation_gates() 
             &m_overflow,
             BreakOptions::default()
                 .op("window")
-                .kind(FailureKind::Custom("credit_overflow".to_owned())),
+                .kind(FailureKind::Custom("window_overflow".to_owned())),
         ),
         breaks(
             "dropped_ack_deadlock_mutant",
@@ -457,7 +455,7 @@ fn end_to_end_credit_window_protocol_exercises_all_engines_and_mutation_gates() 
         ),
     ]);
 
-    // 6. DPOR vs DFS end-to-end check on a 2-channel independent credit harness:
+    // 6. DPOR vs DFS end-to-end check on a 2-channel independent frame-window harness:
     //    both prove safety and DPOR visits strictly fewer schedules than brute-force DFS!
     let dpor_cfg = ConcConfig {
         max_actors: 4,
@@ -467,7 +465,7 @@ fn end_to_end_credit_window_protocol_exercises_all_engines_and_mutation_gates() 
     };
     let two_channel_harness = |prefix: &[u16]| -> ConcRunResult {
         let mut pc = [0u8; 2];
-        let mut credits = [3u8; 2];
+        let mut slots_free = [3u8; 2];
         let mut choices = Vec::new();
         let mut events = Vec::new();
         let mut enabled_at = Vec::new();
@@ -487,11 +485,11 @@ fn end_to_end_credit_window_protocol_exercises_all_engines_and_mutation_gates() 
             choices.push(actor);
             let ai = actor as usize;
             let access = if pc[ai] == 0 {
-                credits[ai] -= 1; // send frame
+                slots_free[ai] -= 1; // send frame
                 pc[ai] = 1;
                 ConcAccess::Write
             } else {
-                credits[ai] += 1; // recv ack
+                slots_free[ai] += 1; // recv ack
                 pc[ai] = 2;
                 ConcAccess::Write
             };
@@ -500,7 +498,7 @@ fn end_to_end_credit_window_protocol_exercises_all_engines_and_mutation_gates() 
                 obj: u64::from(actor) + 1,
                 access,
                 site: u32::from(pc[ai]),
-                value: u64::from(credits[ai]),
+                value: u64::from(slots_free[ai]),
                 progress: step as u64,
             });
         }
@@ -508,12 +506,12 @@ fn end_to_end_credit_window_protocol_exercises_all_engines_and_mutation_gates() 
             events,
             choices,
             enabled_at,
-            end: if credits == [3, 3] {
+            end: if slots_free == [3, 3] {
                 ConcRunEnd::Ok
             } else {
                 ConcRunEnd::Failed {
-                    tag: "credit_leak".to_owned(),
-                    message: format!("credits={credits:?}"),
+                    tag: "slot_leak".to_owned(),
+                    message: format!("slots_free={slots_free:?}"),
                 }
             },
             pending: Vec::new(),
@@ -524,14 +522,14 @@ fn end_to_end_credit_window_protocol_exercises_all_engines_and_mutation_gates() 
         ..
     } = explore_dfs(dpor_cfg, two_channel_harness)
     else {
-        panic!("DFS should prove two-channel credit harness");
+        panic!("DFS should prove two-channel frame-window harness");
     };
     let ConcVerdict::Proved {
         schedules: dpor_scheds,
         ..
     } = explore_dpor(dpor_cfg, two_channel_harness)
     else {
-        panic!("DPOR should prove two-channel credit harness");
+        panic!("DPOR should prove two-channel frame-window harness");
     };
     assert!(
         dpor_scheds < dfs_scheds,

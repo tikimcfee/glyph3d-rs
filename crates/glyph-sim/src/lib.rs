@@ -4,6 +4,14 @@
 //! Adapted from the MIT-licensed `anomalyco/blood` simulation standard library
 //! (`std/sim/{env,fs,net}.blood`; see `NOTICE`).
 //!
+//! ## Intent
+//! `glyph-sim` provides the deterministic virtual filesystem, socket/poll network, and virtual
+//! clock behind Stage's thin real-vs-simulated I/O seams so production persistence, framing, and
+//! reconnect code can be exercised against intra-512 B power-loss tears, partitions, short I/O,
+//! and resets with bit-exact replay — and to keep Wave 4's `glyph-vt` rewrite and persistence
+//! boundaries safe. Prefer driving real production endpoints behind thin traits over testing
+//! stand-in copies.
+//!
 //! ## Architecture
 //! - [`mod@env`]: [`ChoiceSource`] trait (choice `0` = healthy, for automatic ShortLex shrinking),
 //!   built-in [`SimTape`], monotonic virtual [`SimClock`], and [`SimEnv`].

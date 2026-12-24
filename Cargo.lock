@@ -2300,6 +2300,7 @@ dependencies = [
  "agent-dp-wire",
  "agent-wire",
  "glyph-port",
+ "glyph-verify",
  "libc",
  "local-sock",
  "log",
@@ -2418,7 +2419,6 @@ name = "glyph-wm"
 version = "0.1.0"
 dependencies = [
  "glam",
- "glyph-sim",
  "glyph-verify",
  "serde",
  "serde_json",

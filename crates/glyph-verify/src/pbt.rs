@@ -12,7 +12,7 @@ use crate::model::{
 };
 use crate::reach::ReachTracker;
 use crate::shrink::ShrinkCursor;
-use crate::tape::{decode_token, encode_token, Tape};
+use crate::tape::{decode_token, encode_token, Rng, Tape};
 
 /// Configuration for [`check`], [`property`], [`check_compare`], [`compare`], and [`simulate`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,7 +44,11 @@ fn trial_tape(seed: u64, attempt: u64) -> Tape {
     if attempt == 0 {
         Tape::zeros()
     } else {
-        Tape::fresh_biased(seed.wrapping_add(attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15)))
+        // Mix `(seed, attempt)` through SplitMix64 avalanche before seeding the trial's `Rng` so
+        // consecutive trials draw from independent streams rather than sliding along
+        // `Rng::next_u64()`'s `+0x9e37_79b9_7f4a_7c15` progression shifted by one draw.
+        let mut mix = Rng::seeded(seed.wrapping_add(attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+        Tape::fresh_biased(mix.next_u64())
     }
 }
 
@@ -726,5 +730,25 @@ mod tests {
         );
         sim.verdict.assert_ok();
         assert!(sim.reach.watermark("peak").unwrap().best >= 8);
+    }
+
+    #[test]
+    fn consecutive_trial_tapes_are_decorrelated() {
+        let mut streams: Vec<Vec<u64>> = Vec::new();
+        for attempt in 1..=16u64 {
+            let mut t = trial_tape(42, attempt);
+            let draws: Vec<u64> = (0..8).map(|_| t.pick_u64()).collect();
+            streams.push(draws);
+        }
+        for pair in streams.windows(2) {
+            // Regression guard: stepping raw state by SplitMix64's gamma made trial `k+1`'s
+            // prefix `[0..7]` equal trial `k`'s shifted slice `[1..8]`.
+            assert_ne!(
+                &pair[1][..7],
+                &pair[0][1..8],
+                "consecutive trial tapes must not slide along the same shifted Rng stream"
+            );
+            assert_ne!(pair[0], pair[1]);
+        }
     }
 }

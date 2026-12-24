@@ -169,8 +169,20 @@ impl<'a> Restore<'a> {
             .and_then(|id| self.windows.get(&id).copied())
             .filter(|&live| strip.find(live).is_some());
         if let Some(id) = fullscreen {
+            let prev_active = strip.active_window();
             strip.isolate_window(id);
-            strip.focus_window(id);
+            let was_presented = saved.fullscreen_window.is_some_and(|saved_id| {
+                self.snap
+                    .windows
+                    .iter()
+                    .rfind(|w| w.id == saved_id)
+                    .is_none_or(|w| w.fullscreen)
+            });
+            if was_presented {
+                strip.focus_window(id);
+            } else if let Some(active) = prev_active {
+                strip.focus_window(active);
+            }
         }
         let view_offset = if saved.view_offset.is_finite() {
             saved.view_offset.max(0.0)

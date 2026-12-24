@@ -618,6 +618,7 @@ impl WmState {
         }
 
         let mut focus_fx = None;
+        let active_output_was_removed = self.seat.active_output == Some(output);
         let target_out = self.outputs.keys().next().copied();
         if let Some(target_id) = target_out {
             // Migrate non-empty rows before target_out's trailing empty row, preserving 2D grid rows.
@@ -651,7 +652,7 @@ impl WmState {
                     }
                 }
             }
-            if self.seat.active_output == Some(output) {
+            if active_output_was_removed {
                 self.seat.active_output = Some(target_id);
             }
             self.normalize_workspaces(target_id);
@@ -684,19 +685,25 @@ impl WmState {
             focus_fx = self.update_focus_state(None);
         }
 
-        if let Some(focused) = self.seat.keyboard_focus {
-            let still_on_active_ws = self.windows.contains_key(&focused)
-                && self
-                    .window_workspace
-                    .get(&focused)
-                    .is_some_and(|&ws| self.is_active_workspace(ws));
-            if !still_on_active_ws {
-                let next_focus = target_out
-                    .and_then(|o| self.outputs.get(&o))
-                    .and_then(|o| self.workspaces.get(&o.active_workspace))
-                    .and_then(Workspace::focus_target);
-                focus_fx = self.update_focus_state(next_focus);
+        let needs_focus_refresh = match self.seat.keyboard_focus {
+            Some(focused) => {
+                !self.windows.contains_key(&focused)
+                    || !self
+                        .window_workspace
+                        .get(&focused)
+                        .is_some_and(|&ws| self.is_active_workspace(ws))
             }
+            // If the unplugged output was active while empty (`keyboard_focus == None`), hand
+            // keyboard focus back to the surviving output's active workspace instead of stranding
+            // focus at `None` over live windows.
+            None => active_output_was_removed && target_out.is_some(),
+        };
+        if needs_focus_refresh {
+            let next_focus = target_out
+                .and_then(|o| self.outputs.get(&o))
+                .and_then(|o| self.workspaces.get(&o.active_workspace))
+                .and_then(Workspace::focus_target);
+            focus_fx = self.update_focus_state(next_focus);
         }
         self.relayout_all();
         self.push_effect_opt(focus_fx);

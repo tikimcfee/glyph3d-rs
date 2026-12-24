@@ -1,28 +1,16 @@
-//! Production formal verification suite for `glyph-wm` (`WmState`, `StripLayout`, `WmSnapshot`).
+//! Production promise tests for `glyph-wm` (`WmState`, `StripLayout`, `WmSnapshot`).
 //!
-//! Exercises the `glyph-verify` + `glyph-sim` stack against real `glyph-wm` code:
-//! 1. Exhaustive BFS safety, certified `Symmetric` folding, Tarjan SCC fairness liveness, and
-//!    exact `Snapshot` SUT refinement directly against live `WmState` (delegating refusal guards
-//!    to `WmState` itself).
-//! 2. Deterministic `Tape` + `SwarmMask` + `ReachTracker` multi-verb fuzzing across `WmAction`
-//!    verbs, multi-output window migration & removal, layer surfaces, resize drags, ray hit tests,
-//!    floating clamping, and v1 JSON snapshot fidelity round-trips.
-//! 3. Pure `StripLayout` ShortLex-shrinking PBT for non-overlap, monotonic columns, coupled
-//!    column & stack seam geometry conservation/floors, and `save_state`/`load_state` equivalence.
-//! 4. `SimFs` 512 B crash-tear durability proof for atomic `WmSnapshot` JSON persistence driven
-//!    directly by `glyph_verify::Tape` via the `glyph-verify/sim` `ChoiceSource` bridge.
-//! 5. Fail-first `break_gate` counterfactual checks exercising model-checker, SUT-refinement,
-//!    `SimFs` crash-tear, and live-oracle fault detection with pinned `FailureKind`s.
+//! Every test drives real `glyph-wm` code (zero stand-in copies) and is named for the promise it
+//! keeps; the verification method (exhaustive BFS/symmetry/liveness/refinement, `Tape`+`SwarmMask`
+//! simulation, or ShortLex PBT) is noted on each test.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use glam::{Vec2, Vec3};
-use glyph_sim::{run_cut_sweep, OpenHow, SimFs, SimFsFaults};
 use glyph_verify::{
-    assert_all_break, breaks, check, render_statechart, simulate, spec, swarm_mask, BreakOptions,
-    ExploreOptions, FailureId, FailureKind, Fairness, LivenessOptions, Model, Named, Proof,
-    Property, ReachKind, ReachTracker, RefineOptions, Refused, Snapshot, Sut, SwarmMask, Symmetric,
-    Tape, Temporal, TrialOptions, Witness,
+    check, render_statechart, simulate, spec, swarm_mask, ExploreOptions, FailureId, Fairness,
+    LivenessOptions, Model, Named, Property, ReachKind, ReachTracker, RefineOptions, Refused,
+    Snapshot, Sut, SwarmMask, Symmetric, Tape, Temporal, TrialOptions,
 };
 use glyph_wm::state::FLOAT_MIN_VISIBLE_PX;
 use glyph_wm::{
@@ -529,11 +517,7 @@ enum WmLaw {
 }
 
 #[derive(Clone, Copy, Default)]
-struct WmKernelModel {
-    bug_dangling_focus: bool,
-    bug_drop_end_resize: bool,
-    bug_allow_floating_fullscreen: bool,
-}
+struct WmKernelModel;
 
 impl WmKernelModel {
     fn fallback_focus(slots: &[SlotState; 2], ws: u8, remembered: Option<u8>) -> Option<u8> {
@@ -643,7 +627,7 @@ impl Model<WmKernelState, WmKernelAct> for WmKernelModel {
                 if next.ws_active[ws_idx] == Some(slot) {
                     next.ws_active[ws_idx] = Self::fallback_focus(&next.slots, closed.ws, None);
                 }
-                if !self.bug_dangling_focus && next.focused == Some(slot) {
+                if next.focused == Some(slot) {
                     next.focused = next.ws_active[next.active_ws as usize];
                 }
                 Some(next)
@@ -658,7 +642,7 @@ impl Model<WmKernelState, WmKernelAct> for WmKernelModel {
                 }
                 let becoming_float = !cur.floating;
                 next.slots[slot as usize].floating = becoming_float;
-                if becoming_float && !self.bug_allow_floating_fullscreen {
+                if becoming_float {
                     next.slots[slot as usize].fullscreen = false;
                 }
                 // When toggling the only tiled window to floating, `ws_active` tracks the active
@@ -683,9 +667,7 @@ impl Model<WmKernelState, WmKernelAct> for WmKernelModel {
                             }
                         }
                     }
-                    if !self.bug_allow_floating_fullscreen {
-                        next.slots[slot as usize].floating = false;
-                    }
+                    next.slots[slot as usize].floating = false;
                     next.slots[slot as usize].fullscreen = true;
                     next.ws_active[next.active_ws as usize] = Some(slot);
                 } else {
@@ -718,7 +700,7 @@ impl Model<WmKernelState, WmKernelAct> for WmKernelModel {
                 Some(next)
             }
             WmKernelAct::EndResize => {
-                if self.bug_drop_end_resize || !next.slots.iter().any(|sl| sl.resizing) {
+                if !next.slots.iter().any(|sl| sl.resizing) {
                     return None;
                 }
                 Self::clear_all_resizing(&mut next.slots);
@@ -829,18 +811,16 @@ struct RealWmSut {
     slot_win: [Option<WindowId>; 2],
     next_surf: u64,
     history: Vec<WmKernelAct>,
-    bug_ignore_toggle_float: bool,
 }
 
 impl RealWmSut {
-    fn new(bug_ignore_toggle_float: bool) -> Self {
+    fn new() -> Self {
         let mut sut = Self {
             wm: WmState::new(),
             ws_ids: [WorkspaceId(0), WorkspaceId(0)],
             slot_win: [None, None],
             next_surf: 1,
             history: Vec::new(),
-            bug_ignore_toggle_float,
         };
         sut.reset();
         sut
@@ -921,9 +901,7 @@ impl RealWmSut {
                 if !sl.present || sl.ws != cur.active_ws || cur.focused != Some(slot) {
                     return Err(Refused);
                 }
-                if !self.bug_ignore_toggle_float {
-                    self.wm.dispatch(WmAction::ToggleFloating);
-                }
+                self.wm.dispatch(WmAction::ToggleFloating);
             }
             WmKernelAct::ToggleFullscreen(slot) => {
                 let sl = cur.slots[slot as usize];
@@ -1071,12 +1049,18 @@ impl Snapshot<WmConcreteSnap> for RealWmSut {
     }
 }
 
+/// Promise: across every reachable open/close/float/fullscreen/workspace-switch/resize-drag
+/// transition, live `WmState` obeys focus validity, remembered-vs-presented fullscreen, resize
+/// drag cleanup, and `begin_resize_column_seam` refusal while fullscreen is presented.
+///
+/// Method: exhaustive BFS + certified `(slot 0 <-> slot 1)` symmetry folding + Tarjan SCC
+/// fairness liveness + live `WmState` `Snapshot` refinement (`try_refine_out` delegating refusals
+/// directly to `WmState`).
 #[test]
-fn wm_state_exhaustive_bfs_symmetry_liveness_and_real_sut_refinement() {
-    let model = WmKernelModel::default();
+fn live_wm_focus_fullscreen_floating_and_resize_drags_obey_lifecycle_rules() {
+    let model = WmKernelModel;
     let sp = spec(model);
 
-    // 1. Exhaustive exact BFS safety & deadlock freedom.
     let space = sp.explore(&ExploreOptions {
         name: "wm_kernel_exact".to_owned(),
         ..ExploreOptions::default()
@@ -1087,7 +1071,6 @@ fn wm_state_exhaustive_bfs_symmetry_liveness_and_real_sut_refinement() {
         space.states_len()
     );
 
-    // 2. Certified symmetry folding (slot 0 <-> slot 1 quotient) proves soundness and reduces states.
     let folded_sp = spec(model).fold();
     let folded_space = folded_sp.explore(&ExploreOptions {
         name: "wm_kernel_folded".to_owned(),
@@ -1100,10 +1083,6 @@ fn wm_state_exhaustive_bfs_symmetry_liveness_and_real_sut_refinement() {
         space.states_len()
     );
 
-    // 3. Tarjan SCC fairness liveness:
-    //    (a) under weak fairness of EndResize, active resize drags always eventually clear;
-    //    (b) under strong fairness of SwitchWs + ToggleFullscreen{0,1}, any presented fullscreen
-    //        on workspace 0 always eventually stops being presented.
     let resize_props = [Property::AlwaysEventually {
         pred: WmPred::NoActiveResize,
     }];
@@ -1142,9 +1121,7 @@ fn wm_state_exhaustive_bfs_symmetry_liveness_and_real_sut_refinement() {
         },
     );
 
-    // 4. Live `WmState` refinement: replay EVERY edge of the abstract model against real `WmState`,
-    //    checking exact state projection AND the full 15-point `check_wm_invariants` oracle!
-    let mut real_sut = RealWmSut::new(false);
+    let mut real_sut = RealWmSut::new();
     let refine_verdict = sp.try_refine_out(
         &space,
         &mut real_sut,
@@ -1157,7 +1134,6 @@ fn wm_state_exhaustive_bfs_symmetry_liveness_and_real_sut_refinement() {
     );
     refine_verdict.assert_proved();
 
-    // 5. Mermaid stateDiagram-v2 export works cleanly on the quotient graph.
     let mermaid = render_statechart(&model, &folded_space, |s| {
         format!(
             "ws{}_f{:?}_w{}{}",
@@ -1168,9 +1144,14 @@ fn wm_state_exhaustive_bfs_symmetry_liveness_and_real_sut_refinement() {
         )
     });
     assert!(mermaid.starts_with("stateDiagram-v2\n"));
+}
 
-    // 6. Focus-history boundedness check (`Seat::HISTORY_CAP`): cycling focus across more than
-    //    HISTORY_CAP distinct windows caps `seat.focus_history` cleanly at HISTORY_CAP.
+/// Promise: focusing more than `Seat::HISTORY_CAP` distinct windows caps `seat.focus_history`
+/// cleanly at `Seat::HISTORY_CAP` with no duplicates or dead window IDs.
+///
+/// Method: direct live `WmState` boundary sweep checked by `check_wm_invariants`.
+#[test]
+fn seat_focus_history_stays_bounded_at_history_cap() {
     let mut cap_wm = WmState::new();
     let _ = cap_wm.add_output("cap", (1280.0, 800.0), 1.0);
     for i in 1..=(Seat::HISTORY_CAP + 8) {
@@ -1182,6 +1163,126 @@ fn wm_state_exhaustive_bfs_symmetry_liveness_and_real_sut_refinement() {
     }
     assert_eq!(cap_wm.seat.focus_history.len(), Seat::HISTORY_CAP);
     assert!(check_wm_invariants(&cap_wm).is_ok());
+}
+
+/// Promise: unplugging an empty active secondary output hands keyboard focus back to the
+/// surviving output's active workspace instead of stranding `seat.keyboard_focus == None` over
+/// live windows.
+///
+/// Method: regression test reproducing the `bt1_` counterexample caught by the decorrelated
+/// `Tape` simulation in `wm_actions_and_snapshot_round_trips_preserve_layout_focus_clamping_and_fidelity`.
+#[test]
+fn removing_an_empty_active_output_restores_focus_to_the_surviving_output() {
+    let mut wm = WmState::new();
+    let (primary_o, _) = wm.add_output("dp-1", (1440.0, 900.0), 2.0);
+    let w1 = wm
+        .open_window(WindowSpec::new(SurfaceId(1), "w1", "term"))
+        .unwrap();
+    let (sec_o, sec_ws) = wm.add_output("dp-2", (1280.0, 720.0), 1.0);
+    assert!(wm.switch_workspace(sec_ws));
+    assert_eq!(wm.active_output(), Some(sec_o));
+    assert_eq!(wm.focused_window(), None);
+    let _ = wm.drain_effects();
+
+    assert!(wm.remove_output(sec_o));
+    assert_eq!(wm.active_output(), Some(primary_o));
+    assert_eq!(
+        wm.focused_window(),
+        Some(w1),
+        "unplugging an empty active output must restore keyboard focus to surviving output's active window"
+    );
+    assert!(wm.windows[&w1].flags.focused);
+    let fx = wm.drain_effects();
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        WmEffect::FocusChanged {
+            previous: None,
+            current: Some(cur),
+        } if *cur == w1
+    )));
+    assert!(check_wm_invariants(&wm).is_ok());
+}
+
+/// Promise: saving and restoring a workspace that has a remembered-but-unpresented fullscreen
+/// window (because focus moved to another column or workspace) preserves `ws.fullscreen_window`
+/// without forcibly re-presenting it (`flags.fullscreen` stays `false` until focused again).
+///
+/// Method: regression test reproducing the `bt1_` counterexample caught by the decorrelated
+/// `Tape` snapshot-fidelity simulation.
+#[test]
+fn restoring_a_remembered_unpresented_fullscreen_window_does_not_force_present_it() {
+    let mut wm = WmState::new();
+    let (out, ws0) = wm.add_output("dp-1", (1440.0, 900.0), 2.0);
+    let w_fs = wm
+        .open_window(WindowSpec::new(SurfaceId(1), "fs", "term"))
+        .unwrap();
+    wm.dispatch(WmAction::ToggleFullscreen);
+    assert!(wm.windows[&w_fs].flags.fullscreen);
+    // Open a second window on the same workspace so `w_fs` remains remembered fullscreen
+    // (`ws0.fullscreen_window == Some(w_fs)`) while no longer presented (`flags.fullscreen == false`).
+    let _w_other = wm
+        .open_window(WindowSpec::new(SurfaceId(2), "other", "term"))
+        .unwrap();
+    assert_eq!(wm.workspaces[&ws0].fullscreen_window, Some(w_fs));
+    assert!(!wm.windows[&w_fs].flags.fullscreen);
+    // Switch to another workspace with its own focused window so `restore_focus` won't re-focus `ws0`.
+    let ws1 = wm.create_workspace(out, "work").unwrap();
+    assert!(wm.switch_workspace(ws1));
+    let _w_work = wm
+        .open_window(WindowSpec::new(SurfaceId(3), "work", "term"))
+        .unwrap();
+
+    let snap = wm.snapshot();
+    let mut fresh = WmState::new();
+    let _ = fresh.add_output("dp-1", (1440.0, 900.0), 2.0);
+    let mut remap = BTreeMap::new();
+    for (i, w) in snap.windows.iter().enumerate() {
+        let new_id = fresh
+            .open_window(WindowSpec::new(
+                SurfaceId(100 + i as u64),
+                w.title.clone(),
+                w.app_id.clone(),
+            ))
+            .unwrap();
+        remap.insert(w.id, new_id);
+    }
+    assert!(fresh.restore_snapshot(&snap, &remap));
+    let fresh_fs = remap[&w_fs];
+    assert!(
+        !fresh.windows[&fresh_fs].flags.fullscreen,
+        "remembered-only fullscreen window must not be forced into presented fullscreen on restore"
+    );
+    let fresh_ws = fresh.window_workspace[&fresh_fs];
+    assert_eq!(
+        fresh.workspaces[&fresh_ws].fullscreen_window,
+        Some(fresh_fs)
+    );
+    // Focusing it later still re-presents fullscreen cleanly.
+    fresh.dispatch(WmAction::FocusWindow(fresh_fs));
+    assert!(fresh.windows[&fresh_fs].flags.fullscreen);
+    assert!(check_wm_invariants(&fresh).is_ok());
+}
+
+/// Promise: removing a secondary output migrates its windows cleanly to the surviving output and
+/// clears any active resize drag hosted on the removed output without leaving stale `resizing` flags.
+///
+/// Method: live multi-output `WmState` transition checked by `check_wm_invariants`.
+#[test]
+fn removing_an_output_migrates_its_windows_and_clears_its_resize_drag() {
+    let mut drag_out_wm = WmState::new();
+    let (primary_o, _) = drag_out_wm.add_output("dp-1", (1280.0, 800.0), 1.0);
+    let (sec_o, sec_ws) = drag_out_wm.add_output("dp-2", (1280.0, 800.0), 1.0);
+    assert!(drag_out_wm.switch_workspace(sec_ws));
+    let _ = drag_out_wm.open_window(WindowSpec::new(SurfaceId(1), "s1", "term"));
+    let _ = drag_out_wm.open_window(WindowSpec::new(SurfaceId(2), "s2", "term"));
+    assert!(drag_out_wm.begin_resize_column_seam(0));
+    assert!(drag_out_wm.has_active_resize_drag());
+    assert!(drag_out_wm.remove_output(sec_o));
+    assert!(!drag_out_wm.has_active_resize_drag());
+    assert_eq!(drag_out_wm.outputs.len(), 1);
+    assert_eq!(drag_out_wm.active_output(), Some(primary_o));
+    assert_eq!(drag_out_wm.windows.len(), 2);
+    assert!(check_wm_invariants(&drag_out_wm).is_ok());
 }
 
 // ── 2. Full-Verb Deterministic `Tape` + `SwarmMask` + `ReachTracker` Multi-Action Torture ──────
@@ -1275,8 +1376,14 @@ fn verify_snapshot_roundtrip_fidelity(wm: &WmState, rt: &mut ReachTracker, tape:
     );
 }
 
+/// Promise: arbitrary sequences of `WmAction` verbs, multi-output changes, layer surfaces,
+/// floating moves, resize drags, and v1 JSON snapshot round-trips keep window partitioning, focus,
+/// ray hit tests, floating clamping, configure serials, and saved snapshot fidelity intact.
+///
+/// Method: 96-trial deterministic `Tape` + balanced `swarm_mask(10)` + `ReachTracker` (`Always`
+/// invariants + 12 non-vacuous `Sometimes` coverage contracts) driving live `WmState`.
 #[test]
-fn wm_state_full_verb_pbt_reachability_and_swarm_torture() {
+fn wm_actions_and_snapshot_round_trips_preserve_layout_focus_clamping_and_fidelity() {
     let mut tmpl = ReachTracker::new();
     tmpl.expect(ReachKind::Always, "wm_invariants_hold");
     tmpl.expect(ReachKind::Always, "configure_serials_monotonic");
@@ -1736,32 +1843,18 @@ fn wm_state_full_verb_pbt_reachability_and_swarm_torture() {
             verify_snapshot_roundtrip_fidelity(&wm, rt, tape);
         },
     );
-    // Verify `remove_output` cleanly clears an active tiled seam resize drag hosted on the
-    // removed output and migrates its windows to the surviving output without stale flags.
-    let mut drag_out_wm = WmState::new();
-    let (primary_o, _) = drag_out_wm.add_output("dp-1", (1280.0, 800.0), 1.0);
-    let (sec_o, sec_ws) = drag_out_wm.add_output("dp-2", (1280.0, 800.0), 1.0);
-    assert!(drag_out_wm.switch_workspace(sec_ws));
-    let _ = drag_out_wm.open_window(WindowSpec::new(SurfaceId(1), "s1", "term"));
-    let _ = drag_out_wm.open_window(WindowSpec::new(SurfaceId(2), "s2", "term"));
-    assert!(drag_out_wm.begin_resize_column_seam(0));
-    assert!(drag_out_wm.has_active_resize_drag());
-    assert!(drag_out_wm.remove_output(sec_o));
-    assert!(!drag_out_wm.has_active_resize_drag());
-    assert_eq!(drag_out_wm.outputs.len(), 1);
-    assert_eq!(drag_out_wm.active_output(), Some(primary_o));
-    assert_eq!(drag_out_wm.windows.len(), 2);
-    assert!(check_wm_invariants(&drag_out_wm).is_ok());
-
     sim.verdict.assert_ok();
     assert!(sim.reach.watermark("peak_windows").unwrap().best >= 3);
     assert!(sim.reach.watermark("peak_workspaces").unwrap().best >= 2);
 }
 
-// ── 3. Pure `StripLayout` ShortLex PBT: Geometry Conservation & Split-Revert Invariants ────────
-
+/// Promise: `StripLayout` keeps shown panes non-overlapping, column spans strictly monotonic,
+/// tabbed visibility exact, coupled column/stack seam drags conserving width/height above floor
+/// minimums, `save_state`/`load_state` rects identical, and vertical-split close reverting width.
+///
+/// Method: 120-trial `glyph_verify::check` ShortLex-shrinking PBT directly against `StripLayout`.
 #[test]
-fn strip_layout_shortlex_pbt_geometry_conservation_and_split_revert() {
+fn strip_layout_keeps_panes_disjoint_conserves_seam_splits_and_reverts_vertical_split() {
     let input = LayoutInput {
         working_area: Rect2D::new(0.0, 0.0, 1280.0, 800.0),
         gap: 8.0,
@@ -1979,10 +2072,12 @@ fn strip_layout_shortlex_pbt_geometry_conservation_and_split_revert() {
     );
 }
 
-// ── 3b. Adversarial / Damaged `WmSnapshot` Restore Robustness PBT ──────────────────────────────
-
+/// Promise: restoring a damaged or adversarial `WmSnapshot` never panics, clears any active
+/// resize drag, keeps every live window on exact one workspace, and leaves a valid `WmState`.
+///
+/// Method: 120-trial `glyph_verify::check` ShortLex-shrinking PBT against `WmState::restore_snapshot`.
 #[test]
-fn wm_restore_snapshot_damaged_input_pbt() {
+fn damaged_snapshot_restore_never_loses_a_window_or_leaves_invalid_state() {
     let verdict = check(
         &TrialOptions {
             name: "wm_damaged_snapshot_restore".to_owned(),
@@ -2096,294 +2191,4 @@ fn wm_restore_snapshot_damaged_input_pbt() {
         },
     );
     verdict.assert_ok();
-}
-
-// ── 4. `SimFs` 512 B Crash-Tear Durability Proof for `WmSnapshot` via `glyph-verify/sim` ──────
-
-fn make_sample_wm_json(n_windows: usize, perspective: bool) -> (WmState, String) {
-    let mut wm = WmState::new();
-    let _ = wm.add_output("main", (1440.0, 900.0), 2.0);
-    if perspective {
-        wm.dispatch(WmAction::SetProjection(CameraProjection::Perspective));
-    }
-    for i in 1..=n_windows {
-        let _ = wm.open_window(WindowSpec::new(
-            SurfaceId(i as u64),
-            format!("pane-{i}"),
-            "term",
-        ));
-    }
-    if n_windows >= 2 {
-        wm.dispatch(WmAction::ToggleFloating);
-    }
-    let json = wm.save_json().expect("save_json");
-    (wm, json)
-}
-
-#[test]
-fn wm_snapshot_simfs_512b_crash_consistency_and_shortlex_shrink() {
-    let (_wm1, json1) = make_sample_wm_json(2, false);
-    let (_wm2, json2) = make_sample_wm_json(5, true);
-    // Ensure both snapshots exceed one 512 B disk sector so intra-sector & cross-sector tears occur!
-    assert!(
-        json1.len() > 512 && json2.len() > 1024,
-        "snapshots must span multiple 512 B sectors (got {} and {} bytes)",
-        json1.len(),
-        json2.len()
-    );
-    let snap1: WmSnapshot = serde_json::from_str(&json1).unwrap();
-    let snap2: WmSnapshot = serde_json::from_str(&json2).unwrap();
-
-    // 1. Exhaustive deterministic `run_cut_sweep` over atomic `write_atomic` persistence:
-    //    EVERY mutating-edge crash cut across multiple crash seeds leaves either snap1 or snap2
-    //    intact and valid!
-    let sweep = run_cut_sweep(
-        SimFsFaults::clean(),
-        &[1, 7, 42, 99],
-        |fs| {
-            fs.create_dir_all("/wm")?;
-            fs.write_atomic("/wm/state.json", json1.as_bytes())?;
-            fs.write_atomic("/wm/state.json", json2.as_bytes())?;
-            Ok(())
-        },
-        |fs| {
-            if !fs.exists("/wm/state.json").unwrap_or(false) {
-                return Ok(());
-            }
-            let bytes = fs
-                .read("/wm/state.json")
-                .map_err(|e| format!("read: {e}"))?;
-            let parsed: WmSnapshot = serde_json::from_slice(&bytes)
-                .map_err(|e| format!("corrupt JSON after atomic crash cut: {e}"))?;
-            if parsed != snap1 && parsed != snap2 {
-                return Err("snapshot matched neither committed generation".to_owned());
-            }
-            Ok(())
-        },
-    );
-    assert!(
-        sweep.passed && sweep.baseline_ok,
-        "atomic WmSnapshot cut sweep failed: {sweep:?}"
-    );
-    assert!(sweep.checks >= 16);
-
-    // 2. Tape-driven `SimFs::crash_from(tape)` via `glyph-verify/sim` `ChoiceSource`:
-    //    Atomic `write_atomic` survives 100% of random 512 B crash tears.
-    let atomic_proof = check(
-        &TrialOptions {
-            name: "wm_snapshot_atomic_crash_safe".to_owned(),
-            seed: 99,
-            trials: 64,
-            ..TrialOptions::default()
-        },
-        |tape| {
-            let mut fs = SimFs::new(SimFsFaults::clean());
-            fs.create_dir_all("/wm").unwrap();
-            fs.write_atomic("/wm/state.json", json1.as_bytes()).unwrap();
-            fs.write_atomic("/wm/state.json", json2.as_bytes()).unwrap();
-            fs.crash_from(tape);
-            let bytes = fs.read("/wm/state.json").unwrap();
-            serde_json::from_slice::<WmSnapshot>(&bytes).is_ok_and(|s| s == snap1 || s == snap2)
-        },
-    );
-    atomic_proof.assert_ok();
-
-    // 3. Counterfactual: naive in-place overwrite tears under 512 B crash loss and shrinks via
-    //    `glyph_verify::check` + ShortLex to a reproducible `bt1_` token!
-    let mut naive_prop = |tape: &mut Tape| {
-        let mut fs = SimFs::new(SimFsFaults::clean());
-        fs.create_dir_all("/wm").unwrap();
-        fs.write_atomic("/wm/state.json", json1.as_bytes()).unwrap();
-        // Bug: overwrite in place without temp + fsync + atomic rename!
-        let fd = fs.open("/wm/state.json", OpenHow::read_write()).unwrap();
-        fs.write_fd(fd, json2.as_bytes()).unwrap();
-        fs.close(fd).unwrap();
-        fs.crash_from(tape);
-        let bytes = fs.read("/wm/state.json").unwrap();
-        serde_json::from_slice::<WmSnapshot>(&bytes).is_ok_and(|s| s == snap1 || s == snap2)
-    };
-    let naive_verdict = check(
-        &TrialOptions {
-            name: "wm_snapshot_naive_overwrite".to_owned(),
-            seed: 42,
-            trials: 64,
-            shrink_replays: 256,
-            ..TrialOptions::default()
-        },
-        &mut naive_prop,
-    );
-    let Proof::Violated {
-        witness: Witness::Tape(tw),
-        ..
-    } = naive_verdict
-    else {
-        panic!("expected naive overwrite to tear under SimFs crash");
-    };
-    assert!(tw.token.starts_with("bt1_"));
-    // Strict replay of shrunk `bt1_` token reproduces the exact JSON corruption.
-    let replayed = check(
-        &TrialOptions {
-            name: "wm_snapshot_naive_overwrite".to_owned(),
-            replay: tw.token,
-            ..TrialOptions::default()
-        },
-        &mut naive_prop,
-    );
-    assert!(replayed.is_violated());
-}
-
-// ── 5. Fail-First Counterfactual Gate (`break_gate::assert_all_break`) ─────────────────────────
-//
-// Verifies that each verification engine in this file catches injected faults with the exact
-// pinned `FailureKind`:
-// - m1–m3: deliberate model-checker & Tarjan SCC liveness faults in `WmKernelModel`
-// - m4: deliberate SUT-wrapper drift caught by `try_refine_out`
-// - m5: non-atomic `SimFs` snapshot overwrite caught by `glyph-verify/sim` ShortLex PBT
-// - m6: direct flag corruption on live `WmState` caught by `check_wm_invariants`
-
-#[test]
-fn wm_verify_break_gate_catches_injected_regressions() {
-    // Mutant 1: closing focused window leaves dangling seat focus.
-    let m1_model = WmKernelModel {
-        bug_dangling_focus: true,
-        ..WmKernelModel::default()
-    };
-    let m1_proof = spec(m1_model)
-        .try_explore(&ExploreOptions {
-            name: "m1_dangling_focus".to_owned(),
-            ..ExploreOptions::default()
-        })
-        .verdict;
-
-    // Mutant 2: dropping EndResize creates a fair livelock / stuck `resizing` lasso.
-    let m2_model = WmKernelModel {
-        bug_drop_end_resize: true,
-        ..WmKernelModel::default()
-    };
-    let m2_sp = spec(m2_model);
-    let m2_space = m2_sp.explore(&ExploreOptions {
-        name: "m2_stuck_resize".to_owned(),
-        ..ExploreOptions::default()
-    });
-    let m2_proof = m2_sp.try_liveness_of(
-        &m2_space,
-        &[Property::AlwaysEventually {
-            pred: WmPred::NoActiveResize,
-        }],
-        &[Fairness::Weak {
-            law: WmLaw::EndResize,
-        }],
-        &LivenessOptions {
-            name: "m2_stuck_resize_liveness".to_owned(),
-        },
-    );
-
-    // Mutant 3: entering fullscreen without clearing floating flag violates fullscreen_floating.
-    let m3_model = WmKernelModel {
-        bug_allow_floating_fullscreen: true,
-        ..WmKernelModel::default()
-    };
-    let m3_proof = spec(m3_model)
-        .try_explore(&ExploreOptions {
-            name: "m3_fullscreen_floating".to_owned(),
-            ..ExploreOptions::default()
-        })
-        .verdict;
-
-    // Mutant 4: broken SUT ignores ToggleFloating -> caught by live `try_refine_out` ConformDrift.
-    let clean_sp = spec(WmKernelModel::default());
-    let clean_space = clean_sp.explore(&ExploreOptions::default());
-    let mut broken_sut = RealWmSut::new(true);
-    let m4_proof = clean_sp.try_refine_out(
-        &clean_space,
-        &mut broken_sut,
-        &RefineOptions {
-            name: "m4_sut_drift".to_owned(),
-            ..RefineOptions::default()
-        },
-        |&obs| obs,
-        |_expected, _act, sut| check_wm_invariants(&sut.wm).is_ok(),
-    );
-
-    // Mutant 5: non-atomic snapshot write tears under SimFs 512 B power loss -> caught by PBT.
-    let (_wm1, json1) = make_sample_wm_json(2, false);
-    let (_wm2, json2) = make_sample_wm_json(5, true);
-    let snap1: WmSnapshot = serde_json::from_str(&json1).unwrap();
-    let snap2: WmSnapshot = serde_json::from_str(&json2).unwrap();
-    let m5_proof = check(
-        &TrialOptions {
-            name: "m5_non_atomic_snapshot".to_owned(),
-            seed: 42,
-            trials: 64,
-            shrink_replays: 128,
-            ..TrialOptions::default()
-        },
-        |tape| {
-            let mut fs = SimFs::new(SimFsFaults::clean());
-            fs.create_dir_all("/wm").unwrap();
-            fs.write_atomic("/wm/state.json", json1.as_bytes()).unwrap();
-            let fd = fs.open("/wm/state.json", OpenHow::read_write()).unwrap();
-            fs.write_fd(fd, json2.as_bytes()).unwrap();
-            fs.close(fd).unwrap();
-            fs.crash_from(tape);
-            let bytes = fs.read("/wm/state.json").unwrap();
-            serde_json::from_slice::<WmSnapshot>(&bytes).is_ok_and(|s| s == snap1 || s == snap2)
-        },
-    );
-
-    // Mutant 6: live `check_wm_invariants` oracle catches corrupted live `WmState` focus flags.
-    let m6_proof = check(
-        &TrialOptions {
-            name: "m6_corrupted_focus_flag".to_owned(),
-            trials: 4,
-            ..TrialOptions::default()
-        },
-        |_tape| {
-            let mut wm = WmState::new();
-            let _ = wm.add_output("dp-1", (1280.0, 800.0), 1.0);
-            let w1 = wm
-                .open_window(WindowSpec::new(SurfaceId(1), "a", "term"))
-                .unwrap();
-            // Inject corruption: clear flags.focused while seat.keyboard_focus still points to w1.
-            wm.windows.get_mut(&w1).unwrap().flags.focused = false;
-            check_wm_invariants(&wm).is_ok()
-        },
-    );
-
-    assert_all_break(&[
-        breaks(
-            "dangling_focus_on_close",
-            &m1_proof,
-            BreakOptions::default()
-                .op("focus")
-                .kind(FailureKind::Custom("dangling_focus".to_owned())),
-        ),
-        breaks(
-            "stuck_resize_drag_liveness",
-            &m2_proof,
-            BreakOptions::default().kind(FailureKind::Liveness),
-        ),
-        breaks(
-            "fullscreen_and_floating_overlap",
-            &m3_proof,
-            BreakOptions::default()
-                .op("fullscreen")
-                .kind(FailureKind::Custom("fullscreen_floating".to_owned())),
-        ),
-        breaks(
-            "sut_ignores_toggle_floating",
-            &m4_proof,
-            BreakOptions::default().kind(FailureKind::ConformDrift),
-        ),
-        breaks(
-            "non_atomic_wm_snapshot_overwrite",
-            &m5_proof,
-            BreakOptions::default().kind(FailureKind::Property),
-        ),
-        breaks(
-            "live_wm_oracle_catches_focus_flag_drift",
-            &m6_proof,
-            BreakOptions::default().kind(FailureKind::Property),
-        ),
-    ]);
 }

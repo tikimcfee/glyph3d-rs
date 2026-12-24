@@ -2,7 +2,19 @@
 //!
 //! Adapted from `anomalyco/blood` (`pkg/verify` and `std/tape.blood`, MIT License — see `NOTICE`).
 //!
-//! Engines included:
+//! ## Intent
+//! `glyph-verify` exists so Stage's stateful protocols and pure state machines can prove they
+//! stay correct under every event ordering, link fault, and crash boundary — handing back a
+//! compact, deterministic `bt1_` token that replays any failure without sleeps or flakiness. It is
+//! also the verification foundation that makes Wave 4's pure-Rust `glyph-vt` rewrite safe.
+//!
+//! When writing suites with this crate:
+//! - Drive **real production code** (either pure sans-IO functions/state machines directly, or a
+//!   thin real-vs-simulated I/O trait seam — never stand-in copies that drift from production).
+//! - Keep **one promise per test, named for the promise**, putting the verification method in the
+//!   test's doc comment.
+//!
+//! ## Engines included
 //! - [`tape`]: deterministic recorded choice [`Tape`] + `bt1_` replay token codec.
 //! - [`shrink`]: pull-based ShortLex + ddmin [`ShrinkCursor`].
 //! - [`reach`]: zero-ambient-state Antithesis [`ReachTracker`] + 64-bit Groce [`SwarmMask`].
