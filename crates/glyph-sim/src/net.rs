@@ -1040,7 +1040,7 @@ impl SimNet {
                 "connect in progress",
             ));
         }
-        if let Some(err_kind) = conn.connect_err.take() {
+        if let Some(err_kind) = conn.connect_err {
             return Err(SimIoError::new(err_kind, "connect_finish"));
         }
         Ok(())

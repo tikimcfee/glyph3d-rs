@@ -2210,3 +2210,139 @@ fn fuzzed_post_crash_invariants_and_ordered_volatile_equivalence() {
         }
     }
 }
+
+#[test]
+fn c1_rename_away_plus_mkdir_at_old_name_never_loses_durable_file() {
+    // 1. Same-directory rename + mkdir at old name: across all-zero crash and 32 seeds, DATA
+    //    must survive at either /p or /q with zero file+dir collisions.
+    for seed in [None, Some(0), Some(1), Some(2), Some(3), Some(7), Some(19)] {
+        let mut fs = SimFs::clean();
+        fs.write_atomic("/p", b"DATA").unwrap();
+        fs.rename("/p", "/q").unwrap();
+        fs.create_dir("/p").unwrap();
+        match seed {
+            None => {
+                let mut zero = SimTape::replaying(vec![]);
+                fs.crash_from(&mut zero);
+            }
+            Some(s) => fs.crash(s),
+        }
+        let snap = fs.durable_snapshot();
+        for k in snap.keys() {
+            assert!(
+                fs.list(k).is_err(),
+                "seed {seed:?}: path {k} is both file and dir"
+            );
+        }
+        let has_data = snap.values().any(|v| v.as_slice() == b"DATA");
+        assert!(has_data, "seed {seed:?}: durable DATA lost: {snap:?}");
+    }
+
+    // 2. Cross-directory rename + mkdir at old name.
+    for seed in [None, Some(0), Some(1), Some(2), Some(3)] {
+        let mut fs = SimFs::clean();
+        fs.create_dir("/d").unwrap();
+        fs.write_atomic("/p", b"CROSS-DATA").unwrap();
+        fs.rename("/p", "/d/q").unwrap();
+        fs.create_dir("/p").unwrap();
+        match seed {
+            None => {
+                let mut zero = SimTape::replaying(vec![]);
+                fs.crash_from(&mut zero);
+            }
+            Some(s) => fs.crash(s),
+        }
+        let snap = fs.durable_snapshot();
+        assert!(
+            snap.values().any(|v| v.as_slice() == b"CROSS-DATA"),
+            "seed {seed:?}: cross-dir DATA lost: {snap:?}"
+        );
+        for k in snap.keys() {
+            assert!(fs.list(k).is_err());
+        }
+    }
+
+    // 3. Directory form: durable /d0/s/a; rename(/d0/s, /c); create_dir_all(/d0/s/a).
+    for seed in [None, Some(0), Some(1), Some(2), Some(3)] {
+        let mut fs = SimFs::clean();
+        fs.create_dir_all("/d0/s").unwrap();
+        fs.write_atomic("/d0/s/a", b"DIR-FORM-DATA").unwrap();
+        fs.rename("/d0/s", "/c").unwrap();
+        fs.create_dir_all("/d0/s/a").unwrap();
+        match seed {
+            None => {
+                let mut zero = SimTape::replaying(vec![]);
+                fs.crash_from(&mut zero);
+            }
+            Some(s) => fs.crash(s),
+        }
+        let snap = fs.durable_snapshot();
+        assert!(
+            snap.values().any(|v| v.as_slice() == b"DIR-FORM-DATA"),
+            "seed {seed:?}: dir-form DATA lost: {snap:?}"
+        );
+        for k in snap.keys() {
+            assert!(fs.list(k).is_err());
+        }
+    }
+
+    // 4. Rename away + mkdir + durable write_atomic inside the new dir: BOTH moved file AND
+    //    new durable child must survive all-zero crash!
+    {
+        let mut fs = SimFs::clean();
+        fs.write_atomic("/p", b"MOVED-DATA").unwrap();
+        fs.rename("/p", "/q").unwrap();
+        fs.create_dir_all("/p/sub").unwrap();
+        fs.write_atomic("/p/sub/f", b"NEW-CHILD").unwrap();
+        let mut zero = SimTape::replaying(vec![]);
+        fs.crash_from(&mut zero);
+        assert_eq!(fs.read("/q").unwrap(), b"MOVED-DATA");
+        assert_eq!(fs.read("/p/sub/f").unwrap(), b"NEW-CHILD");
+        assert_eq!(fs.stat("/p").unwrap().kind, FileKind::Dir);
+    }
+
+    // 5. Ordered barriers + deferred dirs (seed=601): earlier kept barrier must not prematurely
+    //    land a deferred dir over a file that a later kept barrier is about to make durable.
+    {
+        let mut ord = SimFs::new(SimFsFaults {
+            ordered_volatile: true,
+            ..SimFsFaults::clean()
+        });
+        ord.create_dir_all("/d1/t").unwrap();
+        let fd = ord.open("/d1/t/a", OpenHow::write_create_trunc()).unwrap();
+        ord.close(fd).unwrap();
+        let root_fd = ord.open("/", OpenHow::dir()).unwrap();
+        ord.sync_as(root_fd, SyncMode::Ordered).unwrap();
+        ord.close(root_fd).unwrap();
+        let t_fd = ord.open("/d1/t", OpenHow::dir()).unwrap();
+        ord.sync_as(t_fd, SyncMode::Ordered).unwrap();
+        ord.close(t_fd).unwrap();
+        ord.create_dir("/d0").unwrap();
+        ord.rename("/d1", "/d0/c").unwrap();
+        ord.create_dir_all("/d1/t/a").unwrap();
+        // keep = 2 (both barriers kept), mode = 0 for all dirty files
+        let mut tape = SimTape::replaying(vec![2]);
+        ord.crash_from(&mut tape);
+        assert_eq!(ord.stat("/d1/t/a").unwrap().kind, FileKind::File);
+    }
+
+    // 6. Ordered barriers + deferred dirs (seed=296): a deferred dir created before a kept
+    //    barrier that removed it must NOT be resurrected after that barrier completes.
+    {
+        let mut ord = SimFs::new(SimFsFaults {
+            ordered_volatile: true,
+            ..SimFsFaults::clean()
+        });
+        ord.create_dir_all("/d1/t").unwrap();
+        let d1_fd = ord.open("/d1", OpenHow::dir()).unwrap();
+        ord.sync_as(d1_fd, SyncMode::Ordered).unwrap();
+        ord.remove_tree("/d1/t").unwrap();
+        ord.create_dir_all("/d1/t/a").unwrap();
+        ord.remove_tree("/d1/t").unwrap();
+        ord.sync_as(d1_fd, SyncMode::Ordered).unwrap();
+        ord.close(d1_fd).unwrap();
+        let mut tape = SimTape::replaying(vec![2]);
+        ord.crash_from(&mut tape);
+        assert!(!ord.exists("/d1/t").unwrap());
+    }
+}

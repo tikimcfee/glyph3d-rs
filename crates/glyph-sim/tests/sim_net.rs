@@ -1907,3 +1907,56 @@ fn ephemeral_port_allocation_wraps_past_u16_max() {
     net.close(wrapped_tcp_fd, 0).unwrap();
     assert_eq!(net.open_socket_count(), 0);
 }
+
+#[test]
+fn c2_connect_finish_error_stays_sticky_across_repeated_calls() {
+    let mut net = SimNet::new();
+    let mut clock = SimClock::new();
+    let mut zero = SimTape::replaying(vec![]);
+    net.set_faults(NetFaults {
+        base_delay_ns: 1_000,
+        ..NetFaults::none()
+    });
+    let _lfd = net.listen(SimAddr::loopback_v4(9910), 4).unwrap();
+    net.partition_both(Endpoint::loopback(0), Endpoint::loopback(9910));
+
+    let (fd, ready) = net
+        .connect_nonblocking(SimAddr::loopback_v4(9910), clock.now_ns(), &mut zero)
+        .unwrap();
+    assert!(!ready);
+    clock.advance_ns(1_000);
+
+    // Repeated connect_finish calls must keep returning TimedOut (never flip to Ok(())).
+    assert_eq!(
+        net.connect_finish(fd, clock.now_ns()).unwrap_err().kind,
+        SimIoKind::TimedOut
+    );
+    assert_eq!(
+        net.connect_finish(fd, clock.now_ns()).unwrap_err().kind,
+        SimIoKind::TimedOut
+    );
+    assert_eq!(
+        net.send(fd, b"nope", clock.now_ns(), &mut zero)
+            .unwrap_err()
+            .kind,
+        SimIoKind::TimedOut
+    );
+    net.close(fd, clock.now_ns()).unwrap();
+
+    // Same sticky error for ConnectionRefused on an unbound port.
+    net.heal_all();
+    let (rfd, rready) = net
+        .connect_nonblocking(SimAddr::loopback_v4(9911), clock.now_ns(), &mut zero)
+        .unwrap();
+    assert!(!rready);
+    clock.advance_ns(1_000);
+    assert_eq!(
+        net.connect_finish(rfd, clock.now_ns()).unwrap_err().kind,
+        SimIoKind::ConnectionRefused
+    );
+    assert_eq!(
+        net.connect_finish(rfd, clock.now_ns()).unwrap_err().kind,
+        SimIoKind::ConnectionRefused
+    );
+    net.close(rfd, clock.now_ns()).unwrap();
+}

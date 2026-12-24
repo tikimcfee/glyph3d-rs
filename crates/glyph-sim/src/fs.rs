@@ -2233,6 +2233,51 @@ impl SimFs {
         })
     }
 
+    fn disk_leaf_id(&self, k: &str) -> Option<u64> {
+        self.disk_ino
+            .get(k)
+            .copied()
+            .or_else(|| self.disk_link_ino.get(k).copied())
+    }
+
+    fn has_live_disk_leaf_ancestor_against(
+        &self,
+        path: &str,
+        live_ino: &BTreeMap<String, u64>,
+        barriers: &[SimBarrier],
+    ) -> bool {
+        let mut cur = path;
+        loop {
+            if (self.disk.files.contains_key(cur) || self.disk.links.contains_key(cur))
+                && self
+                    .disk_leaf_id(cur)
+                    .is_some_and(|id| has_ino(live_ino, id))
+            {
+                return true;
+            }
+            for b in barriers {
+                if !b.dir.is_empty()
+                    && (b.live.files.contains_key(cur) || b.live.links.contains_key(cur))
+                    && b.ino.get(cur).is_some_and(|&id| has_ino(live_ino, id))
+                {
+                    return true;
+                }
+            }
+            if is_root(cur) {
+                return false;
+            }
+            let up = parent_of(cur);
+            if up == cur {
+                return false;
+            }
+            cur = up;
+        }
+    }
+
+    fn has_live_disk_leaf_ancestor(&self, path: &str) -> bool {
+        self.has_live_disk_leaf_ancestor_against(path, &self.ino, &self.barriers)
+    }
+
     fn clear_disk_leaf(&mut self, k: &str) {
         self.disk.files.remove(k);
         self.disk_ino.remove(k);
@@ -2428,7 +2473,10 @@ impl SimFs {
         };
         let dirs: Vec<String> = self.live.dirs.iter().cloned().collect();
         for d in dirs {
-            if !targets.iter().any(|t| simfs_under(&d, t)) && self.disk.dirs.insert(d.clone()) {
+            if !targets.iter().any(|t| simfs_under(&d, t))
+                && !self.has_live_disk_leaf_ancestor(&d)
+                && self.disk.dirs.insert(d.clone())
+            {
                 self.clear_disk_leaf(&d);
                 let id = self.bind(&d);
                 self.disk_dir_ino.insert(d, id);
@@ -2471,6 +2519,47 @@ impl SimFs {
             let mut si = 0;
             while si < sync_dirs.len() {
                 let sd = sync_dirs[si].clone();
+                // If `sd` (or any ancestor of `sd`) collides with a durable file/symlink on disk,
+                // pull that ancestor's parent into `sync_dirs` (and any active pending dir rename
+                // covering it into `ids`) so landing `sd` atomically relocates any renamed/exchanged
+                // durable leaf before turning the path into a durable directory.
+                {
+                    let mut anc = sd.as_str();
+                    loop {
+                        if self.disk.files.contains_key(anc) || self.disk.links.contains_key(anc) {
+                            let par = parent_of(anc).to_owned();
+                            if sync_dir_set.insert(par.clone()) {
+                                sync_dirs.push(par);
+                                added = true;
+                            }
+                            if let Some(lid) = self.disk_leaf_id(anc) {
+                                if (rs.iter().any(|r| self.rename_active(r) && r.id == lid)
+                                    || exs.iter().any(|ex| ex.id_a == lid || ex.id_b == lid))
+                                    && ids.insert(lid)
+                                {
+                                    added = true;
+                                }
+                            }
+                            for r in &rs {
+                                if self.rename_active(r)
+                                    && !ids.contains(&r.id)
+                                    && simfs_under(anc, &r.from)
+                                {
+                                    ids.insert(r.id);
+                                    added = true;
+                                }
+                            }
+                        }
+                        if is_root(anc) {
+                            break;
+                        }
+                        let up = parent_of(anc);
+                        if up == anc {
+                            break;
+                        }
+                        anc = up;
+                    }
+                }
                 for r in &rs {
                     if self.rename_active(r) && !ids.contains(&r.id) && self.touches(r, &sd) {
                         ids.insert(r.id);
@@ -2563,6 +2652,34 @@ impl SimFs {
                 }
                 for to in self.keys_of_ino(r_id) {
                     let parent = parent_of(&to).to_owned();
+                    // If placing `to` requires creating a durable ancestor dir over a durable leaf,
+                    // pull that leaf's parent into `sync_dirs` so its move lands first.
+                    let mut anc = parent.as_str();
+                    loop {
+                        if self.disk.files.contains_key(anc) || self.disk.links.contains_key(anc) {
+                            let par = parent_of(anc).to_owned();
+                            if sync_dir_set.insert(par.clone()) {
+                                sync_dirs.push(par);
+                                added = true;
+                            }
+                            if let Some(lid) = self.disk_leaf_id(anc) {
+                                if (rs.iter().any(|r| self.rename_active(r) && r.id == lid)
+                                    || exs.iter().any(|ex| ex.id_a == lid || ex.id_b == lid))
+                                    && ids.insert(lid)
+                                {
+                                    added = true;
+                                }
+                            }
+                        }
+                        if is_root(anc) {
+                            break;
+                        }
+                        let up = parent_of(anc);
+                        if up == anc {
+                            break;
+                        }
+                        anc = up;
+                    }
                     for anc in &rs {
                         if self.rename_active(anc) && !ids.contains(&anc.id) {
                             if simfs_under(&anc.from, &to) || simfs_under(&to, &anc.from) {
@@ -2775,7 +2892,12 @@ impl SimFs {
         self.disk_dir_ino.retain(|k, _| self.disk.dirs.contains(k));
     }
 
-    fn apply_barrier(&mut self, b: SimBarrier) {
+    fn apply_barrier(
+        &mut self,
+        b: SimBarrier,
+        final_ino: &BTreeMap<String, u64>,
+        remaining_barriers: &[SimBarrier],
+    ) {
         if !b.dir.is_empty() {
             let cutoff = b.next_id;
             let post_dirs: Vec<(String, u64)> = self
@@ -2856,12 +2978,19 @@ impl SimFs {
                 .collect();
 
             // Re-land post-barrier directories created over (or under) a pre-barrier directory
-            // that this barrier just removed or renamed away.
+            // that this barrier just removed or renamed away, skipping any path blocked by a
+            // still-live durable leaf in `final_ino` (either already on disk or about to be
+            // landed by a remaining kept barrier).
             let deferred_snapshot = self.deferred_dirs.clone();
             for entry in &deferred_snapshot {
                 if entry.id > cutoff
                     && !self.disk.dirs.contains(&entry.path)
                     && self.disk.dirs.contains(parent_of(&entry.path))
+                    && !self.has_live_disk_leaf_ancestor_against(
+                        &entry.path,
+                        final_ino,
+                        remaining_barriers,
+                    )
                     && entry
                         .required_targets
                         .iter()
@@ -2873,7 +3002,10 @@ impl SimFs {
                 }
             }
             for (d, id) in post_dirs {
-                if !self.disk.dirs.contains(&d) && self.disk.dirs.contains(parent_of(&d)) {
+                if !self.disk.dirs.contains(&d)
+                    && self.disk.dirs.contains(parent_of(&d))
+                    && !self.has_live_disk_leaf_ancestor_against(&d, final_ino, remaining_barriers)
+                {
                     self.clear_disk_leaf(&d);
                     self.disk.dirs.insert(d.clone());
                     self.disk_dir_ino.insert(d, id);
@@ -2890,9 +3022,10 @@ impl SimFs {
         if self.barriers.is_empty() {
             return;
         }
-        let bars = std::mem::take(&mut self.barriers);
-        for b in bars {
-            self.apply_barrier(b);
+        let final_ino = self.ino.clone();
+        let mut iter = std::mem::take(&mut self.barriers).into_iter();
+        while let Some(b) = iter.next() {
+            self.apply_barrier(b, &final_ino, iter.as_slice());
         }
         self.deferred_dirs.clear();
         self.prune();
@@ -2921,7 +3054,14 @@ impl SimFs {
     }
 
     fn select_barrier(&mut self, keep: usize) {
+        let final_ino = self.ino.clone();
         let mut bars = std::mem::take(&mut self.barriers);
+        let keep = keep.min(bars.len());
+        let last_kept_dir_cutoff = bars[..keep]
+            .iter()
+            .rev()
+            .find(|b| !b.dir.is_empty())
+            .map_or(0, |b| b.next_id);
         if keep < bars.len() {
             self.live = std::mem::replace(&mut bars[keep].live, MemTree::new());
             self.ino = std::mem::take(&mut bars[keep].ino);
@@ -2946,10 +3086,29 @@ impl SimFs {
             }
             self.next_seq = if floor_seq == 0 { 1 } else { floor_seq };
         }
-        for b in bars.into_iter().take(keep) {
-            self.apply_barrier(b);
+        bars.truncate(keep);
+        let mut iter = bars.into_iter();
+        while let Some(b) = iter.next() {
+            self.apply_barrier(b, &final_ino, iter.as_slice());
         }
-        self.deferred_dirs.clear();
+        // Any post-barrier deferred directory that was held back solely because of a dropped
+        // barrier (not blocked by a live durable leaf in `self.disk`) can now land cleanly.
+        let remaining = std::mem::take(&mut self.deferred_dirs);
+        for entry in remaining {
+            if entry.id > last_kept_dir_cutoff
+                && !self.disk.dirs.contains(&entry.path)
+                && self.disk.dirs.contains(parent_of(&entry.path))
+                && !self.has_live_disk_leaf_ancestor_against(&entry.path, &final_ino, &[])
+                && entry
+                    .required_targets
+                    .iter()
+                    .all(|(t, tid)| self.disk_dir_ino.get(t) == Some(tid))
+            {
+                self.clear_disk_leaf(&entry.path);
+                self.disk.dirs.insert(entry.path.clone());
+                self.disk_dir_ino.insert(entry.path, entry.id);
+            }
+        }
     }
 
     fn prune(&mut self) {
