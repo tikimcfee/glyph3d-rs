@@ -1,6 +1,7 @@
-//! Zero-dependency C-ABI and unified `(op, &[u8]) -> Result<Vec<u8>, PluginCallError>`
-//! contract shared by Stage Tier-2 `cdylib` plugins (`glyph-ui-live`) and future Tier-3
-//! sandboxed WASM modules (`wasmtime`/`wasmi`).
+//! Zero-dependency C-ABI, 128-bit BLAKE3 structural+nominal ABI digests, ABA-proof
+//! generational handle tables, and unified `(op, &[u8]) -> Result<Vec<u8>, PluginCallError>`
+//! contract shared by Stage Tier-2 `cdylib` plugins (`glyph-ui-live`), live resident host
+//! handles (`glyph-live-api`), and future Tier-3 sandboxed WASM modules.
 //!
 //! # Safety Model
 //!
@@ -9,14 +10,26 @@
 //! copy bytes back through the host-provided [`HostWriteFn`] sink, and catch all panics before
 //! returning across `extern "C"`.
 
+pub mod abi_digest;
+pub mod blake3;
+pub mod hot_handle;
+
 use core::ffi::c_void;
+use core::mem::size_of;
 use std::fmt;
+
+pub use abi_digest::{AbiDigest, AbiSchemaHasher, FnToken};
+pub use blake3::{blake3_256, blake3_tag_128, derive_key_256, derive_key_cv, Blake3Hasher};
+pub use hot_handle::{
+    next_gen48, ClaimOutcome, HotHandle, HotTable, ScopedHandleTable, DEFAULT_HOT_SLOTS,
+    HOT_SLOT_GEN_MAX, HOT_TABLE_TAG_MAX, MAX_HOT_SLOTS,
+};
 
 /// Magic tag identifying a `glyph3d-rs` Stage plugin (`"G3DP"`).
 pub const PLUGIN_ABI_MAGIC: u32 = 0x4733_4450;
 
-/// Current C-ABI contract version.
-pub const PLUGIN_ABI_VERSION: u32 = 1;
+/// Current C-ABI contract version (v2: `descriptor_size` + 128-bit BLAKE3 [`AbiDigest`]).
+pub const PLUGIN_ABI_VERSION: u32 = 2;
 
 /// Plugin kind for native `glyph-ui` chrome builders.
 pub const PLUGIN_KIND_UI_CHROME: u32 = 1;
@@ -40,24 +53,16 @@ pub const MAX_PLUGIN_NAME_BYTES: usize = 128;
 /// Bump whenever any request/response struct field changes so old plugins fail at descriptor check.
 pub const UI_CHROME_WIRE_VERSION: u32 = 2;
 
-/// Canonical versioned schema tag for `PLUGIN_KIND_UI_CHROME`.
-pub const UI_CHROME_SCHEMA_TAG: &str = "glyph-ui-chrome:wire=2:title_bar,minimap,palette,perf_hud";
+/// Canonical nominal identity of the `PLUGIN_KIND_UI_CHROME` contract.
+pub const UI_CHROME_NOMINAL_NAME: &str = "glyph_plugin_abi::ui_chrome";
 
-/// Deterministic 64-bit FNV-1a hash used to stamp schema compatibility at compile time.
-#[must_use]
-pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut i = 0;
-    while i < bytes.len() {
-        hash ^= bytes[i] as u64;
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        i += 1;
-    }
-    hash
-}
+/// Canonical versioned structural schema tag for `PLUGIN_KIND_UI_CHROME`.
+pub const UI_CHROME_SCHEMA_TAG: &str =
+    "glyph-ui-chrome:abi=2:wire=2:ops=title_bar=2,minimap=3,palette=4,perf_hud=5";
 
-/// Compile-time schema hash for `PLUGIN_KIND_UI_CHROME` v1.
-pub const UI_CHROME_SCHEMA_HASH: u64 = fnv1a_64(UI_CHROME_SCHEMA_TAG.as_bytes());
+/// Compile-time 128-bit BLAKE3 nominal + structural ABI digest for `PLUGIN_KIND_UI_CHROME`.
+pub const UI_CHROME_ABI_DIGEST: AbiDigest =
+    AbiDigest::for_contract(UI_CHROME_NOMINAL_NAME, UI_CHROME_SCHEMA_TAG);
 
 /// Exported C symbol returning [`PluginDescriptor`] (NUL-terminated for `dlsym`).
 pub const SYMBOL_DESCRIPTOR: &[u8] = b"glyph_plugin_descriptor\0";
@@ -126,19 +131,37 @@ impl UiPluginOp {
             Self::PerfHud => "perf_hud",
         }
     }
+
+    /// Stable 256-bit location-independent [`FnToken`] for this UI plugin operation.
+    #[must_use]
+    pub const fn fn_token(self) -> FnToken {
+        match self {
+            Self::TitleBar => FnToken::of("glyph_plugin_abi::ui_chrome::title_bar"),
+            Self::Minimap => FnToken::of("glyph_plugin_abi::ui_chrome::minimap"),
+            Self::Palette => FnToken::of("glyph_plugin_abi::ui_chrome::palette"),
+            Self::PerfHud => FnToken::of("glyph_plugin_abi::ui_chrome::perf_hud"),
+        }
+    }
 }
 
-/// Self-describing C-ABI header returned by `glyph_plugin_descriptor`.
+/// Self-describing C-ABI header returned by `glyph_plugin_descriptor` (ABI v2).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct PluginDescriptor {
     pub magic: u32,
     pub abi_version: u32,
     pub kind: u32,
-    pub _reserved: u32,
-    pub schema_hash: u64,
+    /// `size_of::<PluginDescriptor>() as u32`, checked before reading trailing fields.
+    pub descriptor_size: u32,
+    /// 128-bit BLAKE3 nominal + structural ABI digest for `kind`.
+    pub abi_digest: AbiDigest,
     pub name_ptr: *const u8,
     pub name_len: usize,
+}
+
+impl PluginDescriptor {
+    /// Expected `descriptor_size` value for the compiled `PluginDescriptor` layout.
+    pub const EXPECTED_SIZE: u32 = size_of::<Self>() as u32;
 }
 
 /// Host-supplied byte sink: copies `ptr[..len]` into a host-owned buffer.
@@ -193,16 +216,21 @@ pub trait ByteSlicePlugin: Send + Sync {
     /// Human-readable plugin name reported by its descriptor.
     fn name(&self) -> &str;
 
+    /// 128-bit BLAKE3 ABI digest reported and validated for this plugin.
+    fn abi_digest(&self) -> AbiDigest {
+        UI_CHROME_ABI_DIGEST
+    }
+
     /// Invoke one operation with borrowed input bytes and return host-owned output bytes.
     fn invoke(&self, op: u32, input: &[u8]) -> Result<Vec<u8>, PluginCallError>;
 }
 
-/// Validate scalar fields and pointer/length invariants of a [`PluginDescriptor`] before
-/// reading `name_ptr[..name_len]`.
+/// Validate scalar fields, struct size, 128-bit BLAKE3 ABI digest, and pointer/length invariants
+/// of a [`PluginDescriptor`] before reading `name_ptr[..name_len]`.
 pub fn validate_descriptor_fields(
     desc: &PluginDescriptor,
     expected_kind: u32,
-    expected_schema_hash: u64,
+    expected_abi_digest: AbiDigest,
 ) -> Result<(), String> {
     if desc.magic != PLUGIN_ABI_MAGIC {
         return Err(format!(
@@ -222,16 +250,17 @@ pub fn validate_descriptor_fields(
             desc.kind, expected_kind
         ));
     }
-    if desc._reserved != 0 {
+    if desc.descriptor_size != PluginDescriptor::EXPECTED_SIZE {
         return Err(format!(
-            "plugin descriptor reserved field must be 0, got {}",
-            desc._reserved
+            "plugin descriptor_size mismatch: got {}, expected {}",
+            desc.descriptor_size,
+            PluginDescriptor::EXPECTED_SIZE
         ));
     }
-    if desc.schema_hash != expected_schema_hash {
+    if expected_abi_digest.is_zero() || desc.abi_digest != expected_abi_digest {
         return Err(format!(
-            "plugin schema hash mismatch: got 0x{:016x}, expected 0x{:016x}",
-            desc.schema_hash, expected_schema_hash
+            "plugin ABI digest mismatch: got {}, expected {}",
+            desc.abi_digest, expected_abi_digest
         ));
     }
     if desc.name_len == 0 || desc.name_len > MAX_PLUGIN_NAME_BYTES {
@@ -262,29 +291,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fnv1a_schema_hash_is_nonzero_and_deterministic() {
-        assert_ne!(UI_CHROME_SCHEMA_HASH, 0);
+    fn ui_chrome_abi_digest_is_nonzero_and_binds_versions() {
+        assert!(!UI_CHROME_ABI_DIGEST.is_zero());
+        assert!(
+            UI_CHROME_SCHEMA_TAG.contains(&format!("abi={PLUGIN_ABI_VERSION}:")),
+            "UI_CHROME_SCHEMA_TAG must embed PLUGIN_ABI_VERSION={PLUGIN_ABI_VERSION}"
+        );
         assert!(
             UI_CHROME_SCHEMA_TAG.contains(&format!("wire={UI_CHROME_WIRE_VERSION}:")),
             "UI_CHROME_SCHEMA_TAG must embed UI_CHROME_WIRE_VERSION={UI_CHROME_WIRE_VERSION}"
         );
         assert_eq!(
-            UI_CHROME_SCHEMA_HASH,
-            fnv1a_64(UI_CHROME_SCHEMA_TAG.as_bytes())
+            UI_CHROME_ABI_DIGEST,
+            AbiDigest::for_contract(UI_CHROME_NOMINAL_NAME, UI_CHROME_SCHEMA_TAG)
         );
-        assert_ne!(fnv1a_64(b"a"), fnv1a_64(b"b"));
+        assert_ne!(
+            UI_CHROME_ABI_DIGEST,
+            AbiDigest::for_contract("other_plugin::ui_chrome", UI_CHROME_SCHEMA_TAG)
+        );
     }
 
     #[test]
-    fn ui_plugin_op_roundtrips() {
-        for op in [
+    fn ui_plugin_op_roundtrips_and_has_distinct_fn_tokens() {
+        let ops = [
             UiPluginOp::TitleBar,
             UiPluginOp::Minimap,
             UiPluginOp::Palette,
             UiPluginOp::PerfHud,
-        ] {
+        ];
+        for (i, &op) in ops.iter().enumerate() {
             assert_eq!(UiPluginOp::from_u32(op.as_u32()), Some(op));
             assert!(!op.as_str().is_empty());
+            for (j, &other) in ops.iter().enumerate() {
+                if i != j {
+                    assert_ne!(op.fn_token(), other.fn_token());
+                }
+            }
         }
         assert_eq!(UiPluginOp::from_u32(0), None);
         assert_eq!(UiPluginOp::from_u32(1), None);
@@ -293,38 +335,55 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_validation_rejects_bad_fields() {
+    fn descriptor_validation_rejects_bad_fields_and_both_digest_halves() {
         let name = b"test-plugin";
         let valid = PluginDescriptor {
             magic: PLUGIN_ABI_MAGIC,
             abi_version: PLUGIN_ABI_VERSION,
             kind: PLUGIN_KIND_UI_CHROME,
-            _reserved: 0,
-            schema_hash: UI_CHROME_SCHEMA_HASH,
+            descriptor_size: PluginDescriptor::EXPECTED_SIZE,
+            abi_digest: UI_CHROME_ABI_DIGEST,
             name_ptr: name.as_ptr(),
             name_len: name.len(),
         };
         assert!(
-            validate_descriptor_fields(&valid, PLUGIN_KIND_UI_CHROME, UI_CHROME_SCHEMA_HASH)
-                .is_ok()
+            validate_descriptor_fields(&valid, PLUGIN_KIND_UI_CHROME, UI_CHROME_ABI_DIGEST).is_ok()
         );
 
         let mut bad = valid;
         bad.magic = 0x1234_5678;
         assert!(
-            validate_descriptor_fields(&bad, PLUGIN_KIND_UI_CHROME, UI_CHROME_SCHEMA_HASH).is_err()
+            validate_descriptor_fields(&bad, PLUGIN_KIND_UI_CHROME, UI_CHROME_ABI_DIGEST).is_err()
         );
 
         let mut bad = valid;
-        bad.schema_hash ^= 1;
+        bad.abi_version = 1;
         assert!(
-            validate_descriptor_fields(&bad, PLUGIN_KIND_UI_CHROME, UI_CHROME_SCHEMA_HASH).is_err()
+            validate_descriptor_fields(&bad, PLUGIN_KIND_UI_CHROME, UI_CHROME_ABI_DIGEST).is_err()
+        );
+
+        let mut bad = valid;
+        bad.descriptor_size += 4;
+        assert!(
+            validate_descriptor_fields(&bad, PLUGIN_KIND_UI_CHROME, UI_CHROME_ABI_DIGEST).is_err()
+        );
+
+        let mut bad = valid;
+        bad.abi_digest.lo ^= 1;
+        assert!(
+            validate_descriptor_fields(&bad, PLUGIN_KIND_UI_CHROME, UI_CHROME_ABI_DIGEST).is_err()
+        );
+
+        let mut bad = valid;
+        bad.abi_digest.hi ^= 1;
+        assert!(
+            validate_descriptor_fields(&bad, PLUGIN_KIND_UI_CHROME, UI_CHROME_ABI_DIGEST).is_err()
         );
 
         let mut bad = valid;
         bad.name_ptr = core::ptr::null();
         assert!(
-            validate_descriptor_fields(&bad, PLUGIN_KIND_UI_CHROME, UI_CHROME_SCHEMA_HASH).is_err()
+            validate_descriptor_fields(&bad, PLUGIN_KIND_UI_CHROME, UI_CHROME_ABI_DIGEST).is_err()
         );
     }
 }

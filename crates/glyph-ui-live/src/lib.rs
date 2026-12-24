@@ -11,7 +11,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use glyph_plugin_abi::{
     write_to_host_cb, HostWriteFn, PluginDescriptor, MAX_PLUGIN_INPUT_BYTES, PLUGIN_ABI_MAGIC,
     PLUGIN_ABI_VERSION, PLUGIN_KIND_UI_CHROME, RC_BAD_OP, RC_DECODE_ERR, RC_OK, RC_PANIC,
-    RC_WRITE_ERR, UI_CHROME_SCHEMA_HASH,
+    RC_WRITE_ERR, UI_CHROME_ABI_DIGEST,
 };
 use glyph_ui::plugin_wire::{MinimapInput, PaletteInput, PerfHudInput, TitleBarInput};
 
@@ -63,8 +63,8 @@ pub extern "C" fn glyph_plugin_descriptor() -> PluginDescriptor {
         magic: PLUGIN_ABI_MAGIC,
         abi_version: PLUGIN_ABI_VERSION,
         kind: PLUGIN_KIND_UI_CHROME,
-        _reserved: 0,
-        schema_hash: UI_CHROME_SCHEMA_HASH,
+        descriptor_size: PluginDescriptor::EXPECTED_SIZE,
+        abi_digest: UI_CHROME_ABI_DIGEST,
         name_ptr: PLUGIN_NAME.as_ptr(),
         name_len: PLUGIN_NAME.len(),
     }
@@ -345,10 +345,28 @@ mod tests {
     #[test]
     fn exported_descriptor_validates() {
         let desc = glyph_plugin_descriptor();
-        validate_descriptor_fields(&desc, PLUGIN_KIND_UI_CHROME, UI_CHROME_SCHEMA_HASH).unwrap();
+        validate_descriptor_fields(&desc, PLUGIN_KIND_UI_CHROME, UI_CHROME_ABI_DIGEST).unwrap();
         // SAFETY: the descriptor points at the `'static` `PLUGIN_NAME` bytes.
         let name = unsafe { core::slice::from_raw_parts(desc.name_ptr, desc.name_len) };
         assert_eq!(name, b"glyph-ui-live");
+
+        // Single-bit drift in either 64-bit half of the 128-bit digest must be rejected.
+        let mut flipped_lo = desc;
+        flipped_lo.abi_digest.lo ^= 1;
+        assert!(validate_descriptor_fields(
+            &flipped_lo,
+            PLUGIN_KIND_UI_CHROME,
+            UI_CHROME_ABI_DIGEST
+        )
+        .is_err());
+        let mut flipped_hi = desc;
+        flipped_hi.abi_digest.hi ^= 1;
+        assert!(validate_descriptor_fields(
+            &flipped_hi,
+            PLUGIN_KIND_UI_CHROME,
+            UI_CHROME_ABI_DIGEST
+        )
+        .is_err());
     }
 
     #[test]

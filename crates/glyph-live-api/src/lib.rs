@@ -16,8 +16,10 @@
 //! - Effect emission takes borrowed data (`&str` helpers or [`emit`] by `&LiveEffect`) and
 //!   copies/sanitizes into host-owned [`LiveEffect`]s on the host heap.
 
+use core::mem::{align_of, size_of};
 use std::sync::Arc;
 
+pub use glyph_plugin_abi::{AbiDigest, ClaimOutcome, FnToken, HotHandle};
 use glyph_ui::{
     plugin_wire::{
         MAX_PLUGIN_CANVAS_PX, MAX_PLUGIN_FONT_PX, MAX_PLUGIN_HIT_BOXES, MAX_PLUGIN_HIT_ID_BYTES,
@@ -35,27 +37,34 @@ pub use native_host::Host;
 
 #[cfg(not(relax))]
 mod native_host {
-    use std::any::TypeId;
-    use std::cell::RefCell;
-    use std::marker::PhantomData;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use core::cell::RefCell;
+    use core::marker::PhantomData;
+    use core::mem::{align_of, size_of};
 
-    struct Entry {
-        id: u64,
-        ptr: usize,
-        type_id: TypeId,
-        busy: bool,
-    }
+    use glyph_plugin_abi::{AbiDigest, ClaimOutcome, HotHandle, ScopedHandleTable};
 
     thread_local! {
-        static ENTRIES: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
+        static TABLE: RefCell<ScopedHandleTable> = RefCell::new(ScopedHandleTable::new(16));
     }
-    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-    /// Scoped, non-reentrant capability handle mirroring `std::relax::Host<T>` for native
-    /// `rustc` builds, unit tests, and promoted resident programs.
+    /// Derive a deterministic 128-bit ABI digest for native `Host<T>` scopes.
+    fn native_type_abi<T: 'static>() -> AbiDigest {
+        AbiDigest::for_struct_layout(
+            core::any::type_name::<T>(),
+            size_of::<T>(),
+            align_of::<T>(),
+            "glyph_live_api::native_host",
+        )
+    }
+
+    /// Scoped, non-reentrant, ABA-proof generational capability handle mirroring
+    /// `std::relax::Host<T>` for native `rustc` builds, unit tests, and promoted resident programs.
+    ///
+    /// Backed by [`glyph_plugin_abi::ScopedHandleTable`]: carries a 64-bit
+    /// `(table_tag28 << 36) | (slot_gen20 << 16) | slot16` token whose generation never wraps and
+    /// validates `(TypeId, size_of, align_of, AbiDigest)` plus non-reentrancy on every borrow.
     pub struct Host<T: 'static> {
-        id: u64,
+        handle: HotHandle,
         _marker: PhantomData<*mut T>,
     }
 
@@ -68,68 +77,83 @@ mod native_host {
 
     impl<T: 'static> core::fmt::Debug for Host<T> {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            f.debug_struct("Host").field("id", &self.id).finish()
+            f.debug_struct("Host")
+                .field("handle", &self.handle)
+                .finish()
         }
     }
 
-    struct ScopeGuard(u64);
+    struct ScopeGuard(HotHandle);
     impl Drop for ScopeGuard {
         fn drop(&mut self) {
-            ENTRIES.with(|s| s.borrow_mut().retain(|e| e.id != self.0));
+            TABLE.with(|t| t.borrow_mut().unregister(self.0));
         }
     }
 
-    struct BusyGuard(u64);
+    struct BusyGuard(HotHandle);
     impl Drop for BusyGuard {
         fn drop(&mut self) {
-            ENTRIES.with(|s| {
-                if let Some(e) = s.borrow_mut().iter_mut().find(|e| e.id == self.0) {
-                    e.busy = false;
-                }
-            });
+            TABLE.with(|t| t.borrow_mut().end_borrow(self.0));
         }
     }
 
     impl<T: 'static> Host<T> {
+        /// Underlying 64-bit ABA-proof generational token for diagnostics and tests.
+        #[must_use]
+        pub const fn handle(self) -> HotHandle {
+            self.handle
+        }
+
         /// Lend `object` to `f` synchronously on the current thread; every copy of the handle
-        /// becomes stale as soon as `with_scoped` returns or unwinds.
+        /// becomes stale (with its slot generation advanced) as soon as `with_scoped` returns or
+        /// unwinds.
         pub fn with_scoped<R>(object: &mut T, f: impl FnOnce(Host<T>) -> R) -> R {
-            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            let ptr = std::ptr::from_mut(object) as usize;
-            ENTRIES.with(|s| {
-                s.borrow_mut().push(Entry {
-                    id,
-                    ptr,
-                    type_id: TypeId::of::<T>(),
-                    busy: false,
-                });
-            });
-            let _guard = ScopeGuard(id);
+            Self::with_scoped_abi(object, native_type_abi::<T>(), f)
+        }
+
+        /// Like [`Self::with_scoped`], tagging the handle with an explicit 128-bit [`AbiDigest`].
+        pub fn with_scoped_abi<R>(
+            object: &mut T,
+            abi: AbiDigest,
+            f: impl FnOnce(Host<T>) -> R,
+        ) -> R {
+            let handle = TABLE
+                .with(|t| t.borrow_mut().register(object, abi))
+                .expect("native Host<T> scoped handle table exhausted");
+            let _guard = ScopeGuard(handle);
             f(Host {
-                id,
+                handle,
                 _marker: PhantomData,
             })
         }
 
-        /// Resolve this capability handle, checking liveness, type identity, and non-reentrancy.
+        /// Resolve this capability handle, checking liveness, table tag, generation, type/ABI
+        /// identity, and non-reentrancy.
         pub fn with<R>(self, f: impl FnOnce(&mut T) -> R) -> Result<R, String> {
-            let ptr = ENTRIES.with(|s| {
-                let mut s = s.borrow_mut();
-                let entry = s.iter_mut().find(|e| e.id == self.id)?;
-                if entry.busy || entry.type_id != TypeId::of::<T>() {
-                    return None;
+            match self.with_abi(native_type_abi::<T>(), f) {
+                ClaimOutcome::Claimed(v) => Ok(v),
+                ClaimOutcome::Busy => Err("host handle is already borrowed (busy)".to_owned()),
+                ClaimOutcome::Invalid => {
+                    Err("host handle is stale, invalid, or ABI-mismatched".to_owned())
                 }
-                entry.busy = true;
-                Some(entry.ptr)
-            });
-            let Some(ptr) = ptr else {
-                return Err("host handle is stale or already borrowed".to_owned());
+            }
+        }
+
+        /// Resolve this capability handle against an explicit 128-bit [`AbiDigest`], returning
+        /// the tri-state [`ClaimOutcome`] (`Claimed` / `Busy` / `Invalid`).
+        pub fn with_abi<R>(self, abi: AbiDigest, f: impl FnOnce(&mut T) -> R) -> ClaimOutcome<R> {
+            let ptr = TABLE.with(|t| t.borrow_mut().begin_borrow::<T>(self.handle, abi));
+            let ptr = match ptr {
+                ClaimOutcome::Claimed(p) => p,
+                ClaimOutcome::Busy => return ClaimOutcome::Busy,
+                ClaimOutcome::Invalid => return ClaimOutcome::Invalid,
             };
-            let _busy = BusyGuard(self.id);
-            // SAFETY: `ScopeGuard` removes `self.id` before the `&mut T` passed to `with_scoped`
-            // ends, `type_id` matches `T`, and `busy` guarantees exclusive mutable access on this
-            // thread (cleared by `BusyGuard` even on unwind).
-            Ok(f(unsafe { &mut *(ptr as *mut T) }))
+            let _busy = BusyGuard(self.handle);
+            // SAFETY: `ScopeGuard` unregisters `self.handle` before the `&mut T` passed to
+            // `with_scoped*` ends; `ScopedHandleTable::begin_borrow` verified `table_tag`,
+            // `slot_gen`, `TypeId::of::<T>()`, `(size_of, align_of)`, `abi`, and non-reentrant
+            // `IDLE -> BUSY` state (restored by `BusyGuard` even on unwind).
+            ClaimOutcome::Claimed(f(unsafe { &mut *ptr }))
         }
     }
 }
@@ -398,6 +422,129 @@ impl HookKind {
     pub const fn is_render_phase(self) -> bool {
         matches!(self, Self::Arrange | Self::World | Self::Hud)
     }
+
+    /// Stable 256-bit location-independent [`FnToken`] for this resident-program hookpoint.
+    #[must_use]
+    pub const fn fn_token(self) -> FnToken {
+        match self {
+            Self::Event => FnToken::of("glyph_live_api::on_event"),
+            Self::Tick => FnToken::of("glyph_live_api::on_tick"),
+            Self::Command => FnToken::of("glyph_live_api::on_command"),
+            Self::Arrange => FnToken::of("glyph_live_api::arrange"),
+            Self::World => FnToken::of("glyph_live_api::world"),
+            Self::Hud => FnToken::of("glyph_live_api::hud"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compile-time 128-bit BLAKE3 Live ABI Digest
+// ---------------------------------------------------------------------------
+
+/// Canonical nominal identity of the `glyph-live-api` guest/host contract.
+pub const LIVE_API_NOMINAL_NAME: &str = "glyph_live_api::LiveCtx";
+
+/// Compile-time 128-bit BLAKE3 structural + nominal ABI digest covering `glyph-live-api`'s
+/// version and the compile-time `(size_of, align_of)` of every arena-crossing `Copy` type.
+///
+/// Any layout shift in `Text64`/`Text128`/`Text512`, `HookKind`, `WindowPoseInfo`,
+/// `ProgramSummary`, `TerminalSummary`, `FleetAgentSummary`, `PoseOverride`, or the world
+/// snapshot/mesh structs flips this digest at compile time.
+pub const LIVE_API_ABI_DIGEST: AbiDigest = compute_live_api_abi_digest();
+
+const fn compute_live_api_abi_digest() -> AbiDigest {
+    const LAYOUTS: [(u32, u32); 15] = [
+        (size_of::<Text64>() as u32, align_of::<Text64>() as u32),
+        (size_of::<Text128>() as u32, align_of::<Text128>() as u32),
+        (size_of::<Text512>() as u32, align_of::<Text512>() as u32),
+        (size_of::<HookKind>() as u32, align_of::<HookKind>() as u32),
+        (
+            size_of::<WindowPoseInfo>() as u32,
+            align_of::<WindowPoseInfo>() as u32,
+        ),
+        (
+            size_of::<ProgramSummary>() as u32,
+            align_of::<ProgramSummary>() as u32,
+        ),
+        (
+            size_of::<TerminalSummary>() as u32,
+            align_of::<TerminalSummary>() as u32,
+        ),
+        (
+            size_of::<FleetAgentSummary>() as u32,
+            align_of::<FleetAgentSummary>() as u32,
+        ),
+        (
+            size_of::<PoseOverride>() as u32,
+            align_of::<PoseOverride>() as u32,
+        ),
+        (
+            size_of::<WorldPluginArc>() as u32,
+            align_of::<WorldPluginArc>() as u32,
+        ),
+        (
+            size_of::<WorldGroupUpdate>() as u32,
+            align_of::<WorldGroupUpdate>() as u32,
+        ),
+        (
+            size_of::<WorldMesh>() as u32,
+            align_of::<WorldMesh>() as u32,
+        ),
+        (
+            size_of::<WorldCamera>() as u32,
+            align_of::<WorldCamera>() as u32,
+        ),
+        (
+            size_of::<WorldStatsSnapshot>() as u32,
+            align_of::<WorldStatsSnapshot>() as u32,
+        ),
+        (
+            size_of::<WorldInputSnapshot>() as u32,
+            align_of::<WorldInputSnapshot>() as u32,
+        ),
+    ];
+    // Tag header ("glyph-live-api:v1:") + 15 * 8-byte (size_le, align_le) pairs = 138 bytes.
+    const TAG: &[u8] = b"glyph-live-api:v1:";
+    let mut buf = [0u8; TAG.len() + LAYOUTS.len() * 8];
+    let mut i = 0;
+    while i < TAG.len() {
+        buf[i] = TAG[i];
+        i += 1;
+    }
+    let mut k = 0;
+    while k < LAYOUTS.len() {
+        let base = TAG.len() + k * 8;
+        let sb = LAYOUTS[k].0.to_le_bytes();
+        let ab = LAYOUTS[k].1.to_le_bytes();
+        buf[base] = sb[0];
+        buf[base + 1] = sb[1];
+        buf[base + 2] = sb[2];
+        buf[base + 3] = sb[3];
+        buf[base + 4] = ab[0];
+        buf[base + 5] = ab[1];
+        buf[base + 6] = ab[2];
+        buf[base + 7] = ab[3];
+        k += 1;
+    }
+    let d = glyph_plugin_abi::derive_key_256("glyph3d.abi.structural.v1", &buf);
+    let lo = u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]);
+    let hi = u64::from_le_bytes([d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]]);
+    AbiDigest::bind(
+        AbiDigest::nominal(LIVE_API_NOMINAL_NAME),
+        AbiDigest::from_words(lo, hi),
+    )
+}
+
+/// Compute a 128-bit BLAKE3 ABI digest for a resident program's state struct, binding its nominal
+/// name, size, alignment, and field schema together.
+#[must_use]
+pub fn state_abi_digest(
+    type_name: &str,
+    size: usize,
+    align: usize,
+    fields_schema: &str,
+) -> AbiDigest {
+    AbiDigest::for_struct_layout(type_name, size, align, fields_schema)
 }
 
 // ---------------------------------------------------------------------------
@@ -2339,13 +2486,63 @@ mod tests {
     }
 
     #[test]
-    fn native_host_rejects_stale_and_reentrant_handles() {
+    fn native_host_rejects_stale_reentrant_abi_mismatch_and_recovers_on_unwind() {
         let mut ctx = LiveCtx::new(HookKind::Hud, "test", sample_snapshot());
         let stale = Host::with_scoped(&mut ctx, |h| {
+            assert!(!h.handle().is_null());
+            assert_ne!(h.handle().table_tag(), 0);
+            assert_ge_one(h.handle().slot_gen());
             let reentrant = h.with(|_| h.with(|_| ()).is_err()).unwrap();
             assert!(reentrant);
             h
         });
         assert!(stale.with(|_| ()).is_err());
+
+        // Re-entering a new scope advances the recycled slot's generation so `stale` stays invalid.
+        let mut ctx2 = LiveCtx::new(HookKind::Hud, "test2", sample_snapshot());
+        Host::with_scoped(&mut ctx2, |h2| {
+            assert_eq!(h2.handle().slot_index(), stale.handle().slot_index());
+            assert_eq!(h2.handle().slot_gen(), stale.handle().slot_gen() + 1);
+            assert!(stale.with(|_| ()).is_err());
+        });
+
+        // Explicit AbiDigest mismatch returns Invalid, reentrancy returns Busy, and panic unwinds
+        // cleanly without leaving the slot stuck BUSY.
+        let good_abi = LIVE_API_ABI_DIGEST;
+        let bad_abi = AbiDigest::from_words(good_abi.lo ^ 1, good_abi.hi);
+        let mut ctx3 = LiveCtx::new(HookKind::Hud, "test3", sample_snapshot());
+        Host::with_scoped_abi(&mut ctx3, good_abi, |h3| {
+            assert_eq!(h3.with_abi(bad_abi, |_| ()), ClaimOutcome::Invalid);
+            let nested = h3.with_abi(good_abi, |_| {
+                assert_eq!(h3.with_abi(good_abi, |_| ()), ClaimOutcome::Busy);
+                42u32
+            });
+            assert_eq!(nested, ClaimOutcome::Claimed(42));
+
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = h3.with_abi(good_abi, |_| panic!("boom"));
+            }));
+            assert!(panicked.is_err());
+            assert_eq!(h3.with_abi(good_abi, |_| 7u32), ClaimOutcome::Claimed(7));
+        });
+    }
+
+    fn assert_ge_one(v: u32) {
+        assert!(v >= 1, "expected generation >= 1, got {v}");
+    }
+
+    #[test]
+    fn live_api_abi_digest_and_hook_tokens_are_nonzero_and_unique() {
+        assert!(!LIVE_API_ABI_DIGEST.is_zero());
+        for (i, &h) in HookKind::ALL.iter().enumerate() {
+            for (j, &other) in HookKind::ALL.iter().enumerate() {
+                if i != j {
+                    assert_ne!(h.fn_token(), other.fn_token());
+                }
+            }
+        }
+        let s1 = state_abi_digest("mod::State", 16, 8, "a:u64,b:u64");
+        let s2 = state_abi_digest("mod::State", 16, 8, "a:u64,b:u32");
+        assert_ne!(s1, s2);
     }
 }

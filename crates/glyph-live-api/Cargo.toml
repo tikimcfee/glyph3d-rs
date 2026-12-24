@@ -7,6 +7,7 @@ license.workspace = true
 description = "Pure-Rust guest contract for Stage live modules: portable Host<T> capabilities, HUD canvas, 3D pose overrides, and bounded interactive effects."
 
 [dependencies]
+glyph-plugin-abi = { path = "../glyph-plugin-abi" }
 glyph-ui = { path = "../glyph-ui" }
 
 [lints]

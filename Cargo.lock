@@ -2286,6 +2286,7 @@ dependencies = [
 name = "glyph-live-api"
 version = "0.1.0"
 dependencies = [
+ "glyph-plugin-abi",
  "glyph-ui",
 ]
 
