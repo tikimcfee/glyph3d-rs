@@ -1451,8 +1451,8 @@ mod tests {
         let roster = sample_roster();
         let mut modal = SpawnModalWindow::new();
 
-        // Remote host `laptop` + Auto (`review`) resolves via `resolve_auto_pick` and omits both
-        // local-only security flags.
+        // Auto pick on remote host `laptop` (empty roster) refuses cleanly with an inline error
+        // rather than silently borrowing workstation's roster.
         modal.open(
             SpawnMode::Agent,
             None,
@@ -1469,10 +1469,43 @@ mod tests {
         modal.apply_hit_id("spawn:harness:auto", &roster);
         assert!(modal.model(&roster).auto_pick_active);
         modal.apply_hit_id("spawn:pick:review", &roster);
-        let SpawnModalOutcome::SubmitAgent(built) =
-            modal.handle_key_event(Some(KeyCode::Enter), None, Modifiers::default(), &roster)
-        else {
-            panic!("expected remote SubmitAgent");
+        assert_eq!(
+            modal.handle_key_event(Some(KeyCode::Enter), None, Modifiers::default(), &roster),
+            SpawnModalOutcome::Redraw
+        );
+        assert!(modal.is_open());
+        assert!(modal
+            .model(&roster)
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("no roster available for host 'laptop'")));
+
+        // When `laptop` carries its own roster, remote Auto pick resolves from `laptop` and
+        // omits both local-only security flags (`trust_workspace`, `skip_permissions`).
+        let mut laptop_views = BTreeMap::new();
+        laptop_views.insert(
+            "laptop".to_owned(),
+            RosterView {
+                harnesses: vec!["claude".into()],
+                entries: vec![RosterViewEntry {
+                    key: "claude/claude-opus-5-5".into(),
+                    harness: "claude".into(),
+                    model: "claude-opus-5-5".into(),
+                    available: true,
+                    tasks: vec!["review".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let laptop_roster = RosterSnapshot::from_roster_views(laptop_views);
+        let SpawnModalOutcome::SubmitAgent(built) = modal.handle_key_event(
+            Some(KeyCode::Enter),
+            None,
+            Modifiers::default(),
+            &laptop_roster,
+        ) else {
+            panic!("expected remote SubmitAgent once laptop roster is present");
         };
         assert_eq!(built.request.name, "glyph-2");
         assert!(!built.is_local);

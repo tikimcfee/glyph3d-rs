@@ -947,9 +947,9 @@ impl Fleet {
     /// Spawns a new fleet agent over `control.sock` (`OP_SPAWN`, local or remote).
     ///
     /// Validates `req` through [`agent_manager_core::spawn::validate_spawn`] before enqueueing.
-    /// Local-only flags (`trust_workspace`, `skip_permissions`) are honored only when targeting
-    /// the local host (`req.host` is `None`/empty or matches the bus's `local_host`). Replies
-    /// decode via [`decode_spawn_reply`].
+    /// `agent-busd` enforces that local-only flags (`trust_workspace`, `skip_permissions`) are
+    /// rejected on remote targets; callers should only set them for local spawns. Replies decode
+    /// via [`decode_spawn_reply`].
     pub fn spawn_agent(&self, req: &SpawnRequest) -> Result<u64, String> {
         agent_manager_core::spawn::validate_spawn(req)?;
         let target = req.host.as_deref().unwrap_or("");

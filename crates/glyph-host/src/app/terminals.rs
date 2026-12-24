@@ -635,6 +635,7 @@ impl StageApp {
                         term_id,
                         name: agent_name,
                         host_label: prepared.host_label,
+                        is_live_guest: false,
                     },
                 );
             }
@@ -661,16 +662,27 @@ impl StageApp {
             term_id,
             name,
             host_label,
+            is_live_guest: _,
         } = pending;
         if let Some(sid) = surface_id {
             self.terms.pending_agent_spawns.remove(&sid);
         }
         match fleet_client::decode_spawn_reply(reply) {
-            Ok(_resp) => {
+            Ok(resp) => {
+                let needs_prompt = resp.status.as_deref().is_some_and(|st| {
+                    let s = st.trim();
+                    s.eq_ignore_ascii_case("waiting")
+                        || s.eq_ignore_ascii_case("auth")
+                        || s.eq_ignore_ascii_case("login")
+                });
                 if let (Some(sid), Some(target)) = (surface_id, target) {
                     if self.providers.contains_key(&sid) {
                         if let Some(term) = self.terminal_mut(sid) {
-                            term.wait("attaching");
+                            term.wait(if needs_prompt {
+                                "attaching (sign-in / prompt required)"
+                            } else {
+                                "attaching"
+                            });
                         }
                         let pace_hz = Some(self.pace_hz_for_surface(sid));
                         let ticket = self.terms.dir.attach_with_pace(&target, &term_id, pace_hz);
@@ -679,7 +691,17 @@ impl StageApp {
                 }
                 self.terms.dir.refresh();
                 self.fleet.request_refresh();
-                self.dismiss_transient_notice_on_user_action();
+                if needs_prompt {
+                    self.record_diagnostic_notice(
+                        "warn",
+                        "fleet",
+                        format!("{name}: prompt needed"),
+                        format!("spawned {name}@{host_label} (waiting for sign-in / prompt)"),
+                        NOTICE_ACTION_WARN_COLOR,
+                    );
+                } else {
+                    self.dismiss_transient_notice_on_user_action();
+                }
             }
             Err(err) => {
                 let attachable = err.contains("Select login method")

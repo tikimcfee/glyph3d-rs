@@ -82,8 +82,9 @@ impl Places {
         prefix: Option<&Path>,
         app_dir: Option<&Path>,
     ) -> Self {
-        let custom_prefix = prefix.is_some();
-        let prefix = prefix.map_or_else(|| home.join(".local"), payload::absolutize);
+        let default_prefix = home.join(".local");
+        let prefix = prefix.map_or_else(|| default_prefix.clone(), payload::absolutize);
+        let custom_prefix = prefix != default_prefix;
         let app_dir = app_dir.map_or_else(|| home.join("Applications"), payload::absolutize);
         let systemd_unit = if custom_prefix {
             prefix.join("lib/systemd/user").join(DESK_SERVICE_NAME)
@@ -139,7 +140,7 @@ pub fn render_desk_service(desk_bin: &Path) -> String {
          RestartSec=2\n\
          KillMode=mixed\n\
          TimeoutStopSec=5\n\
-         MemoryHigh=256M\n\
+         MemoryHigh=1G\n\
          \n\
          [Install]\n\
          WantedBy=graphical-session.target\n"
@@ -202,16 +203,14 @@ fn sync_desk_systemd_unit(to: &Places) {
             .is_ok_and(|s| s.success())
     };
     if is_active(DESK_SERVICE_NAME) {
-        if let Err(e) =
-            capture(Command::new("systemctl").args(["--user", "restart", DESK_SERVICE_NAME]))
-        {
-            eprintln!("WARN  could not restart {DESK_SERVICE_NAME}: {e}");
+        match capture(Command::new("systemctl").args(["--user", "restart", DESK_SERVICE_NAME])) {
+            Ok(_) => println!("    restarted {DESK_SERVICE_NAME}"),
+            Err(e) => eprintln!("WARN  could not restart {DESK_SERVICE_NAME}: {e}"),
         }
     } else if is_active("graphical-session.target") && !is_active("g3d-desk-live.service") {
-        if let Err(e) =
-            capture(Command::new("systemctl").args(["--user", "start", DESK_SERVICE_NAME]))
-        {
-            eprintln!("WARN  could not start {DESK_SERVICE_NAME}: {e}");
+        match capture(Command::new("systemctl").args(["--user", "start", DESK_SERVICE_NAME])) {
+            Ok(_) => println!("    started {DESK_SERVICE_NAME}"),
+            Err(e) => eprintln!("WARN  could not start {DESK_SERVICE_NAME}: {e}"),
         }
     }
 }
@@ -404,6 +403,13 @@ mod tests {
         );
         assert!(xdg.manage_systemd);
 
+        let explicit_default = Places::new(home, None, Some(Path::new("/srv/h/.local")), None);
+        assert_eq!(
+            explicit_default.systemd_unit,
+            Path::new("/srv/h/.config/systemd/user/g3d-desk.service")
+        );
+        assert!(explicit_default.manage_systemd);
+
         let to = Places::new(
             home,
             None,
@@ -425,7 +431,7 @@ mod tests {
         assert!(plain.contains("\nExecStart=/srv/bin/g3d-desk serve\n"));
         assert!(plain.contains("\nPartOf=graphical-session.target\n"));
         assert!(plain.contains("\nWantedBy=graphical-session.target\n"));
-        assert!(plain.contains("\nMemoryHigh=256M\n"));
+        assert!(plain.contains("\nMemoryHigh=1G\n"));
 
         let spaced = render_desk_service(Path::new("/srv/my 100% dir/g3d-desk"));
         assert!(

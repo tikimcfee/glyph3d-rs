@@ -39,17 +39,6 @@ const ALLOWED_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// Built-in harnesses always offered in the Spawn Modal even before any roster arrives.
 const BUILTIN_HARNESSES: [&str; 2] = ["claude", "agy"];
 
-/// Returns `true` when fleet integration is explicitly disabled via environment variables.
-#[must_use]
-pub fn fleet_disabled_by_env() -> bool {
-    let check = |key: &str| {
-        std::env::var(key)
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
-    };
-    check("GLYPH_NO_FLEET") || check("GLYPH_STAGE_NO_FLEET")
-}
-
 /// Validate an agent name (`1..=48`, `[a-z0-9-]`, must not start with `'-'`).
 pub fn validate_agent_name(raw: &str) -> Result<String, String> {
     let name = raw.trim();
@@ -299,6 +288,9 @@ pub struct PendingAgentSpawn {
     pub term_id: String,
     pub name: String,
     pub host_label: String,
+    /// True when initiated by a sandboxed live guest (`LiveEffect::SpawnAgent`), counted
+    /// separately from interactive user spawns for the guest in-flight cap.
+    pub is_live_guest: bool,
 }
 
 /// Validate `req` and construct a bus-native [`PreparedAgentSpawn`] (`OP_SPAWN`).
@@ -337,9 +329,11 @@ pub fn build_spawn_request_for_stage(
     let (backend, model, effort) = match &req.selection {
         AgentModelSelection::Pick(kind) => {
             let k = validate_agent_pick(kind)?;
-            let (h, m, e) = roster
-                .resolve_auto_pick(&host_label, &k)
-                .unwrap_or_else(|| ("claude".to_owned(), String::new(), None));
+            let (h, m, e) = roster.resolve_auto_pick(&host_label, &k).ok_or_else(|| {
+                format!(
+                    "no roster available for host '{host_label}' yet — pick an explicit harness or refresh roster"
+                )
+            })?;
             let b = validate_agent_backend(&h)?;
             let m = (!m.trim().is_empty())
                 .then(|| validate_agent_model(&m))
@@ -595,28 +589,56 @@ impl RosterSnapshot {
         Self { by_host, views }
     }
 
-    /// Resolve an Auto / task-kind pick `(harness, model, effort)` for `host` using
-    /// [`fleet_client::resolve_auto_pick`] (falling back to peer hosts if `host` has no roster).
+    /// Resolve an Auto / task-kind pick `(harness, model, effort)` strictly from `host`'s own
+    /// live `Slice::Roster` via [`fleet_client::resolve_auto_pick`] (never falling back to a peer
+    /// host's roster).
     #[must_use]
     pub fn resolve_auto_pick(
         &self,
         host: &str,
         kind: &str,
     ) -> Option<(String, String, Option<String>)> {
-        if let Some(rv) = self.views.get(host) {
-            if let Some(pick) = resolve_auto_pick(rv, kind) {
-                return Some(pick);
+        let rv = self.views.get(host)?;
+        resolve_auto_pick(rv, kind)
+    }
+
+    /// Resolve a default `(harness, model, effort)` for a guest `LiveEffect::SpawnAgent` on
+    /// `host`: prefers `RosterView.recommended`, falling back to `resolve_auto_pick(host, "")`.
+    /// When `explicit_model` is given without a backend, prefers the harness of a matching entry
+    /// on `host` before falling back to `recommended` / default harness.
+    #[must_use]
+    pub fn resolve_guest_default(
+        &self,
+        host: &str,
+        explicit_model: Option<&str>,
+    ) -> Option<(String, Option<String>, Option<String>)> {
+        let rv = self.views.get(host)?;
+        if let Some(want_model) = explicit_model.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(entry) = self
+                .entries_for_host(host)
+                .iter()
+                .find(|e| e.model.eq_ignore_ascii_case(want_model))
+            {
+                return Some((entry.harness.clone(), Some(want_model.to_owned()), None));
             }
+            if let Some(rec) = rv.recommended.as_ref().filter(|r| {
+                !r.harness.trim().is_empty() && !r.harness.eq_ignore_ascii_case("shell")
+            }) {
+                return Some((rec.harness.clone(), Some(want_model.to_owned()), None));
+            }
+            let (h, _, _) = resolve_auto_pick(rv, "")?;
+            return Some((h, Some(want_model.to_owned()), None));
         }
-        for (peer, rv) in &self.views {
-            if peer == host {
-                continue;
-            }
-            if let Some(pick) = resolve_auto_pick(rv, kind) {
-                return Some(pick);
-            }
+        if let Some(rec) = rv
+            .recommended
+            .as_ref()
+            .filter(|r| !r.harness.trim().is_empty() && !r.harness.eq_ignore_ascii_case("shell"))
+        {
+            return Some((rec.harness.clone(), rec.model.clone(), rec.effort.clone()));
         }
-        None
+        let (h, m, e) = resolve_auto_pick(rv, "")?;
+        let model = (!m.trim().is_empty()).then_some(m);
+        Some((h, model, e))
     }
 
     /// All projected entries for `host` (usable entries sorted before unavailable ones).
@@ -951,8 +973,26 @@ mod tests {
         assert!(built.request.skip_permissions);
         assert!(built.request.cwd.is_some());
 
-        // Remote Auto pick resolves through `agent_manager_core::spawn::resolve_auto_pick` and
-        // MUST strip BOTH `trust_workspace` and `skip_permissions`!
+        // Remote Auto pick resolves strictly against the target host's own roster and MUST strip
+        // BOTH `trust_workspace` and `skip_permissions`!
+        let mut views_with_laptop = BTreeMap::new();
+        views_with_laptop.insert(
+            "laptop".to_owned(),
+            RosterView {
+                harnesses: vec!["claude".into()],
+                entries: vec![RosterViewEntry {
+                    key: "claude/claude-opus-5-5@high".into(),
+                    harness: "claude".into(),
+                    model: "claude-opus-5-5".into(),
+                    effort: Some("high".into()),
+                    available: true,
+                    tasks: vec!["review".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let laptop_roster = RosterSnapshot::from_roster_views(views_with_laptop);
         let remote_req = AgentSpawnRequest {
             name: "mac-worker".into(),
             host: Some("laptop".into()),
@@ -962,7 +1002,8 @@ mod tests {
             trust_workspace: true,
             skip_permissions: true,
         };
-        let remote = build_spawn_request_for_stage(&remote_req, &roster).expect("remote pick");
+        let remote = build_spawn_request_for_stage(&remote_req, &laptop_roster)
+            .expect("remote pick on host with roster");
         assert!(!remote.is_local);
         assert_eq!(remote.request.host.as_deref(), Some("laptop"));
         assert_eq!(remote.request.backend, "claude");
@@ -971,6 +1012,21 @@ mod tests {
         assert_eq!(remote.request.cwd.as_deref(), Some("~/projects/app"));
         assert!(!remote.request.trust_workspace);
         assert!(!remote.request.skip_permissions);
+
+        // Auto pick on a host with an empty roster MUST fail cleanly instead of borrowing a peer's!
+        let err = build_spawn_request_for_stage(&remote_req, &roster).expect_err(
+            "empty laptop roster must refuse Auto pick rather than borrowing workstation",
+        );
+        assert!(
+            err.contains("no roster available for host 'laptop'"),
+            "{err}"
+        );
+
+        // Guest default pairs an explicit model with its matching local harness.
+        assert_eq!(
+            roster.resolve_guest_default("workstation", Some("gemini-4-neon")),
+            Some(("agy".into(), Some("gemini-4-neon".into()), None))
+        );
 
         // Remote cwd rules.
         assert!(validate_remote_cwd("~other/repo").is_err());

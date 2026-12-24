@@ -21,7 +21,7 @@ use agent_manager_core::{Slice, View};
 use fleet_client::{Fleet, SpawnRequest};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::fleet_spawn::{fleet_disabled_by_env, RosterSnapshot};
+use crate::fleet_spawn::RosterSnapshot;
 
 /// Client name this bridge sends in `hello`.
 const CLIENT_NAME: &str = "stage";
@@ -454,14 +454,24 @@ impl FleetView {
 }
 
 /// Replaces `seen` with `snap`'s projection; returns whether it differs (only then is there
-/// anything new for Stage to draw).
+/// anything new for Stage to draw). Computes the full projection before locking `seen` so UI
+/// readers never contend with fleet projection work.
 fn reproject(
     seen: &Mutex<Arc<Seen>>,
     generation: &AtomicU64,
     snap: &fleet_client::Snapshot,
 ) -> bool {
+    let agents = project_agents(&snap.model.view, snap.local_host.as_deref());
+    let host_groups: Vec<(String, Vec<String>)> = snap
+        .linked_hosts()
+        .into_iter()
+        .filter(|h| h.reachable)
+        .map(|h| (h.host, h.groups))
+        .collect();
+    let hosts = project_hosts(snap);
     let roster = RosterSnapshot::from_view(&snap.model.view);
     let roster_loaded = snap.connected && !snap.model.view.hosts.is_empty();
+
     let mut seen_guard = seen.lock().unwrap_or_else(|e| e.into_inner());
     let roster_arc = if *seen_guard.roster == roster {
         Arc::clone(&seen_guard.roster)
@@ -469,17 +479,12 @@ fn reproject(
         Arc::new(roster)
     };
     let next = Seen {
-        agents: project_agents(&snap.model.view, snap.local_host.as_deref()),
+        agents,
         local_host: snap.local_host.clone(),
         connected: snap.connected,
         last_error: snap.last_error.clone(),
-        host_groups: snap
-            .linked_hosts()
-            .into_iter()
-            .filter(|h| h.reachable)
-            .map(|h| (h.host, h.groups))
-            .collect(),
-        hosts: project_hosts(snap),
+        host_groups,
+        hosts,
         roster: roster_arc,
         roster_loaded,
     };
@@ -684,7 +689,7 @@ impl FleetBridge {
     /// Human-readable roster status error when fleet is disabled, disconnected, or errored.
     #[must_use]
     pub fn roster_error(&self) -> Option<String> {
-        if !self.is_enabled() || fleet_disabled_by_env() {
+        if !self.is_enabled() {
             return Some("Fleet disabled".to_owned());
         }
         let seen = self.seen();
@@ -717,7 +722,7 @@ impl FleetBridge {
 
     /// Spawn a fleet agent over `control.sock` (`OP_SPAWN`, local or remote).
     pub fn spawn_agent(&self, req: &SpawnRequest) -> Result<u64, String> {
-        if !self.is_enabled() || fleet_disabled_by_env() {
+        if !self.is_enabled() {
             return Err(format!("fleet disabled: skipped spawn '{}'", req.name));
         }
         let Some(fleet) = self.fleet.as_deref() else {

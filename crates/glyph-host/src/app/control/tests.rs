@@ -1570,6 +1570,86 @@ fn spawn_modal_control_fleet_gating_group_plus_and_waiting_pane_dedup() {
     app.spawn_fleet_agent_into_viewport(built);
     assert_eq!(app.wm.windows.len(), count_before);
     assert_eq!(app.wm.focused_window(), Some(w_wait));
+
+    // 4. `handle_agent_spawn_reply` covers Ok(idle), Ok(waiting/sign-in), Err, and closed pane.
+    let pending_for = |sid, name: &str| crate::fleet_spawn::PendingAgentSpawn {
+        surface_id: Some(sid),
+        target: Some(agents_target.clone()),
+        term_id: format!("agent-{name}"),
+        name: name.to_owned(),
+        host_label: "workstation".to_owned(),
+        is_live_guest: false,
+    };
+
+    // 4a. Ok(idle) -> clears pending, attaches terminal, updates wait text to "attaching".
+    app.handle_agent_spawn_reply(
+        pending_for(sid_wait, "helper-1"),
+        &fleet_client::Reply {
+            ticket: 1,
+            result: Ok(r#"{"name":"helper-1","host":"workstation","status":"idle"}"#.into()),
+        },
+    );
+    assert!(!app.terms.pending_agent_spawns.contains(&sid_wait));
+    assert!(!app.terms.failed_agent_spawns.contains(&sid_wait));
+    assert!(app.terms.requests.values().any(|&s| s == sid_wait));
+
+    // 4b. Ok(waiting) -> attaches terminal AND records prompt/sign-in warn notice.
+    let (_, sid_prompt) = app
+        .open_terminal_window(
+            agents_target.clone(),
+            "agent-helper-2".into(),
+            Some("helper-2".into()),
+            "Spawning helper-2...",
+            glyph_wm::SplitPlacement::Default,
+            false,
+        )
+        .expect("open prompt pane");
+    app.terms.pending_agent_spawns.insert(sid_prompt);
+    app.handle_agent_spawn_reply(
+        pending_for(sid_prompt, "helper-2"),
+        &fleet_client::Reply {
+            ticket: 2,
+            result: Ok(r#"{"name":"helper-2","host":"workstation","status":"waiting"}"#.into()),
+        },
+    );
+    assert!(!app.terms.pending_agent_spawns.contains(&sid_prompt));
+    assert!(app.terms.requests.values().any(|&s| s == sid_prompt));
+    let (pill, _) = app.status_bar_notice().expect("prompt notice");
+    assert!(pill.contains("prompt needed"), "{pill}");
+
+    // 4c. Err -> marks failed_agent_spawns and records error notice.
+    let (_, sid_err) = app
+        .open_terminal_window(
+            agents_target.clone(),
+            "agent-helper-3".into(),
+            Some("helper-3".into()),
+            "Spawning helper-3...",
+            glyph_wm::SplitPlacement::Default,
+            false,
+        )
+        .expect("open err pane");
+    app.terms.pending_agent_spawns.insert(sid_err);
+    app.handle_agent_spawn_reply(
+        pending_for(sid_err, "helper-3"),
+        &fleet_client::Reply {
+            ticket: 3,
+            result: Err("agent already exists".into()),
+        },
+    );
+    assert!(!app.terms.pending_agent_spawns.contains(&sid_err));
+    assert!(app.terms.failed_agent_spawns.contains(&sid_err));
+
+    // 4d. Closed pane meanwhile -> clean no-op without panic or stale attach request.
+    let bogus_sid = glyph_wm::SurfaceId(999_999);
+    let reqs_before = app.terms.requests.len();
+    app.handle_agent_spawn_reply(
+        pending_for(bogus_sid, "gone-1"),
+        &fleet_client::Reply {
+            ticket: 4,
+            result: Ok(r#"{"name":"gone-1","host":"workstation","status":"idle"}"#.into()),
+        },
+    );
+    assert_eq!(app.terms.requests.len(), reqs_before);
 }
 
 #[test]

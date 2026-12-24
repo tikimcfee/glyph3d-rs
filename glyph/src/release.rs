@@ -125,9 +125,9 @@ pub fn normalize_version(raw: &str) -> Result<(String, String), String> {
 
 /// Build a portable `BUILD` stamp with no local checkout paths or hostnames.
 ///
-/// Line 1 matches `git describe --always --long` (`v<version>-0-g<commit>`) so line-2 readers
-/// (such as `g3d-stage --installed | awk 'NR==2'`) see the exact commit revision consistently
-/// across both local installs and portable release tarballs.
+/// Line 1 of `BUILD` matches `git describe --always --long` (`v<version>-0-g<commit>`) so
+/// `g3d-stage --installed` (which prints the installed path on line 1 and `BUILD` starting at
+/// line 2) reports the commit revision consistently on line 2 across local installs and tarballs.
 pub fn format_portable_build_stamp(
     version: &str,
     commit: &str,

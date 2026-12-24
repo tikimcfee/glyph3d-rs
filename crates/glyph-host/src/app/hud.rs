@@ -2237,7 +2237,12 @@ impl StageApp {
             }
         };
         const MAX_IN_FLIGHT_LIVE_SPAWNS: usize = 2;
-        if self.pending_agent_spawns.len() >= MAX_IN_FLIGHT_LIVE_SPAWNS {
+        let in_flight_guest = self
+            .pending_agent_spawns
+            .values()
+            .filter(|p| p.is_live_guest)
+            .count();
+        if in_flight_guest >= MAX_IN_FLIGHT_LIVE_SPAWNS {
             let err = format!(
                 "too many agent spawns in flight (cap {MAX_IN_FLIGHT_LIVE_SPAWNS}): skipped '{}'",
                 validated.name
@@ -2251,28 +2256,62 @@ impl StageApp {
             );
             return;
         }
+        if !self.fleet.is_enabled() {
+            let err = format!("fleet disabled: skipped spawn '{}'", validated.name);
+            self.record_diagnostic_notice(
+                "warn",
+                "live",
+                format!("fleet off: {}", validated.name),
+                err,
+                NOTICE_ACTION_WARN_COLOR,
+            );
+            return;
+        }
         let roster = self.fleet.roster();
         let local_host = self.fleet.local_host();
-        let host_label = local_host.as_deref().unwrap_or("local");
         let selection = match validated.backend {
             Some(ref b) => AgentModelSelection::Explicit {
                 backend: b.clone(),
                 model: validated.model.clone(),
                 effort: None,
             },
-            None => match validated.model.clone() {
-                Some(explicit_model) => {
-                    let backend = roster
-                        .resolve_auto_pick(host_label, "")
-                        .map_or_else(|| "claude".to_owned(), |(h, _, _)| h);
-                    AgentModelSelection::Explicit {
-                        backend,
-                        model: Some(explicit_model),
-                        effort: None,
-                    }
+            None => {
+                let Some(host_key) = local_host.as_deref().filter(|s| !s.trim().is_empty()) else {
+                    let err = format!(
+                        "spawn_agent '{}': local host roster not loaded yet",
+                        validated.name
+                    );
+                    self.record_diagnostic_notice(
+                        "warn",
+                        "live",
+                        "spawn_agent: no roster",
+                        err,
+                        NOTICE_ACTION_WARN_COLOR,
+                    );
+                    return;
+                };
+                let Some((backend, model, effort)) =
+                    roster.resolve_guest_default(host_key, validated.model.as_deref())
+                else {
+                    let err = format!(
+                        "spawn_agent '{}': no default harness in local roster for '{host_key}'",
+                        validated.name
+                    );
+                    self.record_diagnostic_notice(
+                        "warn",
+                        "live",
+                        "spawn_agent: no roster",
+                        err,
+                        NOTICE_ACTION_WARN_COLOR,
+                    );
+                    return;
+                };
+                AgentModelSelection::Explicit {
+                    backend,
+                    model,
+                    effort,
                 }
-                None => AgentModelSelection::Pick("edit".to_owned()),
-            },
+            }
         };
         let prepared = match build_spawn_request_for_stage(
             &AgentSpawnRequest {
@@ -2309,6 +2348,7 @@ impl StageApp {
                         term_id: format!("agent-{agent_name}"),
                         name: agent_name.clone(),
                         host_label: prepared.host_label,
+                        is_live_guest: true,
                     },
                 );
                 let spawn_label = format!("spawning agent '{agent_name}'...");
@@ -2901,7 +2941,18 @@ pub fn hud(h: Host<LiveCtx>) {
             "expected spawn_agent cap notice, got: {cap_notice}"
         );
 
-        // Per-app pending RPC cap refuses a third live spawn when 2 are already in flight.
+        // Per-app guest cap ignores user modal spawns and refuses a third concurrent guest spawn.
+        app.pending_agent_spawns.insert(
+            99,
+            PendingAgentSpawn {
+                surface_id: None,
+                target: None,
+                term_id: "agent-user-modal".into(),
+                name: "user-modal".into(),
+                host_label: "local".into(),
+                is_live_guest: false,
+            },
+        );
         for ticket in 1..=2u64 {
             app.pending_agent_spawns.insert(
                 ticket,
@@ -2911,6 +2962,7 @@ pub fn hud(h: Host<LiveCtx>) {
                     term_id: format!("agent-busy-{ticket}"),
                     name: format!("busy-{ticket}"),
                     host_label: "local".into(),
+                    is_live_guest: true,
                 },
             );
         }
