@@ -10,6 +10,7 @@ use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -467,18 +468,21 @@ fn dropping_the_directory_does_not_wait_for_a_stuck_dial() {
     while alive_rx.recv().is_ok() {}
 }
 
-/// A stand-in `stream.sock`: answers `watch_links` with a host coming up on cue, refuses the
-/// first `dial` (`host_offline`), and splices later dials to a real termd socket once it
-/// listens (`not_ready` before). With `hold`, a spliced dial whose termd side ends stays open
-/// on the client's side until `hold` sends (or its sender drops).
+/// A stand-in `stream.sock`: answers `watch_links` with a host coming up on cue, refuses
+/// `dial` with `host_offline` until either the first dial has happened (`gate_on_link == false`)
+/// or the host link event has fired (`gate_on_link == true`), and splices later dials to a real
+/// termd socket once it listens (`not_ready` before). With `hold`, a spliced dial whose termd
+/// side ends stays open on the client's side until `hold` sends (or its sender drops).
 fn fake_bus(
     listener: UnixListener,
     termd: PathBuf,
     links: Receiver<()>,
     linked: mpsc::Sender<()>,
     hold: Option<Receiver<()>>,
+    gate_on_link: bool,
 ) {
     let links = Arc::new(Mutex::new(links));
+    let link_up = Arc::new(AtomicBool::new(!gate_on_link));
     let hold = hold.map(|rx| Arc::new(Mutex::new(rx)));
     let mut dials = 0;
     for conn in listener.incoming() {
@@ -491,11 +495,13 @@ fn fake_bus(
         let line = String::from_utf8_lossy(&line).into_owned();
         if line.contains("watch_links") {
             let links = Arc::clone(&links);
+            let link_up = Arc::clone(&link_up);
             let linked = linked.clone();
             thread::spawn(move || {
                 conn.write_all(b"{\"ev\":\"bus\",\"up\":true}\n").unwrap();
                 let _ = linked.send(());
                 if links.lock().unwrap().recv().is_ok() {
+                    link_up.store(true, Ordering::Release);
                     let _ = conn
                         .write_all(b"{\"ev\":\"link\",\"host\":\"peera\",\"up\":true,\"ver\":1}\n");
                 }
@@ -503,7 +509,7 @@ fn fake_bus(
             });
         } else if line.contains("dial") {
             dials += 1;
-            if dials == 1 {
+            if (gate_on_link && !link_up.load(Ordering::Acquire)) || (!gate_on_link && dials == 1) {
                 let _ = conn.write_all(
                     b"{\"ok\":false,\"code\":\"host_offline\",\"message\":\"peera is away\"}\n",
                 );
@@ -547,7 +553,9 @@ fn a_remote_namespace_comes_up_when_its_host_link_does() {
     let (links_tx, links_rx) = mpsc::channel();
     let (linked_tx, linked_rx) = mpsc::channel();
     let listener = UnixListener::bind(&bus).unwrap();
-    let server = thread::spawn(move || fake_bus(listener, termd_sock, links_rx, linked_tx, None));
+    let server = thread::spawn(move || {
+        fake_bus(listener, termd_sock, links_rx, linked_tx, None, true);
+    });
 
     let (dir, wakes) = directory();
     let upper = Target::bus_stream(&bus, "PeerA", "far");
@@ -588,7 +596,9 @@ fn a_request_on_a_down_remote_namespace_dials_again() {
     let (_links_tx, links_rx) = mpsc::channel();
     let (linked_tx, linked_rx) = mpsc::channel();
     let listener = UnixListener::bind(&bus).unwrap();
-    let server = thread::spawn(move || fake_bus(listener, termd_sock, links_rx, linked_tx, None));
+    let server = thread::spawn(move || {
+        fake_bus(listener, termd_sock, links_rx, linked_tx, None, false);
+    });
 
     let (dir, wakes) = directory();
     let t = Target::bus_stream(&bus, "peera", "redial");
@@ -636,7 +646,9 @@ fn a_remote_group_held_down_comes_back_when_its_host_serves_it_again() {
     let (_links_tx, links_rx) = mpsc::channel();
     let (linked_tx, linked_rx) = mpsc::channel();
     let listener = UnixListener::bind(&bus).unwrap();
-    let server = thread::spawn(move || fake_bus(listener, termd_sock, links_rx, linked_tx, None));
+    let server = thread::spawn(move || {
+        fake_bus(listener, termd_sock, links_rx, linked_tx, None, false);
+    });
 
     let (dir, wakes) = directory();
     let t = Target::bus_stream(&bus, "peera", "back");
@@ -675,7 +687,14 @@ fn a_remote_group_replaced_under_a_reconnect_goes_live_on_the_new_daemon() {
     let (hold_tx, hold_rx) = mpsc::channel();
     let listener = UnixListener::bind(&bus).unwrap();
     let server = thread::spawn(move || {
-        fake_bus(listener, termd_sock, links_rx, linked_tx, Some(hold_rx));
+        fake_bus(
+            listener,
+            termd_sock,
+            links_rx,
+            linked_tx,
+            Some(hold_rx),
+            false,
+        );
     });
 
     let (dir, wakes) = directory();
