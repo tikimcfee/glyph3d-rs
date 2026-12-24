@@ -38,7 +38,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use glyph_plugin_abi::{ByteSlicePlugin, UiPluginOp};
+use glyph_plugin_abi::{
+    AbiDigest, ByteSlicePlugin, ClaimOutcome, HotHandle, HotTable, UiPluginOp, UI_CHROME_ABI_DIGEST,
+};
 use glyph_ui::{
     build_minimap, build_palette, build_perf_hud, build_title_bar, validate_draw_list,
     MinimapInputRef, MinimapModel, MinimapWindow, MinimapWorkspace, PaletteInputRef, PaletteModel,
@@ -78,6 +80,9 @@ pub struct PluginStatusSnapshot {
     pub loaded: bool,
     pub name: Option<String>,
     pub path: Option<String>,
+    /// 128-bit BLAKE3 ABI digest (32 lowercase hex chars) of the active plugin, if loaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi_digest: Option<String>,
     pub gen: u64,
     pub generations_loaded: u64,
     pub max_generations_warn: u64,
@@ -93,6 +98,9 @@ pub struct PluginReloadOutcome {
     pub gen: u64,
     pub name: String,
     pub path: String,
+    /// 128-bit BLAKE3 ABI digest (32 lowercase hex chars) verified on load.
+    #[serde(default)]
+    pub abi_digest: String,
     pub reload_ms: f64,
     pub generations_loaded: u64,
 }
@@ -108,9 +116,10 @@ pub struct PluginRuntimeEvent {
     pub error: Option<String>,
 }
 
-/// One installed plugin generation.
+/// One installed plugin generation, backed by an ABA-proof [`HotHandle`] in [`UiPluginHost::table`].
 struct InstalledPlugin {
-    backend: Arc<dyn ByteSlicePlugin>,
+    handle: HotHandle,
+    abi_digest: AbiDigest,
     name: String,
     /// Source path (`cdylib`) or caller label (`load_backend`).
     source: String,
@@ -119,6 +128,8 @@ struct InstalledPlugin {
 /// Main-thread owner of the active Tier-2 UI chrome plugin and rollback history.
 pub struct UiPluginHost {
     config: PluginConfig,
+    /// ABA-proof generational handle table owning installed plugin backends.
+    table: HotTable,
     active: Option<InstalledPlugin>,
     previous: Option<InstalledPlugin>,
     /// Last path a `cdylib` loaded successfully from (the default for a bare reload).
@@ -138,6 +149,7 @@ impl UiPluginHost {
     pub fn new(config: PluginConfig) -> Self {
         Self {
             config,
+            table: HotTable::with_capacity(64),
             active: None,
             previous: None,
             last_path: None,
@@ -148,6 +160,12 @@ impl UiPluginHost {
             pending_events: Vec::new(),
             staged: false,
         }
+    }
+
+    /// Underlying ABA-proof generational handle of the active plugin (tests & diagnostics).
+    #[cfg(test)]
+    pub(crate) fn active_handle(&self) -> Option<HotHandle> {
+        self.active.as_ref().map(|p| p.handle)
     }
 
     /// Whether Tier-2 dev plugin loading is explicitly opted in.
@@ -210,6 +228,7 @@ impl UiPluginHost {
                 Some(p) => Some(p.source.clone()),
                 None => self.active_path().map(|p| p.display().to_string()),
             },
+            abi_digest: self.active.as_ref().map(|p| p.abi_digest.to_hex()),
             gen: self.gen,
             generations_loaded: self.generations_loaded,
             max_generations_warn: MAX_GENERATIONS_WARN,
@@ -316,6 +335,12 @@ impl UiPluginHost {
         }
     }
 
+    fn retire_installed(&self, installed: InstalledPlugin) {
+        let _ = self
+            .table
+            .try_drop::<Arc<dyn ByteSlicePlugin>>(installed.handle, installed.abi_digest);
+    }
+
     /// Install a smoke-tested candidate, keeping the old active plugin as the rollback target.
     fn install(
         &mut self,
@@ -325,11 +350,20 @@ impl UiPluginHost {
         count_generation: bool,
     ) -> PluginReloadOutcome {
         let name = backend.name().to_owned();
-        if let Some(old) = self.active.take() {
-            self.previous = Some(old);
+        let abi_digest = backend.abi_digest();
+        // Retire the evicted rollback slot before inserting so slot count stays bounded to <=2.
+        if let Some(old_prev) = self.previous.take() {
+            self.retire_installed(old_prev);
         }
+        if let Some(old_active) = self.active.take() {
+            self.previous = Some(old_active);
+        }
+        let Ok(handle) = self.table.insert_pinned(backend, abi_digest) else {
+            panic!("UiPluginHost HotTable holds at most two live slots");
+        };
         self.active = Some(InstalledPlugin {
-            backend,
+            handle,
+            abi_digest,
             name: name.clone(),
             source: source.clone(),
         });
@@ -340,14 +374,16 @@ impl UiPluginHost {
         let reload_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.last_reload_ms = Some(reload_ms);
         self.last_error = None;
+        let digest_hex = abi_digest.to_hex();
         log::info!(
-            "stage ui plugin: gen {} active: {name} ({source})",
+            "stage ui plugin: gen {} active: {name} ({source}, abi={digest_hex})",
             self.gen
         );
         PluginReloadOutcome {
             gen: self.gen,
             name,
             path: source,
+            abi_digest: digest_hex,
             reload_ms,
             generations_loaded: self.generations_loaded,
         }
@@ -355,8 +391,12 @@ impl UiPluginHost {
 
     /// Revert immediately to compiled-in `glyph-ui` builders without restarting Stage.
     pub fn reset_to_builtin(&mut self) -> u64 {
-        self.active = None;
-        self.previous = None;
+        if let Some(old) = self.active.take() {
+            self.retire_installed(old);
+        }
+        if let Some(old) = self.previous.take() {
+            self.retire_installed(old);
+        }
         self.gen = self.gen.saturating_add(1);
         self.last_error = None;
         self.gen
@@ -398,7 +438,22 @@ impl UiPluginHost {
         let mut builtin_fn = Some(builtin);
         let mut cached_fallback: Option<UiDrawList> = None;
         while let Some(active) = self.active.as_ref() {
-            match call_plugin(active.backend.as_ref(), op, &bytes) {
+            let backend = match self.table.try_with::<Arc<dyn ByteSlicePlugin>, _>(
+                active.handle,
+                UI_CHROME_ABI_DIGEST,
+                Arc::clone,
+            ) {
+                ClaimOutcome::Claimed(b) => b,
+                ClaimOutcome::Busy => {
+                    self.roll_back(op, "active plugin handle is already borrowed (busy)");
+                    continue;
+                }
+                ClaimOutcome::Invalid => {
+                    self.roll_back(op, "active plugin handle is stale or ABI-mismatched");
+                    continue;
+                }
+            };
+            match call_plugin(backend.as_ref(), op, &bytes) {
                 Ok(dl) => return dl,
                 Err(e) => {
                     let fallback = cached_fallback.get_or_insert_with(|| {
@@ -428,9 +483,12 @@ impl UiPluginHost {
 
     fn roll_back(&mut self, op: UiPluginOp, err: &str) {
         let failed = self.active.take();
+        let failed_name = failed.as_ref().map(|p| p.name.clone());
+        if let Some(old) = failed {
+            self.retire_installed(old);
+        }
         self.active = self.previous.take();
         self.gen = self.gen.saturating_add(1);
-        let failed_name = failed.as_ref().map(|p| p.name.clone());
         let now = self
             .active
             .as_ref()
@@ -704,8 +762,8 @@ mod unix_loader;
 mod tests {
     use super::*;
     use glyph_plugin_abi::{
-        PluginCallError, OP_UI_PALETTE, OP_UI_TITLE_BAR, PLUGIN_ABI_MAGIC, RC_PANIC,
-        UI_CHROME_SCHEMA_HASH,
+        PluginCallError, PluginDescriptor, OP_UI_PALETTE, OP_UI_TITLE_BAR, PLUGIN_ABI_MAGIC,
+        PLUGIN_ABI_VERSION, RC_PANIC, UI_CHROME_ABI_DIGEST,
     };
     use glyph_ui::{MinimapInput, PaletteInput, PerfHudInput, TitleBarInput};
     use std::fs;
@@ -935,7 +993,9 @@ mod tests {
     struct CdylibSpec<'a> {
         name: &'a str,
         magic: u32,
-        schema_hash: u64,
+        abi_version: u32,
+        descriptor_size: u32,
+        abi_digest: AbiDigest,
         /// Op whose invocation panics (caught inside the plugin); 0 for none.
         panic_op: u32,
         /// `UiDrawList` JSON returned for every other op.
@@ -952,9 +1012,11 @@ mod tests {
             r###"
 use std::ffi::c_void;
 #[repr(C)]
+pub struct AbiDigest {{ lo: u64, hi: u64 }}
+#[repr(C)]
 pub struct PluginDescriptor {{
-    magic: u32, abi_version: u32, kind: u32, reserved: u32,
-    schema_hash: u64, name_ptr: *const u8, name_len: usize,
+    magic: u32, abi_version: u32, kind: u32, descriptor_size: u32,
+    abi_digest: AbiDigest, name_ptr: *const u8, name_len: usize,
 }}
 type HostWriteFn = extern "C" fn(*mut c_void, *const u8, usize) -> i32;
 static NAME: &[u8] = b"{name}";
@@ -962,8 +1024,9 @@ static OUTPUT: &[u8] = br##"{output}"##;
 #[no_mangle]
 pub extern "C" fn glyph_plugin_descriptor() -> PluginDescriptor {{
     PluginDescriptor {{
-        magic: {magic}, abi_version: 1, kind: 1, reserved: 0,
-        schema_hash: {schema_hash}, name_ptr: NAME.as_ptr(), name_len: NAME.len(),
+        magic: {magic}, abi_version: {abi_version}, kind: 1, descriptor_size: {descriptor_size},
+        abi_digest: AbiDigest {{ lo: {digest_lo}, hi: {digest_hi} }},
+        name_ptr: NAME.as_ptr(), name_len: NAME.len(),
     }}
 }}
 #[no_mangle]
@@ -987,7 +1050,10 @@ pub extern "C" fn glyph_plugin_invoke(
             name = spec.name,
             output = spec.output,
             magic = spec.magic,
-            schema_hash = spec.schema_hash,
+            abi_version = spec.abi_version,
+            descriptor_size = spec.descriptor_size,
+            digest_lo = spec.abi_digest.lo,
+            digest_hi = spec.abi_digest.hi,
             panic_op = spec.panic_op,
         );
         let src_path = dir.join(&format!("{}.rs", spec.name));
@@ -1033,7 +1099,9 @@ pub extern "C" fn glyph_plugin_invoke(
         CdylibSpec {
             name,
             magic: PLUGIN_ABI_MAGIC,
-            schema_hash: UI_CHROME_SCHEMA_HASH,
+            abi_version: PLUGIN_ABI_VERSION,
+            descriptor_size: PluginDescriptor::EXPECTED_SIZE,
+            abi_digest: UI_CHROME_ABI_DIGEST,
             panic_op: 0,
             output,
         }
@@ -1436,18 +1504,99 @@ pub extern "C" fn glyph_plugin_invoke(
     }
 
     #[test]
-    fn plugin_bad_schema_hash_is_rejected_and_previous_kept() {
-        let (dir, mut host, _) = host_with_baseline("schema");
+    fn plugin_bad_abi_digest_version_and_size_are_rejected_and_previous_kept() {
+        let (dir, mut host, _) = host_with_baseline("abi_digest");
+        assert_eq!(
+            host.status().abi_digest.as_deref(),
+            Some(UI_CHROME_ABI_DIGEST.to_hex().as_str())
+        );
         let output = good_output();
-        let bad = build_cdylib(
+
+        // Single-bit flip in low 64 bits of 128-bit BLAKE3 ABI digest.
+        let bad_lo = build_cdylib(
             &dir,
             &CdylibSpec {
-                schema_hash: UI_CHROME_SCHEMA_HASH ^ 1,
-                ..good_spec("bad_schema", &output)
+                abi_digest: AbiDigest::from_words(
+                    UI_CHROME_ABI_DIGEST.lo ^ 1,
+                    UI_CHROME_ABI_DIGEST.hi,
+                ),
+                ..good_spec("bad_abi_lo", &output)
             },
         );
-        let err = host.load_from_path(Some(&bad)).unwrap_err();
-        assert_baseline_kept(&host, &err, "schema hash mismatch");
+        let err = host.load_from_path(Some(&bad_lo)).unwrap_err();
+        assert_baseline_kept(&host, &err, "ABI digest mismatch");
+
+        // Single-bit flip in high 64 bits of 128-bit BLAKE3 ABI digest.
+        let bad_hi = build_cdylib(
+            &dir,
+            &CdylibSpec {
+                abi_digest: AbiDigest::from_words(
+                    UI_CHROME_ABI_DIGEST.lo,
+                    UI_CHROME_ABI_DIGEST.hi ^ 1,
+                ),
+                ..good_spec("bad_abi_hi", &output)
+            },
+        );
+        let err = host.load_from_path(Some(&bad_hi)).unwrap_err();
+        assert_baseline_kept(&host, &err, "ABI digest mismatch");
+
+        // Descriptor struct size drift rejected.
+        let bad_size = build_cdylib(
+            &dir,
+            &CdylibSpec {
+                descriptor_size: PluginDescriptor::EXPECTED_SIZE + 8,
+                ..good_spec("bad_size", &output)
+            },
+        );
+        let err = host.load_from_path(Some(&bad_size)).unwrap_err();
+        assert_baseline_kept(&host, &err, "descriptor_size mismatch");
+
+        // Stale v1 plugin rejected cleanly.
+        let bad_ver = build_cdylib(
+            &dir,
+            &CdylibSpec {
+                abi_version: 1,
+                ..good_spec("stale_v1", &output)
+            },
+        );
+        let err = host.load_from_path(Some(&bad_ver)).unwrap_err();
+        assert_baseline_kept(&host, &err, "ABI version mismatch");
+    }
+
+    #[test]
+    fn plugin_generational_handle_retires_across_reload_and_reset() {
+        let (dir, mut host, _) = host_with_baseline("gen_handle");
+        let h1 = host.active_handle().expect("active handle");
+        assert_eq!(h1.slot_gen(), 1);
+
+        let output = good_output();
+        let gen2 = build_cdylib(&dir, &good_spec("gen2_plugin", &output));
+        let out2 = host.load_from_path(Some(&gen2)).unwrap();
+        assert_eq!(out2.abi_digest, UI_CHROME_ABI_DIGEST.to_hex());
+        let h2 = host.active_handle().expect("gen2 handle");
+        assert_ne!(h1, h2);
+
+        // Third load evicts `h1` (was `previous`), retiring its slot generation.
+        let gen3 = build_cdylib(&dir, &good_spec("gen3_plugin", &output));
+        let _ = host.load_from_path(Some(&gen3)).unwrap();
+        assert_eq!(
+            host.table
+                .try_with::<Arc<dyn ByteSlicePlugin>, _>(h1, UI_CHROME_ABI_DIGEST, |b| b
+                    .name()
+                    .to_owned()),
+            ClaimOutcome::Invalid
+        );
+
+        // Reset retires both active and previous handles cleanly.
+        let _ = host.reset_to_builtin();
+        assert!(host.active_handle().is_none());
+        assert_eq!(
+            host.table
+                .try_with::<Arc<dyn ByteSlicePlugin>, _>(h2, UI_CHROME_ABI_DIGEST, |b| b
+                    .name()
+                    .to_owned()),
+            ClaimOutcome::Invalid
+        );
     }
 
     #[test]

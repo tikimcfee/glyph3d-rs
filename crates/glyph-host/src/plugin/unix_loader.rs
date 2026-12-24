@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use glyph_plugin_abi::{
-    validate_descriptor_fields, ByteSlicePlugin, PluginCallError, PluginDescriptorFn,
+    validate_descriptor_fields, AbiDigest, ByteSlicePlugin, PluginCallError, PluginDescriptorFn,
     PluginInvokeFn, MAX_PLUGIN_ERROR_BYTES, MAX_PLUGIN_INPUT_BYTES, PLUGIN_KIND_UI_CHROME,
-    RC_DECODE_ERR, RC_OK, RC_WRITE_ERR, SYMBOL_DESCRIPTOR, SYMBOL_INVOKE, UI_CHROME_SCHEMA_HASH,
+    RC_DECODE_ERR, RC_OK, RC_WRITE_ERR, SYMBOL_DESCRIPTOR, SYMBOL_INVOKE, UI_CHROME_ABI_DIGEST,
 };
 
 use super::{MAX_CHROME_OUTPUT_BYTES, MAX_PLUGIN_ARTIFACT_BYTES};
@@ -36,12 +36,17 @@ const DYLIB_EXT: &str = "so";
 /// passed to `dlclose` (see the module header), so the mapping lives until exit.
 pub(super) struct CdylibPlugin {
     name: String,
+    abi_digest: AbiDigest,
     invoke: PluginInvokeFn,
 }
 
 impl ByteSlicePlugin for CdylibPlugin {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn abi_digest(&self) -> AbiDigest {
+        self.abi_digest
     }
 
     fn invoke(&self, op: u32, input: &[u8]) -> Result<Vec<u8>, PluginCallError> {
@@ -220,7 +225,7 @@ pub(super) fn load(
         unsafe { std::mem::transmute::<*mut c_void, PluginInvokeFn>(invoke) };
 
     let desc = descriptor();
-    validate_descriptor_fields(&desc, PLUGIN_KIND_UI_CHROME, UI_CHROME_SCHEMA_HASH)?;
+    validate_descriptor_fields(&desc, PLUGIN_KIND_UI_CHROME, UI_CHROME_ABI_DIGEST)?;
     // SAFETY: `validate_descriptor_fields` checked `name_ptr` is non-null and `name_len` is
     // within `1..=MAX_PLUGIN_NAME_BYTES`; the bytes live in the plugin image, which is never
     // unmapped, and are copied out immediately.
@@ -228,7 +233,11 @@ pub(super) fn load(
     let name = std::str::from_utf8(name_bytes)
         .map_err(|e| format!("plugin descriptor name is not UTF-8: {e}"))?
         .to_owned();
-    Ok(CdylibPlugin { name, invoke })
+    Ok(CdylibPlugin {
+        name,
+        abi_digest: desc.abi_digest,
+        invoke,
+    })
 }
 
 /// Return `true` only when `gid` is a user-private group belonging exclusively to `euid`

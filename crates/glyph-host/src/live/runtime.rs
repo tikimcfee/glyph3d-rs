@@ -17,7 +17,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use glyph_live_api::{
-    HookKind, HostSnapshot, LiveEffect, PoseOverride, ProgramSummary, WorldOutput,
+    AbiDigest, FnToken, HookKind, HostSnapshot, LiveEffect, PoseOverride, ProgramSummary,
+    WorldOutput, LIVE_API_ABI_DIGEST,
 };
 use glyph_port::MAX_LIVE_SOURCE_BYTES;
 use glyph_ui::UiDrawList;
@@ -47,45 +48,56 @@ pub const MAX_LOADED_MODULES: usize = 32;
 pub struct HookSpec {
     pub kind: HookKind,
     pub export_name: &'static str,
+    /// Stable 256-bit location-independent BLAKE3 export identity across hot-reloads.
+    pub token: FnToken,
     pub fuel_budget: u64,
     pub smoke_test: bool,
 }
+
+/// Compile-time 128-bit BLAKE3 ABI digest of the `glyph-live-api` guest/host contract.
+pub const LIVE_RUNTIME_API_ABI: AbiDigest = LIVE_API_ABI_DIGEST;
 
 /// Single source of truth for every supported resident-program hookpoint.
 pub const HOOK_SPECS: &[HookSpec] = &[
     HookSpec {
         kind: HookKind::Event,
         export_name: HookKind::Event.export_name(),
+        token: HookKind::Event.fn_token(),
         fuel_budget: DEFAULT_FRAME_FUEL,
         smoke_test: false,
     },
     HookSpec {
         kind: HookKind::Tick,
         export_name: HookKind::Tick.export_name(),
+        token: HookKind::Tick.fn_token(),
         fuel_budget: DEFAULT_FRAME_FUEL,
         smoke_test: true,
     },
     HookSpec {
         kind: HookKind::Command,
         export_name: HookKind::Command.export_name(),
+        token: HookKind::Command.fn_token(),
         fuel_budget: DEFAULT_FRAME_FUEL,
         smoke_test: false,
     },
     HookSpec {
         kind: HookKind::Arrange,
         export_name: HookKind::Arrange.export_name(),
+        token: HookKind::Arrange.fn_token(),
         fuel_budget: DEFAULT_FRAME_FUEL,
         smoke_test: true,
     },
     HookSpec {
         kind: HookKind::World,
         export_name: HookKind::World.export_name(),
+        token: HookKind::World.fn_token(),
         fuel_budget: DEFAULT_WORLD_FUEL,
         smoke_test: true,
     },
     HookSpec {
         kind: HookKind::Hud,
         export_name: HookKind::Hud.export_name(),
+        token: HookKind::Hud.fn_token(),
         fuel_budget: DEFAULT_FRAME_FUEL,
         smoke_test: true,
     },
@@ -831,8 +843,8 @@ mod relax_impl {
     use std::time::Instant;
 
     use glyph_live_api::{
-        HookKind, HostSnapshot, LiveCtx, LiveEffect, ProgramSummary, Text128, Text64,
-        WindowPoseInfo, EVENT_COMMAND, EVENT_HIT, EVENT_IPC,
+        AbiDigest, HookKind, HostSnapshot, HotHandle, LiveCtx, LiveEffect, ProgramSummary, Text128,
+        Text64, WindowPoseInfo, EVENT_COMMAND, EVENT_HIT, EVENT_IPC,
     };
     use glyph_ui::{validate_draw_list, UiDrawList};
 
@@ -842,6 +854,9 @@ mod relax_impl {
         LoadAction, LoadVerdict, RenderedLiveHud, StreamStatus, StreamVerdict, WorldPassOutput,
         DEFAULT_ALLOC_CAP_BYTES, DEFAULT_DEADLINE_MS, DEFAULT_FRAME_FUEL, DEFAULT_INIT_FUEL,
         HOOK_SPECS, MAX_LOADED_MODULES,
+    };
+    use crate::live::abi_guard::{
+        evaluate_state_patch, source_state_abi_digest, LiveModuleRegistry, StatePatchDecision,
     };
     use crate::live::store::ProgramStateOverride;
 
@@ -909,6 +924,10 @@ mod relax_impl {
         name: String,
         module: Module,
         gen: u64,
+        /// ABA-proof generational handle tracked in [`Inner::registry`].
+        handle: HotHandle,
+        /// 128-bit BLAKE3 structural + nominal ABI digest of module-scope state types.
+        state_abi: Option<AbiDigest>,
         enabled: bool,
         muted_hooks: BTreeSet<HookKind>,
         priority: i32,
@@ -1061,6 +1080,7 @@ mod relax_impl {
         warmed: bool,
         next_crate_seq: u64,
         next_activation_seq: u64,
+        registry: LiveModuleRegistry,
         modules: BTreeMap<String, LoadedModule>,
     }
 
@@ -1070,6 +1090,7 @@ mod relax_impl {
                 warmed: false,
                 next_crate_seq: 1,
                 next_activation_seq: 1,
+                registry: LiveModuleRegistry::with_capacity(MAX_LOADED_MODULES * 2),
                 modules: BTreeMap::new(),
             }
         }
@@ -1214,9 +1235,15 @@ mod relax_impl {
                     } else {
                         LoadAction::Loaded
                     };
-                    if let Some(old) = self.modules.insert(name.to_owned(), entry) {
+                    if let Some(old) = self.modules.remove(name) {
+                        self.registry.retire(old.handle, old.state_abi);
                         old.module.unload();
                     }
+                    entry.handle = self
+                        .registry
+                        .register(&entry.name, entry.gen, entry.state_abi)
+                        .unwrap_or(HotHandle::NULL);
+                    self.modules.insert(name.to_owned(), entry);
                     LoadVerdict {
                         ok: true,
                         name: name.to_owned(),
@@ -1306,9 +1333,15 @@ mod relax_impl {
                     }
                     let hooks = restored.probed.names();
                     let has_state = restored.inst.is_some();
-                    if let Some(old) = self.modules.insert(name.to_owned(), restored) {
+                    if let Some(old) = self.modules.remove(name) {
+                        self.registry.retire(old.handle, old.state_abi);
                         old.module.unload();
                     }
+                    restored.handle = self
+                        .registry
+                        .register(&restored.name, restored.gen, restored.state_abi)
+                        .unwrap_or(HotHandle::NULL);
+                    self.modules.insert(name.to_owned(), restored);
                     (
                         prev_gen,
                         hooks,
@@ -1333,7 +1366,7 @@ mod relax_impl {
         }
 
         fn replace_existing(&mut self, name: &str, source: &str, t0: Instant) -> LoadVerdict {
-            let (rollback_src, prev_gen, prev_probed, had_inst) = {
+            let (rollback_src, prev_gen, prev_probed, had_inst, prev_state_abi) = {
                 let entry = &self.modules[name];
                 let rb = entry.last_complete_source.clone().or_else(|| {
                     if entry.probed.has_any_hook() {
@@ -1342,8 +1375,25 @@ mod relax_impl {
                         None
                     }
                 });
-                (rb, entry.gen, entry.probed.clone(), entry.inst.is_some())
+                (
+                    rb,
+                    entry.gen,
+                    entry.probed.clone(),
+                    entry.inst.is_some(),
+                    entry.state_abi,
+                )
             };
+
+            let next_state_abi = source_state_abi_digest(name, source);
+            if let StatePatchDecision::ReloadRequired { reason } = evaluate_state_patch(
+                prev_state_abi,
+                next_state_abi,
+                had_inst,
+                next_state_abi.is_some(),
+            ) {
+                log::info!("live runtime: '{name}': {reason}");
+                return self.load_fresh(name, source, Some(prev_gen), t0);
+            }
 
             let replace_res = self.modules[name].module.replace(source);
             match replace_res {
@@ -1407,6 +1457,7 @@ mod relax_impl {
                             let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
                             let entry = self.modules.get_mut(name).expect("module exists");
                             entry.gen = entry.gen.saturating_add(1);
+                            entry.state_abi = next_state_abi;
                             entry.source = source.to_owned();
                             entry.last_complete_source = Some(source.to_owned());
                             entry.pending_stream = None;
@@ -1537,10 +1588,17 @@ mod relax_impl {
                         };
                         let hooks = probed.names();
                         let activation_seq = self.next_activation();
+                        let state_abi = source_state_abi_digest(name, text);
+                        let handle = self
+                            .registry
+                            .register(name, 1, state_abi)
+                            .unwrap_or(HotHandle::NULL);
                         let entry = LoadedModule {
                             name: name.to_owned(),
                             module,
                             gen: 1,
+                            handle,
+                            state_abi,
                             enabled: true,
                             muted_hooks: BTreeSet::new(),
                             priority,
@@ -1587,7 +1645,7 @@ mod relax_impl {
             }
 
             if finish {
-                let (rollback_src, prev_gen, prev_probed, had_inst, module) = {
+                let (rollback_src, prev_gen, prev_probed, had_inst, prev_state_abi, module) = {
                     let entry = &self.modules[name];
                     let rb = entry.last_complete_source.clone().or_else(|| {
                         if entry.probed.has_any_hook() {
@@ -1601,9 +1659,34 @@ mod relax_impl {
                         entry.gen,
                         entry.probed.clone(),
                         entry.inst.is_some(),
+                        entry.state_abi,
                         entry.module,
                     )
                 };
+                let next_state_abi = source_state_abi_digest(name, text);
+                if let StatePatchDecision::ReloadRequired { reason } = evaluate_state_patch(
+                    prev_state_abi,
+                    next_state_abi,
+                    had_inst,
+                    next_state_abi.is_some(),
+                ) {
+                    log::info!("live runtime: '{name}' finish_stream: {reason}");
+                    let v = self.load_fresh(name, text, Some(prev_gen), t0);
+                    return StreamVerdict {
+                        ok: v.ok,
+                        name: v.name,
+                        status: if v.ok {
+                            StreamStatus::Reloaded
+                        } else {
+                            StreamStatus::Refused
+                        },
+                        kept_items: 0,
+                        gen: v.gen,
+                        hooks: v.hooks,
+                        elapsed_ms: v.compile_ms,
+                        error: v.error,
+                    };
+                }
                 return match module.finish_stream(text) {
                     Ok(Edit::Patched) => {
                         let probed = match probe_module(module, had_inst, true) {
@@ -1669,6 +1752,7 @@ mod relax_impl {
                                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                                 let entry = self.modules.get_mut(name).expect("module exists");
                                 entry.gen = entry.gen.saturating_add(1);
+                                entry.state_abi = next_state_abi;
                                 entry.source = text.to_owned();
                                 entry.last_complete_source = Some(text.to_owned());
                                 entry.pending_stream = None;
@@ -1760,6 +1844,29 @@ mod relax_impl {
             }
 
             // Streaming prefix into an already-loaded module.
+            let next_state_abi = source_state_abi_digest(name, text);
+            {
+                let existing = &self.modules[name];
+                if existing.inst.is_some() {
+                    if let (Some(prev), Some(next)) = (existing.state_abi, next_state_abi) {
+                        if prev != next {
+                            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            let entry = self.modules.get_mut(name).expect("module exists");
+                            entry.pending_stream = None;
+                            return StreamVerdict {
+                                ok: true,
+                                name: name.to_owned(),
+                                status: StreamStatus::NeedsReload,
+                                kept_items: 0,
+                                gen: entry.gen,
+                                hooks: entry.probed.names(),
+                                elapsed_ms,
+                                error: None,
+                            };
+                        }
+                    }
+                }
+            }
             let module = self.modules[name].module;
             let stream_res = module.stream(text);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1810,6 +1917,9 @@ mod relax_impl {
                         }
                     }
                     entry.probed = probed;
+                    if next_state_abi.is_some() {
+                        entry.state_abi = next_state_abi;
+                    }
                     entry.source = text.to_owned();
                     entry.pending_stream = None;
                     entry.gen = entry.gen.saturating_add(1);
@@ -1914,6 +2024,9 @@ mod relax_impl {
                 }
                 entry.probed = probed;
                 if let Some(pending) = entry.pending_stream.take() {
+                    if let Some(next_abi) = source_state_abi_digest(&entry.name, &pending) {
+                        entry.state_abi = Some(next_abi);
+                    }
                     entry.source = pending;
                 }
                 entry.gen = entry.gen.saturating_add(1);
@@ -1924,6 +2037,7 @@ mod relax_impl {
 
         pub(super) fn unload(&mut self, name: &str) -> bool {
             if let Some(entry) = self.modules.remove(name) {
+                self.registry.retire(entry.handle, entry.state_abi);
                 entry.module.unload();
                 true
             } else {
@@ -2693,11 +2807,14 @@ mod relax_impl {
             .strip_suffix(".rs")
             .unwrap_or(display_path)
             .to_owned();
+        let state_abi = source_state_abi_digest(&name, source);
         match run_smoke(&name, module, &probed, inst) {
             Ok((last_good_hud, fuel, alloc)) => Ok(LoadedModule {
                 name,
                 module,
                 gen,
+                handle: HotHandle::NULL,
+                state_abi,
                 enabled: true,
                 muted_hooks: BTreeSet::new(),
                 priority,
