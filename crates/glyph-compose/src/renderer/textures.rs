@@ -812,7 +812,7 @@ impl StageCompositor {
     /// length, and `full_frame` coverage checks to [`glyph_port::PixelBatch::validate`] (zero
     /// intermediate `Vec` allocation), then checks (for partial patches) an existing non-imported
     /// (`!owned.imported`) backing texture of matching dimensions, format, and encoding **before**
-    /// mutating `owned_textures` or submitting any `queue.write_texture` call. All rects in a
+    /// mutating `TextureStore::owned` or submitting any `queue.write_texture` call. All rects in a
     /// valid batch land in one GPU submission before the next render pass.
     pub fn upload_pixel_batch(
         &mut self,
