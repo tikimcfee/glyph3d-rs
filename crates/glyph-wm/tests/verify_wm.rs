@@ -1160,8 +1160,13 @@ fn seat_focus_history_stays_bounded_at_history_cap() {
             format!("cap-{i}"),
             "term",
         ));
+        assert!(
+            cap_wm.seat.focus_history.len() <= Seat::HISTORY_CAP,
+            "focus_history exceeded HISTORY_CAP on open #{i}: len={}",
+            cap_wm.seat.focus_history.len()
+        );
+        assert_eq!(cap_wm.seat.focus_history.len(), i.min(Seat::HISTORY_CAP));
     }
-    assert_eq!(cap_wm.seat.focus_history.len(), Seat::HISTORY_CAP);
     assert!(check_wm_invariants(&cap_wm).is_ok());
 }
 

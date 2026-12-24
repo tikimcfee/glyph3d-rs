@@ -329,7 +329,12 @@ fn gop_ids_and_au_sequences_survive_u32_wraparound_without_stalling_or_accepting
     tmpl.expect(ReachKind::Always, "au_seq_wrap_across_zero_matches_oracle");
     tmpl.expect(ReachKind::Always, "au_seq_gap_at_wrap_rejected");
     tmpl.expect(ReachKind::Always, "antipodal_gop_rejected_closed");
+    tmpl.expect(ReachKind::Always, "sender_frame_seq_wraps_cleanly");
     tmpl.expect(ReachKind::Sometimes, "sender_crossed_u32_max_to_one");
+    tmpl.expect(
+        ReachKind::Sometimes,
+        "sender_frame_seq_crossed_u32_max_to_zero",
+    );
     tmpl.expect(ReachKind::Sometimes, "stale_pre_wrap_rejected_after_wrap");
     tmpl.expect(
         ReachKind::Sometimes,
@@ -362,6 +367,7 @@ fn gop_ids_and_au_sequences_survive_u32_wraparound_without_stalling_or_accepting
                 _ => u32::MAX - (tape.uint_span(0, 6) as u32),
             };
 
+            let start_frame_seq = u32::MAX - (tape.uint_span(1, 5) as u32);
             let mut sender = MediaGopSender::new(
                 42,
                 Box::new(CustomFleetCodec::new(CUSTOM_FLEET_DEMO_CODEC_ID)),
@@ -369,12 +375,15 @@ fn gop_ids_and_au_sequences_survive_u32_wraparound_without_stalling_or_accepting
             )
             .expect("sender");
             sender.set_gop_id(start_gop);
+            sender.set_frame_seq(start_frame_seq);
 
             let mut receiver = MediaGopReceiver::new();
             let mut decoder = SpyDecoder::new();
 
             // Independent 64-bit monotonic oracle state (never uses wrapping_sub as i32).
             let mut expected_sender_gop = start_gop;
+            let mut expected_sender_seq = start_frame_seq;
+            let mut sender_seq_crossed_zero = false;
             let mut logical_gop_counter: u64 = 0;
             let mut oracle_last_good: Option<(u64, u32)> = None;
             let mut oracle_stales: u64 = 0;
@@ -429,6 +438,23 @@ fn gop_ids_and_au_sequences_survive_u32_wraparound_without_stalling_or_accepting
                                 let pad = sender
                                     .submit_frame(&make_bgra_frame(TEST_W, TEST_H, pad_color, pts))
                                     .expect("pad p");
+                                let prev_seq = expected_sender_seq;
+                                expected_sender_seq = expected_sender_seq.wrapping_add(1);
+                                if prev_seq == u32::MAX && expected_sender_seq == 0 {
+                                    sender_seq_crossed_zero = true;
+                                }
+                                let pad_seq_ok = matches!(&pad[0], DataFrame::StreamAppend(b)
+                                    if parse_au(
+                                        b,
+                                        CodecId::CustomFleet(CUSTOM_FLEET_DEMO_CODEC_ID),
+                                        expected_sender_gop,
+                                    )
+                                    .is_ok_and(|u| u.frame_seq == expected_sender_seq));
+                                rt.always("sender_frame_seq_wraps_cleanly", pad_seq_ok);
+                                rt.sometimes(
+                                    "sender_frame_seq_crossed_u32_max_to_zero",
+                                    sender_seq_crossed_zero,
+                                );
                                 let pad_ok = pad.len() == 1
                                     && matches!(pad[0], DataFrame::StreamAppend(_))
                                     && sender.current_gop_id() == expected_sender_gop;
@@ -460,6 +486,18 @@ fn gop_ids_and_au_sequences_survive_u32_wraparound_without_stalling_or_accepting
                     .submit_frame(&make_bgra_frame(TEST_W, TEST_H, idr_color, pts))
                     .expect("submit idr");
                 frames_in_cur_gop = 1;
+                let prev_idr_seq = expected_sender_seq;
+                expected_sender_seq = expected_sender_seq.wrapping_add(1);
+                if prev_idr_seq == u32::MAX && expected_sender_seq == 0 {
+                    sender_seq_crossed_zero = true;
+                }
+                let idr_seq_ok = matches!(&idr_frames[0], DataFrame::StreamNew(b)
+                    if parse_gop_stream_new(b).is_ok_and(|(_, u)| u.frame_seq == expected_sender_seq));
+                rt.always("sender_frame_seq_wraps_cleanly", idr_seq_ok);
+                rt.sometimes(
+                    "sender_frame_seq_crossed_u32_max_to_zero",
+                    sender_seq_crossed_zero,
+                );
                 let sender_ok = idr_frames.len() == 1
                     && matches!(idr_frames[0], DataFrame::StreamNew(_))
                     && sender.current_gop_id() == expected_sender_gop
@@ -477,6 +515,23 @@ fn gop_ids_and_au_sequences_survive_u32_wraparound_without_stalling_or_accepting
                         .submit_frame(&make_bgra_frame(TEST_W, TEST_H, p_color, pts))
                         .expect("submit p");
                     frames_in_cur_gop += 1;
+                    let prev_p_seq = expected_sender_seq;
+                    expected_sender_seq = expected_sender_seq.wrapping_add(1);
+                    if prev_p_seq == u32::MAX && expected_sender_seq == 0 {
+                        sender_seq_crossed_zero = true;
+                    }
+                    let p_seq_ok = matches!(&frames[0], DataFrame::StreamAppend(b)
+                        if parse_au(
+                            b,
+                            CodecId::CustomFleet(CUSTOM_FLEET_DEMO_CODEC_ID),
+                            expected_sender_gop,
+                        )
+                        .is_ok_and(|u| u.frame_seq == expected_sender_seq));
+                    rt.always("sender_frame_seq_wraps_cleanly", p_seq_ok);
+                    rt.sometimes(
+                        "sender_frame_seq_crossed_u32_max_to_zero",
+                        sender_seq_crossed_zero,
+                    );
                     let is_append = frames.len() == 1
                         && matches!(frames[0], DataFrame::StreamAppend(_))
                         && sender.current_gop_id() == expected_sender_gop;

@@ -825,6 +825,12 @@ impl MediaGopSender {
         self.current_gop_id = gop_id;
     }
 
+    /// Advance the sender's next AU frame sequence counter (useful in tests exercising
+    /// `u32::MAX -> 0` wraparound without encoding 2^32 frames).
+    pub fn set_frame_seq(&mut self, frame_seq: u32) {
+        self.next_frame_seq = frame_seq;
+    }
+
     /// Encode `frame` into `data_fd` [`DataFrame`]s (`0x02 STREAM_NEW` on IDR/new GOP, `0x03
     /// STREAM_APPEND` for P-frames). Returns an empty `Vec` with **0 encoder calls and 0 wire
     /// bytes** when `Visibility(false)`, `target_hz == 0`, or when the in-flight cap during a

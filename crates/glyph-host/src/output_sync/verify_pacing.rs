@@ -1833,6 +1833,7 @@ enum RecoveryAct {
     UserActionRetry,
     OsRedrawRetry,
     ChangeRefreshRate,
+    ClearRedraw,
     AdvanceTime,
     Vsync,
     ReleaseTimer,
@@ -1910,6 +1911,7 @@ impl Model<RecoveryState, RecoveryAct> for RecoveryModel {
         out.push(RecoveryAct::UserActionRetry);
         out.push(RecoveryAct::OsRedrawRetry);
         out.push(RecoveryAct::ChangeRefreshRate);
+        out.push(RecoveryAct::ClearRedraw);
         out.push(RecoveryAct::AdvanceTime);
         if self.mode == OutputSyncMode::DisplayLink {
             out.push(RecoveryAct::Vsync);
@@ -2112,6 +2114,19 @@ impl Model<RecoveryState, RecoveryAct> for RecoveryModel {
             RecoveryAct::ChangeRefreshRate => {
                 if self.mode == OutputSyncMode::TimerPaced {
                     next.phase = TimePhase::Unanchored;
+                }
+                Some(next)
+            }
+            RecoveryAct::ClearRedraw => {
+                if s.faults_quiesced || (!s.needs_redraw && !s.redraw_deferred && !s.dl_dirty) {
+                    return None;
+                }
+                next.needs_redraw = false;
+                next.redraw_deferred = false;
+                next.dl_dirty = false;
+                next.unseen_damage = false;
+                if !next.is_renderable() {
+                    Self::pause_reset(&mut next);
                 }
                 Some(next)
             }
@@ -2606,6 +2621,18 @@ impl Sut<RecoveryState, RecoveryAct> for RealDrawSut {
                 self.draw.sync.set_refresh_interval(next_interval);
                 Ok(())
             }
+            RecoveryAct::ClearRedraw => {
+                if self.faults_quiesced
+                    || (!self.draw.needs_redraw
+                        && !self.draw.sync.redraw_deferred
+                        && !self.draw.sync.dl_dirty)
+                {
+                    return Err(Refused);
+                }
+                self.draw.clear_redraw();
+                self.unseen_damage = false;
+                Ok(())
+            }
             RecoveryAct::AdvanceTime => match self.draw.sync.mode {
                 OutputSyncMode::WaylandFrame => Err(Refused),
                 OutputSyncMode::DisplayLink => {
@@ -3078,4 +3105,48 @@ fn display_link_vsync_during_in_flight_redraw_preserves_in_flight_and_keeps_fifo
     );
     assert!(anim_needs2 && !anim_sync.redraw_deferred);
     assert_eq!(anim_sync.dl_state, DisplayLinkState::Active);
+}
+
+/// Promise: calling `OutputDrawState::clear_redraw()` on a still-renderable `DisplayLink` output
+/// with a deferred burst mark clears `dl_dirty` as well as `needs_redraw` and `redraw_deferred`,
+/// so a subsequent `mark_animating_at()` never manufactures a phantom in-flight state that wedges
+/// future VSyncs.
+///
+/// Method: concrete regression test driving real [`OutputDrawState`] through
+/// `note_presented_at -> mark_redraw_at -> clear_redraw -> mark_animating_at -> on_vsync`.
+#[test]
+fn clear_redraw_on_renderable_display_link_clears_dl_dirty_and_never_wedges_on_animating() {
+    let t0 = Instant::now();
+    let mut draw =
+        OutputDrawState::new_with_sync((1280, 800), INTERVAL_60, OutputSyncMode::DisplayLink);
+    draw.needs_redraw = false;
+
+    // Frame 0 presented at 1.000 s, then a burst damage mark arrives at 1.005 s (Active + dirty).
+    let _ = draw.note_presented_at(t0, 1.000, false);
+    let (sched, eff) = draw.mark_redraw_at(t0, 1.005);
+    assert_eq!(sched, RedrawSchedule::DeferredDisplayLink);
+    assert_eq!(eff.display_link_paused, Some(false));
+    assert!(draw.needs_redraw && draw.sync.redraw_deferred && draw.sync.dl_dirty);
+
+    // Early return calls `clear_redraw()` while the output is still renderable.
+    draw.clear_redraw();
+    assert!(!draw.needs_redraw);
+    assert!(!draw.sync.redraw_deferred);
+    assert!(
+        !draw.sync.dl_dirty,
+        "clear_redraw must clear dl_dirty so mark_animating cannot create a phantom in-flight state"
+    );
+
+    // Marking animating on the active DisplayLink must NOT latch `needs_redraw` without a request.
+    let anim_eff = draw.mark_animating_at(t0, 1.006);
+    assert!(!anim_eff.request_redraw);
+    assert!(!draw.needs_redraw);
+
+    // Next hardware VSync cleanly requests the animation frame instead of wedging!
+    let vsync_eff = draw.on_vsync(1.016_667, REFRESH_60_SECS, true);
+    assert!(
+        vsync_eff.request_redraw,
+        "VSync after clear_redraw + mark_animating must request redraw instead of wedging"
+    );
+    assert!(draw.needs_redraw && !draw.sync.redraw_deferred);
 }

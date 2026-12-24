@@ -642,11 +642,12 @@ impl OutputDrawState {
         }
     }
 
-    /// Clear `needs_redraw` and any deferred redraw flag (called on early returns from
-    /// `render_output`). Pauses `DisplayLink` if the output is no longer renderable.
+    /// Clear `needs_redraw` and any deferred or DisplayLink dirty redraw flags (called on early
+    /// returns from `render_output`). Pauses `DisplayLink` if the output is no longer renderable.
     pub fn clear_redraw(&mut self) {
         self.needs_redraw = false;
         self.sync.redraw_deferred = false;
+        self.sync.dl_dirty = false;
         if !self.is_renderable() {
             let _ = self.sync.pause_and_reset();
         }
