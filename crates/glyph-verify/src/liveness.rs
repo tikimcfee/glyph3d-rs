@@ -7,6 +7,10 @@
 //! iterative Tarjan SCC algorithm (immune to call-stack overflow), Streett strong-fairness
 //! iterative state pruning, shortest-leg fair cycle construction, and concrete lasso replay
 //! certification.
+//!
+//! Deadlocked states (no legal outgoing actions) count as infinite stuttering runs, so a reachable
+//! deadlock where `¬P` holds is a counterexample to `<>P` / `[]<>P` / `<>[]P` (and to `P ~> Q` if
+//! `P` held along the prefix without `Q`).
 
 use std::collections::HashSet;
 use std::hash::Hash;
@@ -1270,5 +1274,376 @@ mod tests {
             &LivenessOptions::default(),
         );
         strong_verdict.assert_proved();
+    }
+
+    #[test]
+    fn streett_subcomponent_research_deadlock_stutter_and_weak_fairness_all_hold() {
+        // 1. Streett sub-component re-search:
+        //    SCC {0, 1, 2} has ¬P everywhere; law L is enabled ONLY in state 2 (transition 2 -> 3
+        //    where P holds), never taken inside {0, 1, 2}. Strong fairness removes state 2,
+        //    leaving sub-SCC {0, 1} (where L is NOT enabled) which STILL violates []<>P!
+        struct SubSccModel;
+        impl Model<u8, (u8, u8)> for SubSccModel {
+            fn init(&self, out: &mut Vec<u8>) {
+                out.push(0);
+            }
+            fn actions(&self, &s: &u8, out: &mut Vec<(u8, u8)>) {
+                match s {
+                    0 => out.push((0, 1)),
+                    1 => {
+                        out.push((1, 0));
+                        out.push((1, 2));
+                    }
+                    2 => {
+                        out.push((2, 0));
+                        out.push((2, 3));
+                    }
+                    3 => out.push((3, 3)),
+                    _ => {}
+                }
+            }
+            fn step(&self, &s: &u8, &(from, to): &(u8, u8)) -> Option<u8> {
+                (s == from).then_some(to)
+            }
+        }
+        impl Temporal<u8, (u8, u8), (), ()> for SubSccModel {
+            fn holds(&self, _: &(), &s: &u8) -> bool {
+                s == 3
+            }
+            fn law(&self, &(from, to): &(u8, u8)) -> Option<()> {
+                (from == 2 && to == 3).then_some(())
+            }
+        }
+        let sp = spec(SubSccModel);
+        let space = sp.explore(&ExploreOptions::default());
+        let v = sp.try_liveness_of(
+            &space,
+            &[Property::AlwaysEventually { pred: () }],
+            &[Fairness::Strong { law: () }],
+            &LivenessOptions::default(),
+        );
+        let Proof::Violated {
+            witness: Witness::Lasso { cycle, .. },
+            ..
+        } = v
+        else {
+            panic!("expected sub-SCC {{0,1}} fair violation, got {v:?}");
+        };
+        assert_eq!(cycle.len(), 2);
+
+        // 2. Weak fairness rejects a cycle where law is continuously enabled in every state.
+        struct WeakModel;
+        impl Model<u8, u8> for WeakModel {
+            fn init(&self, out: &mut Vec<u8>) {
+                out.push(0);
+            }
+            fn actions(&self, &s: &u8, out: &mut Vec<u8>) {
+                if s == 0 {
+                    out.push(0); // self-loop (unfair)
+                    out.push(1); // progress action -> state 1 (P holds)
+                } else {
+                    out.push(1);
+                }
+            }
+            fn step(&self, &s: &u8, &a: &u8) -> Option<u8> {
+                match (s, a) {
+                    (0, 0) => Some(0),
+                    (0, 1) | (1, 1) => Some(1),
+                    _ => None,
+                }
+            }
+        }
+        impl Temporal<u8, u8, (), ()> for WeakModel {
+            fn holds(&self, _: &(), &s: &u8) -> bool {
+                s == 1
+            }
+            fn law(&self, &a: &u8) -> Option<()> {
+                (a == 1).then_some(())
+            }
+        }
+        let wsp = spec(WeakModel);
+        let wspace = wsp.explore(&ExploreOptions::default());
+        assert!(wsp
+            .try_liveness_of(
+                &wspace,
+                &[Property::Eventually { pred: () }],
+                &[],
+                &LivenessOptions::default()
+            )
+            .is_violated());
+        wsp.liveness_of(
+            &wspace,
+            &[Property::Eventually { pred: () }],
+            &[Fairness::Weak { law: () }],
+            &LivenessOptions::default(),
+        );
+
+        // 3. Deadlocked state with ¬P violates <>P as a stuttering lasso (empty cycle).
+        struct DeadlockModel;
+        impl Model<u8, ()> for DeadlockModel {
+            fn init(&self, out: &mut Vec<u8>) {
+                out.push(0);
+            }
+            fn actions(&self, &s: &u8, out: &mut Vec<()>) {
+                if s == 0 {
+                    out.push(());
+                }
+            }
+            fn step(&self, &s: &u8, _: &()) -> Option<u8> {
+                (s == 0).then_some(1)
+            }
+        }
+        impl Temporal<u8, (), (), ()> for DeadlockModel {
+            fn holds(&self, _: &(), &s: &u8) -> bool {
+                s == 2
+            }
+        }
+        let dsp = spec(DeadlockModel);
+        let dspace = dsp.explore(&ExploreOptions::default());
+        let dv = dsp.try_liveness_of(
+            &dspace,
+            &[Property::Eventually { pred: () }],
+            &[],
+            &LivenessOptions::default(),
+        );
+        let Proof::Violated {
+            witness: Witness::Lasso { stem, cycle, .. },
+            ..
+        } = dv
+        else {
+            panic!("expected deadlock stuttering violation, got {dv:?}");
+        };
+        assert_eq!(stem.len(), 1);
+        assert!(cycle.is_empty());
+    }
+
+    #[test]
+    fn differential_liveness_matches_independent_subset_oracle_on_200_random_graphs() {
+        use crate::tape::Rng;
+
+        struct RandGraph {
+            n: u8,
+            edges: Vec<(u8, u8, Option<u8>)>,
+            p_mask: u8,
+            q_mask: u8,
+        }
+        impl Model<u8, usize> for RandGraph {
+            fn init(&self, out: &mut Vec<u8>) {
+                out.push(0);
+            }
+            fn actions(&self, &s: &u8, out: &mut Vec<usize>) {
+                for (idx, &(u, _, _)) in self.edges.iter().enumerate() {
+                    if u == s {
+                        out.push(idx);
+                    }
+                }
+            }
+            fn step(&self, &s: &u8, &idx: &usize) -> Option<u8> {
+                let (u, v, _) = self.edges[idx];
+                (u == s).then_some(v)
+            }
+        }
+        impl Temporal<u8, usize, bool, u8> for RandGraph {
+            fn holds(&self, &is_q: &bool, &s: &u8) -> bool {
+                let mask = if is_q { self.q_mask } else { self.p_mask };
+                ((mask >> s) & 1) != 0
+            }
+            fn law(&self, &idx: &usize) -> Option<u8> {
+                self.edges[idx].2
+            }
+            fn law_bit(&self, &l: &u8) -> u8 {
+                l
+            }
+        }
+
+        // Independent brute-force subset oracle: checks every non-empty state subset S <= reachable
+        // for strong connectivity (or deadlock singleton) + fairness + property violation!
+        fn brute_violates(g: &RandGraph, prop: Property<bool>, weak: u8, strong: u8) -> bool {
+            let n = g.n as usize;
+            let mut adj = vec![0u8; n];
+            let mut en = vec![0u8; n];
+            for &(u, v, law) in &g.edges {
+                adj[u as usize] |= 1u8 << v;
+                if let Some(l) = law {
+                    en[u as usize] |= 1u8 << l;
+                }
+            }
+            // BFS reachability from 0.
+            let mut reach = 1u8;
+            loop {
+                let mut next = reach;
+                for (u, &mask) in adj.iter().enumerate() {
+                    if (reach & (1 << u)) != 0 {
+                        next |= mask;
+                    }
+                }
+                if next == reach {
+                    break;
+                }
+                reach = next;
+            }
+            let holds_p = |u: usize| (g.p_mask & (1 << u)) != 0;
+
+            // Reachable without P (for <>P) and reachable from P without Q (for P ~> Q).
+            let mut reach_no_p = if !holds_p(0) { 1u8 } else { 0u8 };
+            loop {
+                let mut next = reach_no_p;
+                for (u, &mask) in adj.iter().enumerate() {
+                    if (reach_no_p & (1 << u)) != 0 {
+                        next |= mask & !g.p_mask;
+                    }
+                }
+                if next == reach_no_p {
+                    break;
+                }
+                reach_no_p = next;
+            }
+            let mut reach_p_no_q = reach & g.p_mask & !g.q_mask;
+            loop {
+                let mut next = reach_p_no_q;
+                for (u, &mask) in adj.iter().enumerate() {
+                    if (reach_p_no_q & (1 << u)) != 0 {
+                        next |= mask & !g.q_mask;
+                    }
+                }
+                if next == reach_p_no_q {
+                    break;
+                }
+                reach_p_no_q = next;
+            }
+
+            for subset in 1u8..(1u8 << n) {
+                if (subset & !reach) != 0 {
+                    continue;
+                }
+                // Check whether subset can run forever: either a deadlock singleton OR strongly
+                // connected with at least one internal edge.
+                let mut internal_edges = 0usize;
+                let mut taken = 0u8;
+                let mut all_en = weak | strong;
+                let mut any_en = 0u8;
+                for (u, &en_u) in en.iter().enumerate() {
+                    if (subset & (1 << u)) != 0 {
+                        all_en &= en_u;
+                        any_en |= en_u;
+                    }
+                }
+                for &(u, v, law) in &g.edges {
+                    if (subset & (1 << u)) != 0 && (subset & (1 << v)) != 0 {
+                        internal_edges += 1;
+                        if let Some(l) = law {
+                            taken |= 1u8 << l;
+                        }
+                    }
+                }
+                let is_deadlock_sing =
+                    subset.count_ones() == 1 && adj[subset.trailing_zeros() as usize] == 0;
+                if !is_deadlock_sing {
+                    if internal_edges == 0 {
+                        continue;
+                    }
+                    // Verify strong connectivity inside subset.
+                    let mut sc = true;
+                    for u in 0..n {
+                        if (subset & (1 << u)) == 0 {
+                            continue;
+                        }
+                        let mut vis = 1u8 << u;
+                        loop {
+                            let mut next = vis;
+                            for (x, &mask) in adj.iter().enumerate() {
+                                if (vis & (1 << x)) != 0 {
+                                    next |= mask & subset;
+                                }
+                            }
+                            if next == vis {
+                                break;
+                            }
+                            vis = next;
+                        }
+                        if vis != subset {
+                            sc = false;
+                            break;
+                        }
+                    }
+                    if !sc {
+                        continue;
+                    }
+                }
+                // Check fairness.
+                if (all_en & !taken & weak) != 0 || (any_en & !taken & strong) != 0 {
+                    continue;
+                }
+                // Check property violation on this fair repeating subset.
+                let violates = match prop {
+                    Property::Eventually { .. } => (subset & !reach_no_p) == 0,
+                    Property::AlwaysEventually { .. } => (subset & g.p_mask) == 0,
+                    Property::EventuallyAlways { .. } => (subset & !g.p_mask) != 0,
+                    Property::LeadsTo { .. } => (subset & !reach_p_no_q) == 0,
+                };
+                if violates {
+                    return true;
+                }
+            }
+            false
+        }
+
+        let mut rng = Rng::seeded(0x5eed_cafe);
+        for case in 0..200u64 {
+            let n = (3 + rng.below(3)) as u8; // 3..=5 states
+            let mut edges = Vec::new();
+            for u in 0..n {
+                for v in 0..n {
+                    if rng.below(3) == 0 {
+                        let law = match rng.below(4) {
+                            0 => Some(0),
+                            1 => Some(1),
+                            _ => None,
+                        };
+                        edges.push((u, v, law));
+                    }
+                }
+            }
+            let p_mask = (rng.next_u64() as u8) & ((1u8 << n) - 1);
+            let q_mask = (rng.next_u64() as u8) & ((1u8 << n) - 1);
+            let g = RandGraph {
+                n,
+                edges,
+                p_mask,
+                q_mask,
+            };
+            let weak_bits = (rng.below(4)) as u8;
+            let strong_bits = ((rng.below(4)) as u8) & !weak_bits;
+            let mut fair = Vec::new();
+            for b in 0..2u8 {
+                if (weak_bits & (1 << b)) != 0 {
+                    fair.push(Fairness::Weak { law: b });
+                } else if (strong_bits & (1 << b)) != 0 {
+                    fair.push(Fairness::Strong { law: b });
+                }
+            }
+            let prop = match case % 4 {
+                0 => Property::Eventually { pred: false },
+                1 => Property::AlwaysEventually { pred: false },
+                2 => Property::EventuallyAlways { pred: false },
+                _ => Property::LeadsTo {
+                    trigger: false,
+                    response: true,
+                },
+            };
+
+            let expected_viol = brute_violates(&g, prop, weak_bits, strong_bits);
+            let sp = spec(g);
+            let space = sp.explore(&ExploreOptions::default());
+            let verdict = sp.try_liveness_of(&space, &[prop], &fair, &LivenessOptions::default());
+            assert_eq!(
+                verdict.is_violated(),
+                expected_viol,
+                "liveness mismatch on case {case} ({prop:?}, weak={weak_bits}, strong={strong_bits}): {verdict:?}"
+            );
+            if !expected_viol {
+                assert!(verdict.is_proved());
+            }
+        }
     }
 }

@@ -86,7 +86,33 @@ pub enum ConcRunEnd {
     StepLimit,
 }
 
-/// Complete trace returned by one deterministic schedule replay.
+/// Complete trace returned by one deterministic schedule replay: `choices[i]` ran at step `i`,
+/// chosen from `enabled_at[i]`, and performed `events[i]`. `pending` holds blocked next steps
+/// that shared state prevented from running before the run ended.
+///
+/// # Harness Contract (required for [`ConcVerdict::Proved`] soundness)
+///
+/// A harness breaking any of these obligations can cause [`explore_dpor`] to return a false
+/// `Proved` skipping a failing schedule:
+/// - **Prefix adherence & default schedule:** follow `prefix` while enabled, then finish using a
+///   deterministic default schedule (preferring the actor that just ran so the default adds zero
+///   preemptions).
+/// - **Determinism:** equal prefixes must yield identical runs (`events`, `choices`, `enabled_at`,
+///   `pending`, `end`).
+/// - **Deadlock reporting:** a run whose remaining actors are all blocked is a deadlock and must
+///   return [`ConcRunEnd::Failed`]; [`ConcRunEnd::Ok`] claims every actor finished cleanly.
+/// - **Conflict completeness:** any step that can alter what another actor's next step does (or
+///   whether that actor stays enabled) must conflict with it under [`ConcEvent::conflicts`]
+///   (same non-zero `obj`, at least one non-`Read`). Forking or cancelling an actor uses the same
+///   `obj` as the affected step.
+/// - **Blocked/guarded actors & `pending`:** an actor that drops out of `enabled_at` after a step
+///   of its own counts as finished unless its blocked next step is recorded in `pending` (or it
+///   remains enabled to take a conflicting check-and-exit step). Because each `ConcEvent` names
+///   one `obj`, an actor waiting on multiple guard objects needs one conflicting `Read` event in
+///   `pending` per guard object.
+/// - **Out-of-enabled prefix choices:** only [`shrink_choices`] sends prefixes whose choice may
+///   not be enabled; replace such choices with the default choice (the explorers reject mismatches
+///   as a harness contract failure).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConcRunResult {
     pub events: Vec<ConcEvent>,
@@ -706,22 +732,34 @@ pub enum RelayStatus {
 
 /// Detects wake-relay livelocks: actors repeatedly waking one another while `progress_hash` stays
 /// unchanged.
+///
+/// Pre-allocates a reusable BFS scratch buffer so steady-state [`Self::record_wake`] and
+/// [`Self::record_progress`] calls perform **zero heap allocations** once capacities are warmed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelayDetector {
     max_wakes: u64,
     wakes: u64,
     progress: u64,
     edges: Vec<(u16, u16)>,
+    scratch: Vec<u16>,
 }
 
 impl RelayDetector {
     #[must_use]
     pub fn new(max_wakes_without_progress: u64) -> Self {
+        Self::with_capacity(max_wakes_without_progress, 16)
+    }
+
+    /// Construct with pre-reserved edge and BFS scratch capacity for zero-allocation steady-state
+    /// wake tracking.
+    #[must_use]
+    pub fn with_capacity(max_wakes_without_progress: u64, capacity: usize) -> Self {
         Self {
             max_wakes: max_wakes_without_progress,
             wakes: 0,
             progress: 0,
-            edges: Vec::new(),
+            edges: Vec::with_capacity(capacity),
+            scratch: Vec::with_capacity(capacity),
         }
     }
 
@@ -738,7 +776,7 @@ impl RelayDetector {
     }
 
     /// Record that `waker` woke `wakee` at `progress_hash`, flagging a `WakeStorm` or `Cycle`
-    /// when wakes loop without progress.
+    /// when wakes loop without progress. Zero allocations once pre-reserved capacity suffices.
     pub fn record_wake(&mut self, waker: u16, wakee: u16, progress_hash: u64) -> RelayStatus {
         self.record_progress(progress_hash);
         self.wakes += 1;
@@ -749,7 +787,7 @@ impl RelayDetector {
         if !self.edges.contains(&edge) {
             self.edges.push(edge);
         }
-        if relay_reaches(&self.edges, wakee, waker) {
+        if relay_reaches(&self.edges, wakee, waker, &mut self.scratch) {
             RelayStatus::Cycle {
                 a: waker,
                 b: wakee,
@@ -761,14 +799,15 @@ impl RelayDetector {
     }
 }
 
-fn relay_reaches(edges: &[(u16, u16)], start: u16, goal: u16) -> bool {
-    let mut reached = vec![start];
+fn relay_reaches(edges: &[(u16, u16)], start: u16, goal: u16, reached: &mut Vec<u16>) -> bool {
+    reached.clear();
+    reached.push(start);
     let mut at = 0usize;
     while at < reached.len() {
-        if reached[at] == goal {
+        let cur = reached[at];
+        if cur == goal {
             return true;
         }
-        let cur = reached[at];
         for &(waker, wakee) in edges {
             if waker == cur && !reached.contains(&wakee) {
                 reached.push(wakee);
@@ -799,6 +838,19 @@ struct WeakWrite {
 
 /// View-based operational weak memory model supporting Relaxed, Acquire/Release, and SeqCst
 /// visibility and fences for small finite-state protocols (up to 8 actors × 8 addresses).
+///
+/// # Model Scope & Limitations
+///
+/// - Operational model sound for DRF-SC, store buffering (SB), and release/acquire message
+///   passing (MP). Loads only see writes that already executed, so load buffering and
+///   out-of-thin-air outcomes are outside this model.
+/// - **Not C++11/RC11 or LLVM memory model:** all `SeqCst` operations synchronize through one
+///   global `sc_view` (ordering accesses across distinct addresses more strongly than C++11), and
+///   fences do not turn later relaxed stores into releases.
+/// - [`Self::rmw_sc`] joins and publishes the global `sc_view` like a full [`Self::fence_sc`],
+///   which is stronger than RC11/LLVM (where `exchange(SeqCst)` followed by `load(Relaxed)` in SB
+///   may still observe `(0, 0)`).
+/// - Histories are append-only and never shrink; keep models to a bounded number of writes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct WeakMem {
     hist: Vec<Vec<WeakWrite>>,
@@ -1131,11 +1183,574 @@ mod tests {
         assert_eq!(shrunk.preemptions, 1);
         assert!(format_conc_failure(&shrunk).contains("lost_update"));
 
-        // Safe atomic increment: DPOR proves with fewer schedules than brute-force DFS.
+        // Safe atomic increment: both prove, and on independent actors DPOR runs strictly fewer
+        // schedules than brute-force DFS!
         let dfs_ok = explore_dfs(cfg, |p| racy_counter_harness(p, false));
         let dpor_ok = explore_dpor(cfg, |p| racy_counter_harness(p, false));
         assert!(matches!(dfs_ok, ConcVerdict::Proved { .. }));
         assert!(matches!(dpor_ok, ConcVerdict::Proved { .. }));
+
+        // 3 independent actors (distinct objects 1, 2, 3, 2 steps each): DFS visits 90 schedules,
+        // DPOR proves in 1 schedule!
+        let indep_run = |prefix: &[u16]| -> ConcRunResult {
+            let mut pc = [0u8; 3];
+            let mut choices = Vec::new();
+            let mut events = Vec::new();
+            let mut enabled_at = Vec::new();
+            let mut last = 0u16;
+            for step in 0..10usize {
+                let en: Vec<u16> = (0..3u16).filter(|&a| pc[a as usize] < 2).collect();
+                if en.is_empty() {
+                    break;
+                }
+                let actor = prefix
+                    .get(step)
+                    .copied()
+                    .filter(|a| en.contains(a))
+                    .unwrap_or_else(|| if en.contains(&last) { last } else { en[0] });
+                last = actor;
+                enabled_at.push(en);
+                choices.push(actor);
+                pc[actor as usize] += 1;
+                events.push(ConcEvent {
+                    actor,
+                    obj: u64::from(actor) + 1,
+                    access: ConcAccess::Write,
+                    site: u32::from(pc[actor as usize]),
+                    value: 1,
+                    progress: step as u64,
+                });
+            }
+            ConcRunResult {
+                events,
+                choices,
+                enabled_at,
+                end: ConcRunEnd::Ok,
+                pending: Vec::new(),
+            }
+        };
+        let ConcVerdict::Proved {
+            schedules: dfs_s, ..
+        } = explore_dfs(cfg, indep_run)
+        else {
+            panic!("DFS should prove independent harness");
+        };
+        let ConcVerdict::Proved {
+            schedules: dpor_s, ..
+        } = explore_dpor(cfg, indep_run)
+        else {
+            panic!("DPOR should prove independent harness");
+        };
+        assert_eq!(dpor_s, 1);
+        assert!(
+            dpor_s < dfs_s,
+            "DPOR ({dpor_s}) must reduce schedules below DFS ({dfs_s})"
+        );
+    }
+
+    #[test]
+    fn dpor_soundness_covers_indirect_reversals_sleep_wakeup_disabled_pending_and_bounds() {
+        let unbounded = ConcConfig {
+            max_actors: 4,
+            max_preemptions: 8,
+            max_schedules: 2000,
+            max_steps: 32,
+        };
+
+        // 1. Preemption bound truncation MUST report Bounded (never Proved) when a race reversal
+        //    requires more preemptions than allowed.
+        let zero_preempt = ConcConfig {
+            max_actors: 4,
+            max_preemptions: 0,
+            max_schedules: 500,
+            max_steps: 32,
+        };
+        assert!(matches!(
+            explore_dpor(zero_preempt, |p| racy_counter_harness(p, false)),
+            ConcVerdict::Bounded { .. }
+        ));
+
+        // 2. Indirect 3-actor reversal_starts:
+        //    Actor 0: Write(X=1).
+        //    Actor 1 (enabled at step 0!): if Y==0 does a harmless no-op Read(obj=3) and loops;
+        //      once Y==1 does Read(X) -> FAILS if X==0!
+        //    Actor 2: Write(Y=1).
+        //    Because Actor 1 IS enabled at step 0, starting reversal with Actor 1 alone runs 1's
+        //    no-op before 2 sets Y=1; ONLY `reversal_starts` selecting Actor 2 reaches 2 -> 1 -> 0!
+        let indirect_run = |prefix: &[u16]| -> ConcRunResult {
+            let mut x = 0u64;
+            let mut y = 0u64;
+            let mut done = [false; 3];
+            let mut saw_zero = false;
+            let mut choices = Vec::new();
+            let mut events = Vec::new();
+            let mut enabled_at = Vec::new();
+            let mut last = 0u16;
+            for step in 0..8usize {
+                let mut en = Vec::new();
+                if !done[0] {
+                    en.push(0);
+                }
+                if !done[1] {
+                    en.push(1);
+                }
+                if !done[2] {
+                    en.push(2);
+                }
+                if en.is_empty() {
+                    break;
+                }
+                let actor = prefix
+                    .get(step)
+                    .copied()
+                    .filter(|a| en.contains(a))
+                    .unwrap_or_else(|| if en.contains(&last) { last } else { en[0] });
+                last = actor;
+                enabled_at.push(en);
+                choices.push(actor);
+                let ev = match actor {
+                    0 => {
+                        done[0] = true;
+                        x = 1;
+                        ConcEvent {
+                            actor: 0,
+                            obj: 1,
+                            access: ConcAccess::Write,
+                            site: 1,
+                            value: 1,
+                            progress: 1,
+                        }
+                    }
+                    2 => {
+                        done[2] = true;
+                        y = 1;
+                        ConcEvent {
+                            actor: 2,
+                            obj: 2,
+                            access: ConcAccess::Write,
+                            site: 2,
+                            value: 1,
+                            progress: 2,
+                        }
+                    }
+                    _ => {
+                        done[1] = true;
+                        if y == 1 {
+                            if x == 0 {
+                                saw_zero = true;
+                            }
+                            ConcEvent {
+                                actor: 1,
+                                obj: 1,
+                                access: ConcAccess::Read,
+                                site: 3,
+                                value: x,
+                                progress: 3,
+                            }
+                        } else {
+                            // If 1 runs before 2, it checks Y==0 and exits cleanly!
+                            ConcEvent {
+                                actor: 1,
+                                obj: 2,
+                                access: ConcAccess::Read,
+                                site: 4,
+                                value: 0,
+                                progress: 4,
+                            }
+                        }
+                    }
+                };
+                events.push(ev);
+            }
+            ConcRunResult {
+                events,
+                choices,
+                enabled_at,
+                end: if saw_zero {
+                    ConcRunEnd::Failed {
+                        tag: "indirect_race".to_owned(),
+                        message: "actor 1 saw x == 0 after actor 2 set y == 1".to_owned(),
+                    }
+                } else {
+                    ConcRunEnd::Ok
+                },
+                pending: Vec::new(),
+            }
+        };
+        assert!(matches!(
+            explore_dpor(unbounded, indirect_run),
+            ConcVerdict::Failed {
+                failure: ConcFailure { ref tag, .. }
+            } if tag == "indirect_race"
+        ));
+
+        // 2b. `request_disabled`: Actor 1 is enabled at step 0, Actor 0 runs step 0 (on obj=1) and
+        //     cancels Actor 1 (Actor 1 never runs and supplies NO `pending` events!). If Actor 1
+        //     runs before Actor 0 it fails — ONLY `request_disabled` finds this!
+        let disabled_run = |prefix: &[u16]| -> ConcRunResult {
+            let mut cancelled = false;
+            let mut a0_done = false;
+            let mut a1_ran = false;
+            let mut choices = Vec::new();
+            let mut events = Vec::new();
+            let mut enabled_at = Vec::new();
+            let mut last = 0u16;
+            for step in 0..4usize {
+                let mut en = Vec::new();
+                if !a0_done {
+                    en.push(0);
+                }
+                if !a1_ran && !cancelled {
+                    en.push(1);
+                }
+                if en.is_empty() {
+                    break;
+                }
+                let actor = prefix
+                    .get(step)
+                    .copied()
+                    .filter(|a| en.contains(a))
+                    .unwrap_or_else(|| if en.contains(&last) { last } else { en[0] });
+                last = actor;
+                enabled_at.push(en);
+                choices.push(actor);
+                if actor == 0 {
+                    a0_done = true;
+                    cancelled = true;
+                    events.push(ConcEvent {
+                        actor: 0,
+                        obj: 1,
+                        access: ConcAccess::Write,
+                        site: 1,
+                        value: 1,
+                        progress: 1,
+                    });
+                } else {
+                    a1_ran = true;
+                    events.push(ConcEvent {
+                        actor: 1,
+                        obj: 1,
+                        access: ConcAccess::Read,
+                        site: 2,
+                        value: 0,
+                        progress: 2,
+                    });
+                }
+            }
+            ConcRunResult {
+                events,
+                choices,
+                enabled_at,
+                end: if a1_ran {
+                    ConcRunEnd::Failed {
+                        tag: "disabled_race".to_owned(),
+                        message: "actor 1 ran before cancel".to_owned(),
+                    }
+                } else {
+                    ConcRunEnd::Ok
+                },
+                pending: Vec::new(),
+            }
+        };
+        assert!(matches!(
+            explore_dpor(unbounded, disabled_run),
+            ConcVerdict::Failed {
+                failure: ConcFailure { ref tag, .. }
+            } if tag == "disabled_race"
+        ));
+
+        // 3. Sleep-set wakeup after conflict:
+        //    Actor 0: Write(X=1)
+        //    Actor 1: Write(Y=1) then Write(X=2)
+        //    Actor 2: Read(X) -> FAILS iff X==2 (requires 0 -> 1(Y) -> 1(X=2) -> 2, or 1 -> 2)!
+        //    Notice when actor 2 is put to sleep at root (after 2 ran Read(X=0)), actor 1's
+        //    Write(X=2) conflicts with sleeping 2:Read(X) and MUST wake actor 2!
+        let sleep_wake_run = |prefix: &[u16]| -> ConcRunResult {
+            let mut x = 0u64;
+            let mut pc = [0u8; 3];
+            let mut saw_two = false;
+            let mut choices = Vec::new();
+            let mut events = Vec::new();
+            let mut enabled_at = Vec::new();
+            let mut last = 2u16; // default starts with actor 2 so 2 goes to sleep at root!
+            for step in 0..8usize {
+                let mut en = Vec::new();
+                if pc[0] < 1 {
+                    en.push(0);
+                }
+                if pc[1] < 2 {
+                    en.push(1);
+                }
+                if pc[2] < 1 {
+                    en.push(2);
+                }
+                if en.is_empty() {
+                    break;
+                }
+                let actor = prefix
+                    .get(step)
+                    .copied()
+                    .filter(|a| en.contains(a))
+                    .unwrap_or_else(|| if en.contains(&last) { last } else { en[0] });
+                last = actor;
+                enabled_at.push(en);
+                choices.push(actor);
+                let ev = match actor {
+                    0 => {
+                        pc[0] = 1;
+                        x = 1;
+                        ConcEvent {
+                            actor: 0,
+                            obj: 1,
+                            access: ConcAccess::Write,
+                            site: 1,
+                            value: 1,
+                            progress: 1,
+                        }
+                    }
+                    1 if pc[1] == 0 => {
+                        pc[1] = 1;
+                        ConcEvent {
+                            actor: 1,
+                            obj: 2,
+                            access: ConcAccess::Write,
+                            site: 2,
+                            value: 1,
+                            progress: 2,
+                        }
+                    }
+                    1 => {
+                        pc[1] = 2;
+                        x = 2;
+                        ConcEvent {
+                            actor: 1,
+                            obj: 1,
+                            access: ConcAccess::Write,
+                            site: 3,
+                            value: 2,
+                            progress: 3,
+                        }
+                    }
+                    _ => {
+                        pc[2] = 1;
+                        if x == 2 {
+                            saw_two = true;
+                        }
+                        ConcEvent {
+                            actor: 2,
+                            obj: 1,
+                            access: ConcAccess::Read,
+                            site: 4,
+                            value: x,
+                            progress: 4,
+                        }
+                    }
+                };
+                events.push(ev);
+            }
+            ConcRunResult {
+                events,
+                choices,
+                enabled_at,
+                end: if saw_two {
+                    ConcRunEnd::Failed {
+                        tag: "sleep_wake_bug".to_owned(),
+                        message: "actor 2 observed x == 2".to_owned(),
+                    }
+                } else {
+                    ConcRunEnd::Ok
+                },
+                pending: Vec::new(),
+            }
+        };
+        assert!(matches!(
+            explore_dpor(unbounded, sleep_wake_run),
+            ConcVerdict::Failed {
+                failure: ConcFailure { ref tag, .. }
+            } if tag == "sleep_wake_bug"
+        ));
+
+        // 4. Pure `pending`-event reversal (Actor 1 is NEVER in `enabled_at` during default run!):
+        //    Default run: Actor 0 sets aborted=1 (obj=1), Actor 2 sets ready=1 (obj=2).
+        //    Actor 1 is enabled iff `ready==1 && !aborted`, so in default run (0 -> 2), Actor 1
+        //    NEVER appears in `enabled_at` — ONLY Actor 1's `pending` Read(obj=1) causes DPOR to
+        //    reverse Actor 0, running 2 -> 1 -> 0 and hitting the bug!
+        let pending_run = |prefix: &[u16]| -> ConcRunResult {
+            let mut aborted = false;
+            let mut ready = false;
+            let mut done = [false; 3];
+            let mut choices = Vec::new();
+            let mut events = Vec::new();
+            let mut enabled_at = Vec::new();
+            let mut last = 0u16;
+            for step in 0..8usize {
+                let mut en = Vec::new();
+                if !done[0] {
+                    en.push(0);
+                }
+                if !done[1] && ready && !aborted {
+                    en.push(1);
+                }
+                if !done[2] {
+                    en.push(2);
+                }
+                if en.is_empty() {
+                    break;
+                }
+                let actor = prefix
+                    .get(step)
+                    .copied()
+                    .filter(|a| en.contains(a))
+                    .unwrap_or_else(|| if en.contains(&last) { last } else { en[0] });
+                last = actor;
+                enabled_at.push(en);
+                choices.push(actor);
+                done[actor as usize] = true;
+                match actor {
+                    0 => {
+                        aborted = true;
+                        events.push(ConcEvent {
+                            actor: 0,
+                            obj: 1,
+                            access: ConcAccess::Write,
+                            site: 1,
+                            value: 1,
+                            progress: 1,
+                        });
+                    }
+                    2 => {
+                        ready = true;
+                        events.push(ConcEvent {
+                            actor: 2,
+                            obj: 2,
+                            access: ConcAccess::Write,
+                            site: 2,
+                            value: 1,
+                            progress: 2,
+                        });
+                    }
+                    _ => {
+                        events.push(ConcEvent {
+                            actor: 1,
+                            obj: 1,
+                            access: ConcAccess::Read,
+                            site: 3,
+                            value: 0,
+                            progress: 3,
+                        });
+                    }
+                }
+            }
+            let pending = if !done[1] {
+                vec![ConcEvent {
+                    actor: 1,
+                    obj: 1,
+                    access: ConcAccess::Read,
+                    site: 3,
+                    value: 0,
+                    progress: 0,
+                }]
+            } else {
+                Vec::new()
+            };
+            ConcRunResult {
+                events,
+                choices,
+                enabled_at,
+                end: if done[1] {
+                    ConcRunEnd::Failed {
+                        tag: "pending_window_hit".to_owned(),
+                        message: "actor 1 ran before abort".to_owned(),
+                    }
+                } else {
+                    ConcRunEnd::Ok
+                },
+                pending,
+            }
+        };
+        assert!(matches!(
+            explore_dpor(unbounded, pending_run),
+            ConcVerdict::Failed {
+                failure: ConcFailure { ref tag, .. }
+            } if tag == "pending_window_hit"
+        ));
+
+        // 5. Differential DPOR vs DFS sweep over 40 deterministic 2-actor shared-memory programs.
+        use crate::tape::Rng;
+        let mut rng = Rng::seeded(0xdead_c0de);
+        for case in 0..40u64 {
+            // Each of 2 actors executes 2 steps over 2 objects (1..=2) with Read/Write.
+            let mut ops = [[(1u64, false); 2]; 2];
+            for actor_ops in &mut ops {
+                for slot in actor_ops.iter_mut() {
+                    *slot = (1 + rng.below(2), rng.below(2) == 0);
+                }
+            }
+            let bad_sum = 1 + rng.below(4);
+            let run_prog = |prefix: &[u16]| -> ConcRunResult {
+                let mut pc = [0usize; 2];
+                let mut mem = [0u64; 3];
+                let mut reg = [0u64; 2];
+                let mut choices = Vec::new();
+                let mut events = Vec::new();
+                let mut enabled_at = Vec::new();
+                let mut last = 0u16;
+                for step in 0..8usize {
+                    let en: Vec<u16> = (0..2u16).filter(|&a| pc[a as usize] < 2).collect();
+                    if en.is_empty() {
+                        break;
+                    }
+                    let actor = prefix
+                        .get(step)
+                        .copied()
+                        .filter(|a| en.contains(a))
+                        .unwrap_or_else(|| if en.contains(&last) { last } else { en[0] });
+                    last = actor;
+                    enabled_at.push(en);
+                    choices.push(actor);
+                    let ai = actor as usize;
+                    let (obj, is_write) = ops[ai][pc[ai]];
+                    pc[ai] += 1;
+                    let access = if is_write {
+                        mem[obj as usize] += 1 + actor as u64;
+                        ConcAccess::Write
+                    } else {
+                        reg[ai] += mem[obj as usize];
+                        ConcAccess::Read
+                    };
+                    events.push(ConcEvent {
+                        actor,
+                        obj,
+                        access,
+                        site: pc[ai] as u32,
+                        value: mem[obj as usize],
+                        progress: step as u64,
+                    });
+                }
+                let end = if reg[0] + reg[1] == bad_sum {
+                    ConcRunEnd::Failed {
+                        tag: "target_hit".to_owned(),
+                        message: "hit target sum".to_owned(),
+                    }
+                } else {
+                    ConcRunEnd::Ok
+                };
+                ConcRunResult {
+                    events,
+                    choices,
+                    enabled_at,
+                    end,
+                    pending: Vec::new(),
+                }
+            };
+            let d = explore_dfs(unbounded, run_prog);
+            let p = explore_dpor(unbounded, run_prog);
+            assert_eq!(
+                matches!(d, ConcVerdict::Failed { .. }),
+                matches!(p, ConcVerdict::Failed { .. }),
+                "DPOR vs DFS verdict mismatch on case {case}: dfs={d:?}, dpor={p:?}"
+            );
+        }
     }
 
     #[test]
@@ -1180,6 +1795,93 @@ mod tests {
             }
         }
         assert!(!fenced_zero_zero, "SeqCst fences must forbid SB (0, 0)");
+
+        // Message Passing (MP) with Release/Acquire: once actor 1 acquires flag==1, data==0 is
+        // no longer visible (release view joined into actor 1's view).
+        let mut mp = WeakMem::new(2, 2);
+        mp.write(0, 0, 42, Ordering::Relaxed);
+        mp.write(0, 1, 1, Ordering::Release);
+        let flag_v = *mp.read_versions(1, 1, Ordering::Acquire).last().unwrap();
+        assert_eq!(mp.apply_read(1, 1, flag_v, Ordering::Acquire), 1);
+        assert_eq!(
+            mp.read_versions(1, 0, Ordering::Relaxed),
+            vec![1],
+            "acquire read must join release view and hide stale data version 0"
+        );
+
+        // SeqCst read must observe sc_view published by prior SeqCst write.
+        let mut sc = WeakMem::new(2, 1);
+        sc.write(0, 0, 99, Ordering::SeqCst);
+        assert_eq!(
+            sc.read_versions(1, 0, Ordering::SeqCst),
+            vec![1],
+            "SeqCst read must honor sc_view and never see stale version 0"
+        );
+    }
+
+    #[test]
+    fn shrink_choices_locks_to_original_failure_tag() {
+        // Default schedule [0, 0, 1] fails "tag_b" (0 preemptions);
+        // [0, 1, 0] fails "tag_a" (2 preemptions). Shrinking "tag_a" MUST NOT adopt "tag_b"!
+        let run = |prefix: &[u16]| -> ConcRunResult {
+            let mut pc = [0u8; 2];
+            let mut choices = Vec::new();
+            let mut events = Vec::new();
+            let mut enabled_at = Vec::new();
+            let mut last = 0u16;
+            for step in 0..4usize {
+                let mut en = Vec::new();
+                if pc[0] < 2 {
+                    en.push(0);
+                }
+                if pc[1] < 1 {
+                    en.push(1);
+                }
+                if en.is_empty() {
+                    break;
+                }
+                let actor = prefix
+                    .get(step)
+                    .copied()
+                    .filter(|a| en.contains(a))
+                    .unwrap_or_else(|| if en.contains(&last) { last } else { en[0] });
+                last = actor;
+                enabled_at.push(en);
+                choices.push(actor);
+                pc[actor as usize] += 1;
+                events.push(ConcEvent {
+                    actor,
+                    obj: 1,
+                    access: ConcAccess::Write,
+                    site: 1,
+                    value: 0,
+                    progress: step as u64,
+                });
+            }
+            let tag = if choices == [0, 1, 0] {
+                "tag_a"
+            } else {
+                "tag_b"
+            };
+            ConcRunResult {
+                events,
+                choices,
+                enabled_at,
+                end: ConcRunEnd::Failed {
+                    tag: tag.to_owned(),
+                    message: tag.to_owned(),
+                },
+                pending: Vec::new(),
+            }
+        };
+        let initial = failure_in(&run(&[0, 1, 0])).unwrap();
+        assert_eq!(initial.tag, "tag_a");
+        let shrunk = shrink_choices(&initial, run);
+        assert_eq!(
+            shrunk.tag, "tag_a",
+            "shrink_choices must never drift to tag_b"
+        );
+        assert_eq!(shrunk.choices, vec![0, 1, 0]);
     }
 
     #[test]

@@ -107,6 +107,15 @@ fn replay_one_token<A>(
             });
         }
     };
+    if !decoded.suite.is_empty() && decoded.suite != suite {
+        return Some(Proof::Unknown {
+            reason: UnknownReason::DriftedReplay,
+            detail: format!(
+                "{suite}: replay token belongs to suite '{}', not '{suite}'",
+                decoded.suite
+            ),
+        });
+    }
     let mut tape = Tape::replaying_strict(decoded.draws.clone());
     tape.set_tracing(true);
     let outcome = pred(&mut tape);
@@ -559,6 +568,95 @@ mod tests {
             },
         );
         assert!(replay.is_violated());
+
+        // Token minted for "pagination" is refused when replayed under a different suite name.
+        let wrong_suite = check(
+            &TrialOptions {
+                name: "other_suite".to_owned(),
+                replay: tw.token.clone(),
+                ..TrialOptions::default()
+            },
+            |t| {
+                let rows = t.pick(1000);
+                (rows / 25) * 25 >= rows
+            },
+        );
+        assert!(matches!(
+            wrong_suite,
+            Proof::Unknown {
+                reason: UnknownReason::DriftedReplay,
+                ..
+            }
+        ));
+
+        // Drifted token (extra draw not consumed) returns Unknown(DriftedReplay).
+        let drifted = check(
+            &TrialOptions {
+                name: "pagination".to_owned(),
+                replay: encode_token("pagination", &[1, 2]),
+                ..TrialOptions::default()
+            },
+            |t| {
+                let rows = t.pick(1000);
+                (rows / 25) * 25 >= rows
+            },
+        );
+        assert!(matches!(
+            drifted,
+            Proof::Unknown {
+                reason: UnknownReason::DriftedReplay,
+                ..
+            }
+        ));
+
+        // AllRejected and NoTrials both return Unknown (never Sampled).
+        assert!(matches!(
+            check(
+                &TrialOptions {
+                    trials: 0,
+                    ..TrialOptions::default()
+                },
+                |_| true
+            ),
+            Proof::Unknown {
+                reason: UnknownReason::NoTrials,
+                ..
+            }
+        ));
+        assert!(matches!(
+            check(
+                &TrialOptions {
+                    trials: 16,
+                    ..TrialOptions::default()
+                },
+                |t| {
+                    t.assume(false);
+                    true
+                }
+            ),
+            Proof::Unknown {
+                reason: UnknownReason::AllRejected,
+                ..
+            }
+        ));
+        // Partial rejections are tracked accurately separately from accepted trials.
+        let partial = check(
+            &TrialOptions {
+                seed: 3,
+                trials: 20,
+                ..TrialOptions::default()
+            },
+            |t| {
+                let x = t.pick(4);
+                t.assume(x != 0);
+                true
+            },
+        );
+        let Proof::Sampled { accepted, rejected } = partial else {
+            panic!("expected Sampled");
+        };
+        assert_eq!(accepted + rejected, 20);
+        assert!(rejected > 0 && accepted > 0);
     }
 
     #[test]

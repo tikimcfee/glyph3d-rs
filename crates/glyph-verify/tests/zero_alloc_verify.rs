@@ -8,7 +8,8 @@ use std::cell::Cell;
 use std::hint::black_box;
 
 use glyph_verify::{
-    assert_all_break, breaks, render_statechart, spec, BreakOptions, Call, ConcAccess, ConcEvent,
+    assert_all_break, breaks, explore_dfs, explore_dpor, render_statechart, spec, BreakOptions,
+    Call, ConcAccess, ConcConfig, ConcEvent, ConcRunEnd, ConcRunResult, ConcVerdict,
     ExploreOptions, FailureId, FailureKind, Fairness, LinearOptions, LivenessOptions, Model, Named,
     Property, ReachKind, ReachTracker, RefineOptions, Refused, RelayDetector, Snapshot, Sut,
     SwarmMask, Symmetric, Tape, Temporal,
@@ -103,8 +104,8 @@ fn hot_verify_primitives_run_with_zero_heap_allocations() {
 
     let mut tape = Tape::fresh_with_capacity(7, 256);
     let mask = SwarmMask::from_bits(0b101101, 6);
-    let mut relay = RelayDetector::new(8);
-    relay.record_progress(42);
+    let mut relay = RelayDetector::with_capacity(64, 16);
+    relay.record_progress(1);
 
     assert_zero_allocs("verify_hot_primitives", || {
         for i in 0..64u64 {
@@ -118,7 +119,9 @@ fn hot_verify_primitives_run_with_zero_heap_allocations() {
             let _ = black_box(tape.pick(8));
             let _ = black_box(tape.bool());
             let _ = black_box(tape.uint_span(0, 100));
-            relay.record_progress(42);
+            // Exercise live record_wake + progress reset (not just an unchanged-hash no-op).
+            let _ = black_box(relay.record_wake(0, 1, i + 1));
+            let _ = black_box(relay.record_wake(1, 2, i + 1));
             let e1 = ConcEvent {
                 actor: 0,
                 obj: 1,
@@ -451,4 +454,85 @@ fn end_to_end_credit_window_protocol_exercises_all_engines_and_mutation_gates() 
             BreakOptions::default().op("~>").kind(FailureKind::Liveness),
         ),
     ]);
+
+    // 6. DPOR vs DFS end-to-end check on a 2-channel independent credit harness:
+    //    both prove safety and DPOR visits strictly fewer schedules than brute-force DFS!
+    let dpor_cfg = ConcConfig {
+        max_actors: 4,
+        max_preemptions: 4,
+        max_schedules: 500,
+        max_steps: 16,
+    };
+    let two_channel_harness = |prefix: &[u16]| -> ConcRunResult {
+        let mut pc = [0u8; 2];
+        let mut credits = [3u8; 2];
+        let mut choices = Vec::new();
+        let mut events = Vec::new();
+        let mut enabled_at = Vec::new();
+        let mut last = 0u16;
+        for step in 0..10usize {
+            let en: Vec<u16> = (0..2u16).filter(|&a| pc[a as usize] < 2).collect();
+            if en.is_empty() {
+                break;
+            }
+            let actor = prefix
+                .get(step)
+                .copied()
+                .filter(|a| en.contains(a))
+                .unwrap_or_else(|| if en.contains(&last) { last } else { en[0] });
+            last = actor;
+            enabled_at.push(en);
+            choices.push(actor);
+            let ai = actor as usize;
+            let access = if pc[ai] == 0 {
+                credits[ai] -= 1; // send frame
+                pc[ai] = 1;
+                ConcAccess::Write
+            } else {
+                credits[ai] += 1; // recv ack
+                pc[ai] = 2;
+                ConcAccess::Write
+            };
+            events.push(ConcEvent {
+                actor,
+                obj: u64::from(actor) + 1,
+                access,
+                site: u32::from(pc[ai]),
+                value: u64::from(credits[ai]),
+                progress: step as u64,
+            });
+        }
+        ConcRunResult {
+            events,
+            choices,
+            enabled_at,
+            end: if credits == [3, 3] {
+                ConcRunEnd::Ok
+            } else {
+                ConcRunEnd::Failed {
+                    tag: "credit_leak".to_owned(),
+                    message: format!("credits={credits:?}"),
+                }
+            },
+            pending: Vec::new(),
+        }
+    };
+    let ConcVerdict::Proved {
+        schedules: dfs_scheds,
+        ..
+    } = explore_dfs(dpor_cfg, two_channel_harness)
+    else {
+        panic!("DFS should prove two-channel credit harness");
+    };
+    let ConcVerdict::Proved {
+        schedules: dpor_scheds,
+        ..
+    } = explore_dpor(dpor_cfg, two_channel_harness)
+    else {
+        panic!("DPOR should prove two-channel credit harness");
+    };
+    assert!(
+        dpor_scheds < dfs_scheds,
+        "DPOR ({dpor_scheds}) must reduce schedules below DFS ({dfs_scheds})"
+    );
 }

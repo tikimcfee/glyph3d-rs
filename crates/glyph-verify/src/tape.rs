@@ -184,6 +184,10 @@ impl Tape {
     }
 
     /// Check cooperatively whether the next draw would hit `max_draws`.
+    ///
+    /// Draw limits are cooperative: variable-length generator loops (especially any loop waiting
+    /// for a non-zero draw) should check `draw_limit_hit()` before drawing because `Tape::zeros()`
+    /// and strict-replay EOF return `0`.
     #[inline]
     pub fn draw_limit_hit(&mut self) -> bool {
         if self.max_draws > 0 && self.at >= self.max_draws {
@@ -424,69 +428,79 @@ impl Tape {
             return lo;
         }
         let span = hi - lo;
-        let off = self.pick_span_off(span);
+        let off = self.pick_span_off(span, None);
         lo.saturating_add(off)
     }
 
-    /// Draw a signed integer in `lo..=hi`. Choice `0` maps to the value in `lo..=hi` closest to
-    /// `0`, so shrinking pulls toward `0` when in range.
+    /// Draw a signed integer in `lo..=hi` as an exact bijection over offsets `0..=(hi - lo)`.
+    ///
+    /// Strictly non-negative spans (`lo >= 0`) rise monotonically from `lo`; strictly non-positive
+    /// spans (`hi <= 0`) descend monotonically from `hi`; spans strictly crossing `0` (`lo < 0 < hi`)
+    /// zig-zag `0, 1, -1, 2, -2, ...` outward up to `2 * min(hi, -lo)` before continuing
+    /// monotonically to the farther endpoint, so lowering a draw never increases `|x|` and
+    /// `i64::MIN..=i64::MAX` never overflows.
     pub fn int_span(&mut self, lo: i64, hi: i64) -> i64 {
         if lo >= hi {
             let _ = self.pick(1);
             return lo;
         }
-        let span = (i128::from(hi) - i128::from(lo)) as u64;
-        let off = self.pick_span_off(span);
-        if lo <= 0 && hi >= 0 {
-            // Interleave around 0: 0 -> 0, 1 -> 1, 2 -> -1, 3 -> 2, 4 -> -2, ...
-            let pos_max = hi as u64;
-            let neg_max = lo.unsigned_abs();
-            let k = off;
-            if k == 0 {
+        let span = hi.cast_unsigned().wrapping_sub(lo.cast_unsigned());
+        if lo >= 0 {
+            let off = self.pick_span_off(span, None);
+            lo.cast_unsigned().wrapping_add(off).cast_signed()
+        } else if hi <= 0 {
+            let off = self.pick_span_off(span, None);
+            hi.cast_unsigned().wrapping_sub(off).cast_signed()
+        } else {
+            let pos = hi.cast_unsigned();
+            let neg = 0u64.wrapping_sub(lo.cast_unsigned());
+            let m = pos.min(neg);
+            // `m <= i64::MAX as u64`, so `2 * m <= u64::MAX - 1` never overflows.
+            let both = m << 1;
+            let nearer = if pos > neg { both } else { both - 1 };
+            let off = self.pick_span_off(span, Some(nearer));
+            if off == 0 {
                 0
-            } else {
-                let pair = k.div_ceil(2);
-                if k % 2 == 1 {
-                    if pair <= pos_max {
-                        pair as i64
-                    } else {
-                        -((k - pos_max) as i64)
-                    }
-                } else if pair <= neg_max {
-                    -(pair as i64)
+            } else if off <= both {
+                if (off & 1) != 0 {
+                    ((off >> 1) + 1).cast_signed()
                 } else {
-                    (k - neg_max) as i64
+                    0u64.wrapping_sub(off >> 1).cast_signed()
+                }
+            } else {
+                let mag = m.wrapping_add(off - both);
+                if pos > neg {
+                    mag.cast_signed()
+                } else {
+                    0u64.wrapping_sub(mag).cast_signed()
                 }
             }
-        } else if lo > 0 {
-            lo.wrapping_add(off as i64)
-        } else {
-            hi.wrapping_sub(off as i64)
         }
     }
 
-    fn pick_span_off(&mut self, max_off: u64) -> u64 {
-        if max_off == u64::MAX {
-            return self.pick_u64();
-        }
-        let width = max_off + 1;
+    fn pick_span_off(&mut self, max_off: u64, extra_edge: Option<u64>) -> u64 {
         if self.mode == TapeMode::Explore
             && self.bias_edges
             && !self.zeros_only
             && self.at >= self.draws.len()
             && self.rng.below(8) == 0
         {
-            let edge = match self.rng.below(4) {
+            let choices = if extra_edge.is_some() { 5 } else { 4 };
+            let edge = match self.rng.below(choices) {
                 0 => 0,
                 1 => max_off,
                 2 => 1.min(max_off),
-                _ => max_off.saturating_sub(1),
+                3 => max_off.saturating_sub(1),
+                _ => extra_edge.unwrap_or(max_off).min(max_off),
             };
             self.draws.push(edge);
             self.at = self.at.saturating_add(1);
             return edge;
         }
-        self.pick(width)
+        if max_off == u64::MAX {
+            return self.pick_u64();
+        }
+        self.pick(max_off + 1)
     }
 
     /// Draw a `Vec<T>` of length `0..=max_len`, recording each element's [`Span`] so ShortLex
@@ -606,6 +620,9 @@ fn read_varint(bytes: &[u8], pos: &mut usize) -> Result<u64, String> {
         }
         acc |= u64::from(b & 0x7f) << shift;
         if (b & 0x80) == 0 {
+            if shift > 0 && b == 0 {
+                return Err("non-canonical trailing zero byte in varint".to_owned());
+            }
             return Ok(acc);
         }
         shift += 7;
@@ -738,6 +755,67 @@ mod tests {
         assert!(decode_token("bad_prefix").is_err());
         assert!(decode_token("bt1_!!!").is_err());
         assert!(decode_token(&tok[..tok.len() - 1]).is_err());
+        // Non-canonical varint (trailing 0x00 continuation) rejected.
+        assert!(decode_token("bt1_AAGAAA").is_err());
+        // Trailing bytes rejected.
+        let mut raw = b64url_decode(tok.strip_prefix("bt1_").unwrap()).unwrap();
+        raw.push(0x00);
+        let with_trailing = format!("bt1_{}", b64url_encode(&raw));
+        assert!(decode_token(&with_trailing).is_err());
+        // Overlong varint (> 64 bits) rejected.
+        let overflow_payload = [
+            0u8, 1, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02,
+        ];
+        assert!(decode_token(&format!("bt1_{}", b64url_encode(&overflow_payload))).is_err());
+    }
+
+    #[test]
+    fn int_span_is_an_exact_bijection_across_all_small_ranges_and_extremes() {
+        // Exhaustively verify all 78 ranges `-6 <= lo < hi <= 6` are exact bijections!
+        for lo in -6i64..=6 {
+            for hi in (lo + 1)..=6 {
+                let width = (hi - lo) as u64 + 1;
+                let mut seen = std::collections::BTreeSet::new();
+                for off in 0..width {
+                    let mut t = Tape::replaying_strict(vec![off]);
+                    let v = t.int_span(lo, hi);
+                    assert!(
+                        (lo..=hi).contains(&v),
+                        "int_span({lo}, {hi}) off={off} out of range: {v}"
+                    );
+                    assert_eq!(t.check_exact(), None);
+                    assert!(
+                        seen.insert(v),
+                        "int_span({lo}, {hi}) duplicated {v} at off={off}"
+                    );
+                }
+                assert_eq!(
+                    seen.len() as u64,
+                    width,
+                    "int_span({lo}, {hi}) missed values: got {seen:?}"
+                );
+            }
+        }
+
+        // Extremes around i64::MIN / i64::MAX must never overflow in debug builds.
+        for &(lo, hi) in &[
+            (i64::MIN, 1),
+            (i64::MIN, 0),
+            (i64::MIN, i64::MAX),
+            (-1, i64::MAX),
+            (i64::MIN, i64::MIN + 5),
+            (i64::MAX - 5, i64::MAX),
+        ] {
+            let span = hi.cast_unsigned().wrapping_sub(lo.cast_unsigned());
+            for off in [0u64, 1, 2, span.saturating_sub(1), span] {
+                let mut t = Tape::replaying_strict(vec![off]);
+                let v = t.int_span(lo, hi);
+                assert!(
+                    (lo..=hi).contains(&v),
+                    "extreme ({lo}, {hi}) off={off} -> {v}"
+                );
+            }
+        }
     }
 
     #[test]

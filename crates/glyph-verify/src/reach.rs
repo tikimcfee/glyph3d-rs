@@ -788,6 +788,50 @@ mod tests {
                 ..
             })
         ));
+
+        // Sometimes evaluated > 0 times but never true fails at check_all().
+        let mut rt4 = ReachTracker::new();
+        assert!(!rt4.sometimes("never_true", false));
+        assert!(!rt4.sometimes("never_true", false));
+        assert!(!rt4.failed(), "sometimes must not fail mid-trial");
+        let fails4 = rt4.check_all();
+        assert_eq!(fails4.len(), 1);
+        assert!(matches!(
+            fails4[0],
+            ReachFailure::Contract {
+                kind: ReachKind::Sometimes,
+                breach: ReachBreach::EndOfRun,
+                ..
+            }
+        ));
+
+        // AlwaysOrUnreachable passes when unreached and fails immediately when false.
+        let mut rt5 = ReachTracker::new();
+        rt5.expect(ReachKind::AlwaysOrUnreachable, "opt_inv");
+        assert_eq!(rt5.check_all().len(), 0);
+        assert!(!rt5.always_or_unreachable("opt_inv", false));
+        assert!(matches!(
+            rt5.immediate_failure(),
+            Some(ReachFailure::Contract {
+                kind: ReachKind::AlwaysOrUnreachable,
+                breach: ReachBreach::Immediate,
+                ..
+            })
+        ));
+
+        // Merge combines counts, watermarks, and detects WatermarkDir mismatches.
+        let mut a = ReachTracker::new();
+        a.maximize("depth", 3);
+        let mut b = ReachTracker::new();
+        b.minimize("depth", 1);
+        a.merge(&b);
+        assert!(matches!(
+            a.immediate_failure(),
+            Some(ReachFailure::Mismatch {
+                mismatch: ReachMismatch::WatermarkDir,
+                ..
+            })
+        ));
     }
 
     #[test]

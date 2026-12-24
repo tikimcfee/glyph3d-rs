@@ -16,6 +16,12 @@ use crate::model::{
 /// `return_t == Some(t)` is a completed call; `return_t == None` is a Jepsen/Porcupine `:info`
 /// indeterminate call (crashed or timed out) that may take effect at any time `>= invoke_t` or not
 /// at all.
+///
+/// **Per-client program order & `:info` client retirement:** calls sharing a `client` ID are
+/// ordered by `(invoke_t, history_index)` (even when timestamps tie). An indeterminate `:info`
+/// call cannot linearize *after* a later call of the same `client` ID — following Jepsen's
+/// convention, retire the `client` ID after an indeterminate call (assign a fresh `client` ID to
+/// subsequent requests from that process) if the crashed call's effect may still land later.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Call<A> {
     pub client: u16,
@@ -923,5 +929,257 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn memo_tracks_state_id_and_enforces_tied_timestamp_client_order_and_budget() {
+        // 1. State-dependent memo test (kills "memo keyed on bitset alone, dropping state_id"):
+        //    Non-commutative register: Write(1) then Write(2) leaves 2, while Write(2) then
+        //    Write(1) leaves 1. Both cover the exact same bitset {0, 1}, but only state=1 allows
+        //    a subsequent Read(1) to linearize!
+        let sp = spec(RegModel);
+        let non_comm = vec![
+            Call::completed(0, 0, 10, 1, RegOp::Write(1)),
+            Call::completed(1, 0, 10, 1, RegOp::Write(2)),
+            Call::completed(2, 12, 15, 1, RegOp::Read(1)),
+        ];
+        sp.linearizable(&non_comm, &LinearOptions::default());
+
+        // 2. Tied-timestamp per-client program order (kills "client order dropped"):
+        //    Client 0 has Write(1) [0..10] then Read(0) [0..10]. Real-time alone allows Read(0)
+        //    before Write(1), but Client 0's program order forbids it!
+        let tied_po = vec![
+            Call::completed(0, 0, 10, 1, RegOp::Write(1)),
+            Call::completed(0, 0, 10, 1, RegOp::Read(0)),
+        ];
+        assert!(matches!(
+            sp.try_linearizable(&tied_po, &LinearOptions::default()),
+            Proof::Violated {
+                id: FailureId {
+                    kind: FailureKind::Linearizability,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 2b. Per-client program order (`cli_hi`) forbids an earlier :info call from linearizing
+        //     after a later completed call of the same client (Jepsen client-id retirement rule).
+        let info_after_same_client = vec![
+            Call::indeterminate(0, 0, 1, RegOp::Write(7)),
+            Call::completed(0, 5, 10, 1, RegOp::Read(0)),
+            Call::completed(1, 20, 30, 1, RegOp::Read(7)),
+        ];
+        assert!(matches!(
+            sp.try_linearizable(&info_after_same_client, &LinearOptions::default()),
+            Proof::Violated {
+                id: FailureId {
+                    kind: FailureKind::Linearizability,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 2c. Frontier binary search + real-time ordering of optional earlier calls:
+        //     A=[0..2] Write(1), B=[1..20] Write(2), C=[5..10] Read(0) (fails at t=10!).
+        //     When frontier checks cutoff=2, A is required (passes); at cutoff=10, C requires
+        //     state 0 while A must precede C in real time -> fails at frontier t=10!
+        let frontier_hist = vec![
+            Call::completed(0, 0, 2, 1, RegOp::Write(1)),
+            Call::completed(1, 1, 20, 1, RegOp::Write(2)),
+            Call::completed(2, 5, 10, 1, RegOp::Read(0)),
+        ];
+        let Proof::Violated {
+            id:
+                FailureId {
+                    kind: FailureKind::Linearizability,
+                    ..
+                },
+            witness: Witness::Trace { steps, .. },
+            ..
+        } = sp.try_linearizable(&frontier_hist, &LinearOptions::default())
+        else {
+            panic!("expected frontier violation");
+        };
+        assert_eq!(steps.len(), 3);
+
+        // 3. Budget exhaustion returns Unknown(BudgetExceeded).
+        let over = sp.try_linearizable(
+            &non_comm,
+            &LinearOptions {
+                max_configs: 1,
+                name: "tight".to_owned(),
+            },
+        );
+        assert!(matches!(
+            over,
+            Proof::Unknown {
+                reason: UnknownReason::BudgetExceeded,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn differential_linearizability_matches_brute_force_oracle_over_200_histories() {
+        use crate::tape::Rng;
+
+        // Independent brute-force recursive oracle over a single-key or 2-key register history
+        // checking exact real-time + per-client program order (with Jepsen client retirement on :info).
+        fn brute_lin(calls: &[Call<RegOp>]) -> bool {
+            let n = calls.len();
+            let mut order: Vec<(u16, u64, usize)> = calls
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (c.client, c.invoke_t, i))
+                .collect();
+            order.sort_unstable();
+            let mut cli_ord = vec![0usize; n];
+            let mut prev_req = vec![None; n];
+            let mut cur_cli = None;
+            let mut ord = 0usize;
+            let mut last_req = None;
+            for (cli, _, idx) in order {
+                if cur_cli != Some(cli) {
+                    cur_cli = Some(cli);
+                    ord = 0;
+                    last_req = None;
+                }
+                cli_ord[idx] = ord;
+                prev_req[idx] = last_req;
+                ord += 1;
+                if calls[idx].return_t.is_some() {
+                    last_req = Some(idx);
+                }
+            }
+
+            #[expect(
+                clippy::too_many_arguments,
+                reason = "small independent brute-force test oracle"
+            )]
+            fn dfs(
+                calls: &[Call<RegOp>],
+                cli_ord: &[usize],
+                prev_req: &[Option<usize>],
+                used: u32,
+                req_mask: u32,
+                cur_t: u64,
+                cli_hi: &mut [usize; 8],
+                regs: [u32; 2],
+            ) -> bool {
+                if (used & req_mask) == req_mask {
+                    return true;
+                }
+                for i in 0..calls.len() {
+                    if (used & (1 << i)) != 0 {
+                        continue;
+                    }
+                    let c = &calls[i];
+                    if c.return_t.is_some_and(|rt| rt < cur_t) {
+                        continue;
+                    }
+                    if prev_req[i].is_some_and(|pr| (used & (1 << pr)) == 0) {
+                        continue;
+                    }
+                    let cid = c.client as usize;
+                    if cli_hi[cid] > cli_ord[i] {
+                        continue;
+                    }
+                    let k = c.key as usize;
+                    let mut next_regs = regs;
+                    match c.op {
+                        RegOp::Write(v) => next_regs[k] = v,
+                        RegOp::Read(v) if regs[k] == v => {}
+                        RegOp::Read(_) => continue,
+                    }
+                    let old_hi = cli_hi[cid];
+                    cli_hi[cid] = cli_ord[i] + 1;
+                    let ok = dfs(
+                        calls,
+                        cli_ord,
+                        prev_req,
+                        used | (1 << i),
+                        req_mask,
+                        cur_t.max(c.invoke_t),
+                        cli_hi,
+                        next_regs,
+                    );
+                    cli_hi[cid] = old_hi;
+                    if ok {
+                        return true;
+                    }
+                }
+                false
+            }
+
+            let mut req_mask = 0u32;
+            for (i, c) in calls.iter().enumerate() {
+                if c.return_t.is_some() {
+                    req_mask |= 1 << i;
+                }
+            }
+            let mut cli_hi = [0usize; 8];
+            dfs(
+                calls,
+                &cli_ord,
+                &prev_req,
+                0,
+                req_mask,
+                0,
+                &mut cli_hi,
+                [0, 0],
+            )
+        }
+
+        let sp = spec(RegModel);
+        let mut rng = Rng::seeded(0x11ea_beef);
+        for case in 0..200u64 {
+            let n = (2 + rng.below(4)) as usize; // 2..=5 calls
+            let mut calls = Vec::with_capacity(n);
+            let mut retired = [false; 4];
+            for _ in 0..n {
+                // Pick an unretired client id (Jepsen convention after :info).
+                let mut client = rng.below(4) as u16;
+                for off in 0..4u16 {
+                    let cand = (client + off) % 4;
+                    if !retired[cand as usize] {
+                        client = cand;
+                        break;
+                    }
+                }
+                if retired[client as usize] {
+                    break;
+                }
+                let inv = rng.below(10);
+                let is_info = rng.below(6) == 0;
+                let ret = if is_info {
+                    retired[client as usize] = true;
+                    None
+                } else {
+                    Some(inv + rng.below(8))
+                };
+                let key = rng.below(2);
+                let op = if rng.below(2) == 0 {
+                    RegOp::Write(1 + rng.below(2) as u32)
+                } else {
+                    RegOp::Read(rng.below(3) as u32)
+                };
+                calls.push(Call {
+                    client,
+                    invoke_t: inv,
+                    return_t: ret,
+                    key,
+                    op,
+                });
+            }
+            let expected = brute_lin(&calls);
+            let verdict = sp.try_linearizable(&calls, &LinearOptions::default());
+            assert_eq!(
+                verdict.is_proved(),
+                expected,
+                "linearizability mismatch on case {case}: calls={calls:?}, verdict={verdict:?}"
+            );
+        }
     }
 }

@@ -1,6 +1,8 @@
 //! `glyph-verify` — zero-dependency formal verification and deterministic testing suite.
 //!
 //! Adapted from `anomalyco/blood` (`pkg/verify` and `std/tape.blood`, MIT License — see `NOTICE`).
+
+#![forbid(unsafe_code)]
 //!
 //! Engines included:
 //! - [`tape`]: deterministic recorded choice [`Tape`] + `bt1_` replay token codec.

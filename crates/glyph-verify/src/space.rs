@@ -929,4 +929,144 @@ mod tests {
         };
         assert_eq!(steps.len(), 5);
     }
+
+    #[test]
+    fn explore_reports_max_states_and_max_depth_bounds_and_catches_all_symmetry_defects() {
+        // 1. max_states and max_depth return Bounded (never Proved).
+        let cap_states = spec(SymCounters {
+            broken_sym: false,
+            bug_sum: false,
+        })
+        .try_explore(&ExploreOptions {
+            max_states: Some(5),
+            ..ExploreOptions::default()
+        });
+        assert!(matches!(
+            cap_states.verdict,
+            Proof::Bounded {
+                reason: StopReason::MaxStates,
+                ..
+            }
+        ));
+        assert!(!cap_states.space.is_exhausted());
+
+        let cap_depth = spec(SymCounters {
+            broken_sym: false,
+            bug_sum: false,
+        })
+        .try_explore(&ExploreOptions {
+            max_depth: Some(2),
+            ..ExploreOptions::default()
+        });
+        assert!(matches!(
+            cap_depth.verdict,
+            Proof::Bounded {
+                reason: StopReason::MaxDepth,
+                ..
+            }
+        ));
+        assert!(!cap_depth.space.is_exhausted());
+
+        // 2. SymmetryNonIdempotent: canonical(0) = 1, canonical(1) = 2.
+        struct NonIdem;
+        impl Model<u8, ()> for NonIdem {
+            fn init(&self, out: &mut Vec<u8>) {
+                out.push(0);
+            }
+            fn actions(&self, _: &u8, out: &mut Vec<()>) {
+                out.push(());
+            }
+            fn step(&self, &s: &u8, _: &()) -> Option<u8> {
+                Some(s)
+            }
+        }
+        impl Symmetric<u8> for NonIdem {
+            fn canonical(&self, &s: &u8) -> u8 {
+                (s + 1) % 3
+            }
+        }
+        assert!(matches!(
+            spec(NonIdem)
+                .fold()
+                .try_explore(&ExploreOptions::default())
+                .verdict,
+            Proof::Violated {
+                id: FailureId {
+                    kind: FailureKind::SymmetryNonIdempotent,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 3. SymmetrySafetyDrift: concrete state 1 is safe, canonical image 0 fails check().
+        struct SafetyDrift;
+        impl Model<u8, ()> for SafetyDrift {
+            fn init(&self, out: &mut Vec<u8>) {
+                out.push(1);
+            }
+            fn actions(&self, _: &u8, out: &mut Vec<()>) {
+                out.push(());
+            }
+            fn step(&self, &s: &u8, _: &()) -> Option<u8> {
+                Some(s)
+            }
+            fn check(&self, &s: &u8, out: &mut Vec<FailureId>) {
+                if s == 0 {
+                    out.push(FailureId::custom("s", "zero_bad"));
+                }
+            }
+        }
+        impl Symmetric<u8> for SafetyDrift {
+            fn canonical(&self, _: &u8) -> u8 {
+                0
+            }
+        }
+        assert!(matches!(
+            spec(SafetyDrift)
+                .fold()
+                .try_explore(&ExploreOptions::default())
+                .verdict,
+            Proof::Violated {
+                id: FailureId {
+                    kind: FailureKind::SymmetrySafetyDrift,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 4. SymmetryDeadlockDrift: state 0 has self-loop, symmetric peer state 1 deadlocks.
+        struct DeadlockDrift;
+        impl Model<u8, ()> for DeadlockDrift {
+            fn init(&self, out: &mut Vec<u8>) {
+                out.push(0);
+                out.push(1);
+            }
+            fn actions(&self, _: &u8, out: &mut Vec<()>) {
+                out.push(());
+            }
+            fn step(&self, &s: &u8, _: &()) -> Option<u8> {
+                (s == 0).then_some(0)
+            }
+        }
+        impl Symmetric<u8> for DeadlockDrift {
+            fn canonical(&self, _: &u8) -> u8 {
+                0
+            }
+        }
+        assert!(matches!(
+            spec(DeadlockDrift)
+                .fold()
+                .try_explore(&ExploreOptions::default())
+                .verdict,
+            Proof::Violated {
+                id: FailureId {
+                    kind: FailureKind::SymmetryDeadlockDrift,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
 }

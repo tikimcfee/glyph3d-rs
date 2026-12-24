@@ -393,4 +393,54 @@ mod tests {
         let shrunk = final_t.vec(12, |t| t.uint_span(0, 20));
         assert_eq!(shrunk, vec![7]);
     }
+
+    #[test]
+    fn shrink_cursor_exercises_ddmin_swap_and_rejects_non_descending_or_drifted_tapes() {
+        // 1. Ddmin chunk deletion on an unspanned tape: fails iff len >= 2 and draws contains 9.
+        let mut unspanned = Tape::replaying(vec![1, 2, 3, 9, 4, 5, 6, 7]);
+        for _ in 0..8 {
+            let _ = unspanned.pick(20);
+        }
+        let mut cur = ShrinkCursor::new(&unspanned, 256);
+        while let Some(mut cand) = cur.next_candidate() {
+            let mut vals = Vec::new();
+            while cand.cursor() < cand.draws().len() {
+                vals.push(cand.pick(20));
+            }
+            if cand.drift().is_none() && vals.len() >= 2 && vals.contains(&9) {
+                cur.record_tape(&cand);
+            } else {
+                cur.record_reject();
+            }
+        }
+        assert_eq!(cur.best_draws(), &[0, 9]);
+
+        // 2. Swap phase: fails iff a != b && a + b == 5 (cannot zero, halve, or single-slot scan
+        //    while keeping sum == 5, so ONLY Swap can shrink [4, 1] -> [1, 4]!).
+        let mut swap_seed = Tape::replaying(vec![4, 1]);
+        let _ = (swap_seed.pick(10), swap_seed.pick(10));
+        let mut cur = ShrinkCursor::new(&swap_seed, 256);
+        while let Some(mut cand) = cur.next_candidate() {
+            let a = cand.pick(10);
+            let b = cand.pick(10);
+            if cand.drift().is_none() && a != b && a + b == 5 {
+                cur.record_tape(&cand);
+            } else {
+                cur.record_reject();
+            }
+        }
+        assert_eq!(cur.best_draws(), &[1, 4]);
+
+        // 3. Guard: passing a non-descending tape to record_tape is rejected and never worsens best.
+        let mut seed = Tape::replaying(vec![3]);
+        let _ = seed.pick(10);
+        let mut cur = ShrinkCursor::new(&seed, 32);
+        let _seed_cand = cur.next_candidate().unwrap();
+        cur.record_tape(&seed);
+        let _next = cur.next_candidate().unwrap();
+        let mut worse = Tape::replaying(vec![9, 9]);
+        let _ = (worse.pick(10), worse.pick(10));
+        cur.record_tape(&worse);
+        assert_eq!(cur.best_draws(), &[3]);
+    }
 }

@@ -4,14 +4,16 @@ THIRD-PARTY NOTICES FOR `glyph-verify`
    `src/liveness.rs`, `src/linear.rs`, `src/conc.rs`, `src/conform.rs`,
    `src/reach.rs`, `src/shrink.rs`, `src/pbt.rs`, `src/break_gate.rs`,
    `src/mermaid.rs`)
-   Adapted from `anomalyco/blood` (`pkg/verify/`: `model.blood`, `space.blood`,
-   `liveness.blood`, `linear.blood`, `conc.blood`, `conform.blood`,
-   `reach.blood`, `shrink.blood`, `pbt.blood`, `compare.blood`, `run.blood`,
+   Adapted from `anomalyco/blood` at commit `19b3c49` (2026-12-22)
+   (`pkg/verify/`: `model.blood`, `space.blood`, `liveness.blood`,
+   `linear.blood`, `conc.blood`, `conform.blood`, `reach.blood`,
+   `shrink.blood`, `pbt.blood`, `compare.blood`, `run.blood`,
    `break_gate.blood`, `mermaid.blood`).
    SPDX-License-Identifier: MIT
 
 2. Choice Tape & `bt1_` Witness Codec (`src/tape.rs`)
-   Adapted from `anomalyco/blood` (`std/tape.blood`).
+   Adapted from `anomalyco/blood` at commit `19b3c49` (2026-12-22)
+   (`std/tape.blood`).
    SPDX-License-Identifier: MIT
 
 MIT License

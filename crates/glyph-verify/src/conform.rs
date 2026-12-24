@@ -868,5 +868,253 @@ mod tests {
                 ..
             }
         ));
+
+        // Broken output check caught as ConformOutput.
+        let bad_out = sp.try_refine_out(
+            &space,
+            &mut good,
+            &RefineOptions::default(),
+            Vec::len,
+            |_, _, _| false,
+        );
+        assert!(matches!(
+            bad_out,
+            Proof::Violated {
+                id: FailureId {
+                    kind: FailureKind::ConformOutput,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // Broken Snapshot::restore caught as ConformRestore.
+        struct BadRestoreStack(RealStack);
+        impl Sut<Vec<u8>, StackAct> for BadRestoreStack {
+            fn reset(&mut self) {
+                self.0.reset();
+            }
+            fn apply(&mut self, a: &StackAct) -> Result<(), Refused> {
+                self.0.apply(a)
+            }
+            fn observe(&self) -> Vec<u8> {
+                self.0.observe()
+            }
+        }
+        impl Snapshot<Vec<u8>> for BadRestoreStack {
+            fn save(&self) -> Vec<u8> {
+                self.0.save()
+            }
+            fn restore(&mut self, _snap: Vec<u8>) {
+                // Deliberately fail to restore state!
+                self.0.items = vec![99];
+            }
+        }
+        let mut bad_snap = BadRestoreStack(RealStack {
+            items: Vec::new(),
+            bug_accept_empty_pop: false,
+            last_len: 0,
+        });
+        assert!(matches!(
+            sp.try_refine(&space, &mut bad_snap, &RefineOptions::default(), Vec::len),
+            Proof::Violated {
+                id: FailureId {
+                    kind: FailureKind::ConformRestore,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // Direct `try_conform` catches Drift, Refused, and Reset faults.
+        struct DirectSut {
+            n: usize,
+            bad_reset: bool,
+            bad_drift: bool,
+            bad_refuse: bool,
+        }
+        impl Sut<usize, StackAct> for DirectSut {
+            fn reset(&mut self) {
+                self.n = if self.bad_reset { 99 } else { 0 };
+            }
+            fn apply(&mut self, a: &StackAct) -> Result<(), Refused> {
+                match a {
+                    StackAct::Push if self.n < 3 && !self.bad_refuse => {
+                        self.n += if self.bad_drift { 2 } else { 1 };
+                        Ok(())
+                    }
+                    StackAct::Pop if self.n > 0 => {
+                        self.n -= 1;
+                        Ok(())
+                    }
+                    _ => Err(Refused),
+                }
+            }
+            fn observe(&self) -> usize {
+                self.n
+            }
+        }
+
+        let mut ok_direct = DirectSut {
+            n: 0,
+            bad_reset: false,
+            bad_drift: false,
+            bad_refuse: false,
+        };
+        sp.conform(&space, &mut ok_direct, &ConformOptions::default());
+
+        let mut drift_direct = DirectSut {
+            n: 0,
+            bad_reset: false,
+            bad_drift: true,
+            bad_refuse: false,
+        };
+        // Leaf-return drift: Pop from state 3 drifts to 99 (never traversed in any shortest BFS
+        // prefix, so ONLY the target-edge observation check in `try_conform` catches it!).
+        struct LeafPopDriftSut(usize);
+        impl Sut<usize, StackAct> for LeafPopDriftSut {
+            fn reset(&mut self) {
+                self.0 = 0;
+            }
+            fn apply(&mut self, a: &StackAct) -> Result<(), Refused> {
+                match a {
+                    StackAct::Push if self.0 < 3 => {
+                        self.0 += 1;
+                        Ok(())
+                    }
+                    StackAct::Pop if self.0 > 0 => {
+                        self.0 = if self.0 == 3 { 99 } else { self.0 - 1 };
+                        Ok(())
+                    }
+                    _ => Err(Refused),
+                }
+            }
+            fn observe(&self) -> usize {
+                self.0
+            }
+        }
+        assert!(matches!(
+            sp.try_conform(&space, &mut drift_direct, &ConformOptions::default()),
+            Proof::Violated {
+                id: FailureId {
+                    kind: FailureKind::ConformDrift,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(matches!(
+            sp.try_conform(&space, &mut LeafPopDriftSut(0), &ConformOptions::default()),
+            Proof::Violated {
+                id: FailureId {
+                    kind: FailureKind::ConformDrift,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // Stuttering SUT: fails when max_stutter == 0, proves when max_stutter == 1.
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        struct StutterState {
+            n: usize,
+            pending_push: bool,
+        }
+        struct StutterSut(StutterState);
+        impl Sut<StutterState, StackAct> for StutterSut {
+            fn reset(&mut self) {
+                self.0 = StutterState {
+                    n: 0,
+                    pending_push: false,
+                };
+            }
+            fn apply(&mut self, a: &StackAct) -> Result<(), Refused> {
+                match a {
+                    StackAct::Push if self.0.n < 3 => {
+                        if !self.0.pending_push {
+                            self.0.pending_push = true; // 1 stutter step before advancing `n`
+                        } else {
+                            self.0.pending_push = false;
+                            self.0.n += 1;
+                        }
+                        Ok(())
+                    }
+                    StackAct::Pop if self.0.n > 0 => {
+                        self.0.pending_push = false;
+                        self.0.n -= 1;
+                        Ok(())
+                    }
+                    _ => Err(Refused),
+                }
+            }
+            fn observe(&self) -> StutterState {
+                self.0.clone()
+            }
+        }
+        impl Snapshot<StutterState> for StutterSut {
+            fn save(&self) -> StutterState {
+                self.0.clone()
+            }
+            fn restore(&mut self, snap: StutterState) {
+                self.0 = snap;
+            }
+        }
+        let mut st_sut = StutterSut(StutterState {
+            n: 0,
+            pending_push: false,
+        });
+        assert!(matches!(
+            sp.try_refine(&space, &mut st_sut, &RefineOptions::default(), |s| s.n),
+            Proof::Violated {
+                id: FailureId {
+                    kind: FailureKind::ConformDrift,
+                    ..
+                },
+                ..
+            }
+        ));
+        sp.refine(
+            &space,
+            &mut st_sut,
+            &RefineOptions {
+                max_stutter: 1,
+                ..RefineOptions::default()
+            },
+            |s| s.n,
+        );
+
+        let mut refuse_direct = DirectSut {
+            n: 0,
+            bad_reset: false,
+            bad_drift: false,
+            bad_refuse: true,
+        };
+        assert!(matches!(
+            sp.try_conform(&space, &mut refuse_direct, &ConformOptions::default()),
+            Proof::Violated {
+                id: FailureId {
+                    kind: FailureKind::ConformRefused,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        let mut reset_direct = DirectSut {
+            n: 0,
+            bad_reset: true,
+            bad_drift: false,
+            bad_refuse: false,
+        };
+        assert!(matches!(
+            sp.try_conform(&space, &mut reset_direct, &ConformOptions::default()),
+            Proof::Violated {
+                id: FailureId {
+                    kind: FailureKind::ConformReset,
+                    ..
+                },
+                ..
+            }
+        ));
     }
 }
