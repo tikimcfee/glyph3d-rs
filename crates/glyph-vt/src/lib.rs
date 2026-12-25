@@ -3,31 +3,53 @@
 //!
 //! `g3d-termd` owns each PTY, keeps scrollback, encodes input, and answers
 //! terminal queries itself. [`Vt`] is the passive viewer on the app side: it
-//! streams `REPAINT` and `OUTPUT` byte slices of arbitrary chunking through a
-//! vendored pure-Rust port of Ghostty's VT core (see `NOTICE`), discards any
-//! emulator query replies as they arrive, buffers host side-channel events in a
-//! small bounded ring ([`Vt::take_events`] / [`Vt::drain_events`]), keeps only
-//! the visible screen (`max_scrollback = 0`), and resolves cells into final sRGB
-//! colours on a [`term_cells::Screen`], touching only rows that changed.
+//! streams `REPAINT` and `OUTPUT` byte slices of arbitrary chunking through
+//! upstream `g3d-vt` (see `NOTICE`), discards any emulator query replies as
+//! they arrive, buffers host side-channel events in a small bounded ring
+//! ([`Vt::take_events`] / [`Vt::drain_events`]), keeps only the visible screen
+//! (`max_scrollback = 0`), and resolves packed 8-byte cells via
+//! [`g3d_vt::RowView`] into final sRGB colours on a [`term_cells::Screen`],
+//! touching only rows that changed.
 
-pub mod cell_width;
-mod term;
+pub use g3d_vt::cell_width;
 
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 
-use term::color::Rgb;
-use term::modes::Mode;
-use term::page::CellContent;
-use term::screen::CursorStyle;
-use term::stream::Stream;
-use term::style::{Style, StyleColor, StyleFlags, Underline};
-use term::terminal::{ActiveScreen, TermEvent, Terminal};
+use g3d_vt::{
+    default_palette, ActiveScreen, CursorStyle, Mode, MouseFormat as VtMouseFormat,
+    MouseTracking as VtMouseTracking, Rgb, RowView, Stream, Style, StyleColor, StyleFlags,
+    TermEvent, Terminal, Underline,
+};
 use term_cells::{
     attrs, diff_row_against_blank, diff_row_span, rgb, union_col_span, Cell, ColorSpec, Cursor,
-    CursorShape, LinkSpan, Modes, MouseFormat, Screen, SemanticStyle, StyleEntry, StyleResolver,
-    CLUSTER_BASE,
+    CursorShape, LinkSpan, Modes, MouseFormat, MouseTracking, Screen, SemanticStyle, StyleEntry,
+    StyleResolver, CLUSTER_BASE,
+};
+
+// Pin `g3d_vt::StyleFlags`, `g3d_vt::Underline`, and `g3d_vt::CLUSTER_BASE`
+// bit-for-bit against `term_cells::attrs` so `Style::wire_attrs()` can be used
+// directly without per-bit remapping.
+const _: () = {
+    assert!(StyleFlags::BOLD == attrs::BOLD);
+    assert!(StyleFlags::FAINT == attrs::DIM);
+    assert!(StyleFlags::ITALIC == attrs::ITALIC);
+    assert!(StyleFlags::BLINK == attrs::BLINK);
+    assert!(StyleFlags::INVERSE == attrs::INVERSE);
+    assert!(StyleFlags::INVISIBLE == attrs::CONCEAL);
+    assert!(StyleFlags::STRIKETHROUGH == attrs::STRIKE);
+    assert!(StyleFlags::OVERLINE == attrs::OVERLINE);
+    assert!(StyleFlags::UNDERLINE_SHIFT == attrs::UNDERLINE_SHIFT);
+    assert!(StyleFlags::UNDERLINE_MASK == attrs::UNDERLINE_MASK);
+    assert!(StyleFlags::UNDERLINE_COLOR == attrs::UNDERLINE_COLOR);
+    assert!(Underline::None as u16 == attrs::UNDERLINE_NONE);
+    assert!(Underline::Single as u16 == attrs::UNDERLINE_SINGLE);
+    assert!(Underline::Double as u16 == attrs::UNDERLINE_DOUBLE);
+    assert!(Underline::Curly as u16 == attrs::UNDERLINE_CURLY);
+    assert!(Underline::Dotted as u16 == attrs::UNDERLINE_DOTTED);
+    assert!(Underline::Dashed as u16 == attrs::UNDERLINE_DASHED);
+    assert!(g3d_vt::CLUSTER_BASE == CLUSTER_BASE);
 };
 
 /// Upper bound on distinct multi-codepoint grapheme clusters interned per
@@ -253,10 +275,13 @@ pub struct Vt {
     clusters: Vec<String>,
     cluster_ids: StrIndex,
     row_scratch: Vec<Cell>,
-    cluster_scratch: String,
     link_spans_scratch: Vec<LinkSpan>,
     link_uris_scratch: Vec<String>,
     link_remap_scratch: Vec<u32>,
+    /// Per-active-row `(row_id, row_gen)` stamps observed on the most recent
+    /// [`Vt::fill`] call, used to skip unchanged rows in O(1) without mutating
+    /// `g3d_vt::Screen`.
+    last_row_stamps: Vec<(u64, u64)>,
     /// `(screen.cells.as_ptr() as usize, screen.generation, screen.styles_gen,
     /// screen.styles.len())` produced by the most recent [`Vt::fill`] call on this
     /// instance, enabling both an O(1) idle fast path and safe per-row dirty skipping
@@ -289,10 +314,10 @@ impl Vt {
             clusters: Vec::new(),
             cluster_ids: StrIndex::default(),
             row_scratch: Vec::with_capacity(cols_usize),
-            cluster_scratch: String::new(),
             link_spans_scratch: Vec::new(),
             link_uris_scratch: Vec::new(),
             link_remap_scratch: Vec::new(),
+            last_row_stamps: vec![(0, 0); rows_usize],
             last_filled: None,
             last_delta: FillDelta {
                 rewritten_cols: vec![(0, 0); rows_usize],
@@ -348,8 +373,8 @@ impl Vt {
     pub fn modes(&self) -> Modes {
         Modes {
             alt_screen: self.terminal.active == ActiveScreen::Alternate,
-            mouse: self.terminal.mouse_tracking,
-            mouse_format: self.terminal.mouse_format,
+            mouse: to_mouse_tracking(self.terminal.mouse_tracking),
+            mouse_format: to_mouse_format(self.terminal.mouse_format),
             bracketed_paste: self.terminal.modes.get(Mode::BracketedPaste),
             app_cursor: self.terminal.modes.get(Mode::CursorKeys),
             focus_events: self.terminal.modes.get(Mode::FocusEvent),
@@ -366,7 +391,7 @@ impl Vt {
 
     /// Active mouse coordinate encoding format (`DECSET 1005/1006/1015/1016`).
     pub fn mouse_format(&self) -> MouseFormat {
-        self.terminal.mouse_format
+        to_mouse_format(self.terminal.mouse_format)
     }
 
     /// Whether focus-in / focus-out reporting (`DECSET ?1004`) is active.
@@ -597,10 +622,18 @@ impl Vt {
                 None
             };
 
+        if self.last_row_stamps.len() != rows_usize {
+            self.last_row_stamps.resize(rows_usize, (0, 0));
+        }
+
         let mut compaction_exhausted = false;
         for row_idx in 0..rows {
             let y = usize::from(row_idx);
-            if incremental_rows && !self.terminal.screen().row(y).dirty {
+            let stamp = {
+                let active = self.terminal.screen();
+                (active.row_id(y), active.row_gen(y))
+            };
+            if incremental_rows && self.last_row_stamps[y] == stamp {
                 continue;
             }
 
@@ -637,9 +670,9 @@ impl Vt {
                 }
             }
 
-            let wrapped = self.terminal.screen().row(y).wrapped;
+            let wrapped = self.terminal.screen().viewport_row(y).wrapped();
             self.resolve_row(y, cols_usize, screen);
-            self.terminal.screen_mut().row_mut(y).dirty = false;
+            self.last_row_stamps[y] = stamp;
 
             let (in_place_span, row_differs) = if screen_switched {
                 let differs = if styles_mutated_existing {
@@ -783,9 +816,10 @@ impl Vt {
         let cursor_col = active_screen.cursor.x.min(cols_usize.saturating_sub(1));
         let cursor_row = active_screen.cursor.y.min(rows_usize.saturating_sub(1));
         let cursor_wide_tail = active_screen
-            .row(cursor_row)
-            .cell(cursor_col)
-            .is_some_and(|c| c.content == CellContent::WideTail);
+            .viewport_row(cursor_row)
+            .cells()
+            .get(cursor_col)
+            .is_some_and(|c| c.is_wide_tail());
         let next_cursor = Cursor {
             col: cursor_col as u16,
             row: cursor_row as u16,
@@ -874,19 +908,25 @@ impl Vt {
         }
 
         // Widen boundaries so a wide character is never split in half.
-        if start_col > 0 && start_col < cols {
-            if let Some(cell) = active.row(start_row).cell(start_col) {
-                if cell.content == CellContent::WideTail {
-                    start_col -= 1;
-                }
-            }
+        if start_col > 0
+            && start_col < cols
+            && active
+                .viewport_row(start_row)
+                .cells()
+                .get(start_col)
+                .is_some_and(|c| c.is_wide_tail())
+        {
+            start_col -= 1;
         }
-        if end_col > 0 && end_col < cols {
-            if let Some(cell) = active.row(end_row).cell(end_col - 1) {
-                if cell.content.is_wide_head() {
-                    end_col += 1;
-                }
-            }
+        if end_col > 0
+            && end_col < cols
+            && active
+                .viewport_row(end_row)
+                .cells()
+                .get(end_col - 1)
+                .is_some_and(|c| c.is_wide_head())
+        {
+            end_col += 1;
         }
 
         let mut out = String::new();
@@ -896,11 +936,11 @@ impl Vt {
             let lo = if y == start_row { start_col } else { 0 };
             let hi = if y == end_row { end_col } else { cols };
             row_buf.clear();
-            let row = active.row(y);
+            let row = active.viewport_row(y);
             push_row_slice(row, lo, hi, &mut row_buf);
             out.push_str(&row_buf);
 
-            let joined = y < end_row && hi >= cols && row.wrapped;
+            let joined = y < end_row && hi >= cols && row.wrapped();
             if !joined {
                 let trimmed_len =
                     line_start + out[line_start..].trim_end_matches([' ', '\t']).len();
@@ -937,17 +977,13 @@ impl Vt {
         let mut row_buf = String::new();
         for y in start_row..=end_row {
             row_buf.clear();
-            let row = active.row(y);
-            let row_lo = if lo > 0
-                && lo < cols
-                && row
-                    .cell(lo)
-                    .is_some_and(|c| c.content == CellContent::WideTail)
-            {
-                lo - 1
-            } else {
-                lo
-            };
+            let row = active.viewport_row(y);
+            let row_lo =
+                if lo > 0 && lo < cols && row.cells().get(lo).is_some_and(|c| c.is_wide_tail()) {
+                    lo - 1
+                } else {
+                    lo
+                };
             push_row_slice(row, row_lo, hi, &mut row_buf);
             out.push_str(row_buf.trim_end());
             if y < end_row {
@@ -966,7 +1002,7 @@ impl Vt {
             return String::new();
         }
         let mut out = String::new();
-        push_row_slice(active.row(y), 0, active.cols, &mut out);
+        push_row_slice(active.viewport_row(y), 0, active.cols, &mut out);
         let trimmed_len = out.trim_end_matches([' ', '\t']).len();
         out.truncate(trimmed_len);
         out
@@ -980,7 +1016,6 @@ impl Vt {
             clusters,
             cluster_ids,
             row_scratch,
-            cluster_scratch,
             ..
         } = self;
 
@@ -989,73 +1024,90 @@ impl Vt {
             ActiveScreen::Primary => &terminal.primary,
             ActiveScreen::Alternate => &terminal.alternate,
         };
-        let row_cells = &active.active[y].cells;
+        let rv = active.viewport_row(y);
+        if rv.is_blank() {
+            debug_assert!(rv.cells().iter().all(|c| c.is_default()));
+            row_scratch.resize(cols_usize, Cell::BLANK);
+            return;
+        }
+
+        let row_cells = rv.cells();
         let stored_len = row_cells.len().min(cols_usize);
-        let mut has_wide_tail = false;
 
-        for src in &row_cells[..stored_len] {
-            // Fast path (`TerminalEmulator.js` rule): most terminal cells carry
-            // the default style (style index 0 = `SemanticStyle::BLANK`).
-            if src.style.is_default() {
-                let fast = match &src.content {
-                    CellContent::Empty | CellContent::WideSpacerHead => Some(Cell::BLANK),
-                    CellContent::Char(ch) => Some(Cell {
-                        content: *ch as u32,
-                        ..Cell::BLANK
-                    }),
-                    CellContent::WideChar(ch) => Some(Cell {
-                        content: *ch as u32,
-                        width: 2,
-                        ..Cell::BLANK
-                    }),
-                    CellContent::WideTail => {
-                        has_wide_tail = true;
-                        Some(Cell {
-                            content: 0,
-                            width: 0,
-                            ..Cell::BLANK
-                        })
-                    }
-                    CellContent::Cluster(_) => None,
-                };
-                if let Some(cell) = fast {
-                    row_scratch.push(cell);
-                    continue;
-                }
+        // Fast path: unstyled row without clusters (all cells carry default style 0).
+        if !rv.has_styles() && !rv.has_clusters() {
+            for &src in &row_cells[..stored_len] {
+                debug_assert!(src.style_id == 0 && !src.is_cluster());
+                row_scratch.push(Cell {
+                    content: src.content,
+                    style: 0,
+                    width: src.width(),
+                    _pad: 0,
+                });
             }
+            if stored_len < cols_usize {
+                row_scratch.resize(cols_usize, Cell::BLANK);
+            }
+            return;
+        }
 
-            let semantic = to_semantic_style(src.style);
-            let style = intern_style(
-                &mut screen.styles,
-                &mut screen.styles_gen,
-                style_ids,
-                resolver,
-                semantic,
-            );
-            let conceal = semantic.attrs & attrs::CONCEAL != 0;
-            let (content, width) = match &src.content {
-                CellContent::Empty | CellContent::WideSpacerHead => (0, 1),
-                CellContent::Char(ch) => (if conceal { 0 } else { *ch as u32 }, 1),
-                CellContent::WideChar(ch) => (if conceal { 0 } else { *ch as u32 }, 2),
-                CellContent::WideTail => {
-                    has_wide_tail = true;
-                    (0, 0)
-                }
-                CellContent::Cluster(cluster) => {
-                    let cluster_width = cluster.width.clamp(1, 2);
-                    if conceal || cluster.cps.is_empty() {
-                        (0, cluster_width)
-                    } else if cluster.cps.len() == 1 {
-                        (cluster.cps[0] as u32, cluster_width)
-                    } else {
-                        cluster_scratch.clear();
-                        cluster_scratch.extend(cluster.cps.iter().copied());
-                        let fallback = cluster.cps[0] as u32;
-                        let id = intern_cluster(clusters, cluster_ids, cluster_scratch, fallback);
-                        (id, cluster_width)
+        let mut has_wide_tail = false;
+        let mut last_src_sid = 0u16;
+        let mut last_dst_sid = 0u16;
+        let mut last_conceal = false;
+
+        for &src in &row_cells[..stored_len] {
+            let (style, conceal) = if src.style_id == last_src_sid {
+                (last_dst_sid, last_conceal)
+            } else if src.style_id == 0 {
+                last_src_sid = 0;
+                last_dst_sid = 0;
+                last_conceal = false;
+                (0, false)
+            } else {
+                let semantic = to_semantic_style(rv.style(src.style_id));
+                let dst_sid = intern_style(
+                    &mut screen.styles,
+                    &mut screen.styles_gen,
+                    style_ids,
+                    resolver,
+                    semantic,
+                );
+                let c = semantic.attrs & attrs::CONCEAL != 0;
+                last_src_sid = src.style_id;
+                last_dst_sid = dst_sid;
+                last_conceal = c;
+                (dst_sid, c)
+            };
+
+            let width = src.width();
+            let content = if width == 0 {
+                has_wide_tail = true;
+                0
+            } else if src.is_cluster() {
+                if conceal {
+                    0
+                } else {
+                    match rv.cluster(src.content) {
+                        Some(text) => {
+                            let mut chars = text.chars();
+                            match chars.next() {
+                                None => 0,
+                                Some(first) if chars.next().is_none() => first as u32,
+                                Some(first) => {
+                                    intern_cluster(clusters, cluster_ids, text, first as u32)
+                                }
+                            }
+                        }
+                        None => 0,
                     }
                 }
+            } else if conceal {
+                0
+            } else {
+                src.content
             };
+
             row_scratch.push(Cell {
                 content,
                 style,
@@ -1115,20 +1167,20 @@ impl Vt {
             let cols_usize = active.cols.min(usize::from(screen.cols));
 
             for y in 0..rows_usize {
-                let row_cells = &active.active[y].cells;
+                let rv = active.viewport_row(y);
+                if !rv.has_hyperlinks() {
+                    continue;
+                }
+                let row_cells = rv.cells();
                 let stored_len = row_cells.len().min(cols_usize);
                 let mut open: Option<(u16, u16, u32)> = None;
-                let mut prev_raw_id = 0u32;
 
-                for (x, cell) in row_cells[..stored_len].iter().enumerate() {
-                    let raw_id = if cell.hyperlink != 0 {
-                        cell.hyperlink
-                    } else if cell.content == CellContent::WideTail && x > 0 {
-                        prev_raw_id
+                for (x, &cell) in row_cells[..stored_len].iter().enumerate() {
+                    let raw_id = if cell.has_hyperlink() || cell.is_wide_tail() {
+                        rv.hyperlink_id(x)
                     } else {
                         0
                     };
-                    prev_raw_id = raw_id;
 
                     let mapped = if raw_id != 0 {
                         let idx = (raw_id - 1) as usize;
@@ -1201,6 +1253,28 @@ impl Vt {
 }
 
 #[inline]
+const fn to_mouse_tracking(tracking: VtMouseTracking) -> MouseTracking {
+    match tracking {
+        VtMouseTracking::Off => MouseTracking::Off,
+        VtMouseTracking::X10 => MouseTracking::X10,
+        VtMouseTracking::Normal => MouseTracking::Normal,
+        VtMouseTracking::Button => MouseTracking::Button,
+        VtMouseTracking::Any => MouseTracking::Any,
+    }
+}
+
+#[inline]
+const fn to_mouse_format(format: VtMouseFormat) -> MouseFormat {
+    match format {
+        VtMouseFormat::X10 => MouseFormat::X10,
+        VtMouseFormat::Utf8 => MouseFormat::Utf8,
+        VtMouseFormat::Sgr => MouseFormat::Sgr,
+        VtMouseFormat::Urxvt => MouseFormat::Urxvt,
+        VtMouseFormat::SgrPixels => MouseFormat::SgrPixels,
+    }
+}
+
+#[inline]
 fn style_color_to_spec(color: StyleColor) -> ColorSpec {
     match color {
         StyleColor::None => ColorSpec::Default,
@@ -1212,16 +1286,22 @@ fn style_color_to_spec(color: StyleColor) -> ColorSpec {
 #[inline]
 fn to_semantic_style(style: Style) -> SemanticStyle {
     let has_ul = style.flags.underline() != Underline::None;
-    let ul = if has_ul {
-        style_color_to_spec(style.underline_color)
+    let (ul, attrs_word) = if has_ul {
+        (
+            style_color_to_spec(style.underline_color),
+            style.wire_attrs(),
+        )
     } else {
-        ColorSpec::Default
+        (
+            ColorSpec::Default,
+            style.wire_attrs() & !attrs::UNDERLINE_COLOR,
+        )
     };
     SemanticStyle {
         fg: style_color_to_spec(style.fg_color),
         bg: style_color_to_spec(style.bg_color),
         ul,
-        attrs: resolve_attrs(style),
+        attrs: attrs_word,
     }
 }
 
@@ -1440,7 +1520,7 @@ fn unpack_rgb(packed: u32) -> Rgb {
 }
 
 fn apply_theme_baseline(terminal: &mut Terminal, theme: &Theme, reset_overrides: bool) {
-    let mut base_palette = term::color::default_palette();
+    let mut base_palette = default_palette();
     for (idx, &packed) in theme.palette.iter().enumerate() {
         base_palette[idx] = unpack_rgb(packed);
     }
@@ -1480,63 +1560,11 @@ fn apply_theme_baseline(terminal: &mut Terminal, theme: &Theme, reset_overrides:
     terminal.all_rows_dirty = true;
 }
 
-/// Map internal [`Style`] flags onto [`term_cells::attrs`] bit-for-bit.
-///
-/// Note: in the Ghostty/makepad `StyleFlags` word, bit 1 is `ITALIC` and bit 2
-/// is `FAINT`, whereas in `term_cells::attrs` (matching `core/cellAttrs.js`)
-/// bit 1 is `DIM` and bit 2 is `ITALIC`. Always map each bit by name.
-#[inline]
-fn resolve_attrs(style: Style) -> u16 {
-    let flags = style.flags;
-    let mut out = 0u16;
-    if flags.has(StyleFlags::BOLD) {
-        out |= attrs::BOLD;
-    }
-    if flags.has(StyleFlags::FAINT) {
-        out |= attrs::DIM;
-    }
-    if flags.has(StyleFlags::ITALIC) {
-        out |= attrs::ITALIC;
-    }
-    if flags.has(StyleFlags::BLINK) {
-        out |= attrs::BLINK;
-    }
-    if flags.has(StyleFlags::INVERSE) {
-        out |= attrs::INVERSE;
-    }
-    if flags.has(StyleFlags::INVISIBLE) {
-        out |= attrs::CONCEAL;
-    }
-    if flags.has(StyleFlags::STRIKETHROUGH) {
-        out |= attrs::STRIKE;
-    }
-    if flags.has(StyleFlags::OVERLINE) {
-        out |= attrs::OVERLINE;
-    }
-
-    let underline = flags.underline();
-    let underline_bits = match underline {
-        Underline::None => attrs::UNDERLINE_NONE,
-        Underline::Single => attrs::UNDERLINE_SINGLE,
-        Underline::Double => attrs::UNDERLINE_DOUBLE,
-        Underline::Curly => attrs::UNDERLINE_CURLY,
-        Underline::Dotted => attrs::UNDERLINE_DOTTED,
-        Underline::Dashed => attrs::UNDERLINE_DASHED,
-    };
-    out |= underline_bits << attrs::UNDERLINE_SHIFT;
-
-    // Match `TerminalEmulator.js`: `UNDERLINE_COLOR` is set only when an
-    // underline style is active AND `SGR 58` named a non-default colour.
-    if underline != Underline::None && style.underline_color != StyleColor::None {
-        out |= attrs::UNDERLINE_COLOR;
-    }
-    out
-}
-
-fn push_row_slice(row: &term::page::Row, lo: usize, hi: usize, out: &mut String) {
+fn push_row_slice(row: RowView<'_>, lo: usize, hi: usize, out: &mut String) {
+    let cells = row.cells();
     for x in lo..hi {
-        match row.cell(x) {
-            Some(cell) => cell.content.push_text(out),
+        match cells.get(x) {
+            Some(&cell) => row.push_cell_text(cell, out),
             None => out.push(' '),
         }
     }

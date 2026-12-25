@@ -210,13 +210,13 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   `{word: text}`, e.g. Webster's 1913 from glyph3d-js, linked in, not
   vendored) answer a selected word at once, before any agent
   (`definition_engine::dictionary`).
-- **Stage and its terminals** (`term-cells`, `glyph-unicode`, `glyph-vt`, `termd-client`,
+- **Stage and its terminals** (`term-cells`, `glyph-vt`, `termd-client`,
   `term-session`, `local-sock`, `fleet-client`, `glyph-motion`, `glyph-verify`, `glyph-sim`,
   `glyph-wm`,
   `glyph-port`, `glyph-ui`, `glyph-compose`, `glyph-wayland`, `glyph-plugin-abi`,
   `glyph-ui-live`, `glyph-host`): `docs/stage.md` has the
   crate map, what each owns and must not depend on, and how a terminal
-  reaches the screen. `crates/glyph-unicode/NOTICE`, `crates/glyph-vt/NOTICE`,
+  reaches the screen. `crates/glyph-vt/NOTICE`,
   `crates/glyph-motion/NOTICE`, `crates/glyph-verify/NOTICE`, `crates/glyph-sim/NOTICE`,
   `crates/glyph-ui/NOTICE`, and `crates/glyph-plugin-abi/NOTICE` hold the Unicode-3.0 and MIT
   third-party
@@ -235,8 +235,9 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
     simulation harness (`ChoiceSource`, `SimTape`, `SimClock`, `SimEnv`, two-tier crash-consistent
     `SimFs` with 512 B subsector write tears and cut sweeps, and partitionable virtual
     `SimNet`/`SimPoll`). No external dependencies, no real OS I/O, no GPU, no window.
-  - `crates/glyph-unicode` — zero-dependency UCD 15.1.0 display-width, grapheme-cluster,
-    and width-truncation tables shared by `glyph-vt`, `glyph-font`, and `glyph-ui`.
+  - `crates/glyph-vt` — thin `term-cells::Screen` adapter over upstream `g3d-vt` and
+    `glyph-unicode` (pinned from `g3d-termd` in root `Cargo.toml` alongside `g3d-wire`;
+    `glyph-font` and `glyph-ui` share the same upstream `glyph-unicode` UCD 15.1.0 tables).
   - `crates/glyph-font` — runtime TrueType / variable-TTF / OpenType-CFF font
     loader, Slug quadratic-curve encoder (`assets/atlas/FORMAT.md`), procedural
     cell sprites (box drawing, blocks, braille, legacy computing, powerline),

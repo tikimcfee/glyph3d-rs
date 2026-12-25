@@ -12,7 +12,7 @@
 # dir, the check scripts, and the docs.
 [workspace]
 resolver = "2"
-members = ["native", "glyph", "crates/local-sock", "crates/fleet-client", "crates/glyph-plugin-abi", "crates/glyph-unicode", "crates/glyph-text", "crates/glyph-config", "crates/glyph-gpu", "crates/glyph-scene-data", "crates/glyph-library", "crates/glyph-engine", "crates/agent-scene", "crates/glyph-field", "crates/glyph-field-derived", "crates/glyph-scene-graph", "crates/definition-engine", "crates/term-cells", "crates/termd-client", "crates/glyph-vt", "crates/term-session", "crates/glyph-font", "crates/glyph-layout", "crates/glyph-motion", "crates/glyph-verify", "crates/glyph-sim", "crates/glyph-wm", "crates/glyph-port", "crates/glyph-media", "crates/glyph-desk", "crates/glyph-ui", "crates/glyph-live-api", "crates/glyph-ui-live", "crates/glyph-compose", "crates/glyph-host", "crates/glyph-wayland"]
+members = ["native", "glyph", "crates/local-sock", "crates/fleet-client", "crates/glyph-plugin-abi", "crates/glyph-text", "crates/glyph-config", "crates/glyph-gpu", "crates/glyph-scene-data", "crates/glyph-library", "crates/glyph-engine", "crates/agent-scene", "crates/glyph-field", "crates/glyph-field-derived", "crates/glyph-scene-graph", "crates/definition-engine", "crates/term-cells", "crates/termd-client", "crates/glyph-vt", "crates/term-session", "crates/glyph-font", "crates/glyph-layout", "crates/glyph-motion", "crates/glyph-verify", "crates/glyph-sim", "crates/glyph-wm", "crates/glyph-port", "crates/glyph-media", "crates/glyph-desk", "crates/glyph-ui", "crates/glyph-live-api", "crates/glyph-ui-live", "crates/glyph-compose", "crates/glyph-host", "crates/glyph-wayland"]
 # The Zed-integration experiments are their OWN workspace
 # (experiments/Cargo.toml) where native's deps and Zed's graph unify in one
 # lock seeded from Zed's. `exclude` keeps directory-walking from claiming
@@ -44,8 +44,13 @@ agent-dp-wire = { git = "https://github.com/tikimcfee/rmuxai", rev = "eb4a01285d
 agent-manager-core = { git = "https://github.com/tikimcfee/rmuxai", rev = "eb4a01285d2e53ef6a1a6e9be295ce10bbb36efd" }
 agent-wire = { git = "https://github.com/tikimcfee/rmuxai", rev = "eb4a01285d2e53ef6a1a6e9be295ce10bbb36efd" }
 push-scan = { git = "https://github.com/tikimcfee/rmuxai", rev = "eb4a01285d2e53ef6a1a6e9be295ce10bbb36efd" }
-# Canonical g3d-termd wire protocol 1.16 crate (zero I/O, serde-only; g3d-termd main 84870f2).
-g3d-wire = { git = "https://github.com/tikimcfee/g3d-termd", rev = "84870f25b7210e9f37d799df1153e5b6146b563a" }
+# Canonical g3d-termd crates (g3d-termd main 57ccdad):
+# - g3d-wire: wire protocol 1.16 crate (zero I/O, serde-only)
+# - g3d-vt: pure-Rust zero-I/O VT emulator core (packed 8B cells, RowView, reflow)
+# - glyph-unicode: zero-dependency UCD 15.1.0 width & UAX #29 grapheme tables
+g3d-wire = { git = "https://github.com/tikimcfee/g3d-termd", rev = "57ccdad132ac3071d7315a510326309c4349c6c8" }
+g3d-vt = { git = "https://github.com/tikimcfee/g3d-termd", rev = "57ccdad132ac3071d7315a510326309c4349c6c8" }
+glyph-unicode = { git = "https://github.com/tikimcfee/g3d-termd", rev = "57ccdad132ac3071d7315a510326309c4349c6c8" }
 
 # The one place lint levels are set (2026-10-11); every member opts in with
 # `[lints] workspace = true`. cargo-build and cargo-clippy are zero-warning

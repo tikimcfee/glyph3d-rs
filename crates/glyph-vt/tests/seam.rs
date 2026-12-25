@@ -329,10 +329,14 @@ fn cursor_shapes_modes_alt_screen_mouse_priority_and_title() {
     assert!(!screen.cursor.blink);
     assert!(!screen.cursor.visible);
 
-    // Enter alternate screen (?1049h): clears grid, homes cursor, sets alt_screen = true.
-    vt.feed(b"\x1b[?1049h\x1b[?25halt-tui");
+    // Enter alternate screen (?1049h): saves cursor, clears grid, copies primary cursor
+    // position (6, 2) (matching xterm / Ghostty), and sets alt_screen = true.
+    vt.feed(b"\x1b[?1049h\x1b[?25h");
     vt.fill(&mut screen);
     assert!(screen.modes.alt_screen);
+    assert_eq!((screen.cursor.col, screen.cursor.row), (6, 2));
+    vt.feed(b"\x1b[Halt-tui");
+    vt.fill(&mut screen);
     assert_eq!(vt.row_text(0), "alt-tui");
 
     // Leave alternate screen (?1049l): restores primary grid and saved cursor position (6, 2).
