@@ -194,7 +194,7 @@ the integration tests — which is the build cargo-test runs, so the gate
 costs a parse. The realistic loss is a dropped `#[cfg(test)] mod tests;`:
 the file's tests stop existing, and until this gate only the cargo-test
 floor might have noticed, by count. `tests-mod-dropped` proves it. Until
-2026-10-26 it was `tools/check-orphans.sh` over cargo-modules, which loaded
+2026-10-26 it was a shell script over cargo-modules, which loaded
 the workspace again for each of its 9 targets (24 s after an edit, 48 s
 with nothing changed, measured under load) and could not check the
 renderer's bin (its modules live in the lib). Blind to a file reached only
@@ -241,7 +241,7 @@ the old check printing `PASS tests green` and the new one printing
 is a dropped `mod` declaration or an `#[ignore]` that outlives its reason,
 neither of which rustc says a word about. **This matters more than it looks**,
 because the pin that keeps the fixture corpus from silently shrinking
-(`native/src/fixture.rs`, 26 pipe, worded "update deliberately") lives inside
+(`crates/glyph-layout/src/fixture.rs`, 26 pipe, worded "update deliberately") lives inside
 this check.
 
 Two gates of their own became tests in this check on 2026-12-21:
@@ -260,7 +260,7 @@ Two gates of their own became tests in this check on 2026-12-21:
   the atlas trie (each fixture carries its own synthetic one), and to the parse except through the
   lanes computed from it.
 
-**hyper-oracle** (`--hyper-oracle-check`, `native/src/hyper_oracle.rs`; new
+**hyper-oracle** (`--hyper-oracle-check`, `crates/glyph-layout/src/hyper_oracle.rs`; new
 2026-10-09; **green** since the C10/C13 fix the same day, and over the paged
 fixtures too since the C14 fix, dd6fe01). HyperLayout —
 the production layout engine — against an oracle-backed reference:
@@ -691,7 +691,7 @@ and the union is not:
   is the atlas-verify gate now. What the atlas's curves DRAW is still seen by
   pixel-ab alone.)
 - **`--layout-mode library` renders in no golden view** (2026-10-10; a
-  probe, `native/src/library.rs`). Its arithmetic is held to the JS
+  probe, `crates/glyph-engine/src/glyph_scene/library.rs`). Its arithmetic is held to the JS
   scheme's numbers and its scene binding (group rows, page turns) by
   `library::tests`; its pixels, the page faces and the animation path past
   the group rows are seen by nothing. Candidate frames and the commands

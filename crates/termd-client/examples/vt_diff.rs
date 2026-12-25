@@ -1362,7 +1362,8 @@ fn build_20mb_source_corpus() -> Vec<u8> {
         "crates/glyph-vt/tests/seam.rs",
         "crates/glyph-vt/src/lib.rs",
         "crates/term-session/src/session.rs",
-        "crates/termd-client/src/client.rs",
+        "crates/termd-client/src/client/state.rs",
+        "crates/termd-client/src/client/handle.rs",
     ];
     let mut unit = Vec::with_capacity(256 * 1024);
     for path in seed_files {

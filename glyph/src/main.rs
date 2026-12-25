@@ -28,7 +28,9 @@ mod artifacts;
 mod bounded;
 mod build_env;
 mod bundle;
+mod check;
 mod dist;
+mod doc_refs;
 mod floor;
 mod gates;
 mod golden;
@@ -44,6 +46,7 @@ mod products;
 mod relax;
 mod release;
 mod schedule;
+mod stage_icon;
 mod test_build;
 mod thirdparty;
 mod worktree;
@@ -114,11 +117,19 @@ enum Cmd {
         #[arg(long)]
         inner: bool,
     },
+    /// Run the unified Rust check suite (fmt, clippy, doc-refs, nextest + test_floor,
+    /// doctest, cargo-doc, cargo-check-no-ui, orphans, clean-tree).
+    Check(crate::check::CheckArgs),
     /// The cargo-test floor (main's). `--raise`: run cargo-test and raise the floor to its
-    /// count, never lower; the landing lead runs it once per landed batch, on main.
+    /// count, never lower. `--set <N> --reason ...`: deliberately set the floor with an audit
+    /// comment in build.toml (e.g. after upstream test deduplication).
     Floor {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "set")]
         raise: bool,
+        #[arg(long, value_name = "N", requires = "reason")]
+        set: Option<u32>,
+        #[arg(long, value_name = "TEXT", requires = "set")]
+        reason: Option<String>,
     },
     /// Check build.toml is internally consistent.
     Validate,
@@ -528,7 +539,10 @@ fn main() -> ExitCode {
                 false
             }
         },
-        Cmd::Floor { raise } => crate::floor::cmd_floor(&m, raise),
+        Cmd::Check(args) => return crate::check::cmd_check(&m, &args),
+        Cmd::Floor { raise, set, reason } => {
+            crate::floor::cmd_floor(&m, raise, set, reason.as_deref())
+        }
         Cmd::Validate => {
             let problems = validate(&m);
             if problems.is_empty() {

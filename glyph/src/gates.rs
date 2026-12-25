@@ -53,6 +53,14 @@ fn cargo_cmd(name: Option<&str>) -> Option<&'static str> {
     })
 }
 
+pub(crate) fn gate_cargo_by_name(m: &Manifest, name: &str) -> bool {
+    let Some(g) = m.gate.iter().find(|g| g.name == name) else {
+        println!("FAIL  no gate named {name}");
+        return false;
+    };
+    gate_cargo(g)
+}
+
 fn gate_cargo(g: &Gate) -> bool {
     let Some(cmd) = cargo_cmd(g.cmd.as_deref()) else {
         println!("FAIL  {} has unknown cargo cmd {:?}", g.name, g.cmd);
@@ -642,13 +650,80 @@ fn dep_info_sources(text: &str) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+/// Returns true when `candidate` (`.../foo.rs`) is declared behind an inactive `#[cfg(...)]`
+/// `mod foo;` inside one of the package's already-compiled parent module files (`lib.rs`,
+/// `main.rs`, `<dir>/mod.rs`, or `<dir>.rs`), so cross-platform target_os modules (e.g.
+/// `#[cfg(target_os = "macos")] mod macos_vt;` on Linux) are not misreported as orphans.
+fn is_cfg_gated_mod(
+    candidate: &std::path::Path,
+    reached: &std::collections::BTreeSet<std::path::PathBuf>,
+    canon: &impl Fn(&std::path::Path) -> std::path::PathBuf,
+) -> bool {
+    let Some(stem) = candidate.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Some(parent_dir) = candidate.parent() else {
+        return false;
+    };
+    let mut parents = vec![
+        parent_dir.join("mod.rs"),
+        parent_dir.join("lib.rs"),
+        parent_dir.join("main.rs"),
+    ];
+    if let (Some(grand), Some(dir_name)) = (
+        parent_dir.parent(),
+        parent_dir.file_name().and_then(|s| s.to_str()),
+    ) {
+        parents.push(grand.join(format!("{dir_name}.rs")));
+    }
+    for parent in parents {
+        if !reached.contains(&canon(&parent)) {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(&parent) else {
+            continue;
+        };
+        if has_cfg_mod_decl(&src, stem) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_cfg_mod_decl(src: &str, mod_name: &str) -> bool {
+    let needle = format!("mod {mod_name};");
+    let lines: Vec<&str> = src.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        let is_decl = t == needle
+            || (t.ends_with(&needle) && t[..t.len() - needle.len()].trim().starts_with("pub"));
+        if !is_decl {
+            continue;
+        }
+        // Walk upward across attributes / doc comments looking for a `#[cfg(...)]`.
+        let mut j = i;
+        while j > 0 {
+            j -= 1;
+            let prev = lines[j].trim();
+            if prev.starts_with("#[cfg(") {
+                return true;
+            }
+            if prev.starts_with("#[") || prev.starts_with("//") || prev.is_empty() {
+                continue;
+            }
+            break;
+        }
+    }
+    false
+}
+
 /// A `.rs` file under a package's `src/` that no unit of the test build
 /// read: no `mod` reaches it, so rustc never compiled it and said nothing.
 /// The reach is rustc's own (each unit's dep-info), over every unit cargo
 /// test builds — lib, its cfg(test) harness, bins and theirs — so this needs
 /// no second analysis of the workspace (cargo-modules, 24-48 s a run until
 /// 2026-10-26) and covers the renderer's bin, which cargo-modules could not.
-fn gate_orphans() -> bool {
+pub(crate) fn gate_orphans() -> bool {
     let units = match test_build() {
         Ok(u) => u,
         Err(_) => {
@@ -662,7 +737,10 @@ fn gate_orphans() -> bool {
         (Vec<String>, std::collections::BTreeSet<std::path::PathBuf>),
     > = Default::default();
     let mut ok = true;
-    for u in units.iter().filter(|u| u.package_dir.starts_with(root())) {
+    for u in units
+        .iter()
+        .filter(|u| u.package_dir.starts_with(root()) && u.kind != "custom-build")
+    {
         let entry = packages.entry(u.package_dir.clone()).or_default();
         let Some(d) = u.dep_info() else {
             println!(
@@ -693,7 +771,7 @@ fn gate_orphans() -> bool {
         files_total += files.len();
         let orphans: Vec<_> = files
             .iter()
-            .filter(|f| !reached.contains(&canon(f)))
+            .filter(|f| !reached.contains(&canon(f)) && !is_cfg_gated_mod(f, reached, &canon))
             .collect();
         if orphans.is_empty() {
             println!(
@@ -875,6 +953,7 @@ pub(crate) fn run_gate(g: &Gate, m: &Manifest, inner: bool) -> bool {
         Kind::Cargo => gate_cargo(g),
         Kind::CargoTest => gate_cargo_test(m),
         Kind::Orphans => gate_orphans(),
+        Kind::DocRefs => crate::doc_refs::gate_doc_refs(),
         Kind::GoldenVerify => verify_golden(m, inner),
     }
 }
@@ -1021,6 +1100,22 @@ mod tests {
             .map(|p| root().join(p))
             .collect();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn cfg_gated_mod_recognizes_inactive_target_os_modules_and_rejects_unreferenced_files() {
+        let src = "\
+mod logging;
+#[cfg(target_os = \"macos\")]
+pub(crate) mod macos_display_link;
+#[cfg(target_os = \"macos\")]
+/// Platform video path.
+pub mod macos_vt;
+";
+        assert!(has_cfg_mod_decl(src, "macos_display_link"));
+        assert!(has_cfg_mod_decl(src, "macos_vt"));
+        assert!(!has_cfg_mod_decl(src, "logging"));
+        assert!(!has_cfg_mod_decl(src, "truly_orphaned"));
     }
 
     #[test]

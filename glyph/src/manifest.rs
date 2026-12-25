@@ -110,6 +110,7 @@ pub(crate) enum Kind {
     Cargo,
     CargoTest,
     Orphans,
+    DocRefs,
     GoldenVerify,
 }
 

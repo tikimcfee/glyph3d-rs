@@ -4,7 +4,7 @@ Moved out of `native/AGENTS.md` on 2026-12-05 (t37), unchanged.
 
 ## The layout seam
 
-Everything that lays glyphs out goes through `native/src/layout.rs`
+Everything that lays glyphs out goes through `crates/glyph-layout/src/layout.rs`
 (the layout seam). Read that module header before adding a backend or a
 caller; the short version:
 

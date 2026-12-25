@@ -42,7 +42,7 @@ Moved out of `native/AGENTS.md` on 2026-12-05 (t37).
 - `GLYPH_CULL_DEBUG=1` — at t=0.0 prints cull stats: visible draw ranges,
   instance count, backdrop count.
 - `GLYPH_LIBRARY_TIMING=1` — `--layout-mode library` (2026-10-10,
-  `native/src/library.rs`): one `LIBTIME` line per animated frame — nodes
+  `crates/glyph-engine/src/glyph_scene/library.rs`): one `LIBTIME` line per animated frame — nodes
   moved (dir and sheet local rows written), the CPU stages (`ease_ms`, the
   easing loop with its local-row writes; `note_ms`, noting the moved nodes
   for their deferred group rows and the tree cull), `local_bytes` (the local

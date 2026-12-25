@@ -58,7 +58,7 @@ project's build tool. Outside the repo, run the binary directly:
 
 The walker takes files whose extension is on a source list (about 60: Rust,
 JS/TS, Python, Go, C/C++, Markdown, JSON, TOML, WGSL, shell, ...; see
-`SOURCE_EXTENSIONS` in `native/src/repo/walk.rs`). It skips directories by
+`SOURCE_EXTENSIONS` in `crates/glyph-layout/src/repo/walk.rs`). It skips directories by
 NAME (`.git`, `node_modules`, `target`, `build`, `dist`, `out`, `tmp`, and a
 few more; `.gitignore` is not read), files over 10 MiB, and files that are
 not UTF-8. So extensionless files (`Makefile`, `Dockerfile`) and unlisted

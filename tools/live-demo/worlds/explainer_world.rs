@@ -248,7 +248,7 @@ fn emit_shared_plaza(h: Host<LiveCtx>) {
     // ── West Curved Colosseum: Actual Stage World Engine Source Files ────
     let engine_pages: [(&str, u32, u32, [f32; 4]); 6] = [
         ("crates/glyph-host/src/app/world.rs", 1, CODE_LINES, CYAN),
-        ("crates/glyph-host/src/app/world.rs", 285, CODE_LINES, CYAN),
+        ("crates/glyph-host/src/app/world.rs", 282, CODE_LINES, CYAN),
         (
             "crates/glyph-live-api/src/snapshots.rs",
             129,
@@ -257,7 +257,7 @@ fn emit_shared_plaza(h: Host<LiveCtx>) {
         ),
         (
             "crates/glyph-engine/src/glyph_scene/world.rs",
-            79,
+            64,
             CODE_LINES,
             AMBER,
         ),

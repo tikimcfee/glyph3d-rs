@@ -71,7 +71,7 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   Agent sessions come from rmuxai's `agent` CLI, the one reader of agent
   transcripts: `agent sessions --json` lists them (the F7 browser and the
   launcher), `agent transcript <session>` prints one session's events, and
-  `native/src/agent_transcript/` reads that stream (rmuxai's `docs/EVENTS.md`).
+  `crates/agent-scene/src/agent_transcript/` reads that stream (rmuxai's `docs/EVENTS.md`).
   Nothing in this tree parses a harness's transcript or scans its directories;
   where rmuxai looks is the launch config's `claude_projects_dir`,
   `agy_brain_dir` and `kimi_sessions_dir`, passed to it as its app config

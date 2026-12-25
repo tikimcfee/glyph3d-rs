@@ -337,7 +337,7 @@ fn scale_png(src: &Path, px: u32, dst: &Path) -> Result<(), String> {
 
 /// Writes `AppIcon.icns` and returns the 512-pixel PNG it holds.
 fn make_icon(
-    repo: &Path,
+    _repo: &Path,
     given: Option<&Path>,
     work: &Path,
     icns: &Path,
@@ -348,10 +348,7 @@ fn make_icon(
             return Err(format!("--icon {} does not exist", icon.display()))
         }
         Some(icon) => scale_png(icon, 1024, &master)?,
-        None => run(Command::new("python3")
-            .arg(repo.join("tools/gen_stage_icon.py"))
-            .args(["--size", "1024", "--out"])
-            .arg(&master))?,
+        None => crate::stage_icon::write_stage_icon(&master, 1024)?,
     }
     let iconset = work.join("AppIcon.iconset");
     fs::create_dir_all(&iconset).map_err(|e| format!("{}: {e}", iconset.display()))?;

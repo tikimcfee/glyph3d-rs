@@ -44,7 +44,7 @@ agent-dp-wire = { git = "https://github.com/tikimcfee/rmuxai", rev = "eb4a01285d
 agent-manager-core = { git = "https://github.com/tikimcfee/rmuxai", rev = "eb4a01285d2e53ef6a1a6e9be295ce10bbb36efd" }
 agent-wire = { git = "https://github.com/tikimcfee/rmuxai", rev = "eb4a01285d2e53ef6a1a6e9be295ce10bbb36efd" }
 push-scan = { git = "https://github.com/tikimcfee/rmuxai", rev = "eb4a01285d2e53ef6a1a6e9be295ce10bbb36efd" }
-# Canonical g3d-termd crates (g3d-termd main 57ccdad):
+# Canonical g3d-termd crates (g3d-termd main 519eba8):
 # - g3d-wire: wire protocol 1.16 crate (zero I/O, serde-only)
 # - g3d-vt: pure-Rust zero-I/O VT emulator core (packed 8B cells, RowView, reflow)
 # - glyph-unicode: zero-dependency UCD 15.1.0 width & UAX #29 grapheme tables

@@ -43,10 +43,6 @@ setup = { cmd = "cargo install --locked --root .pixi/cargo-tools naga-cli@30.0.1
 # doctests.
 test = { cmd = "cargo nextest run --workspace", env = { CI = "1" } }
 
-# The items of a Rust file with their exact start-end lines:
-# `pixi run outline native/src/layout_hyper/page.rs`.
-outline = { cmd = "ast-grep scan --rule tools/ast-grep/outline.yml --json=stream {{ file }} | python3 tools/ast-grep/outline.py", args = ["file"] }
-
 # A samply profile of a repo load (scan only, no window). Profiles the
 # argument, else $GLYPH_FLAGSHIP_REPO (the corpus benchmarks run on), else
 # this repo.

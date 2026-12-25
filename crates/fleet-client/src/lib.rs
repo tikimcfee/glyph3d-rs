@@ -14,6 +14,8 @@ pub mod transcript;
 #[cfg(test)]
 mod tests;
 
+pub use agent_manager_core;
+pub use agent_wire;
 pub use agent_wire::{RosterView, RosterViewEntry, SpawnRequest, SpawnResponse, OP_SEND, OP_SPAWN};
 pub use control::{
     control_socket_for, default_control_socket_path, find_agent_binary, ControlClient, ControlNote,

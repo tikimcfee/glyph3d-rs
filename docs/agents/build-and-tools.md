@@ -10,7 +10,7 @@ cargo test --workspace                    # every test binary + WGSL validation
 cargo run -p glyph -- validate            # build.toml against its schema
 ```
 
-The layout engine is `HyperLayout` (`native/src/layout_hyper.rs`): a parallel,
+The layout engine is `HyperLayout` (`crates/glyph-layout/src/layout_hyper.rs`): a parallel,
 cache-blocked CPU layout written with Rayon, writing the Derived field's
 slots into host blocks that are the field's chunks (device-direct emission,
 the Instanced field's, was retired with it on 2026-10-31).
@@ -363,8 +363,8 @@ Reading and editing, in order of preference (measured 2026-10-11,
   `rust-analyzer.toml` cannot move that check: rust-analyzer reads its flycheck
   config with no source root, which skips project files
   (`out/AGENT-TOOLING-2026-10-11.md`).
-- **`pixi run outline <file.rs>`**: every item with its exact start-end lines
-  (`tools/ast-grep/outline.yml`).
+- **`agent code outline <file.rs>`** (from `rmuxai`): every item with its exact start-end lines
+  (replaces the retired ast-grep outline helper).
 - **ast-grep** for syntactic sweeps and rewrites: a dry run by default, `-U`
   applies. Its matching is untyped (every `.records()`, whatever the receiver),
   and **it does not see inside macro or attribute token trees** (`assert!`,

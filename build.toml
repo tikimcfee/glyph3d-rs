@@ -584,6 +584,15 @@ compare = "every .rs file under each workspace package's src/ vs the union of th
 blind_to = "a file reached only under a cfg the host does not set (cfg(test) and the default features are compiled; target_os branches and non-default features are not); experiments/, its own workspace"
 
 [[gate]]
+name = "doc-refs"
+scope = "rust"
+tier = "merge"
+kind = "doc-refs"
+needs = []
+compare = "backticked repo paths in README.md, AGENTS.md, docs/**/*.md, pixi.toml, plus tools/live-demo/worlds/explainer_world.rs source-file line mounts and Cargo.toml cross-repo SHA comments"
+blind_to = "prose truth around valid file paths, non-backticked paths outside pixi.toml, and comments inside fenced code blocks"
+
+[[gate]]
 name = "cargo-test"
 scope = "rust"
 tier = "inner"
