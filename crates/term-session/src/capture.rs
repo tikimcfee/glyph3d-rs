@@ -3,7 +3,7 @@
 
 use glyph_vt::cell_width::char_width;
 use glyph_vt::{Theme, Vt};
-use term_cells::{Cell, LinkSpan, Screen};
+use term_cells::{Cell, LinkSpan, Screen, StyleEntry};
 
 /// Minimal deterministic 64-bit FNV-1a hasher for scrollback change detection.
 struct Fnv64(u64);
@@ -148,11 +148,12 @@ pub fn estimate_vt_line_cols(line: &str) -> usize {
     max_col
 }
 
-/// Parsed VT scrollback payload preserving styled cells, grapheme clusters, soft-wrap flags,
-/// `OSC 8` hyperlinks, and its deterministic content hash.
+/// Parsed VT scrollback payload preserving styled cells, style palette, grapheme clusters,
+/// soft-wrap flags, `OSC 8` hyperlinks, and its deterministic content hash.
 #[derive(Clone, Debug, Default)]
 pub struct ParsedScrollback {
     pub rows: Vec<Vec<Cell>>,
+    pub styles: Vec<StyleEntry>,
     pub clusters: Vec<String>,
     pub wrapped: Vec<bool>,
     pub hyperlinks: Vec<String>,
@@ -193,7 +194,8 @@ pub fn parse_vt_capture(text: &str, min_cols: u16, theme: &Theme) -> ParsedScrol
     for r in 0..num_rows {
         let mut row = screen.row(r).to_vec();
         while row.last().is_some_and(|c| {
-            c.content == 0 && c.bg == 0 && c.attrs == 0 && c.ul == 0 && c.width == 1
+            let st = screen.cell_style(c);
+            c.content == 0 && st.bg == 0 && st.attrs == 0 && st.ul == 0 && c.width == 1
         }) {
             row.pop();
         }
@@ -201,6 +203,7 @@ pub fn parse_vt_capture(text: &str, min_cols: u16, theme: &Theme) -> ParsedScrol
     }
     let hash = hash_scrollback(
         &rows,
+        &screen.styles,
         &screen.clusters,
         &screen.wrapped,
         &screen.hyperlinks,
@@ -208,6 +211,7 @@ pub fn parse_vt_capture(text: &str, min_cols: u16, theme: &Theme) -> ParsedScrol
     );
     ParsedScrollback {
         rows,
+        styles: screen.styles,
         clusters: screen.clusters,
         wrapped: screen.wrapped,
         hyperlinks: screen.hyperlinks,
@@ -216,11 +220,12 @@ pub fn parse_vt_capture(text: &str, min_cols: u16, theme: &Theme) -> ParsedScrol
     }
 }
 
-/// Deterministic 64-bit content hash of parsed scrollback rows, clusters, soft-wrap flags, and
-/// `OSC 8` links.
+/// Deterministic 64-bit content hash of parsed scrollback rows, style table, clusters, soft-wrap
+/// flags, and `OSC 8` links.
 #[must_use]
 pub fn hash_scrollback(
     rows: &[Vec<Cell>],
+    styles: &[StyleEntry],
     clusters: &[String],
     wrapped: &[bool],
     hyperlinks: &[String],
@@ -231,13 +236,16 @@ pub fn hash_scrollback(
     for row in rows {
         h.write_u64(row.len() as u64);
         for c in row {
-            let w0 = u64::from(c.content) | (u64::from(c.fg) << 32);
-            let w1 = u64::from(c.bg) | (u64::from(c.ul) << 32);
-            let w2 = (u64::from(c.attrs) << 8) | u64::from(c.width);
+            let w0 = u64::from(c.content) | (u64::from(c.style) << 32) | (u64::from(c.width) << 48);
             h.write_u64(w0);
-            h.write_u64(w1);
-            h.write_u64(w2);
         }
+    }
+    h.write_u64(styles.len() as u64);
+    for st in styles {
+        let w0 = u64::from(st.fg) | (u64::from(st.bg) << 32);
+        let w1 = u64::from(st.ul) | (u64::from(st.attrs) << 32);
+        h.write_u64(w0);
+        h.write_u64(w1);
     }
     h.write_u64(clusters.len() as u64);
     for cl in clusters {
@@ -389,8 +397,10 @@ mod tests {
     }
 
     #[test]
-    fn hash_scrollback_detects_wrapped_and_high_link_id_changes() {
+    fn hash_scrollback_detects_styles_wrapped_and_high_link_id_changes() {
         let rows = vec![vec![Cell::default()]];
+        let st_a = vec![StyleEntry::blank(term_cells::rgb(0xcc, 0xcc, 0xcc))];
+        let st_b = vec![StyleEntry::blank(term_cells::rgb(0x11, 0x22, 0x33))];
         let span_lo = vec![LinkSpan {
             row: 0,
             start_col: 0,
@@ -403,11 +413,31 @@ mod tests {
             end_col: 1,
             link_id: 1 | (1 << 17),
         }];
-        let h_base = hash_scrollback(&rows, &[], &[false], &[], &span_lo);
-        let h_wrap = hash_scrollback(&rows, &[], &[true], &[], &span_lo);
-        let h_link = hash_scrollback(&rows, &[], &[false], &[], &span_hi);
+        let h_base = hash_scrollback(&rows, &st_a, &[], &[false], &[], &span_lo);
+        let h_style = hash_scrollback(&rows, &st_b, &[], &[false], &[], &span_lo);
+        let h_wrap = hash_scrollback(&rows, &st_a, &[], &[true], &[], &span_lo);
+        let h_link = hash_scrollback(&rows, &st_a, &[], &[false], &[], &span_hi);
+        assert_ne!(h_base, h_style, "style palette change must affect hash");
         assert_ne!(h_base, h_wrap, "wrapped flag must affect hash");
         assert_ne!(h_base, h_link, "upper 16 bits of link_id must affect hash");
+    }
+
+    #[test]
+    fn parse_vt_capture_keeps_styled_trailing_blanks_and_populates_styles() {
+        let theme = Theme::default();
+        // ECH (`CSI 3 X`) erases 3 blank cells (`content == 0`) with BCE blue background,
+        // followed by unstyled blank cells (`content == 0, bg == 0`) out to column 20.
+        let parsed = parse_vt_capture("hi\x1b[44m\x1b[3X\x1b[0m", 20, &theme);
+        assert_eq!(parsed.rows.len(), 1);
+        assert_eq!(
+            parsed.rows[0].len(),
+            5,
+            "bg-filled blanks must not be trimmed"
+        );
+        assert_eq!(parsed.rows[0][4].content, 0);
+        assert!(parsed.styles.len() >= 2);
+        let fill_style = parsed.styles[usize::from(parsed.rows[0][4].style)];
+        assert_eq!(fill_style.bg, theme.palette[4]);
     }
 
     #[test]

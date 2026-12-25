@@ -78,9 +78,11 @@ fn assert_screens_equal(name: &str, mode_label: &str, expected: &Screen, actual:
                 actual.content_str(a),
                 "{name} ({mode_label}): content text differs at ({col}, {row})"
             );
+            let es = expected.cell_style(e);
+            let as_ = actual.cell_style(a);
             assert_eq!(
-                (e.fg, e.bg, e.ul, e.attrs, e.width),
-                (a.fg, a.bg, a.ul, a.attrs, a.width),
+                (es.fg, es.bg, es.ul, es.attrs, e.width),
+                (as_.fg, as_.bg, as_.ul, as_.attrs, a.width),
                 "{name} ({mode_label}): cell style/width differs at ({col}, {row})"
             );
         }

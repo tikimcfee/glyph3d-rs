@@ -1,32 +1,62 @@
-//! Protocol 1.11 `CELLS` (`0x86`) consumer: the semantic cell mirror behind a `mode: "cells"`
-//! session.
+//! Protocol 1.11 `CELLS` (`0x86`) consumer: the style-indexed cell consumer behind a
+//! `mode: "cells"` session.
 //!
 //! `g3d-termd` owns VT parsing; a cells subscription receives its visible grid as `CELLS`
 //! frames carrying *semantic* colors (theme default, palette index, or RGB) and style bits.
-//! [`CellsState`] keeps one compact [`SemanticCell`] per grid cell (~20 B) so a local
-//! [`Theme`] switch, `bold_is_bright`, an OSC 4/10/11/12 override change (`HAS_COLORS`) or
-//! DECSCNM (`REVERSE_VIDEO`) re-resolves the whole [`Screen`] at zero round trips.
+//! [`CellsState`] writes compact 8-byte [`Cell`]s and [`StyleEntry`] palettes directly into
+//! [`Screen`], storing each style's [`SemanticStyle`] alongside its resolved sRGB colours so a
+//! local [`Theme`] switch, `bold_is_bright`, an OSC 4/10/11/12 override change (`HAS_COLORS`) or
+//! DECSCNM (`REVERSE_VIDEO`) re-resolves [`Screen::styles`] in place in `O(styles.len())` at
+//! zero round trips.
 //!
-//! Resolution is cell-for-cell `glyph-vt`'s (`Vt::fill` / `resolve_styled_cell`):
+//! Resolution is cell-for-cell `glyph-vt`'s (both share [`term_cells::StyleResolver`]):
 //! - the 256-color palette is the theme's 16 colors, the xterm 6×6×6 cube and the gray ramp,
 //!   overlaid by the program's OSC 4 entries;
 //! - panel fg/bg are the OSC 10/11 overrides or the theme's, swapped under DECSCNM;
 //! - `fg` Default → panel fg, palette `0..8` brightened under bold when `bold_is_bright`;
 //!   `bg` Default → `0` (no fill); `ul` only under an active underline with a named color;
 //! - INVERSE swaps after that, CONCEAL blanks the content, a wide tail copies its head's style;
-//! - blank and omitted cells are `default_resolved_cell` (`fg = panel fg`, everything else 0).
+//! - blank and omitted cells are [`Cell::BLANK`] (`style = 0`, `SemanticStyle::BLANK`).
 //!
-//! Ordering and recovery: deltas must carry `frame_id == last + 1` at the mirror's size. A gap,
+//! Ordering and recovery: deltas must carry `frame_id == last + 1` at the screen's size. A gap,
 //! a size mismatch or an undecodable payload logs loudly and asks for exactly one `Op::Repaint`
 //! ([`CellsStep::RequestRepaint`]); deltas are then dropped until the next `FULL` frame.
 
 use crate::session::ScreenFillDelta;
 use glyph_vt::Theme;
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
-use term_cells::{attrs, rgb, Cell, Cursor, CursorShape, LinkSpan, Screen, CLUSTER_BASE};
+use std::hash::BuildHasher;
+use term_cells::{
+    attrs, diff_row_span, rgb, union_col_span, Cell, ColorSpec as CellColorSpec, Cursor,
+    CursorShape, LinkSpan, Screen, SemanticStyle, StyleEntry, StyleResolver, CLUSTER_BASE,
+};
 use termd_client::cells::{
-    decode_cells, CellsFrame, ColorOverrides, ColorSpec, ScrollShift, WireCursorShape, WireStyle,
-    CELLS_CLUSTER_BASE,
+    cell_attrs, decode_cells, CellsFrame, ColorOverrides, ColorSpec, ScrollShift, WireCursorShape,
+    WireStyle, CELLS_CLUSTER_BASE,
+};
+
+// Compile-time contract (C1): `term_cells::attrs` and `CLUSTER_BASE` MUST remain bit-for-bit
+// identical to the wire codec's `termd_client::cells::cell_attrs` and `CELLS_CLUSTER_BASE`.
+const _: () = {
+    assert!(attrs::BOLD == cell_attrs::BOLD);
+    assert!(attrs::DIM == cell_attrs::DIM);
+    assert!(attrs::ITALIC == cell_attrs::ITALIC);
+    assert!(attrs::BLINK == cell_attrs::BLINK);
+    assert!(attrs::INVERSE == cell_attrs::INVERSE);
+    assert!(attrs::CONCEAL == cell_attrs::CONCEAL);
+    assert!(attrs::STRIKE == cell_attrs::STRIKE);
+    assert!(attrs::OVERLINE == cell_attrs::OVERLINE);
+    assert!(attrs::UNDERLINE_SHIFT == cell_attrs::UNDERLINE_SHIFT);
+    assert!(attrs::UNDERLINE_MASK == cell_attrs::UNDERLINE_MASK);
+    assert!(attrs::UNDERLINE_COLOR == cell_attrs::UNDERLINE_COLOR);
+    assert!(attrs::UNDERLINE_NONE == cell_attrs::UNDERLINE_NONE);
+    assert!(attrs::UNDERLINE_SINGLE == cell_attrs::UNDERLINE_SINGLE);
+    assert!(attrs::UNDERLINE_DOUBLE == cell_attrs::UNDERLINE_DOUBLE);
+    assert!(attrs::UNDERLINE_CURLY == cell_attrs::UNDERLINE_CURLY);
+    assert!(attrs::UNDERLINE_DOTTED == cell_attrs::UNDERLINE_DOTTED);
+    assert!(attrs::UNDERLINE_DASHED == cell_attrs::UNDERLINE_DASHED);
+    assert!(CLUSTER_BASE == CELLS_CLUSTER_BASE);
 };
 
 /// Most multi-codepoint clusters interned into [`Screen::clusters`] (`glyph-vt`'s limit); past
@@ -34,145 +64,66 @@ use termd_client::cells::{
 const CLUSTER_LIMIT: usize = 65_536;
 /// Interned clusters below this count are never compacted.
 const CLUSTER_COMPACT_MIN: usize = 4096;
+/// Style table size at which unused styles are compacted on deltas.
+const STYLE_COMPACT_MIN: usize = 4096;
 /// Maximum total grid cells accepted by the viewer mirror (2 Mi cells, matching the 16 MiB
 /// wire frame ceiling at 8 B/cell; bounds untrusted 52-byte `4096x4096` FULL allocation bombs).
 const MAX_VIEWER_CELLS: usize = 2 * 1024 * 1024;
 
-/// One grid cell as the daemon described it, before theme resolution.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SemanticCell {
-    /// `0`, a Unicode scalar, or `CLUSTER_BASE + index` into [`Screen::clusters`] (already
-    /// interned; `0` under CONCEAL).
-    pub(crate) content: u32,
-    pub(crate) fg: ColorSpec,
-    pub(crate) bg: ColorSpec,
-    pub(crate) ul: ColorSpec,
-    pub(crate) attrs: u16,
-    pub(crate) width: u8,
+/// Hash-bucket index over an external `Vec<String>` that eliminates double `String` allocations
+/// when interning grapheme clusters or hyperlink URIs.
+#[derive(Default)]
+struct StrIndex {
+    hasher: RandomState,
+    primary: HashMap<u64, u32>,
+    collisions: Vec<(u64, u32)>,
 }
 
-impl SemanticCell {
-    pub(crate) const BLANK: Self = Self {
-        content: 0,
-        fg: ColorSpec::Default,
-        bg: ColorSpec::Default,
-        ul: ColorSpec::Default,
-        attrs: 0,
-        width: 1,
-    };
-}
-
-/// Theme + overrides resolved into the colors a [`Cell`] carries.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Resolver {
-    palette: [u32; 256],
-    panel_fg: u32,
-    panel_bg: u32,
-    cursor_color: u32,
-    bold_is_bright: bool,
-}
-
-impl Resolver {
-    fn new(theme: &Theme, overrides: &ColorOverrides, reverse_video: bool) -> Self {
-        let mut palette = base_palette(theme);
-        for p in &overrides.palette {
-            palette[usize::from(p.idx)] = rgb(p.r, p.g, p.b);
-        }
-        let fg = match overrides.fg {
-            ColorSpec::Rgb(r, g, b) => rgb(r, g, b),
-            _ => opaque(theme.fg),
-        };
-        let bg = match overrides.bg {
-            ColorSpec::Rgb(r, g, b) => rgb(r, g, b),
-            _ => opaque(theme.bg),
-        };
-        let (panel_fg, panel_bg) = if reverse_video { (bg, fg) } else { (fg, bg) };
-        let cursor_color = match overrides.cursor {
-            ColorSpec::Rgb(r, g, b) => rgb(r, g, b),
-            _ if theme.cursor >> 24 != 0 => opaque(theme.cursor),
-            _ => 0,
-        };
-        Self {
-            palette,
-            panel_fg,
-            panel_bg,
-            cursor_color,
-            bold_is_bright: theme.bold_is_bright,
-        }
+impl StrIndex {
+    #[inline]
+    fn hash_str(&self, s: &str) -> u64 {
+        self.hasher.hash_one(s)
     }
 
-    fn blank(&self) -> Cell {
-        Cell {
-            content: 0,
-            fg: self.panel_fg,
-            bg: 0,
-            ul: 0,
-            attrs: 0,
-            width: 1,
-            _pad: 0,
+    #[inline]
+    fn get_with_hash(&self, table: &[String], hash: u64, s: &str) -> Option<u32> {
+        let &first = self.primary.get(&hash)?;
+        if table.get(first as usize).is_some_and(|t| t == s) {
+            return Some(first);
         }
-    }
-
-    fn color(&self, spec: ColorSpec) -> Option<u32> {
-        match spec {
-            ColorSpec::Default => None,
-            ColorSpec::Palette(i) => Some(self.palette[usize::from(i)]),
-            ColorSpec::Rgb(r, g, b) => Some(rgb(r, g, b)),
-        }
-    }
-
-    fn resolve(&self, sc: &SemanticCell) -> Cell {
-        let mut cell_attrs = sc.attrs & !attrs::UNDERLINE_COLOR;
-        let has_ul_color =
-            attrs::underline(sc.attrs) != attrs::UNDERLINE_NONE && sc.ul != ColorSpec::Default;
-        if has_ul_color {
-            cell_attrs |= attrs::UNDERLINE_COLOR;
-        }
-        let bold = cell_attrs & attrs::BOLD != 0;
-        let mut fg = match sc.fg {
-            ColorSpec::Palette(i) if self.bold_is_bright && bold && i < 8 => {
-                self.palette[usize::from(i) + 8]
+        for &(h, idx) in &self.collisions {
+            if h == hash && table.get(idx as usize).is_some_and(|t| t == s) {
+                return Some(idx);
             }
-            spec => self.color(spec).unwrap_or(self.panel_fg),
-        };
-        let mut bg = self.color(sc.bg).unwrap_or(0);
-        let ul = if has_ul_color {
-            self.color(sc.ul).unwrap_or(0)
-        } else {
-            0
-        };
-        if cell_attrs & attrs::INVERSE != 0 {
-            let text_color = if bg != 0 { bg } else { self.panel_bg };
-            bg = fg;
-            fg = text_color;
         }
-        Cell {
-            content: if cell_attrs & attrs::CONCEAL != 0 {
-                0
-            } else {
-                sc.content
-            },
-            fg,
-            bg,
-            ul,
-            attrs: cell_attrs,
-            width: sc.width,
-            _pad: 0,
+        None
+    }
+
+    #[inline]
+    fn insert_hash(&mut self, hash: u64, idx: u32) {
+        if let std::collections::hash_map::Entry::Vacant(v) = self.primary.entry(hash) {
+            v.insert(idx);
+        } else {
+            self.collisions.push((hash, idx));
         }
     }
 
-    /// Resolves one semantic row into `out`, copying each wide head's style onto its tail
-    /// (`glyph-vt` `resolve_row`).
-    fn resolve_row(&self, row: &[SemanticCell], out: &mut Vec<Cell>) {
-        out.clear();
-        out.extend(row.iter().map(|sc| self.resolve(sc)));
-        for x in 1..out.len() {
-            if out[x].width == 0 && out[x - 1].width == 2 {
-                out[x] = Cell {
-                    content: 0,
-                    width: 0,
-                    ..out[x - 1]
-                };
+    #[inline]
+    fn len(&self) -> usize {
+        self.primary.len() + self.collisions.len()
+    }
+
+    fn clear(&mut self) {
+        self.primary.clear();
+        self.collisions.clear();
+    }
+
+    fn rebuild(&mut self, table: &[String]) {
+        self.clear();
+        for (i, text) in table.iter().enumerate() {
+            let h = self.hash_str(text);
+            if self.get_with_hash(table, h, text).is_none() {
+                self.insert_hash(h, i as u32);
             }
         }
     }
@@ -183,31 +134,138 @@ const fn opaque(c: u32) -> u32 {
     c | 0xff00_0000
 }
 
-/// `glyph-vt`'s base palette: the theme's 16 colors, the xterm 6×6×6 cube, the gray ramp.
-fn base_palette(theme: &Theme) -> [u32; 256] {
-    let mut p = [0u32; 256];
-    for (dst, &src) in p.iter_mut().zip(theme.palette.iter()) {
-        *dst = opaque(src);
+#[inline]
+const fn wire_color_to_cell(spec: ColorSpec) -> CellColorSpec {
+    match spec {
+        ColorSpec::Default => CellColorSpec::Default,
+        ColorSpec::Palette(i) => CellColorSpec::Palette(i),
+        ColorSpec::Rgb(r, g, b) => CellColorSpec::Rgb(r, g, b),
     }
-    let level = |v: usize| -> u8 {
-        if v == 0 {
-            0
-        } else {
-            (v * 40 + 55) as u8
-        }
+}
+
+#[inline]
+const fn wire_style_to_semantic(s: &WireStyle) -> SemanticStyle {
+    let has_ul = attrs::underline(s.attrs) != attrs::UNDERLINE_NONE;
+    let ul = if has_ul {
+        wire_color_to_cell(s.ul)
+    } else {
+        CellColorSpec::Default
     };
-    for r in 0..6usize {
-        for g in 0..6usize {
-            for b in 0..6usize {
-                p[16 + r * 36 + g * 6 + b] = rgb(level(r), level(g), level(b));
-            }
+    let mut cell_attrs = s.attrs & !attrs::UNDERLINE_COLOR;
+    if has_ul && !matches!(ul, CellColorSpec::Default) {
+        cell_attrs |= attrs::UNDERLINE_COLOR;
+    }
+    SemanticStyle {
+        fg: wire_color_to_cell(s.fg),
+        bg: wire_color_to_cell(s.bg),
+        ul,
+        attrs: cell_attrs,
+    }
+}
+
+fn build_resolver(theme: &Theme, overrides: &ColorOverrides, reverse_video: bool) -> StyleResolver {
+    let mut palette = StyleResolver::base_palette_from_ansi16(&theme.palette);
+    for p in &overrides.palette {
+        palette[usize::from(p.idx)] = rgb(p.r, p.g, p.b);
+    }
+    let fg = match overrides.fg {
+        ColorSpec::Rgb(r, g, b) => rgb(r, g, b),
+        _ => opaque(theme.fg),
+    };
+    let bg = match overrides.bg {
+        ColorSpec::Rgb(r, g, b) => rgb(r, g, b),
+        _ => opaque(theme.bg),
+    };
+    let (panel_fg, panel_bg) = if reverse_video { (bg, fg) } else { (fg, bg) };
+    let cursor_color = match overrides.cursor {
+        ColorSpec::Rgb(r, g, b) => rgb(r, g, b),
+        _ if theme.cursor >> 24 != 0 => opaque(theme.cursor),
+        _ => 0,
+    };
+    StyleResolver {
+        palette,
+        panel_fg,
+        panel_bg,
+        cursor_color,
+        bold_is_bright: theme.bold_is_bright,
+    }
+}
+
+#[inline]
+fn style_resolved_eq(a: StyleEntry, b: StyleEntry) -> bool {
+    a.fg == b.fg && a.bg == b.bg && a.ul == b.ul && a.attrs == b.attrs
+}
+
+#[inline]
+fn style_at(styles: &[StyleEntry], idx: u16, fallback_fg: u32) -> StyleEntry {
+    styles
+        .get(usize::from(idx))
+        .copied()
+        .unwrap_or_else(|| StyleEntry::blank(fallback_fg))
+}
+
+#[inline]
+fn intern_style(
+    styles: &mut Vec<StyleEntry>,
+    styles_gen: &mut u64,
+    style_ids: &mut HashMap<SemanticStyle, u16>,
+    resolver: &StyleResolver,
+    semantic: SemanticStyle,
+) -> u16 {
+    if semantic == SemanticStyle::BLANK {
+        return 0;
+    }
+    if let Some(&idx) = style_ids.get(&semantic) {
+        return idx;
+    }
+    if styles.len() >= usize::from(u16::MAX) {
+        return 0;
+    }
+    let idx = styles.len() as u16;
+    styles.push(resolver.resolve(semantic));
+    *styles_gen = styles_gen.wrapping_add(1);
+    style_ids.insert(semantic, idx);
+    idx
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "compares next vs prev row across differing style tables"
+)]
+fn diff_row_span_resolved(
+    next: &[Cell],
+    prev: &[Cell],
+    new_styles: &[StyleEntry],
+    old_styles: &[StyleEntry],
+    new_fg: u32,
+    old_fg: u32,
+    next_wrapped: bool,
+    prev_wrapped: bool,
+) -> (u16, u16) {
+    let cols = next.len();
+    debug_assert_eq!(cols, prev.len());
+    let differs = |x: usize| -> bool {
+        let a = next[x];
+        let b = prev[x];
+        a != b
+            || !style_resolved_eq(
+                style_at(new_styles, a.style, new_fg),
+                style_at(old_styles, b.style, old_fg),
+            )
+    };
+    let mut span = (0u16, 0u16);
+    if let Some(lo) = (0..cols).find(|&x| differs(x)) {
+        let hi_inclusive = (lo..cols).rev().find(|&x| differs(x)).unwrap_or(lo);
+        let mut hi = hi_inclusive + 1;
+        if hi < cols && (next[hi_inclusive].width == 2 || prev[hi_inclusive].width == 2) {
+            hi += 1;
         }
+        span = (lo as u16, hi as u16);
     }
-    for i in 0..24usize {
-        let v = (i * 10 + 8) as u8;
-        p[232 + i] = rgb(v, v, v);
+    if next_wrapped != prev_wrapped && cols > 0 {
+        span = union_col_span(span, ((cols - 1) as u16, cols as u16));
     }
-    p
+    span
 }
 
 /// What one received `CELLS` payload did.
@@ -236,14 +294,13 @@ pub(crate) struct Applied {
     pub(crate) fill: ScreenFillDelta,
 }
 
-/// The per-session semantic mirror of a `mode: "cells"` subscription (single writer: the
-/// session worker thread).
+/// The per-session style-indexed `mode: "cells"` consumer (single writer: the session worker
+/// thread). Writes 8 B [`Cell`]s and [`StyleEntry`] palettes directly into [`Screen`].
 pub(crate) struct CellsState {
     cols: u16,
     rows: u16,
     color_overrides: ColorOverrides,
     reverse_video: bool,
-    cells: Vec<SemanticCell>,
     pub(crate) last_frame_id: Option<u64>,
     /// `seq` of the last live frame counted into `bytes_parsed`.
     pub(crate) last_cells_seq: Option<u64>,
@@ -256,10 +313,19 @@ pub(crate) struct CellsState {
     /// Consecutive decode/ceiling failures since the last successfully applied frame.
     consecutive_decode_failures: u32,
     theme: Theme,
-    resolver: Resolver,
-    /// Interned cluster text → `CLUSTER_BASE + index` into [`Screen::clusters`].
-    cluster_ids: HashMap<String, u32>,
-    /// `screen.clusters.len()` as this mirror last left it; any other length means someone else
+    resolver: StyleResolver,
+    /// Interned [`SemanticStyle`] → index into [`Screen::styles`] (`0` is always `BLANK`).
+    style_ids: HashMap<SemanticStyle, u16>,
+    /// `(screen.styles_gen, screen.styles.len())` as this consumer last left them.
+    styles_gen: u64,
+    styles_len: usize,
+    /// True whenever `self.resolver` changed since `screen.styles` was last resolved for it
+    /// (for example, `re_resolve_theme` called while `!self.mirrors(screen)` during a resync).
+    styles_resolver_dirty: bool,
+    style_compact_min: usize,
+    /// Hash-bucket index over [`Screen::clusters`] (no duplicated `String` keys).
+    cluster_ids: StrIndex,
+    /// `screen.clusters.len()` as this consumer last left it; any other length means someone else
     /// (`glyph-vt`, a disconnect clear) rewrote the list and the interning map is stale.
     clusters_len: usize,
     /// True once any cluster-bearing cell has been overwritten or scrolled off since the last
@@ -267,24 +333,29 @@ pub(crate) struct CellsState {
     clusters_dropped: bool,
     cluster_limit: usize,
     cluster_compact_min: usize,
-    /// Interned hyperlink URI → index into [`Screen::hyperlinks`] (`O(1)` delta lookup).
-    hyperlink_ids: HashMap<String, u32>,
-    /// `screen.hyperlinks.len()` as this mirror last left it.
+    /// Hash-bucket index over [`Screen::hyperlinks`] (no duplicated `String` keys).
+    hyperlink_ids: StrIndex,
+    /// `screen.hyperlinks.len()` as this consumer last left it.
     hyperlinks_len: usize,
     row_scratch: Vec<Cell>,
     rewritten_scratch: Vec<(u16, u16)>,
+    old_styles_scratch: Vec<StyleEntry>,
+    style_changed_scratch: Vec<bool>,
+    wire_style_map_scratch: Vec<Option<u16>>,
+    cluster_map_scratch: Vec<Option<u32>>,
 }
 
 impl CellsState {
     pub(crate) fn new(theme: &Theme) -> Self {
         let color_overrides = ColorOverrides::default();
+        let mut style_ids = HashMap::new();
+        style_ids.insert(SemanticStyle::BLANK, 0);
         Self {
             cols: 0,
             rows: 0,
-            resolver: Resolver::new(theme, &color_overrides, false),
+            resolver: build_resolver(theme, &color_overrides, false),
             color_overrides,
             reverse_video: false,
-            cells: Vec::new(),
             last_frame_id: None,
             last_cells_seq: None,
             sync_active: false,
@@ -292,33 +363,46 @@ impl CellsState {
             lag_resync_pending: false,
             consecutive_decode_failures: 0,
             theme: theme.clone(),
-            cluster_ids: HashMap::new(),
+            style_ids,
+            styles_gen: 0,
+            styles_len: 0,
+            styles_resolver_dirty: true,
+            style_compact_min: STYLE_COMPACT_MIN,
+            cluster_ids: StrIndex::default(),
             clusters_len: 0,
             clusters_dropped: false,
             cluster_limit: CLUSTER_LIMIT,
             cluster_compact_min: CLUSTER_COMPACT_MIN,
-            hyperlink_ids: HashMap::new(),
+            hyperlink_ids: StrIndex::default(),
             hyperlinks_len: 0,
             row_scratch: Vec::new(),
             rewritten_scratch: Vec::new(),
+            old_styles_scratch: Vec::new(),
+            style_changed_scratch: Vec::new(),
+            wire_style_map_scratch: Vec::new(),
+            cluster_map_scratch: Vec::new(),
         }
     }
 
-    /// Forgets the stream position and the mirror (leaving `Live`, or falling back to raw):
+    /// Forgets the stream position and interning caches (leaving `Live`, or falling back to raw):
     /// the next frame must be a `FULL`.
     pub(crate) fn reset(&mut self) {
         self.cols = 0;
         self.rows = 0;
-        self.cells.clear();
         self.color_overrides = ColorOverrides::default();
         self.reverse_video = false;
-        self.resolver = Resolver::new(&self.theme, &self.color_overrides, false);
+        self.resolver = build_resolver(&self.theme, &self.color_overrides, false);
         self.last_frame_id = None;
         self.last_cells_seq = None;
         self.sync_active = false;
         self.awaiting_resync = false;
         self.lag_resync_pending = false;
         self.consecutive_decode_failures = 0;
+        self.style_ids.clear();
+        self.style_ids.insert(SemanticStyle::BLANK, 0);
+        self.styles_gen = 0;
+        self.styles_len = 0;
+        self.styles_resolver_dirty = true;
         self.cluster_ids.clear();
         self.clusters_len = 0;
         self.clusters_dropped = false;
@@ -434,9 +518,11 @@ impl CellsState {
             shape: match h.cursor_shape() {
                 Some(WireCursorShape::Bar) => CursorShape::Bar,
                 Some(WireCursorShape::Underline) => CursorShape::Underline,
+                Some(WireCursorShape::BlockHollow) => CursorShape::BlockHollow,
                 _ => CursorShape::Block,
             },
             blink: h.cursor_blink(),
+            wide_tail: h.cursor_wide_tail(),
         };
         let mut meta_changed = self.store_defaults(screen);
         if screen.cursor != cursor {
@@ -448,6 +534,8 @@ impl CellsState {
         }
         self.clusters_len = screen.clusters.len();
         self.hyperlinks_len = screen.hyperlinks.len();
+        self.styles_gen = screen.styles_gen;
+        self.styles_len = screen.styles.len();
         CellsStep::Applied(Applied {
             full: h.is_full(),
             view: h.is_view(),
@@ -458,32 +546,35 @@ impl CellsState {
         })
     }
 
-    /// Re-resolves the whole screen under `theme` (0 RTT). Returns the fill delta when any
-    /// cell or default color changed.
+    /// Re-resolves [`Screen::styles`] in place under `theme` in `O(styles.len())` (0 RTT).
+    /// Returns the fill delta when any cell's resolved style or default color changed.
     pub(crate) fn re_resolve_theme(
         &mut self,
         theme: &Theme,
         screen: &mut Screen,
     ) -> Option<ScreenFillDelta> {
         self.theme = theme.clone();
-        let next = Resolver::new(&self.theme, &self.color_overrides, self.reverse_video);
+        let next = build_resolver(&self.theme, &self.color_overrides, self.reverse_video);
         if next == self.resolver {
             return None;
         }
         self.resolver = next;
+        self.styles_resolver_dirty = true;
         if !self.mirrors(screen) {
             return None;
         }
+        self.adopt_styles(screen);
         let gen0 = screen.generation;
         let mut rewritten = std::mem::take(&mut self.rewritten_scratch);
         rewritten.clear();
         rewritten.resize(usize::from(self.rows), (0u16, 0u16));
-        for r in 0..self.rows {
-            rewritten[usize::from(r)] = self.resolve_into_screen(r, screen, None);
-        }
+        self.re_resolve_screen_styles(screen, &mut rewritten);
+        self.styles_resolver_dirty = false;
         if self.store_defaults(screen) && screen.generation == gen0 {
             screen.generation += 1;
         }
+        self.styles_gen = screen.styles_gen;
+        self.styles_len = screen.styles.len();
         let rewritten_cols = trimmed_rewritten_vec(&rewritten);
         self.rewritten_scratch = rewritten;
         (screen.generation != gen0).then(|| ScreenFillDelta {
@@ -496,7 +587,7 @@ impl CellsState {
         self.last_frame_id.is_some()
             && self.cols == screen.cols
             && self.rows == screen.rows
-            && self.cells.len() == usize::from(self.cols) * usize::from(self.rows)
+            && screen.cells.len() == usize::from(self.cols) * usize::from(self.rows)
     }
 
     fn store_defaults(&self, screen: &mut Screen) -> bool {
@@ -524,12 +615,57 @@ impl CellsState {
             None => {}
         }
         self.reverse_video = reverse;
-        let next = Resolver::new(&self.theme, &self.color_overrides, self.reverse_video);
+        let next = build_resolver(&self.theme, &self.color_overrides, self.reverse_video);
         if next == self.resolver {
             false
         } else {
             self.resolver = next;
+            self.styles_resolver_dirty = true;
             true
+        }
+    }
+
+    /// Re-resolves every entry in `screen.styles` in place from its stored semantic fields in
+    /// `O(styles.len())`, bumps `screen.styles_gen` when any resolved entry changed, and touches
+    /// every row containing a cell whose resolved style changed (recording exact column spans in
+    /// `rewritten`).
+    fn re_resolve_screen_styles(&mut self, screen: &mut Screen, rewritten: &mut [(u16, u16)]) {
+        self.old_styles_scratch.clear();
+        self.old_styles_scratch.extend_from_slice(&screen.styles);
+        self.resolver.resolve_styles(&mut screen.styles);
+
+        let mut any_style_changed = false;
+        self.style_changed_scratch.clear();
+        self.style_changed_scratch.reserve(screen.styles.len());
+        for (old, new) in self.old_styles_scratch.iter().zip(screen.styles.iter()) {
+            let changed = !style_resolved_eq(*old, *new);
+            self.style_changed_scratch.push(changed);
+            any_style_changed |= changed;
+        }
+        if !any_style_changed {
+            return;
+        }
+        screen.styles_gen = screen.styles_gen.wrapping_add(1);
+
+        let cols = usize::from(self.cols);
+        for r in 0..self.rows {
+            let row = screen.row(r);
+            let changed_at = |x: usize| -> bool {
+                self.style_changed_scratch
+                    .get(usize::from(row[x].style))
+                    .copied()
+                    .unwrap_or(false)
+            };
+            if let Some(lo) = (0..cols).find(|&x| changed_at(x)) {
+                let hi_inc = (lo..cols).rev().find(|&x| changed_at(x)).unwrap_or(lo);
+                let mut hi = hi_inc + 1;
+                if hi < cols && row[hi_inc].width == 2 {
+                    hi += 1;
+                }
+                screen.touch_row(r);
+                let slot = &mut rewritten[usize::from(r)];
+                *slot = union_col_span(*slot, (lo as u16, hi as u16));
+            }
         }
     }
 
@@ -564,23 +700,105 @@ impl CellsState {
         self.adopt_clusters(screen);
         self.cols = cols;
         self.rows = rows;
-        self.cells.clear();
-        self.cells
-            .resize(usize::from(cols) * usize::from(rows), SemanticCell::BLANK);
-        self.set_colors(frame.colors.as_ref(), true, h.is_reverse_video());
+        let old_default_fg = screen.default_fg;
+        let recolor = self.set_colors(frame.colors.as_ref(), true, h.is_reverse_video());
 
-        let mut wrapped = vec![false; usize::from(rows)];
-        let mut cluster_map = vec![None; frame.clusters.len()];
-        for row in &frame.rows {
-            self.store_wire_row(row, frame, screen, &mut cluster_map);
-            wrapped[usize::from(row.row_y)] = row.is_soft_wrapped();
-        }
+        self.wire_style_map_scratch.clear();
+        self.wire_style_map_scratch.resize(frame.styles.len(), None);
+        self.cluster_map_scratch.clear();
+        self.cluster_map_scratch.resize(frame.clusters.len(), None);
+
         let mut rewritten = std::mem::take(&mut self.rewritten_scratch);
         rewritten.clear();
         rewritten.resize(usize::from(rows), (0u16, 0u16));
-        for r in 0..rows {
-            rewritten[usize::from(r)] =
-                self.resolve_into_screen(r, screen, Some(wrapped[usize::from(r)]));
+
+        if resized {
+            // `screen.resize` already blanked `screen.cells`, cleared `wrapped`, and stamped every
+            // `row_gen`; start a fresh compact style table and write dirty rows directly.
+            screen.styles.clear();
+            screen
+                .styles
+                .push(self.resolver.resolve(SemanticStyle::BLANK));
+            screen.styles_gen = screen.styles_gen.wrapping_add(1);
+            self.style_ids.clear();
+            self.style_ids.insert(SemanticStyle::BLANK, 0);
+            self.styles_resolver_dirty = false;
+
+            for row in &frame.rows {
+                self.decode_wire_row(row, frame, screen);
+                screen.row_mut(row.row_y).copy_from_slice(&self.row_scratch);
+                screen.wrapped[usize::from(row.row_y)] = row.is_soft_wrapped();
+            }
+        } else {
+            let adopted_styles = self.adopt_styles(screen);
+            let mut styles_mutated = false;
+            if screen.styles.len().saturating_add(frame.styles.len()) >= usize::from(u16::MAX) {
+                self.old_styles_scratch.clear();
+                self.old_styles_scratch.extend_from_slice(&screen.styles);
+                screen.styles.clear();
+                screen
+                    .styles
+                    .push(self.resolver.resolve(SemanticStyle::BLANK));
+                screen.styles_gen = screen.styles_gen.wrapping_add(1);
+                self.style_ids.clear();
+                self.style_ids.insert(SemanticStyle::BLANK, 0);
+                styles_mutated = true;
+            } else if recolor || adopted_styles || self.styles_resolver_dirty {
+                self.old_styles_scratch.clear();
+                self.old_styles_scratch.extend_from_slice(&screen.styles);
+                self.resolver.resolve_styles(&mut screen.styles);
+                if screen.styles != self.old_styles_scratch {
+                    screen.styles_gen = screen.styles_gen.wrapping_add(1);
+                    styles_mutated = true;
+                }
+            }
+            self.styles_resolver_dirty = false;
+
+            let cols_usize = usize::from(cols);
+            let mut wire_rows = frame.rows.iter().peekable();
+            for r in 0..rows {
+                let y = usize::from(r);
+                let next_wrapped = match wire_rows.peek() {
+                    Some(wr) if wr.row_y == r => {
+                        let wr = wire_rows.next().unwrap();
+                        self.decode_wire_row(wr, frame, screen);
+                        wr.is_soft_wrapped()
+                    }
+                    _ => {
+                        self.row_scratch.clear();
+                        self.row_scratch.resize(cols_usize, Cell::BLANK);
+                        false
+                    }
+                };
+                let span = if styles_mutated {
+                    diff_row_span_resolved(
+                        &self.row_scratch,
+                        screen.row(r),
+                        &screen.styles,
+                        &self.old_styles_scratch,
+                        self.resolver.panel_fg,
+                        old_default_fg,
+                        next_wrapped,
+                        screen.wrapped[y],
+                    )
+                } else {
+                    diff_row_span(
+                        &self.row_scratch,
+                        screen.row(r),
+                        next_wrapped,
+                        screen.wrapped[y],
+                    )
+                };
+                if span.0 < span.1 {
+                    screen.row_mut(r).copy_from_slice(&self.row_scratch);
+                    screen.wrapped[y] = next_wrapped;
+                    screen.touch_row(r);
+                    rewritten[y] = span;
+                }
+            }
+
+            // Reclaim any styles left unreferenced by this FULL frame and remap live cells.
+            self.compact_styles(screen, Some(&mut rewritten[..]));
         }
 
         let mut uris: Vec<String> = Vec::new();
@@ -629,6 +847,7 @@ impl CellsState {
         let (cols, rows) = (self.cols, self.rows);
         self.adopt_clusters(screen);
         self.adopt_hyperlinks(screen);
+        let adopted_styles = self.adopt_styles(screen);
         let mut rewritten = std::mem::take(&mut self.rewritten_scratch);
         rewritten.clear();
         rewritten.resize(usize::from(rows), (0u16, 0u16));
@@ -649,6 +868,10 @@ impl CellsState {
             }
         }
         let recolor = self.set_colors(frame.colors.as_ref(), false, h.is_reverse_video());
+        if recolor || adopted_styles || self.styles_resolver_dirty {
+            self.re_resolve_screen_styles(screen, &mut rewritten);
+            self.styles_resolver_dirty = false;
+        }
 
         // Compact on demand before interning new delta clusters so reaching `cluster_limit`
         // after earlier clusters scrolled off or cleared never wedges future interning.
@@ -658,26 +881,44 @@ impl CellsState {
             self.compact_clusters(screen, Some(&mut rewritten[..]), true);
         }
 
-        let mut cluster_map = vec![None; frame.clusters.len()];
-        for row in &frame.rows {
-            self.store_wire_row(row, frame, screen, &mut cluster_map);
+        // Compact styles before `u16::MAX` saturation so dead styles never block new styles.
+        if !frame.styles.is_empty()
+            && screen.styles.len().saturating_add(frame.styles.len()) >= usize::from(u16::MAX)
+        {
+            self.compact_styles(screen, Some(&mut rewritten[..]));
         }
-        let mut wrapped_by_row = frame.rows.iter().map(|r| (r.row_y, r.is_soft_wrapped()));
-        let mut next_dirty = wrapped_by_row.next();
-        for r in 0..rows {
-            let wrapped = match next_dirty {
-                Some((y, w)) if y == r => {
-                    next_dirty = wrapped_by_row.next();
-                    Some(w)
-                }
-                _ => None,
-            };
-            if wrapped.is_none() && !recolor {
-                continue;
+
+        self.wire_style_map_scratch.clear();
+        self.wire_style_map_scratch.resize(frame.styles.len(), None);
+        self.cluster_map_scratch.clear();
+        self.cluster_map_scratch.resize(frame.clusters.len(), None);
+
+        for row in &frame.rows {
+            if screen.styles.len().saturating_add(usize::from(cols)) >= usize::from(u16::MAX) {
+                self.compact_styles(screen, Some(&mut rewritten[..]));
+                self.wire_style_map_scratch.fill(None);
             }
-            let span = self.resolve_into_screen(r, screen, wrapped);
-            let slot = &mut rewritten[usize::from(r)];
-            *slot = union_span(*slot, span);
+            self.decode_wire_row(row, frame, screen);
+            let r = row.row_y;
+            let y = usize::from(r);
+            let next_wrapped = row.is_soft_wrapped();
+            let span = diff_row_span(
+                &self.row_scratch,
+                screen.row(r),
+                next_wrapped,
+                screen.wrapped[y],
+            );
+            if span.0 < span.1 {
+                screen.row_mut(r).copy_from_slice(&self.row_scratch);
+                screen.wrapped[y] = next_wrapped;
+                screen.touch_row(r);
+                let slot = &mut rewritten[y];
+                *slot = union_col_span(*slot, span);
+            }
+        }
+
+        if screen.styles.len() >= self.style_compact_min {
+            self.compact_styles(screen, Some(&mut rewritten[..]));
         }
 
         let mut links_changed = false;
@@ -697,15 +938,7 @@ impl CellsState {
                 let slot = &mut remap[usize::from(sp.uri_idx)];
                 if *slot == u32::MAX {
                     let uri = &links.uris[usize::from(sp.uri_idx)];
-                    *slot = match self.hyperlink_ids.get(uri.as_str()) {
-                        Some(&id) => id,
-                        None => {
-                            let id = screen.hyperlinks.len() as u32;
-                            screen.hyperlinks.push(uri.clone());
-                            self.hyperlink_ids.insert(uri.clone(), id);
-                            id
-                        }
-                    };
+                    *slot = self.intern_hyperlink(uri, screen);
                 }
                 screen.link_spans.push(LinkSpan {
                     row: sp.row,
@@ -739,24 +972,21 @@ impl CellsState {
         }
     }
 
-    /// Shifts rows `[top, bottom)` by `delta` in the mirror, the screen's cells, soft-wrap
-    /// flags and link spans, blanking the vacated rows and stamping every row in the region.
+    /// Shifts rows `[top, bottom)` by `delta` in the screen's cells, soft-wrap flags and link
+    /// spans, blanking the vacated rows and stamping every row in the region.
     fn apply_scroll(&mut self, s: ScrollShift, screen: &mut Screen) {
         let cols = usize::from(self.cols);
         let (top, bottom) = (usize::from(s.top), usize::from(s.bottom));
         let k = usize::from(s.delta.unsigned_abs());
-        let blank = self.resolver.blank();
         let (src, dst, vacated) = if s.delta < 0 {
             (top + k..bottom, top, bottom - k..bottom)
         } else {
             (top..bottom - k, top + k, top..top + k)
         };
         let cell_src = src.start * cols..src.end * cols;
-        self.cells.copy_within(cell_src.clone(), dst * cols);
         screen.cells.copy_within(cell_src, dst * cols);
         screen.wrapped.copy_within(src, dst);
-        self.cells[vacated.start * cols..vacated.end * cols].fill(SemanticCell::BLANK);
-        screen.cells[vacated.start * cols..vacated.end * cols].fill(blank);
+        screen.cells[vacated.start * cols..vacated.end * cols].fill(Cell::BLANK);
         screen.wrapped[vacated].fill(false);
         for r in s.top..s.bottom {
             screen.touch_row(r);
@@ -774,74 +1004,142 @@ impl CellsState {
         });
     }
 
-    /// Writes one wire row into the mirror (columns past `cell_count` become blank).
-    fn store_wire_row(
+    /// Decodes one wire row into `self.row_scratch` (columns past `cell_count` become
+    /// [`Cell::BLANK`]), interning styles and clusters directly into `screen` and copying each
+    /// wide head's style onto its trailing cell.
+    fn decode_wire_row(
         &mut self,
         row: &termd_client::cells::WireRow,
         frame: &CellsFrame,
         screen: &mut Screen,
-        cluster_map: &mut [Option<u32>],
     ) {
         let cols = usize::from(self.cols);
         let base = usize::from(row.row_y) * cols;
+        self.row_scratch.clear();
         for x in 0..cols {
-            let sc = match row.cells.get(x) {
-                None => SemanticCell::BLANK,
+            if screen.cells[base + x].content >= CLUSTER_BASE {
+                self.clusters_dropped = true;
+            }
+            let cell = match row.cells.get(x) {
+                None => Cell::BLANK,
+                Some(wc) if wc.width == 0 && x > 0 && self.row_scratch[x - 1].width == 2 => Cell {
+                    content: 0,
+                    width: 0,
+                    ..self.row_scratch[x - 1]
+                },
                 Some(wc) => {
-                    let style: &WireStyle = &frame.styles[usize::from(wc.style_idx)];
-                    let content = if wc.content == 0 || style.attrs & attrs::CONCEAL != 0 {
+                    let wire_style: &WireStyle = &frame.styles[usize::from(wc.style_idx)];
+                    let style = match self.wire_style_map_scratch[usize::from(wc.style_idx)] {
+                        Some(idx) => idx,
+                        None => {
+                            let semantic = wire_style_to_semantic(wire_style);
+                            let idx = intern_style(
+                                &mut screen.styles,
+                                &mut screen.styles_gen,
+                                &mut self.style_ids,
+                                &self.resolver,
+                                semantic,
+                            );
+                            self.wire_style_map_scratch[usize::from(wc.style_idx)] = Some(idx);
+                            idx
+                        }
+                    };
+                    let content = if wc.content == 0 || wire_style.attrs & attrs::CONCEAL != 0 {
                         0
                     } else if wc.content < CELLS_CLUSTER_BASE {
                         wc.content
                     } else {
                         let idx = (wc.content - CELLS_CLUSTER_BASE) as usize;
-                        match cluster_map[idx] {
+                        match self.cluster_map_scratch[idx] {
                             Some(c) => c,
                             None => {
                                 let c = self.intern(&frame.clusters[idx], screen);
-                                cluster_map[idx] = Some(c);
+                                self.cluster_map_scratch[idx] = Some(c);
                                 c
                             }
                         }
                     };
-                    SemanticCell {
+                    Cell {
                         content,
-                        fg: style.fg,
-                        bg: style.bg,
-                        ul: style.ul,
-                        attrs: style.attrs,
+                        style,
                         width: wc.width,
+                        _pad: 0,
                     }
                 }
             };
-            if self.cells[base + x].content >= CLUSTER_BASE {
-                self.clusters_dropped = true;
-            }
-            self.cells[base + x] = sc;
+            self.row_scratch.push(cell);
         }
     }
 
-    /// `glyph-vt` cluster rule: one scalar stays a scalar, more are interned (stable index),
-    /// past the limit the first scalar stands in.
+    /// `glyph-vt` cluster rule: one scalar stays a scalar, more are interned (stable index,
+    /// single `String` allocation via `StrIndex`), past the limit the first scalar stands in.
     fn intern(&mut self, text: &str, screen: &mut Screen) -> u32 {
         let mut chars = text.chars();
         let first = chars.next().map_or(0, u32::from);
         if chars.next().is_none() {
             return first;
         }
-        if let Some(&id) = self.cluster_ids.get(text) {
-            return id;
+        let hash = self.cluster_ids.hash_str(text);
+        if let Some(idx) = self.cluster_ids.get_with_hash(&screen.clusters, hash, text) {
+            return CLUSTER_BASE + idx;
         }
         if screen.clusters.len() >= self.cluster_limit {
             return first;
         }
-        let id = CLUSTER_BASE + screen.clusters.len() as u32;
+        let idx = screen.clusters.len() as u32;
         screen.clusters.push(text.to_owned());
-        self.cluster_ids.insert(text.to_owned(), id);
-        id
+        self.cluster_ids.insert_hash(hash, idx);
+        CLUSTER_BASE + idx
     }
 
-    /// Rebuilds the interning map from `screen.clusters` when someone else (`glyph-vt` before a
+    /// Interns an `OSC 8` hyperlink URI into `screen.hyperlinks` without a duplicate `String`
+    /// allocation in the side index.
+    fn intern_hyperlink(&mut self, uri: &str, screen: &mut Screen) -> u32 {
+        let hash = self.hyperlink_ids.hash_str(uri);
+        if let Some(idx) = self
+            .hyperlink_ids
+            .get_with_hash(&screen.hyperlinks, hash, uri)
+        {
+            return idx;
+        }
+        let idx = screen.hyperlinks.len() as u32;
+        screen.hyperlinks.push(uri.to_owned());
+        self.hyperlink_ids.insert_hash(hash, idx);
+        idx
+    }
+
+    /// Rebuilds the style interning map from `screen.styles` when someone else (`Screen::new`,
+    /// `glyph-vt`, `clear_screen_cells`) rewrote `screen.styles`. Returns `true` if `screen.styles`
+    /// changed externally since this consumer last wrote it.
+    fn adopt_styles(&mut self, screen: &mut Screen) -> bool {
+        if screen.styles.is_empty() || screen.styles[0].semantic != SemanticStyle::BLANK {
+            screen.styles.clear();
+            screen
+                .styles
+                .push(self.resolver.resolve(SemanticStyle::BLANK));
+            screen.styles_gen = screen.styles_gen.wrapping_add(1);
+            self.style_ids.clear();
+            self.style_ids.insert(SemanticStyle::BLANK, 0);
+            self.styles_gen = screen.styles_gen;
+            self.styles_len = 1;
+            return true;
+        }
+        if screen.styles_gen == self.styles_gen
+            && screen.styles.len() == self.styles_len
+            && self.style_ids.contains_key(&SemanticStyle::BLANK)
+        {
+            return false;
+        }
+        self.style_ids.clear();
+        for (i, entry) in screen.styles.iter().enumerate() {
+            self.style_ids.entry(entry.semantic).or_insert(i as u16);
+        }
+        self.styles_gen = screen.styles_gen;
+        self.styles_len = screen.styles.len();
+        true
+    }
+
+    /// Rebuilds the cluster index from `screen.clusters` when someone else (`glyph-vt` before a
     /// raw → cells switch, a disconnect clear) rewrote the list, so new clusters append to it
     /// and existing indices stay valid.
     fn adopt_clusters(&mut self, screen: &Screen) {
@@ -849,12 +1147,7 @@ impl CellsState {
         {
             return;
         }
-        self.cluster_ids.clear();
-        for (i, text) in screen.clusters.iter().enumerate() {
-            self.cluster_ids
-                .entry(text.clone())
-                .or_insert(CLUSTER_BASE + i as u32);
-        }
+        self.cluster_ids.rebuild(&screen.clusters);
         self.clusters_len = screen.clusters.len();
     }
 
@@ -868,15 +1161,82 @@ impl CellsState {
     }
 
     fn rebuild_hyperlink_ids(&mut self, screen: &Screen) {
-        self.hyperlink_ids.clear();
-        for (i, uri) in screen.hyperlinks.iter().enumerate() {
-            self.hyperlink_ids.entry(uri.clone()).or_insert(i as u32);
-        }
+        self.hyperlink_ids.rebuild(&screen.hyperlinks);
         self.hyperlinks_len = screen.hyperlinks.len();
     }
 
-    /// Compacts `screen.clusters` once it is large and mostly unreferenced, remapping the mirror
-    /// and the screen and stamping every remapped row.
+    /// Compacts unreferenced entries out of `screen.styles`, keeping index `0`
+    /// (`SemanticStyle::BLANK`), bumping `screen.styles_gen`, remapping `screen.cells` in place,
+    /// and touching / recording rewrites on every row whose cell style index moved.
+    fn compact_styles(&mut self, screen: &mut Screen, mut rewritten: Option<&mut [(u16, u16)]>) {
+        let n = screen.styles.len();
+        if n <= 1 {
+            return;
+        }
+        let mut remap = vec![u16::MAX; n];
+        remap[0] = 0;
+        let mut live = 1usize;
+        for cell in &screen.cells {
+            let idx = usize::from(cell.style);
+            if idx < n && remap[idx] == u16::MAX {
+                remap[idx] = 0;
+                live += 1;
+            }
+        }
+        if live == n {
+            return;
+        }
+        let mut next_styles = Vec::with_capacity(live);
+        next_styles.push(screen.styles[0]);
+        for (i, slot) in remap.iter_mut().enumerate().skip(1) {
+            if *slot == 0 {
+                *slot = next_styles.len() as u16;
+                next_styles.push(screen.styles[i]);
+            }
+        }
+        screen.styles = next_styles;
+        screen.styles_gen = screen.styles_gen.wrapping_add(1);
+        self.style_ids.clear();
+        for (i, entry) in screen.styles.iter().enumerate() {
+            self.style_ids.entry(entry.semantic).or_insert(i as u16);
+        }
+        self.styles_gen = screen.styles_gen;
+        self.styles_len = screen.styles.len();
+
+        let cols = usize::from(self.cols);
+        for r in 0..self.rows {
+            let base = usize::from(r) * cols;
+            let row = &mut screen.cells[base..base + cols];
+            let mut min_x: Option<usize> = None;
+            let mut max_x = 0usize;
+            for (x, cell) in row.iter_mut().enumerate() {
+                let idx = usize::from(cell.style);
+                let mapped = if idx < n { remap[idx] } else { 0 };
+                let mapped = if mapped == u16::MAX { 0 } else { mapped };
+                if cell.style != mapped {
+                    cell.style = mapped;
+                    if min_x.is_none() {
+                        min_x = Some(x);
+                    }
+                    max_x = x;
+                }
+            }
+            if let Some(lo) = min_x {
+                let mut hi = max_x + 1;
+                if hi < cols && screen.cells[base + max_x].width == 2 {
+                    hi += 1;
+                }
+                screen.touch_row(r);
+                if let Some(rw) = rewritten.as_deref_mut() {
+                    let slot = &mut rw[usize::from(r)];
+                    *slot = union_col_span(*slot, (lo as u16, hi as u16));
+                }
+            }
+        }
+    }
+
+    /// Compacts `screen.clusters` once it is large and mostly unreferenced, remapping the screen
+    /// and stamping every remapped row.
     fn maybe_compact_clusters(
         &mut self,
         screen: &mut Screen,
@@ -904,9 +1264,9 @@ impl CellsState {
         }
         let mut remap = vec![u32::MAX; n];
         let mut live = 0usize;
-        for sc in &self.cells {
-            if sc.content >= CLUSTER_BASE {
-                let i = (sc.content - CLUSTER_BASE) as usize;
+        for cell in &screen.cells {
+            if cell.content >= CLUSTER_BASE {
+                let i = (cell.content - CLUSTER_BASE) as usize;
                 if i < n && remap[i] == u32::MAX {
                     remap[i] = 0;
                     live += 1;
@@ -924,109 +1284,41 @@ impl CellsState {
             }
         }
         screen.clusters = next;
-        self.cluster_ids.clear();
-        for (i, text) in screen.clusters.iter().enumerate() {
-            self.cluster_ids
-                .insert(text.clone(), CLUSTER_BASE + i as u32);
-        }
+        self.cluster_ids.rebuild(&screen.clusters);
         self.clusters_len = screen.clusters.len();
         let cols = usize::from(self.cols);
         for r in 0..self.rows {
-            let range = usize::from(r) * cols..(usize::from(r) + 1) * cols;
+            let base = usize::from(r) * cols;
+            let row = &mut screen.cells[base..base + cols];
             let mut min_x: Option<usize> = None;
             let mut max_x: usize = 0;
-            for (x, (sc, cell)) in self.cells[range.clone()]
-                .iter_mut()
-                .zip(screen.cells[range].iter_mut())
-                .enumerate()
-            {
-                if sc.content >= CLUSTER_BASE {
-                    let idx = (sc.content - CLUSTER_BASE) as usize;
+            for (x, cell) in row.iter_mut().enumerate() {
+                if cell.content >= CLUSTER_BASE {
+                    let idx = (cell.content - CLUSTER_BASE) as usize;
                     if idx < n {
                         let mapped = remap[idx];
-                        if cell.content == sc.content {
+                        if cell.content != mapped {
                             cell.content = mapped;
+                            if min_x.is_none() {
+                                min_x = Some(x);
+                            }
+                            max_x = x;
                         }
-                        sc.content = mapped;
-                        if min_x.is_none() {
-                            min_x = Some(x);
-                        }
-                        max_x = x;
                     }
                 }
             }
             if let Some(lo) = min_x {
+                let mut hi = max_x + 1;
+                if hi < cols && screen.cells[base + max_x].width == 2 {
+                    hi += 1;
+                }
                 screen.touch_row(r);
                 if let Some(rw) = rewritten.as_deref_mut() {
-                    let mut hi = max_x + 1;
-                    if hi < cols && self.cells[usize::from(r) * cols + max_x].width == 2 {
-                        hi += 1;
-                    }
                     let slot = &mut rw[usize::from(r)];
-                    *slot = union_span(*slot, (lo as u16, hi as u16));
+                    *slot = union_col_span(*slot, (lo as u16, hi as u16));
                 }
             }
         }
-    }
-
-    /// Resolves mirror row `r` into the screen (and its soft-wrap flag when `wrapped` is
-    /// given), touching it when it changed. Returns the rewritten column span (`glyph-vt`
-    /// `diff_row_span`).
-    fn resolve_into_screen(
-        &mut self,
-        r: u16,
-        screen: &mut Screen,
-        wrapped: Option<bool>,
-    ) -> (u16, u16) {
-        let cols = usize::from(self.cols);
-        let base = usize::from(r) * cols;
-        let mut scratch = std::mem::take(&mut self.row_scratch);
-        self.resolver
-            .resolve_row(&self.cells[base..base + cols], &mut scratch);
-        let y = usize::from(r);
-        let next_wrapped = wrapped.unwrap_or(screen.wrapped[y]);
-        let span = diff_row_span(&scratch, screen.row(r), next_wrapped, screen.wrapped[y]);
-        if span.0 < span.1 {
-            screen.row_mut(r).copy_from_slice(&scratch);
-            screen.wrapped[y] = next_wrapped;
-            screen.touch_row(r);
-        }
-        self.row_scratch = scratch;
-        span
-    }
-}
-
-/// `glyph-vt`'s `diff_row_span`: the half-open column range that differs (widened over a wide
-/// head), plus the last column when the soft-wrap flag flipped.
-fn diff_row_span(
-    next: &[Cell],
-    prev: &[Cell],
-    next_wrapped: bool,
-    prev_wrapped: bool,
-) -> (u16, u16) {
-    let cols = next.len();
-    let mut span = (0u16, 0u16);
-    if let Some(lo) = (0..cols).find(|&x| next[x] != prev[x]) {
-        let hi_inclusive = (lo..cols).rev().find(|&x| next[x] != prev[x]).unwrap_or(lo);
-        let mut hi = hi_inclusive + 1;
-        if hi < cols && (next[hi_inclusive].width == 2 || prev[hi_inclusive].width == 2) {
-            hi += 1;
-        }
-        span = (lo as u16, hi as u16);
-    }
-    if next_wrapped != prev_wrapped && cols > 0 {
-        span = union_span(span, ((cols - 1) as u16, cols as u16));
-    }
-    span
-}
-
-fn union_span(a: (u16, u16), b: (u16, u16)) -> (u16, u16) {
-    if a.0 >= a.1 {
-        b
-    } else if b.0 >= b.1 {
-        a
-    } else {
-        (a.0.min(b.0), a.1.max(b.1))
     }
 }
 
@@ -1180,6 +1472,21 @@ mod tests {
             self
         }
 
+        fn cursor_wide_tail(
+            mut self,
+            col: u16,
+            row: u16,
+            shape: WireCursorShape,
+            blink: bool,
+            wide_tail: bool,
+        ) -> Self {
+            self.f.header.cursor_col = col;
+            self.f.header.cursor_row = row;
+            self.f.header.cursor_flags =
+                CellsHeader::pack_cursor_flags(true, blink, wide_tail, shape, false);
+            self
+        }
+
         fn flags(mut self, flags: u32) -> Self {
             self.f.header.flags |= flags;
             self
@@ -1247,12 +1554,21 @@ mod tests {
         assert_eq!((cells.cols, cells.rows), (vt.cols, vt.rows));
         for r in 0..vt.rows {
             for c in 0..usize::from(vt.cols) {
+                let cc = &cells.row(r)[c];
+                let vc = &vt.row(r)[c];
+                let cs = cells.cell_style(cc);
+                let vs = vt.cell_style(vc);
                 assert_eq!(
-                    cells.row(r)[c],
-                    vt.row(r)[c],
-                    "cell ({c},{r}) differs: cells {:?} vs vt {:?}",
-                    cells.content_str(&cells.row(r)[c]),
-                    vt.content_str(&vt.row(r)[c])
+                    cells.content_str(cc),
+                    vt.content_str(vc),
+                    "cell ({c},{r}) content differs"
+                );
+                assert_eq!(
+                    (cc.width, cs.fg, cs.bg, cs.ul, cs.attrs),
+                    (vc.width, vs.fg, vs.bg, vs.ul, vs.attrs),
+                    "cell ({c},{r}) style/width differs: cells {:?} vs vt {:?}",
+                    cells.content_str(cc),
+                    vt.content_str(vc)
                 );
             }
         }
@@ -1415,8 +1731,9 @@ mod tests {
                 .text(0, "R", st(ColorSpec::Palette(1), D, D, 0))
                 .text(1, "d", plain()),
         );
-        let red_before = screen.row(0)[0].fg;
-        let fg_before = screen.row(1)[0].fg;
+        let red_before = screen.cell_style(&screen.row(0)[0]).fg;
+        let fg_before = screen.cell_style(&screen.row(1)[0]).fg;
+        let styles_gen_before = screen.styles_gen;
         let ap = applied(
             &mut state,
             &mut screen,
@@ -1432,8 +1749,9 @@ mod tests {
             }),
         );
         assert!(ap.changed);
-        assert_eq!(screen.row(0)[0].fg, rgb(7, 7, 7));
-        assert_eq!(screen.row(1)[0].fg, rgb(9, 9, 9));
+        assert!(screen.styles_gen > styles_gen_before);
+        assert_eq!(screen.cell_style(&screen.row(0)[0]).fg, rgb(7, 7, 7));
+        assert_eq!(screen.cell_style(&screen.row(1)[0]).fg, rgb(9, 9, 9));
         assert_ne!(red_before, rgb(7, 7, 7));
         assert_ne!(fg_before, rgb(9, 9, 9));
         assert_eq!(screen.default_fg, rgb(9, 9, 9));
@@ -1446,7 +1764,7 @@ mod tests {
             &mut screen,
             Fb::delta(4, 2, 3).text(1, "e", plain()),
         );
-        assert_eq!(screen.row(1)[0].fg, rgb(9, 9, 9));
+        assert_eq!(screen.cell_style(&screen.row(1)[0]).fg, rgb(9, 9, 9));
     }
 
     #[test]
@@ -1481,7 +1799,11 @@ mod tests {
         applied(&mut state, &mut got, fb);
         assert_same_grid(&got, &want);
         assert_eq!(got.clusters, want.clusters);
-        assert_eq!(got.row(0)[3].bg, got.row(0)[2].bg, "tail fill");
+        assert_eq!(
+            got.cell_style(&got.row(0)[3]).bg,
+            got.cell_style(&got.row(0)[2]).bg,
+            "tail fill"
+        );
         assert_eq!(got.row(0)[8].content, 0, "concealed wide head");
         assert_eq!(got.row(0)[8].width, 2);
     }
@@ -1873,7 +2195,7 @@ mod tests {
             &mut state,
             &mut screen,
             Fb::full(4, 2)
-                .cursor(3, 1, WireCursorShape::BlockHollow, true)
+                .cursor_wide_tail(3, 1, WireCursorShape::BlockHollow, true, true)
                 .flags(cells_flags::SYNC_ACTIVE),
         );
         assert!(ap.sync_active && state.sync_active);
@@ -1883,8 +2205,9 @@ mod tests {
                 col: 3,
                 row: 1,
                 visible: true,
-                shape: CursorShape::Block,
-                blink: true
+                shape: CursorShape::BlockHollow,
+                blink: true,
+                wide_tail: true,
             }
         );
         applied(
@@ -1893,6 +2216,7 @@ mod tests {
             Fb::delta(4, 2, 2).cursor(1, 0, WireCursorShape::Bar, false),
         );
         assert_eq!(screen.cursor.shape, CursorShape::Bar);
+        assert!(!screen.cursor.wide_tail);
         assert!(!state.sync_active);
         applied(
             &mut state,
@@ -2323,8 +2647,10 @@ mod tests {
             let payload = fb.payload();
             let step_res = feed(&mut state, &mut screen, &payload);
             assert!(matches!(step_res, CellsStep::Applied(_)));
-            // Every cluster/hyperlink index stored in `screen` must be in bounds.
+            // Every cluster, style, and hyperlink index stored in `screen` must be in bounds.
+            assert!(!screen.styles.is_empty());
             for cell in &screen.cells {
+                assert!(usize::from(cell.style) < screen.styles.len());
                 if cell.content >= CLUSTER_BASE {
                     assert!(((cell.content - CLUSTER_BASE) as usize) < screen.clusters.len());
                 }
@@ -2332,6 +2658,71 @@ mod tests {
             for sp in &screen.link_spans {
                 assert!((sp.link_id as usize) < screen.hyperlinks.len());
             }
+        }
+    }
+
+    #[test]
+    fn style_compaction_runs_on_full_frames_and_at_threshold_preserving_live_styles() {
+        let mut state = CellsState::new(&Theme::default());
+        state.style_compact_min = 64;
+        let mut screen = Screen::new(4, 2);
+
+        let kept = st(
+            ColorSpec::Rgb(11, 22, 33),
+            ColorSpec::Rgb(44, 55, 66),
+            D,
+            a::BOLD,
+        );
+        applied(&mut state, &mut screen, Fb::full(4, 2).text(1, "K", kept));
+
+        // Churn 100 distinct styles on row 0 across deltas -> triggers compaction at 64.
+        for i in 0..100u8 {
+            let s = st(ColorSpec::Rgb(i, i.wrapping_mul(3), 99), D, D, 0);
+            applied(
+                &mut state,
+                &mut screen,
+                Fb::delta(4, 2, u64::from(i) + 2).text(0, "X", s),
+            );
+            assert!(
+                screen.styles.len() < 64,
+                "styles should compact below threshold at step {i}, got {}",
+                screen.styles.len()
+            );
+            let k_st = screen.cell_style(&screen.row(1)[0]);
+            assert_eq!(k_st.fg, rgb(11, 22, 33));
+            assert_eq!(k_st.bg, rgb(44, 55, 66));
+            assert_eq!(k_st.attrs, a::BOLD);
+        }
+
+        // A FULL frame dropping row 0's style compacts immediately and bumps styles_gen.
+        let gen_before = screen.styles_gen;
+        let len_before = screen.styles.len();
+        assert!(len_before >= 3);
+        applied(&mut state, &mut screen, Fb::full(4, 2).text(1, "K", kept));
+        assert_eq!(screen.styles.len(), 2, "only BLANK and kept should remain");
+        assert!(screen.styles_gen > gen_before);
+        let k_st = screen.cell_style(&screen.row(1)[0]);
+        assert_eq!(k_st.fg, rgb(11, 22, 33));
+        assert_eq!(k_st.bg, rgb(44, 55, 66));
+    }
+
+    #[test]
+    fn str_index_handles_hash_collisions_and_rebuild_without_cloning_keys() {
+        let table = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let mut idx = StrIndex::default();
+        idx.insert_hash(7, 0);
+        idx.insert_hash(7, 1);
+        idx.insert_hash(7, 2);
+        assert_eq!(idx.len(), 3);
+        assert_eq!(idx.get_with_hash(&table, 7, "a"), Some(0));
+        assert_eq!(idx.get_with_hash(&table, 7, "b"), Some(1));
+        assert_eq!(idx.get_with_hash(&table, 7, "c"), Some(2));
+        assert_eq!(idx.get_with_hash(&table, 7, "d"), None);
+        idx.rebuild(&table);
+        assert_eq!(idx.len(), 3);
+        for (i, s) in table.iter().enumerate() {
+            let h = idx.hash_str(s);
+            assert_eq!(idx.get_with_hash(&table, h, s), Some(i as u32));
         }
     }
 }

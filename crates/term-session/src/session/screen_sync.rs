@@ -6,14 +6,21 @@ use crate::screen_text;
 use glyph_vt::Vt;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use term_cells::{Cell, Modes, MouseFormat, MouseTracking, Screen};
+use term_cells::{Cell, Modes, MouseFormat, MouseTracking, Screen, StyleEntry};
 use termd_client::Modes as WireModes;
 
-/// Blanks every cell, hides the cursor, clears clusters and hyperlinks, and stamps every row
-/// dirty so downstream renderers drop all stale pixels on disconnect.
+/// Blanks every cell, truncates styles to the default blank entry, hides the cursor, clears
+/// clusters and hyperlinks, and stamps every row dirty so downstream renderers drop all stale
+/// pixels on disconnect.
 pub(crate) fn clear_screen_cells(screen: &mut Screen) {
     screen.generation = screen.generation.saturating_add(1);
     screen.cells.fill(Cell::BLANK);
+    if screen.styles.is_empty() {
+        screen.styles.push(StyleEntry::blank(screen.default_fg));
+    } else {
+        screen.styles.truncate(1);
+    }
+    screen.styles_gen = screen.styles_gen.wrapping_add(1);
     screen.row_gen.fill(screen.generation);
     screen.wrapped.fill(false);
     screen.cursor.visible = false;
@@ -329,6 +336,8 @@ pub(super) fn feed_vt_slice(
 fn screen_needs_sync(src: &Screen, dst: &Screen) -> bool {
     dst.cols != src.cols
         || dst.rows != src.rows
+        || dst.styles_gen != src.styles_gen
+        || dst.styles.len() != src.styles.len()
         || dst.hyperlinks != src.hyperlinks
         || dst.link_spans != src.link_spans
         || dst.cursor_color != src.cursor_color
@@ -374,10 +383,12 @@ pub(super) fn ping_pong_sync_screen(
 
 pub(super) fn sync_screen_into(src: &Screen, effective_title: &str, dst: &mut Screen) -> bool {
     let dims_changed = dst.cols != src.cols || dst.rows != src.rows;
+    let styles_changed = dst.styles_gen != src.styles_gen || dst.styles.len() != src.styles.len();
     let title_changed = dst.title != effective_title;
     let links_changed = dst.hyperlinks != src.hyperlinks || dst.link_spans != src.link_spans;
     let cursor_color_changed = dst.cursor_color != src.cursor_color;
     let grid_changed = dims_changed
+        || styles_changed
         || dst.row_gen != src.row_gen
         || dst.wrapped != src.wrapped
         || dst.cursor != src.cursor
@@ -409,6 +420,11 @@ pub(super) fn sync_screen_into(src: &Screen, effective_title: &str, dst: &mut Sc
                 dst.wrapped[idx] = src.wrapped[idx];
             }
         }
+    }
+
+    if styles_changed {
+        dst.styles.clone_from(&src.styles);
+        dst.styles_gen = src.styles_gen;
     }
 
     if dst.clusters.len() > src.clusters.len() || !src.clusters.starts_with(&dst.clusters) {

@@ -1265,10 +1265,11 @@ fn build_wire_cells_frame(
     };
 
     let frame_id = if full { 1 } else { frame_id.max(1) };
-    let cursor_shape = match tape.pick(3) {
+    let cursor_shape = match tape.pick(4) {
         0 => WireCursorShape::Block,
         1 => WireCursorShape::Bar,
-        _ => WireCursorShape::Underline,
+        2 => WireCursorShape::Underline,
+        _ => WireCursorShape::BlockHollow,
     };
     let (cursor_col, cursor_row, cursor_flags) = if view {
         // Wire spec requires `VIEW` frames to carry hidden cursor at (0, 0).
@@ -1281,7 +1282,13 @@ fn build_wire_cells_frame(
         (
             (tape.pick(u64::from(cols)) as u16).min(cols.saturating_sub(1)),
             (tape.pick(u64::from(rows)) as u16).min(rows.saturating_sub(1)),
-            CellsHeader::pack_cursor_flags(tape.bool(), tape.bool(), false, cursor_shape, false),
+            CellsHeader::pack_cursor_flags(
+                tape.bool(),
+                tape.bool(),
+                tape.bool(),
+                cursor_shape,
+                false,
+            ),
         )
     };
     let frame = CellsFrame {
@@ -1310,6 +1317,7 @@ fn build_wire_cells_frame(
 fn check_screen_invariants(screen: &Screen) -> bool {
     let expected = usize::from(screen.cols) * usize::from(screen.rows);
     if screen.cells.len() != expected
+        || screen.styles.is_empty()
         || screen.row_gen.len() != usize::from(screen.rows)
         || screen.wrapped.len() != usize::from(screen.rows)
     {
@@ -1319,6 +1327,9 @@ fn check_screen_invariants(screen: &Screen) -> bool {
         return false;
     }
     for c in &screen.cells {
+        if usize::from(c.style) >= screen.styles.len() {
+            return false;
+        }
         if c.content >= CLUSTER_BASE {
             let idx = (c.content - CLUSTER_BASE) as usize;
             if idx >= screen.clusters.len() {
@@ -1433,25 +1444,28 @@ impl RefGrid {
         let resolved_cells = screen
             .cells
             .iter()
-            .map(|c| RefResolvedCell {
-                content: if c.content == 0 {
-                    RefCellContent::Blank
-                } else if c.content < CLUSTER_BASE {
-                    RefCellContent::Scalar(c.content)
-                } else {
-                    RefCellContent::Cluster(
-                        screen
-                            .clusters
-                            .get((c.content - CLUSTER_BASE) as usize)
-                            .cloned()
-                            .unwrap_or_default(),
-                    )
-                },
-                fg: c.fg,
-                bg: c.bg,
-                ul: c.ul,
-                attrs: c.attrs,
-                width: c.width,
+            .map(|c| {
+                let st = screen.cell_style(c);
+                RefResolvedCell {
+                    content: if c.content == 0 {
+                        RefCellContent::Blank
+                    } else if c.content < CLUSTER_BASE {
+                        RefCellContent::Scalar(c.content)
+                    } else {
+                        RefCellContent::Cluster(
+                            screen
+                                .clusters
+                                .get((c.content - CLUSTER_BASE) as usize)
+                                .cloned()
+                                .unwrap_or_default(),
+                        )
+                    },
+                    fg: st.fg,
+                    bg: st.bg,
+                    ul: st.ul,
+                    attrs: st.attrs,
+                    width: c.width,
+                }
             })
             .collect();
         Self {
@@ -1760,9 +1774,11 @@ impl RefGrid {
             shape: match h.cursor_shape() {
                 Some(WireCursorShape::Bar) => CursorShape::Bar,
                 Some(WireCursorShape::Underline) => CursorShape::Underline,
+                Some(WireCursorShape::BlockHollow) => CursorShape::BlockHollow,
                 _ => CursorShape::Block,
             },
             blink: h.cursor_blink(),
+            wide_tail: h.cursor_wide_tail(),
         };
 
         let (new_resolved, new_defaults) = self.compute_resolved();
@@ -1837,11 +1853,12 @@ impl RefGrid {
         }
         for (idx, cell) in screen.cells.iter().enumerate() {
             let exp = &self.resolved_cells[idx];
+            let st = screen.cell_style(cell);
             if cell.width != exp.width
-                || cell.fg != exp.fg
-                || cell.bg != exp.bg
-                || cell.ul != exp.ul
-                || cell.attrs != exp.attrs
+                || st.fg != exp.fg
+                || st.bg != exp.bg
+                || st.ul != exp.ul
+                || st.attrs != exp.attrs
                 || cell._pad != 0
             {
                 return false;
@@ -2020,10 +2037,10 @@ fn run_cells_screen_trial(
                 );
                 rt.sometimes(
                     "non_default_style_checked",
-                    screen
-                        .cells
-                        .iter()
-                        .any(|c| c.bg != 0 && c.ul != 0 && c.attrs != 0),
+                    screen.cells.iter().any(|c| {
+                        let st = screen.cell_style(c);
+                        st.bg != 0 && st.ul != 0 && st.attrs != 0
+                    }),
                 );
                 rt.sometimes(
                     "non_block_cursor_shape_checked",
@@ -2177,10 +2194,10 @@ fn run_cells_screen_trial(
                     );
                     rt.sometimes(
                         "non_default_style_checked",
-                        screen
-                            .cells
-                            .iter()
-                            .any(|c| c.bg != 0 && c.ul != 0 && c.attrs != 0),
+                        screen.cells.iter().any(|c| {
+                            let st = screen.cell_style(c);
+                            st.bg != 0 && st.ul != 0 && st.attrs != 0
+                        }),
                     );
                     rt.sometimes(
                         "non_block_cursor_shape_checked",

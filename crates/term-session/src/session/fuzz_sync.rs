@@ -23,6 +23,8 @@ struct Seen {
     cols: u16,
     rows: u16,
     cells: Vec<Cell>,
+    styles: Vec<term_cells::StyleEntry>,
+    default_fg: u32,
     text: Vec<String>,
     generation: u64,
 }
@@ -32,6 +34,8 @@ fn seen(s: &Screen) -> Seen {
         cols: s.cols,
         rows: s.rows,
         cells: s.cells.clone(),
+        styles: s.styles.clone(),
+        default_fg: s.default_fg,
         text: s
             .cells
             .iter()
@@ -41,9 +45,31 @@ fn seen(s: &Screen) -> Seen {
     }
 }
 
+#[inline]
+fn seen_resolved_style(
+    styles: &[term_cells::StyleEntry],
+    idx: u16,
+    fallback_fg: u32,
+) -> (u32, u32, u32, u16) {
+    let st = styles
+        .get(usize::from(idx))
+        .copied()
+        .unwrap_or_else(|| term_cells::StyleEntry::blank(fallback_fg));
+    (st.fg, st.bg, st.ul, st.attrs)
+}
+
 fn same_published(front: &Screen, slot: &Screen) -> Result<(), String> {
     if (front.cols, front.rows) != (slot.cols, slot.rows) {
         return Err("front size differs from the published screen".into());
+    }
+    if front.styles_gen != slot.styles_gen || front.styles != slot.styles {
+        return Err(format!(
+            "front styles (gen {}, len {}) differ from published (gen {}, len {})",
+            front.styles_gen,
+            front.styles.len(),
+            slot.styles_gen,
+            slot.styles.len()
+        ));
     }
     if front.cells != slot.cells {
         let i = front
@@ -217,8 +243,14 @@ fn run(seed: u64, steps: usize, stats: &mut [u64; 4]) -> Result<(), String> {
                 .map_err(|e| format!("step {step} front vs published: {e}"))?;
             check_screen(&front).map_err(|e| format!("step {step} front: {e}"))?;
             let now = seen(&front);
+            let resolved_style_diff = (now.cols, now.rows) == (prev.cols, prev.rows)
+                && now.cells.iter().zip(&prev.cells).any(|(a, b)| {
+                    seen_resolved_style(&now.styles, a.style, now.default_fg)
+                        != seen_resolved_style(&prev.styles, b.style, prev.default_fg)
+                });
             let grid_changed = (now.cols, now.rows) != (prev.cols, prev.rows)
                 || now.cells != prev.cells
+                || resolved_style_diff
                 || now.text != prev.text;
             if grid_changed && (!changed || front.generation <= prev.generation) {
                 return Err(format!(
@@ -232,6 +264,13 @@ fn run(seed: u64, steps: usize, stats: &mut [u64; 4]) -> Result<(), String> {
                 {
                     let row_changed = now.cells[r * c..(r + 1) * c]
                         != prev.cells[r * c..(r + 1) * c]
+                        || now.cells[r * c..(r + 1) * c]
+                            .iter()
+                            .zip(&prev.cells[r * c..(r + 1) * c])
+                            .any(|(a, b)| {
+                                seen_resolved_style(&now.styles, a.style, now.default_fg)
+                                    != seen_resolved_style(&prev.styles, b.style, prev.default_fg)
+                            })
                         || now.text[r * c..(r + 1) * c] != prev.text[r * c..(r + 1) * c];
                     if row_changed && gen_now <= prev.generation {
                         return Err(format!(
@@ -250,6 +289,8 @@ fn run(seed: u64, steps: usize, stats: &mut [u64; 4]) -> Result<(), String> {
                     host_seen.cols,
                     host_seen.rows,
                     &host_seen.cells,
+                    &host_seen.styles,
+                    host_seen.default_fg,
                     &host_seen.text,
                     &front,
                     &fill,
@@ -258,6 +299,10 @@ fn run(seed: u64, steps: usize, stats: &mut [u64; 4]) -> Result<(), String> {
                 host_seen = seen(&front);
             } else if (front.cols, front.rows) != (host_seen.cols, host_seen.rows)
                 || front.cells != host_seen.cells
+                || front.cells.iter().zip(&host_seen.cells).any(|(a, b)| {
+                    seen_resolved_style(&front.styles, a.style, front.default_fg)
+                        != seen_resolved_style(&host_seen.styles, b.style, host_seen.default_fg)
+                })
             {
                 return Err(format!(
                     "step {step}: front changed with no fill delta to take"

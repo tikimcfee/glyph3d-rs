@@ -301,14 +301,17 @@ fn diff_screens(expected: &Screen, actual: &Screen) -> Vec<String> {
             let a = &act_row[col];
             let e_txt = expected.content_str(e);
             let a_txt = actual.content_str(a);
+            let es = expected.cell_style(e);
+            let as_ = actual.cell_style(a);
             if e_txt != a_txt
-                || (e.fg, e.bg, e.ul, e.attrs, e.width) != (a.fg, a.bg, a.ul, a.attrs, a.width)
+                || (es.fg, es.bg, es.ul, es.attrs, e.width)
+                    != (as_.fg, as_.bg, as_.ul, as_.attrs, a.width)
             {
                 if cell_diffs < 4 {
                     diffs.push(format!(
                         "cell({col},{row}): direct=({:?} w={} fg={:#010x} bg={:#010x} ul={:#010x} attrs={:#06x}) vs termd=({:?} w={} fg={:#010x} bg={:#010x} ul={:#010x} attrs={:#06x})",
-                        e_txt, e.width, e.fg, e.bg, e.ul, e.attrs,
-                        a_txt, a.width, a.fg, a.bg, a.ul, a.attrs
+                        e_txt, e.width, es.fg, es.bg, es.ul, es.attrs,
+                        a_txt, a.width, as_.fg, as_.bg, as_.ul, as_.attrs
                     ));
                 }
                 cell_diffs += 1;

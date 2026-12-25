@@ -5,10 +5,10 @@ mod async_io;
 
 use super::run_session_thread;
 use super::screen_sync::{
-    cell_modes_to_wire_modes, cells_screen_modes, clear_opens_frame, daemon_repaints_after_grow,
-    merge_wire_modes, merge_wire_modes_for_proto, ping_pong_sync_screen,
-    release_clear_hold_on_safety_timeout, step_cells_clear_hold, sync_screen_into,
-    wire_modes_to_cell_modes,
+    cell_modes_to_wire_modes, cells_screen_modes, clear_opens_frame, clear_screen_cells,
+    daemon_repaints_after_grow, merge_wire_modes, merge_wire_modes_for_proto,
+    ping_pong_sync_screen, release_clear_hold_on_safety_timeout, step_cells_clear_hold,
+    sync_screen_into, wire_modes_to_cell_modes,
 };
 use super::types::{
     PendingFillDelta, PublishedMeta, PublishedSlot, ScreenFillDelta, ScrollbackState,
@@ -449,6 +449,33 @@ fn sync_screen_into_copies_osc8_links_and_cursor_color_and_bumps_generation() {
     assert!(sync_screen_into(&src, "", &mut dst));
     assert!(dst.generation > g0);
     assert_eq!(dst.hyperlink_at(5, 0), Some("https://example.org/osc8"));
+
+    // Style table changes (push or in-place re-resolve via styles_gen) sync across
+    // `sync_screen_into` and `clear_screen_cells` truncates styles to 1 and bumps `styles_gen`.
+    let g1 = dst.generation;
+    let s1 = src.push_resolved_style(term_cells::rgb(1, 2, 3), term_cells::rgb(4, 5, 6), 0, 0);
+    assert_eq!(s1, 1);
+    assert!(sync_screen_into(&src, "", &mut dst));
+    assert!(dst.generation > g1);
+    assert_eq!(dst.styles_gen, src.styles_gen);
+    assert_eq!(dst.styles, src.styles);
+    assert!(!sync_screen_into(&src, "", &mut dst));
+
+    // In-place re-resolution (same length, higher styles_gen) also propagates.
+    src.styles[1].fg = term_cells::rgb(9, 8, 7);
+    src.styles_gen = src.styles_gen.wrapping_add(1);
+    assert!(sync_screen_into(&src, "", &mut dst));
+    assert_eq!(dst.styles_gen, src.styles_gen);
+    assert_eq!(dst.styles[1].fg, term_cells::rgb(9, 8, 7));
+
+    // `clear_screen_cells` truncates styles to 1 and bumps `styles_gen`.
+    let cleared_gen_before = src.styles_gen;
+    clear_screen_cells(&mut src);
+    assert_eq!(src.styles.len(), 1);
+    assert!(src.styles_gen > cleared_gen_before);
+    assert!(sync_screen_into(&src, "", &mut dst));
+    assert_eq!(dst.styles.len(), 1);
+    assert_eq!(dst.styles_gen, src.styles_gen);
 }
 
 #[test]

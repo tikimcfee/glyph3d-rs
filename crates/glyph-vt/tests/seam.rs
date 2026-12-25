@@ -23,42 +23,51 @@ fn sgr_colors_palette_cube_gray_truecolor_and_osc_overrides() {
 
     let row = screen.row(0);
     // 'd': default fg, unset bg (alpha 0).
+    let s = |c: &term_cells::Cell| screen.cell_style(c);
     assert_eq!(row[0].content, 'd' as u32);
-    assert_eq!(row[0].fg, theme.fg);
-    assert_eq!(row[0].bg, 0);
+    assert_eq!(s(&row[0]).fg, theme.fg);
+    assert_eq!(s(&row[0]).bg, 0);
 
     // 's': standard red fg (1), standard blue bg (4).
-    assert_eq!(row[1].fg, theme.palette[1]);
-    assert_eq!(row[1].bg, theme.palette[4]);
+    assert_eq!(s(&row[1]).fg, theme.palette[1]);
+    assert_eq!(s(&row[1]).bg, theme.palette[4]);
 
     // 'b': bright red fg (9), bright blue bg (12).
-    assert_eq!(row[2].fg, theme.palette[9]);
-    assert_eq!(row[2].bg, theme.palette[12]);
+    assert_eq!(s(&row[2]).fg, theme.palette[9]);
+    assert_eq!(s(&row[2]).bg, theme.palette[12]);
 
     // 'c': 256 cube 196 = (5,0,0) -> (255, 0, 0); 21 = (0,0,5) -> (0, 0, 255).
-    assert_eq!(row[3].fg, rgb(255, 0, 0));
-    assert_eq!(row[3].bg, rgb(0, 0, 255));
+    assert_eq!(s(&row[3]).fg, rgb(255, 0, 0));
+    assert_eq!(s(&row[3]).bg, rgb(0, 0, 255));
 
     // 'g': grayscale 232 -> (8,8,8); 255 -> (238,238,238).
-    assert_eq!(row[4].fg, rgb(8, 8, 8));
-    assert_eq!(row[4].bg, rgb(238, 238, 238));
+    assert_eq!(s(&row[4]).fg, rgb(8, 8, 8));
+    assert_eq!(s(&row[4]).bg, rgb(238, 238, 238));
 
     // 't': truecolour semicolon form.
-    assert_eq!(row[5].fg, rgb(18, 52, 86));
-    assert_eq!(row[5].bg, rgb(200, 100, 50));
+    assert_eq!(s(&row[5]).fg, rgb(18, 52, 86));
+    assert_eq!(s(&row[5]).bg, rgb(200, 100, 50));
 
     // 'k': truecolour colon ITU T.416 form with SGR 49 default bg reset.
-    assert_eq!(row[6].fg, rgb(12, 34, 56));
-    assert_eq!(row[6].bg, 0);
+    assert_eq!(s(&row[6]).fg, rgb(12, 34, 56));
+    assert_eq!(s(&row[6]).bg, 0);
 
     // OSC 4/10/11/12 dynamic colour overrides and OSC 104/110/111/112 resets.
+    let styles_gen_before = screen.styles_gen;
     vt.feed(b"\x1b]4;1;#112233\x07\x1b]10;#abcdef\x07\x1b]11;#102030\x07\x1b]12;#fedcba\x07");
     assert!(vt.fill(&mut screen));
+    assert!(screen.styles_gen > styles_gen_before);
     assert_eq!(screen.default_fg, rgb(0xab, 0xcd, 0xef));
     assert_eq!(screen.default_bg, rgb(0x10, 0x20, 0x30));
     assert_eq!(vt.cursor_color(), rgb(0xfe, 0xdc, 0xba));
-    assert_eq!(screen.row(0)[0].fg, rgb(0xab, 0xcd, 0xef));
-    assert_eq!(screen.row(0)[1].fg, rgb(0x11, 0x22, 0x33));
+    assert_eq!(
+        screen.cell_style(&screen.row(0)[0]).fg,
+        rgb(0xab, 0xcd, 0xef)
+    );
+    assert_eq!(
+        screen.cell_style(&screen.row(0)[1]).fg,
+        rgb(0x11, 0x22, 0x33)
+    );
 
     // Updating the baseline theme preserves explicit OSC overrides until reset.
     let mut alt_theme = theme.clone();
@@ -67,7 +76,10 @@ fn sgr_colors_palette_cube_gray_truecolor_and_osc_overrides() {
     vt.set_theme(&alt_theme);
     assert!(vt.fill(&mut screen));
     assert_eq!(screen.default_fg, rgb(0xab, 0xcd, 0xef));
-    assert_eq!(screen.row(0)[1].bg, rgb(0x33, 0x44, 0x55));
+    assert_eq!(
+        screen.cell_style(&screen.row(0)[1]).bg,
+        rgb(0x33, 0x44, 0x55)
+    );
 
     // Resetting dynamic colours via OSC 104/110/111/112 restores the current theme baseline.
     vt.feed(b"\x1b]104;1\x07\x1b]110\x07\x1b]111\x07\x1b]112\x07");
@@ -75,7 +87,10 @@ fn sgr_colors_palette_cube_gray_truecolor_and_osc_overrides() {
     assert_eq!(screen.default_fg, alt_theme.fg);
     assert_eq!(screen.default_bg, alt_theme.bg);
     assert_eq!(vt.cursor_color(), alt_theme.cursor);
-    assert_eq!(screen.row(0)[1].fg, alt_theme.palette[1]);
+    assert_eq!(
+        screen.cell_style(&screen.row(0)[1]).fg,
+        alt_theme.palette[1]
+    );
 }
 
 #[test]
@@ -88,12 +103,20 @@ fn bold_is_bright_policy_matches_js_wall_rules() {
     let mut screen_off = Screen::new(8, 2);
     vt_off.feed(b"\x1b[1;31ma\x1b[1;38;5;2mb\x1b[0m");
     vt_off.fill(&mut screen_off);
-    assert_eq!(screen_off.row(0)[0].fg, default_theme.palette[1]);
     assert_eq!(
-        Face::from_bits(attrs::face(screen_off.row(0)[0].attrs)),
+        screen_off.cell_style(&screen_off.row(0)[0]).fg,
+        default_theme.palette[1]
+    );
+    assert_eq!(
+        Face::from_bits(attrs::face(
+            screen_off.cell_style(&screen_off.row(0)[0]).attrs
+        )),
         Face::Bold
     );
-    assert_eq!(screen_off.row(0)[1].fg, default_theme.palette[2]);
+    assert_eq!(
+        screen_off.cell_style(&screen_off.row(0)[1]).fg,
+        default_theme.palette[2]
+    );
 
     // With bold_is_bright = true, standard indices 0..8 brighten to 8..16 (both SGR 30..37 and 38;5;0..7).
     let bright_theme = Theme {
@@ -104,10 +127,22 @@ fn bold_is_bright_policy_matches_js_wall_rules() {
     let mut screen_on = Screen::new(8, 2);
     vt_on.feed(b"\x1b[1;31ma\x1b[1;38;5;2mb\x1b[1;91mc\x1b[1;38;2;10;20;30md\x1b[0m");
     vt_on.fill(&mut screen_on);
-    assert_eq!(screen_on.row(0)[0].fg, bright_theme.palette[9]);
-    assert_eq!(screen_on.row(0)[1].fg, bright_theme.palette[10]);
-    assert_eq!(screen_on.row(0)[2].fg, bright_theme.palette[9]);
-    assert_eq!(screen_on.row(0)[3].fg, rgb(10, 20, 30));
+    assert_eq!(
+        screen_on.cell_style(&screen_on.row(0)[0]).fg,
+        bright_theme.palette[9]
+    );
+    assert_eq!(
+        screen_on.cell_style(&screen_on.row(0)[1]).fg,
+        bright_theme.palette[10]
+    );
+    assert_eq!(
+        screen_on.cell_style(&screen_on.row(0)[2]).fg,
+        bright_theme.palette[9]
+    );
+    assert_eq!(
+        screen_on.cell_style(&screen_on.row(0)[3]).fg,
+        rgb(10, 20, 30)
+    );
 }
 
 #[test]
@@ -125,42 +160,46 @@ fn attributes_map_bit_for_bit_and_support_all_five_underlines_and_color() {
     vt.fill(&mut screen);
 
     let r0 = screen.row(0);
-    assert_eq!(r0[0].attrs, attrs::BOLD);
-    assert_eq!(r0[1].attrs, attrs::DIM);
-    assert_eq!(r0[2].attrs, attrs::ITALIC);
-    assert_eq!(r0[3].attrs, attrs::BLINK);
-    assert_eq!(r0[4].attrs, attrs::INVERSE);
-    assert_eq!(r0[5].attrs, attrs::CONCEAL);
-    assert_eq!(r0[6].attrs, attrs::STRIKE);
-    assert_eq!(r0[7].attrs, attrs::OVERLINE);
-    assert_eq!(r0[8].attrs, attrs::BOLD | attrs::ITALIC);
-    assert_eq!(Face::from_bits(attrs::face(r0[8].attrs)), Face::BoldItalic);
+    let st = |c: &term_cells::Cell| screen.cell_style(c);
+    assert_eq!(st(&r0[0]).attrs, attrs::BOLD);
+    assert_eq!(st(&r0[1]).attrs, attrs::DIM);
+    assert_eq!(st(&r0[2]).attrs, attrs::ITALIC);
+    assert_eq!(st(&r0[3]).attrs, attrs::BLINK);
+    assert_eq!(st(&r0[4]).attrs, attrs::INVERSE);
+    assert_eq!(st(&r0[5]).attrs, attrs::CONCEAL);
+    assert_eq!(st(&r0[6]).attrs, attrs::STRIKE);
+    assert_eq!(st(&r0[7]).attrs, attrs::OVERLINE);
+    assert_eq!(st(&r0[8]).attrs, attrs::BOLD | attrs::ITALIC);
+    assert_eq!(
+        Face::from_bits(attrs::face(st(&r0[8]).attrs)),
+        Face::BoldItalic
+    );
 
     let r1 = screen.row(1);
-    assert_eq!(attrs::underline(r1[0].attrs), attrs::UNDERLINE_SINGLE);
-    assert_eq!(attrs::underline(r1[1].attrs), attrs::UNDERLINE_DOUBLE);
-    assert_eq!(attrs::underline(r1[2].attrs), attrs::UNDERLINE_CURLY);
-    assert_eq!(attrs::underline(r1[3].attrs), attrs::UNDERLINE_DOTTED);
-    assert_eq!(attrs::underline(r1[4].attrs), attrs::UNDERLINE_DASHED);
-    assert_eq!(attrs::underline(r1[5].attrs), attrs::UNDERLINE_NONE);
+    assert_eq!(attrs::underline(st(&r1[0]).attrs), attrs::UNDERLINE_SINGLE);
+    assert_eq!(attrs::underline(st(&r1[1]).attrs), attrs::UNDERLINE_DOUBLE);
+    assert_eq!(attrs::underline(st(&r1[2]).attrs), attrs::UNDERLINE_CURLY);
+    assert_eq!(attrs::underline(st(&r1[3]).attrs), attrs::UNDERLINE_DOTTED);
+    assert_eq!(attrs::underline(st(&r1[4]).attrs), attrs::UNDERLINE_DASHED);
+    assert_eq!(attrs::underline(st(&r1[5]).attrs), attrs::UNDERLINE_NONE);
 
     let r2 = screen.row(2);
-    assert_eq!(attrs::underline(r2[0].attrs), attrs::UNDERLINE_CURLY);
-    assert_ne!(r2[0].attrs & attrs::UNDERLINE_COLOR, 0);
-    assert_eq!(r2[0].ul, rgb(255, 128, 64));
+    assert_eq!(attrs::underline(st(&r2[0]).attrs), attrs::UNDERLINE_CURLY);
+    assert_ne!(st(&r2[0]).attrs & attrs::UNDERLINE_COLOR, 0);
+    assert_eq!(st(&r2[0]).ul, rgb(255, 128, 64));
 
-    assert_ne!(r2[1].attrs & attrs::UNDERLINE_COLOR, 0);
-    assert_eq!(r2[1].ul, theme.palette[2]);
+    assert_ne!(st(&r2[1]).attrs & attrs::UNDERLINE_COLOR, 0);
+    assert_eq!(st(&r2[1]).ul, theme.palette[2]);
 
     // SGR 59 resets underline colour while keeping curly underline.
-    assert_eq!(attrs::underline(r2[2].attrs), attrs::UNDERLINE_CURLY);
-    assert_eq!(r2[2].attrs & attrs::UNDERLINE_COLOR, 0);
-    assert_eq!(r2[2].ul, 0);
+    assert_eq!(attrs::underline(st(&r2[2]).attrs), attrs::UNDERLINE_CURLY);
+    assert_eq!(st(&r2[2]).attrs & attrs::UNDERLINE_COLOR, 0);
+    assert_eq!(st(&r2[2]).ul, 0);
 
     // SGR 58 with no active underline must NOT set UNDERLINE_COLOR.
-    assert_eq!(attrs::underline(r2[3].attrs), attrs::UNDERLINE_NONE);
-    assert_eq!(r2[3].attrs & attrs::UNDERLINE_COLOR, 0);
-    assert_eq!(r2[3].ul, 0);
+    assert_eq!(attrs::underline(st(&r2[3]).attrs), attrs::UNDERLINE_NONE);
+    assert_eq!(st(&r2[3]).attrs & attrs::UNDERLINE_COLOR, 0);
+    assert_eq!(st(&r2[3]).ul, 0);
 }
 
 #[test]
@@ -172,26 +211,27 @@ fn inverse_and_conceal_resolve_colors_and_blank_rendered_content() {
     vt.fill(&mut screen);
 
     let row = screen.row(0);
+    let st = |c: &term_cells::Cell| screen.cell_style(c);
     // 'a': default fg/bg inverted -> text in theme.bg, cell filled with theme.fg.
-    assert_eq!(row[0].fg, theme.bg);
-    assert_eq!(row[0].bg, theme.fg);
-    assert_ne!(row[0].attrs & attrs::INVERSE, 0);
+    assert_eq!(st(&row[0]).fg, theme.bg);
+    assert_eq!(st(&row[0]).bg, theme.fg);
+    assert_ne!(st(&row[0]).attrs & attrs::INVERSE, 0);
 
     // 'b': red fg + default bg inverted -> text in theme.bg, cell filled with red.
-    assert_eq!(row[1].fg, theme.bg);
-    assert_eq!(row[1].bg, theme.palette[1]);
+    assert_eq!(st(&row[1]).fg, theme.bg);
+    assert_eq!(st(&row[1]).bg, theme.palette[1]);
 
     // 'c': red fg + blue bg inverted -> text in blue, cell filled with red.
-    assert_eq!(row[2].fg, theme.palette[4]);
-    assert_eq!(row[2].bg, theme.palette[1]);
+    assert_eq!(st(&row[2]).fg, theme.palette[4]);
+    assert_eq!(st(&row[2]).bg, theme.palette[1]);
 
     // 's': concealed -> blank content on Screen (`0`), fill and underline colour/style preserved,
     // while `vt.text` still reads the underlying character for copy.
     assert_eq!(row[3].content, 0);
-    assert_ne!(row[3].attrs & attrs::CONCEAL, 0);
-    assert_eq!(attrs::underline(row[3].attrs), attrs::UNDERLINE_SINGLE);
-    assert_eq!(row[3].fg, theme.palette[2]);
-    assert_eq!(row[3].bg, theme.palette[1]);
+    assert_ne!(st(&row[3]).attrs & attrs::CONCEAL, 0);
+    assert_eq!(attrs::underline(st(&row[3]).attrs), attrs::UNDERLINE_SINGLE);
+    assert_eq!(st(&row[3]).fg, theme.palette[2]);
+    assert_eq!(st(&row[3]).bg, theme.palette[1]);
     assert_eq!(vt.text(0, 0, 4, 0), "abcs");
 }
 
@@ -217,10 +257,10 @@ fn wide_characters_edge_spacers_and_combining_and_zwj_clusters() {
     let tail = screen.row(1)[1];
     assert_eq!(head.content, '漢' as u32);
     assert_eq!(head.width, 2);
-    assert_eq!(head.bg, theme.palette[4]);
+    assert_eq!(screen.cell_style(&head).bg, theme.palette[4]);
     assert_eq!(tail.content, 0);
     assert_eq!(tail.width, 0);
-    assert_eq!(tail.bg, theme.palette[4]);
+    assert_eq!(screen.cell_style(&tail).bg, theme.palette[4]);
 
     // Joining across the wrapped wide spacer inserts no spurious space.
     assert_eq!(vt.text(0, 0, 5, 1), "abcd漢");
@@ -242,10 +282,10 @@ fn wide_characters_edge_spacers_and_combining_and_zwj_clusters() {
     assert!(zwj_head.content >= CLUSTER_BASE);
     assert_eq!(zwj_head.width, 2);
     assert_eq!(screen.content_str(&zwj_head), "👨\u{200d}👩\u{200d}👧");
-    assert_eq!(zwj_head.bg, theme.palette[3]);
+    assert_eq!(screen.cell_style(&zwj_head).bg, theme.palette[3]);
     assert_eq!(zwj_tail.width, 0);
     assert_eq!(zwj_tail.content, 0);
-    assert_eq!(zwj_tail.bg, theme.palette[3]);
+    assert_eq!(screen.cell_style(&zwj_tail).bg, theme.palette[3]);
 }
 
 #[test]
@@ -383,7 +423,7 @@ fn soft_reset_resets_everything_a_termd_repaint_relies_on() {
     // Charset reset to ASCII ('q' prints as 'q', not '─'), CSI s/u worked as SCOSC/SCORC,
     // palette[1] reset to theme baseline, while OSC 10 dynamic fg stayed as xterm/Ghostty specify.
     assert_eq!(vt.row_text(0), "qq!");
-    assert_eq!(screen.row(0)[0].fg, theme.palette[1]);
+    assert_eq!(screen.cell_style(&screen.row(0)[0]).fg, theme.palette[1]);
     assert_eq!(screen.default_fg, rgb(0xaa, 0xbb, 0xcc));
     assert!(screen.wrapped[1]);
     assert_eq!(vt.row_text(2), "0123");
@@ -721,7 +761,7 @@ fn keycap_variation_selector_matches_libghostty_in_mode_2027_off_and_on() {
 fn osc8_hyperlinks_populate_screen_span_table_without_bloating_cell() {
     use term_cells::{Cell, LinkSpan, ScreenLink};
 
-    assert_eq!(std::mem::size_of::<Cell>(), 20, "Cell must stay 20 B");
+    assert_eq!(std::mem::size_of::<Cell>(), 8, "Cell must stay 8 B");
 
     let (mut vt, mut screen, _theme) = setup(16, 6);
 
@@ -816,4 +856,54 @@ fn text_trims_trailing_spaces_across_soft_wrapped_continuation_row() {
         vt.text(0, 0, 60, 5).trim_end_matches('\n'),
         "  2 -  console.log(\"Hello, World!\");\nnext"
     );
+}
+
+#[test]
+fn cursor_wide_tail_tracks_wide_character_continuation_cell() {
+    let (mut vt, mut screen, _theme) = setup(8, 2);
+    vt.feed("漢a".as_bytes());
+    vt.fill(&mut screen);
+    assert_eq!(screen.cursor.col, 3);
+    assert!(!screen.cursor.wide_tail);
+
+    // Move cursor onto the trailing half of '漢' (1-based col 2 -> 0-based col 1).
+    vt.feed(b"\x1b[1;2H");
+    assert!(vt.fill(&mut screen));
+    assert_eq!(screen.cursor.col, 1);
+    assert!(screen.cursor.wide_tail);
+
+    // Move cursor onto the head of '漢' (col 0): no longer on a WideTail.
+    vt.feed(b"\x1b[1;1H");
+    assert!(vt.fill(&mut screen));
+    assert_eq!(screen.cursor.col, 0);
+    assert!(!screen.cursor.wide_tail);
+}
+
+#[test]
+fn style_table_compacts_unused_styles_and_remaps_live_cells() {
+    let (mut vt, mut screen, _theme) = setup(10, 2);
+    // Keep a styled cell at (0, 1) alive while churning > 4096 distinct truecolor styles on row 0.
+    vt.feed(b"\x1b[2;1H\x1b[38;2;11;22;33;48;2;44;55;66mK\x1b[0m");
+    vt.fill(&mut screen);
+    let kept_style_before = screen.cell_style(&screen.row(1)[0]);
+    assert_eq!(kept_style_before.fg, rgb(11, 22, 33));
+    assert_eq!(kept_style_before.bg, rgb(44, 55, 66));
+
+    for i in 0..4200u32 {
+        let r = (i & 0xff) as u8;
+        let g = ((i >> 8) & 0xff) as u8;
+        let b = ((i.wrapping_mul(17)) & 0xff) as u8;
+        vt.feed(format!("\x1b[1;1H\x1b[38;2;{r};{g};{b}mX\x1b[0m").as_bytes());
+        vt.fill(&mut screen);
+    }
+
+    assert!(
+        screen.styles.len() < 4096,
+        "unused styles must compact below 4096, got {}",
+        screen.styles.len()
+    );
+    let kept_style_after = screen.cell_style(&screen.row(1)[0]);
+    assert_eq!(kept_style_after.fg, rgb(11, 22, 33));
+    assert_eq!(kept_style_after.bg, rgb(44, 55, 66));
+    assert_eq!(screen.row(1)[0].content, 'K' as u32);
 }

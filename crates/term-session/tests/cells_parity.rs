@@ -181,14 +181,17 @@ fn diff_screens_strict(
             let a = &ar[c];
             let et = raw.content_str(e);
             let at = cells.content_str(a);
+            let es = raw.cell_style(e);
+            let as_ = cells.cell_style(a);
             if et != at
-                || (e.fg, e.bg, e.ul, e.attrs, e.width) != (a.fg, a.bg, a.ul, a.attrs, a.width)
+                || (es.fg, es.bg, es.ul, es.attrs, e.width)
+                    != (as_.fg, as_.bg, as_.ul, as_.attrs, a.width)
             {
                 if cell_diffs < 6 {
                     diffs.push(format!(
                         "cell({c},{r}): raw=({et:?} w={} fg={:#010x} bg={:#010x} ul={:#010x} attrs={:#06x}) vs cells=({at:?} w={} fg={:#010x} bg={:#010x} ul={:#010x} attrs={:#06x})",
-                        e.width, e.fg, e.bg, e.ul, e.attrs,
-                        a.width, a.fg, a.bg, a.ul, a.attrs
+                        e.width, es.fg, es.bg, es.ul, es.attrs,
+                        a.width, as_.fg, as_.bg, as_.ul, as_.attrs
                     ));
                 }
                 cell_diffs += 1;

@@ -464,7 +464,10 @@ fn cells_session_unpacks_frames_resolves_themes_locally_and_resyncs_once() {
     assert_eq!(session.modes().kitty_keyboard, 5);
     assert_eq!(screen.title, "cells-title");
     assert_eq!(session.title(), "cells-title");
-    assert_eq!(screen.row(0)[0].fg, Theme::default().palette[1]);
+    assert_eq!(
+        screen.cell_style(&screen.row(0)[0]).fg,
+        Theme::default().palette[1]
+    );
     assert!(screen.cursor.visible);
     assert_eq!(screen.cursor.shape, term_cells::CursorShape::Bar);
     assert!(session.is_live());
@@ -509,7 +512,8 @@ fn cells_session_unpacks_frames_resolves_themes_locally_and_resyncs_once() {
     session.set_theme(theme);
     assert!(wake.wait_until(|| {
         session.pump();
-        session.screen().row(0)[0].fg == rgb(1, 2, 3) && session.screen().default_fg == rgb(9, 8, 7)
+        let sc = session.screen();
+        sc.cell_style(&sc.row(0)[0]).fg == rgb(1, 2, 3) && sc.default_fg == rgb(9, 8, 7)
     }));
     assert_eq!(repaints_before_marker(&mock, &session, 10, 3), 0);
 

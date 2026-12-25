@@ -326,10 +326,19 @@ fn check_screen(vt: &Vt, s: &Screen) -> Result<(), Failure> {
         }
     }
     let c = usize::from(cols);
+    if s.styles.is_empty() {
+        return Err(fail("inv:styles_empty", String::new()));
+    }
     for r in 0..rows {
         let row = s.row(r);
         for x in 0..c {
             let cell = &row[x];
+            if usize::from(cell.style) >= s.styles.len() {
+                return Err(fail(
+                    "inv:style_oob",
+                    format!("({x},{r}) style {} len {}", cell.style, s.styles.len()),
+                ));
+            }
             if cell.width > 2 {
                 return Err(fail("inv:width", format!("({x},{r}) width {}", cell.width)));
             }
@@ -395,16 +404,17 @@ fn check_screen(vt: &Vt, s: &Screen) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Resolved, id-free view of one cell (cluster ids and link ids differ between
-/// emulators that interned in a different order).
+/// Resolved, id-free view of one cell (cluster ids, style ids, and link ids
+/// differ between emulators that interned in a different order).
 fn cell_view(s: &Screen, x: u16, y: u16) -> (String, u32, u32, u32, u16, u8, Option<String>) {
     let cell = &s.row(y)[usize::from(x)];
+    let st = s.cell_style(cell);
     (
         s.content_str(cell).into_owned(),
-        cell.fg,
-        cell.bg,
-        cell.ul,
-        cell.attrs,
+        st.fg,
+        st.bg,
+        st.ul,
+        st.attrs,
         cell.width,
         s.hyperlink_at(x, y).map(str::to_owned),
     )
@@ -467,6 +477,7 @@ fn theme(variant: u8) -> Theme {
 
 struct Snapshot {
     cells: Vec<term_cells::Cell>,
+    styles: Vec<term_cells::StyleEntry>,
     clusters: Vec<String>,
     wrapped: Vec<bool>,
     generation: u64,
@@ -480,6 +491,7 @@ impl Snapshot {
     fn of(s: &Screen) -> Self {
         Snapshot {
             cells: s.cells.clone(),
+            styles: s.styles.clone(),
             clusters: s.clusters.clone(),
             wrapped: s.wrapped.clone(),
             generation: s.generation,
@@ -506,10 +518,21 @@ fn check_contract(prev: &Snapshot, s: &Screen, changed: bool) -> Result<(), Fail
     for y in 0..usize::from(s.rows) {
         let old = &prev.cells[y * c..(y + 1) * c];
         let new = &s.cells[y * c..(y + 1) * c];
-        // Same cell bits but a cluster id now naming a different text also
-        // counts as a change the renderer must see.
+        // Same cell bits but a cluster id now naming a different text, or a
+        // style id now resolving to different colours/attrs, also counts as a
+        // change the renderer must see.
         let differs = old != new
             || prev.wrapped[y] != s.wrapped[y]
+            || old.iter().zip(new.iter()).any(|(oc, nc)| {
+                let os = prev.styles.get(usize::from(oc.style));
+                let ns = s.styles.get(usize::from(nc.style));
+                match (os, ns) {
+                    (Some(a), Some(b)) => {
+                        (a.fg, a.bg, a.ul, a.attrs) != (b.fg, b.bg, b.ul, b.attrs)
+                    }
+                    _ => true,
+                }
+            })
             || new.iter().any(|cell| {
                 cell.content >= CLUSTER_BASE && {
                     let i = (cell.content - CLUSTER_BASE) as usize;

@@ -134,6 +134,10 @@ fn assert_screen_invariants(case_id: usize, vt: &Vt, screen: &Screen) {
     }
 
     let cols_usize = usize::from(cols);
+    assert!(
+        !screen.styles.is_empty(),
+        "case {case_id}: Screen::styles must never be empty"
+    );
     for r in 0..rows {
         let row = screen.row(r);
         for c in 0..cols_usize {
@@ -143,12 +147,19 @@ fn assert_screen_invariants(case_id: usize, vt: &Vt, screen: &Screen) {
                 "case {case_id}: invalid cell width {} at ({c}, {r})",
                 cell.width
             );
+            assert!(
+                usize::from(cell.style) < screen.styles.len(),
+                "case {case_id}: out-of-bounds style index {} (len {}) at ({c}, {r})",
+                cell.style,
+                screen.styles.len()
+            );
+            let st = screen.cell_style(cell);
             assert_eq!(
-                cell.fg & 0xff00_0000,
+                st.fg & 0xff00_0000,
                 0xff00_0000,
                 "case {case_id}: unresolved fg alpha at ({c}, {r})"
             );
-            let bg_alpha = cell.bg & 0xff00_0000;
+            let bg_alpha = st.bg & 0xff00_0000;
             assert!(
                 bg_alpha == 0 || bg_alpha == 0xff00_0000,
                 "case {case_id}: invalid bg alpha {bg_alpha:#x} at ({c}, {r})"
@@ -171,7 +182,8 @@ fn assert_screen_invariants(case_id: usize, vt: &Vt, screen: &Screen) {
                     c + 1
                 );
                 assert_eq!(
-                    tail.bg, cell.bg,
+                    screen.cell_style(tail).bg,
+                    st.bg,
                     "case {case_id}: wide tail bg differs from head at ({c}, {r})"
                 );
             } else if cell.width == 0 {
@@ -505,9 +517,11 @@ fn fuzz_chunk_boundary_invariance_2000_cases() {
                     s_split.content_str(b),
                     "case {case_id}: content text at ({c}, {r})"
                 );
+                let sa = s_whole.cell_style(a);
+                let sb = s_split.cell_style(b);
                 assert_eq!(
-                    (a.fg, a.bg, a.ul, a.attrs, a.width),
-                    (b.fg, b.bg, b.ul, b.attrs, b.width),
+                    (sa.fg, sa.bg, sa.ul, sa.attrs, a.width),
+                    (sb.fg, sb.bg, sb.ul, sb.attrs, b.width),
                     "case {case_id}: cell attrs at ({c}, {r})"
                 );
             }

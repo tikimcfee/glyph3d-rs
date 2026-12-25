@@ -134,6 +134,7 @@ struct Snap {
     cols: u16,
     rows: u16,
     cells: Vec<Cell>,
+    styles: Vec<StyleEntry>,
     text: Vec<String>,
     wrapped: Vec<bool>,
     cursor: Cursor,
@@ -147,6 +148,7 @@ fn snap(s: &Screen) -> Snap {
         cols: s.cols,
         rows: s.rows,
         cells: s.cells.clone(),
+        styles: s.styles.clone(),
         text: s
             .cells
             .iter()
@@ -174,6 +176,15 @@ fn snap(s: &Screen) -> Snap {
     }
 }
 
+#[inline]
+fn snap_resolved_style(styles: &[StyleEntry], idx: u16, fallback_fg: u32) -> (u32, u32, u32, u16) {
+    let st = styles
+        .get(usize::from(idx))
+        .copied()
+        .unwrap_or_else(|| StyleEntry::blank(fallback_fg));
+    (st.fg, st.bg, st.ul, st.attrs)
+}
+
 /// The screen invariants every consumer (renderer, selection, link lookup, `sync_screen_into`)
 /// relies on.
 pub(crate) fn check_screen(s: &Screen) -> Result<(), String> {
@@ -185,6 +196,9 @@ pub(crate) fn check_screen(s: &Screen) -> Result<(), String> {
             s.cols,
             s.rows
         ));
+    }
+    if s.styles.is_empty() {
+        return Err("styles table is empty".into());
     }
     if s.row_gen.len() != usize::from(s.rows) || s.wrapped.len() != usize::from(s.rows) {
         return Err(format!(
@@ -203,6 +217,13 @@ pub(crate) fn check_screen(s: &Screen) -> Result<(), String> {
         return Err(format!("row_gen[{r}] = {g} > generation {}", s.generation));
     }
     for (i, c) in s.cells.iter().enumerate() {
+        if usize::from(c.style) >= s.styles.len() {
+            return Err(format!(
+                "cell {i} style index {} >= {} styles",
+                c.style,
+                s.styles.len()
+            ));
+        }
         if c.content >= CLUSTER_BASE {
             let idx = (c.content - CLUSTER_BASE) as usize;
             if idx >= s.clusters.len() {
@@ -252,10 +273,16 @@ pub(crate) fn check_screen(s: &Screen) -> Result<(), String> {
 
 /// Every cell that differs between `before` and `after` (after undoing a whole-screen scroll) lies
 /// inside `rewritten_cols` (selection invalidation relies on this).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fuzz invariant checker compares before snapshot against after Screen"
+)]
 pub(crate) fn check_fill_covers(
     before_cols: u16,
     before_rows: u16,
     before: &[Cell],
+    before_styles: &[StyleEntry],
+    before_default_fg: u32,
     before_text: &[String],
     after: &Screen,
     fill: &ScreenFillDelta,
@@ -300,7 +327,10 @@ pub(crate) fn check_fill_covers(
         let (lo, hi) = fill.rewritten_cols.get(r).copied().unwrap_or((0, 0));
         for c in 0..cols {
             let (b, a) = (&before[src * cols + c], &after.cells[r * cols + c]);
+            let bs = snap_resolved_style(before_styles, b.style, before_default_fg);
+            let as_ = snap_resolved_style(&after.styles, a.style, after.default_fg);
             let differs = b != a
+                || bs != as_
                 || before_text
                     .get(src * cols + c)
                     .is_some_and(|t| *t != after.content_str(a));
@@ -430,12 +460,19 @@ fn run_sequence(
                     before.cols,
                     before.rows,
                     &before.cells,
+                    &before.styles,
+                    before.defaults.0,
                     &before.text,
                     &screen,
                     &fill,
                 )
                 .map_err(|e| format!("step {step} theme fill: {e}"))?;
-            } else if screen.cells != before.cells {
+            } else if screen.cells != before.cells
+                || screen.cells.iter().zip(&before.cells).any(|(a, b)| {
+                    snap_resolved_style(&screen.styles, a.style, screen.default_fg)
+                        != snap_resolved_style(&before.styles, b.style, before.defaults.0)
+                })
+            {
                 return Err(format!(
                     "step {step}: theme changed cells but returned no fill"
                 ));
@@ -541,13 +578,22 @@ fn run_sequence(
                         before.cols,
                         before.rows,
                         &before.cells,
+                        &before.styles,
+                        before.defaults.0,
                         &before.text,
                         &screen,
                         &ap.fill,
                     )
                     .map_err(|e| format!("step {step} fill: {e}"))?;
                     let after = snap(&screen);
+                    let any_resolved_style_diff = (after.cols, after.rows)
+                        == (before.cols, before.rows)
+                        && after.cells.iter().zip(&before.cells).any(|(a, b)| {
+                            snap_resolved_style(&after.styles, a.style, after.defaults.0)
+                                != snap_resolved_style(&before.styles, b.style, before.defaults.0)
+                        });
                     let visible_change = after.cells != before.cells
+                        || any_resolved_style_diff
                         || after.text != before.text
                         || after.wrapped != before.wrapped
                         || after.cursor != before.cursor
@@ -567,6 +613,20 @@ fn run_sequence(
                         for r in 0..usize::from(after.rows) {
                             let row_changed = after.cells[r * c..(r + 1) * c]
                                 != before.cells[r * c..(r + 1) * c]
+                                || after.cells[r * c..(r + 1) * c]
+                                    .iter()
+                                    .zip(&before.cells[r * c..(r + 1) * c])
+                                    .any(|(a, b)| {
+                                        snap_resolved_style(
+                                            &after.styles,
+                                            a.style,
+                                            after.defaults.0,
+                                        ) != snap_resolved_style(
+                                            &before.styles,
+                                            b.style,
+                                            before.defaults.0,
+                                        )
+                                    })
                                 || after.text[r * c..(r + 1) * c]
                                     != before.text[r * c..(r + 1) * c]
                                 || after.wrapped[r] != before.wrapped[r];
@@ -711,12 +771,12 @@ fn a_tiny_full_frame_at_the_viewer_ceiling() {
         worst = worst.max(t0.elapsed());
     }
     let held = screen.cells.capacity() * std::mem::size_of::<Cell>()
-        + state.cells.capacity() * std::mem::size_of::<SemanticCell>();
+        + screen.styles.capacity() * std::mem::size_of::<StyleEntry>();
     eprintln!(
-        "viewer ceiling: a {wire}-byte FULL makes the mirror + working screen hold {held} B \
-         ({} B/cell screen, {} B/cell mirror); worst apply {worst:?}",
+        "viewer ceiling: a {wire}-byte FULL makes the working screen hold {held} B \
+         ({} B/cell screen, {} styles, 0 B/cell mirror); worst apply {worst:?}",
         std::mem::size_of::<Cell>(),
-        std::mem::size_of::<SemanticCell>()
+        screen.styles.len()
     );
     let mut too_big = gen_frame(&mut Rng::new(9), 1, 1, true, 1, 9);
     too_big.header.cols = 4096;

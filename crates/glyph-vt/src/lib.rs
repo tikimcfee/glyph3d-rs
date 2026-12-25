@@ -13,7 +13,9 @@
 pub mod cell_width;
 mod term;
 
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 
 use term::color::Rgb;
 use term::modes::Mode;
@@ -23,7 +25,9 @@ use term::stream::Stream;
 use term::style::{Style, StyleColor, StyleFlags, Underline};
 use term::terminal::{ActiveScreen, TermEvent, Terminal};
 use term_cells::{
-    attrs, rgb, Cell, Cursor, CursorShape, LinkSpan, Modes, MouseFormat, Screen, CLUSTER_BASE,
+    attrs, diff_row_against_blank, diff_row_span, rgb, union_col_span, Cell, ColorSpec, Cursor,
+    CursorShape, LinkSpan, Modes, MouseFormat, Screen, SemanticStyle, StyleEntry, StyleResolver,
+    CLUSTER_BASE,
 };
 
 /// Upper bound on distinct multi-codepoint grapheme clusters interned per
@@ -32,6 +36,55 @@ use term_cells::{
 /// growing `Screen::clusters` without bound, until the next [`Vt::fill`], which
 /// starts the table again from the clusters then on screen.
 const CLUSTER_LIMIT: usize = 65_536;
+
+/// Threshold at which [`Vt::fill`] compacts unreferenced entries out of
+/// [`Screen::styles`], remapping [`Screen::cells`] in place.
+const STYLE_COMPACT_MIN: usize = 4096;
+
+/// Hash-bucket index into an external `Vec<String>` that avoids duplicating
+/// string keys on the heap. Lookups verify exact string equality against the
+/// backing slice, with an overflow list for rare 64-bit hash collisions.
+#[derive(Default)]
+struct StrIndex {
+    hasher: RandomState,
+    primary: HashMap<u64, u32>,
+    collisions: Vec<(u64, u32)>,
+}
+
+impl StrIndex {
+    #[inline]
+    fn hash_str(&self, s: &str) -> u64 {
+        self.hasher.hash_one(s)
+    }
+
+    #[inline]
+    fn get_with_hash(&self, table: &[String], hash: u64, s: &str) -> Option<u32> {
+        let &first = self.primary.get(&hash)?;
+        if table.get(first as usize).is_some_and(|t| t == s) {
+            return Some(first);
+        }
+        for &(h, idx) in &self.collisions {
+            if h == hash && table.get(idx as usize).is_some_and(|t| t == s) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn insert_hash(&mut self, hash: u64, idx: u32) {
+        if let std::collections::hash_map::Entry::Vacant(v) = self.primary.entry(hash) {
+            v.insert(idx);
+        } else {
+            self.collisions.push((hash, idx));
+        }
+    }
+
+    fn clear(&mut self) {
+        self.primary.clear();
+        self.collisions.clear();
+    }
+}
 
 /// Host-facing side-channel events produced by the terminal stream.
 ///
@@ -194,18 +247,21 @@ pub struct Vt {
     stream: Stream,
     terminal: Terminal,
     bold_is_bright: bool,
+    resolver: StyleResolver,
+    style_ids: HashMap<SemanticStyle, u16>,
+    old_styles_scratch: Vec<StyleEntry>,
     clusters: Vec<String>,
-    cluster_ids: HashMap<String, u32>,
+    cluster_ids: StrIndex,
     row_scratch: Vec<Cell>,
     cluster_scratch: String,
     link_spans_scratch: Vec<LinkSpan>,
     link_uris_scratch: Vec<String>,
     link_remap_scratch: Vec<u32>,
-    /// `(screen.cells.as_ptr() as usize, screen.generation)` produced by the
-    /// most recent [`Vt::fill`] call on this instance, enabling both an O(1)
-    /// idle fast path and safe per-row dirty skipping when filling the same
-    /// [`Screen`] incrementally.
-    last_filled: Option<(usize, u64)>,
+    /// `(screen.cells.as_ptr() as usize, screen.generation, screen.styles_gen,
+    /// screen.styles.len())` produced by the most recent [`Vt::fill`] call on this
+    /// instance, enabling both an O(1) idle fast path and safe per-row dirty skipping
+    /// when filling the same [`Screen`] incrementally.
+    last_filled: Option<(usize, u64, u64, usize)>,
     last_delta: FillDelta,
     last_delta_has_rewrites: bool,
     reported_parse_errors: u64,
@@ -220,12 +276,18 @@ impl Vt {
         let mut terminal = Terminal::with_scrollback(cols_usize, rows_usize, 0);
         terminal.passive = true;
         apply_theme_baseline(&mut terminal, theme, true);
+        let resolver = build_terminal_resolver(&terminal, theme.bold_is_bright);
+        let mut style_ids = HashMap::new();
+        style_ids.insert(SemanticStyle::BLANK, 0);
         Self {
             stream: Stream::new(),
             terminal,
             bold_is_bright: theme.bold_is_bright,
+            resolver,
+            style_ids,
+            old_styles_scratch: Vec::new(),
             clusters: Vec::new(),
-            cluster_ids: HashMap::new(),
+            cluster_ids: StrIndex::default(),
             row_scratch: Vec::with_capacity(cols_usize),
             cluster_scratch: String::new(),
             link_spans_scratch: Vec::new(),
@@ -388,12 +450,17 @@ impl Vt {
     pub fn fill(&mut self, screen: &mut Screen) -> bool {
         let cols = self.cols();
         let rows = self.rows();
-        let screen_id = (screen.cells.as_ptr() as usize, screen.generation);
+        let screen_key = (
+            screen.cells.as_ptr() as usize,
+            screen.generation,
+            screen.styles_gen,
+            screen.styles.len(),
+        );
 
         if !self.terminal.dirty
             && !self.terminal.resized_since_fill
             && !self.terminal.screen_switched_since_fill
-            && self.last_filled == Some(screen_id)
+            && self.last_filled == Some(screen_key)
             && screen.cols == cols
             && screen.rows == rows
         {
@@ -420,7 +487,7 @@ impl Vt {
 
         let mut any_changed = false;
         let mut generation_bumped = false;
-        let mut same_screen = self.last_filled == Some(screen_id);
+        let mut same_screen = self.last_filled == Some(screen_key);
         let size_mismatch = screen.cols != cols || screen.rows != rows;
         let resized = self.terminal.resized_since_fill || size_mismatch;
         let screen_switched = self.terminal.screen_switched_since_fill;
@@ -476,34 +543,52 @@ impl Vt {
         self.terminal.resized_since_fill = false;
         self.terminal.screen_switched_since_fill = false;
 
+        // Build current StyleResolver (honouring OSC 4/10/11/12, theme, bold_is_bright, DECSCNM).
+        let next_resolver = build_terminal_resolver(&self.terminal, self.bold_is_bright);
+        let resolver_changed = next_resolver != self.resolver;
+        self.resolver = next_resolver;
+        let panel_fg = self.resolver.panel_fg;
+        let panel_bg = self.resolver.panel_bg;
+        let old_panel_fg = screen.default_fg;
+
+        // Keep `screen.styles` synchronized with `self.style_ids` and `self.resolver`:
+        // - Same screen: re-resolve existing entries in place if the resolver changed.
+        // - Fresh / external / resized screen: snapshot previous styles for exact diffing, then
+        //   start a clean table `[SemanticStyle::BLANK]` on `screen.styles`.
+        let mut styles_mutated_existing = false;
+        if same_screen
+            && !screen.styles.is_empty()
+            && screen.styles[0].semantic == SemanticStyle::BLANK
+        {
+            if resolver_changed {
+                self.old_styles_scratch.clear();
+                self.old_styles_scratch.extend_from_slice(&screen.styles);
+                self.resolver.resolve_styles(&mut screen.styles);
+                if screen.styles != self.old_styles_scratch {
+                    screen.styles_gen = screen.styles_gen.wrapping_add(1);
+                    styles_mutated_existing = true;
+                }
+            }
+        } else {
+            self.old_styles_scratch.clear();
+            self.old_styles_scratch.extend_from_slice(&screen.styles);
+            let blank_entry = self.resolver.resolve(SemanticStyle::BLANK);
+            let reset_changes = screen.styles.len() != 1 || screen.styles[0] != blank_entry;
+            screen.styles.clear();
+            screen.styles.push(blank_entry);
+            if reset_changes {
+                screen.styles_gen = screen.styles_gen.wrapping_add(1);
+            }
+            self.style_ids.clear();
+            self.style_ids.insert(SemanticStyle::BLANK, 0);
+            styles_mutated_existing = reset_changes;
+        }
+
         let incremental_rows = same_screen
             && !self.terminal.all_rows_dirty
+            && !styles_mutated_existing
             && scrolled_top == 0
             && scroll_scope == ScrollScope::None;
-
-        // Resolve panel defaults, honouring DECSCNM (`?5` reverse screen mode).
-        let reverse_screen = self.terminal.modes.get(Mode::ReverseColors);
-        let (panel_fg, panel_bg) = if reverse_screen {
-            (
-                pack_rgb(self.terminal.default_bg),
-                pack_rgb(self.terminal.default_fg),
-            )
-        } else {
-            (
-                pack_rgb(self.terminal.default_fg),
-                pack_rgb(self.terminal.default_bg),
-            )
-        };
-
-        let default_resolved_cell = Cell {
-            content: 0,
-            fg: panel_fg,
-            bg: 0,
-            ul: 0,
-            attrs: 0,
-            width: 1,
-            _pad: 0,
-        };
 
         let full_scroll_shift =
             if same_screen && !resized && scroll_scope == ScrollScope::FullScreen {
@@ -518,29 +603,107 @@ impl Vt {
                 continue;
             }
 
+            // Compact before `u16::MAX` saturation so a long-running or style-heavy screen can
+            // always intern new styles when older ones are dead.
+            if screen.styles.len().saturating_add(cols_usize) >= usize::from(u16::MAX) {
+                let scan_rows = if incremental_rows {
+                    rows
+                } else {
+                    if !styles_mutated_existing {
+                        self.old_styles_scratch.clear();
+                        self.old_styles_scratch.extend_from_slice(&screen.styles);
+                        styles_mutated_existing = true;
+                    }
+                    row_idx
+                };
+                if compact_screen_styles(
+                    screen,
+                    &mut self.style_ids,
+                    scan_rows,
+                    &mut self.last_delta.rewritten_cols,
+                    &mut any_rewrites,
+                ) {
+                    any_changed = true;
+                    generation_bumped = true;
+                }
+            }
+
             let wrapped = self.terminal.screen().row(y).wrapped;
-            self.resolve_row(y, cols_usize, panel_fg, panel_bg, default_resolved_cell);
+            self.resolve_row(y, cols_usize, screen);
             self.terminal.screen_mut().row_mut(y).dirty = false;
 
             let (in_place_span, row_differs) = if screen_switched {
-                let differs = self.row_scratch.as_slice() != screen.row(row_idx)
-                    || screen.wrapped[y] != wrapped;
+                let differs = if styles_mutated_existing {
+                    let s = diff_row_span_resolved(
+                        &self.row_scratch,
+                        screen.row(row_idx),
+                        &screen.styles,
+                        &self.old_styles_scratch,
+                        panel_fg,
+                        old_panel_fg,
+                        wrapped,
+                        screen.wrapped[y],
+                    );
+                    s.0 < s.1
+                } else {
+                    self.row_scratch.as_slice() != screen.row(row_idx)
+                        || screen.wrapped[y] != wrapped
+                };
                 ((0, cols), differs)
             } else if let Some(k) = full_scroll_shift {
                 let span = if k < rows_usize && y + k < rows_usize {
                     let src_row = (y + k) as u16;
-                    diff_row_span(
-                        &self.row_scratch,
-                        screen.row(src_row),
-                        wrapped,
-                        screen.wrapped[y + k],
-                    )
+                    if styles_mutated_existing {
+                        diff_row_span_resolved(
+                            &self.row_scratch,
+                            screen.row(src_row),
+                            &screen.styles,
+                            &self.old_styles_scratch,
+                            panel_fg,
+                            old_panel_fg,
+                            wrapped,
+                            screen.wrapped[y + k],
+                        )
+                    } else {
+                        diff_row_span(
+                            &self.row_scratch,
+                            screen.row(src_row),
+                            wrapped,
+                            screen.wrapped[y + k],
+                        )
+                    }
                 } else {
-                    diff_row_against_blank(&self.row_scratch, default_resolved_cell, wrapped)
+                    diff_row_against_blank(&self.row_scratch, Cell::BLANK, wrapped)
                 };
-                let differs = self.row_scratch.as_slice() != screen.row(row_idx)
-                    || screen.wrapped[y] != wrapped;
+                let differs = if styles_mutated_existing {
+                    let s = diff_row_span_resolved(
+                        &self.row_scratch,
+                        screen.row(row_idx),
+                        &screen.styles,
+                        &self.old_styles_scratch,
+                        panel_fg,
+                        old_panel_fg,
+                        wrapped,
+                        screen.wrapped[y],
+                    );
+                    s.0 < s.1
+                } else {
+                    self.row_scratch.as_slice() != screen.row(row_idx)
+                        || screen.wrapped[y] != wrapped
+                };
                 (span, differs)
+            } else if styles_mutated_existing {
+                let span = diff_row_span_resolved(
+                    &self.row_scratch,
+                    screen.row(row_idx),
+                    &screen.styles,
+                    &self.old_styles_scratch,
+                    panel_fg,
+                    old_panel_fg,
+                    wrapped,
+                    screen.wrapped[y],
+                );
+                (span, span.0 < span.1)
             } else {
                 let span = diff_row_span(
                     &self.row_scratch,
@@ -566,6 +729,20 @@ impl Vt {
             }
         }
 
+        // Compact unused styles once the table grows to `STYLE_COMPACT_MIN`.
+        if screen.styles.len() >= STYLE_COMPACT_MIN
+            && compact_screen_styles(
+                screen,
+                &mut self.style_ids,
+                rows,
+                &mut self.last_delta.rewritten_cols,
+                &mut any_rewrites,
+            )
+        {
+            any_changed = true;
+            generation_bumped = true;
+        }
+
         // Sync interned multi-codepoint clusters into `screen.clusters` with
         // stable `CLUSTER_BASE + index` handles so unchanged rows never renumber.
         self.sync_clusters(&mut screen.clusters);
@@ -585,16 +762,22 @@ impl Vt {
             any_changed = true;
         }
 
-        let next_cursor_color = self.cursor_color();
+        let next_cursor_color = self.resolver.cursor_color;
         if screen.cursor_color != next_cursor_color {
             screen.cursor_color = next_cursor_color;
             any_changed = true;
         }
 
         let active_screen = self.terminal.screen();
+        let cursor_col = active_screen.cursor.x.min(cols_usize.saturating_sub(1));
+        let cursor_row = active_screen.cursor.y.min(rows_usize.saturating_sub(1));
+        let cursor_wide_tail = active_screen
+            .row(cursor_row)
+            .cell(cursor_col)
+            .is_some_and(|c| c.content == CellContent::WideTail);
         let next_cursor = Cursor {
-            col: (active_screen.cursor.x.min(cols_usize.saturating_sub(1))) as u16,
-            row: (active_screen.cursor.y.min(rows_usize.saturating_sub(1))) as u16,
+            col: cursor_col as u16,
+            row: cursor_row as u16,
             visible: self.terminal.modes.get(Mode::CursorVisible),
             shape: match self.terminal.cursor_style {
                 CursorStyle::Default | CursorStyle::BlinkingBlock | CursorStyle::SteadyBlock => {
@@ -606,6 +789,7 @@ impl Vt {
                 }
             },
             blink: self.terminal.modes.get(Mode::CursorBlinking),
+            wide_tail: cursor_wide_tail,
         };
         if screen.cursor != next_cursor {
             screen.cursor = next_cursor;
@@ -635,7 +819,12 @@ impl Vt {
         self.last_delta.scrolled_top = scrolled_top;
         self.last_delta.scroll_scope = scroll_scope;
         self.last_delta_has_rewrites = any_rewrites;
-        self.last_filled = Some((screen.cells.as_ptr() as usize, screen.generation));
+        self.last_filled = Some((
+            screen.cells.as_ptr() as usize,
+            screen.generation,
+            screen.styles_gen,
+            screen.styles.len(),
+        ));
         any_changed
     }
 
@@ -772,17 +961,11 @@ impl Vt {
         out
     }
 
-    fn resolve_row(
-        &mut self,
-        y: usize,
-        cols_usize: usize,
-        panel_fg: u32,
-        panel_bg: u32,
-        default_resolved_cell: Cell,
-    ) {
+    fn resolve_row(&mut self, y: usize, cols_usize: usize, screen: &mut Screen) {
         let Self {
             terminal,
-            bold_is_bright,
+            resolver,
+            style_ids,
             clusters,
             cluster_ids,
             row_scratch,
@@ -797,31 +980,29 @@ impl Vt {
         };
         let row_cells = &active.active[y].cells;
         let stored_len = row_cells.len().min(cols_usize);
-        let palette = &terminal.palette;
-        let bold_bright = *bold_is_bright;
         let mut has_wide_tail = false;
 
         for src in &row_cells[..stored_len] {
             // Fast path (`TerminalEmulator.js` rule): most terminal cells carry
-            // the default style (no attributes, default fg, transparent bg).
+            // the default style (style index 0 = `SemanticStyle::BLANK`).
             if src.style.is_default() {
                 let fast = match &src.content {
-                    CellContent::Empty | CellContent::WideSpacerHead => Some(default_resolved_cell),
+                    CellContent::Empty | CellContent::WideSpacerHead => Some(Cell::BLANK),
                     CellContent::Char(ch) => Some(Cell {
                         content: *ch as u32,
-                        ..default_resolved_cell
+                        ..Cell::BLANK
                     }),
                     CellContent::WideChar(ch) => Some(Cell {
                         content: *ch as u32,
                         width: 2,
-                        ..default_resolved_cell
+                        ..Cell::BLANK
                     }),
                     CellContent::WideTail => {
                         has_wide_tail = true;
                         Some(Cell {
                             content: 0,
                             width: 0,
-                            ..default_resolved_cell
+                            ..Cell::BLANK
                         })
                     }
                     CellContent::Cluster(_) => None,
@@ -832,24 +1013,48 @@ impl Vt {
                 }
             }
 
-            let resolved = resolve_styled_cell(
-                src,
-                palette,
-                bold_bright,
-                panel_fg,
-                panel_bg,
-                clusters,
-                cluster_ids,
-                cluster_scratch,
+            let semantic = to_semantic_style(src.style);
+            let style = intern_style(
+                &mut screen.styles,
+                &mut screen.styles_gen,
+                style_ids,
+                resolver,
+                semantic,
             );
-            if resolved.width == 0 {
-                has_wide_tail = true;
-            }
-            row_scratch.push(resolved);
+            let conceal = semantic.attrs & attrs::CONCEAL != 0;
+            let (content, width) = match &src.content {
+                CellContent::Empty | CellContent::WideSpacerHead => (0, 1),
+                CellContent::Char(ch) => (if conceal { 0 } else { *ch as u32 }, 1),
+                CellContent::WideChar(ch) => (if conceal { 0 } else { *ch as u32 }, 2),
+                CellContent::WideTail => {
+                    has_wide_tail = true;
+                    (0, 0)
+                }
+                CellContent::Cluster(cluster) => {
+                    let cluster_width = cluster.width.clamp(1, 2);
+                    if conceal || cluster.cps.is_empty() {
+                        (0, cluster_width)
+                    } else if cluster.cps.len() == 1 {
+                        (cluster.cps[0] as u32, cluster_width)
+                    } else {
+                        cluster_scratch.clear();
+                        cluster_scratch.extend(cluster.cps.iter().copied());
+                        let fallback = cluster.cps[0] as u32;
+                        let id = intern_cluster(clusters, cluster_ids, cluster_scratch, fallback);
+                        (id, cluster_width)
+                    }
+                }
+            };
+            row_scratch.push(Cell {
+                content,
+                style,
+                width,
+                _pad: 0,
+            });
         }
 
         if stored_len < cols_usize {
-            row_scratch.resize(cols_usize, default_resolved_cell);
+            row_scratch.resize(cols_usize, Cell::BLANK);
         }
 
         if has_wide_tail {
@@ -984,110 +1189,228 @@ impl Vt {
     }
 }
 
+#[inline]
+fn style_color_to_spec(color: StyleColor) -> ColorSpec {
+    match color {
+        StyleColor::None => ColorSpec::Default,
+        StyleColor::Palette(idx) => ColorSpec::Palette(idx),
+        StyleColor::Rgb(c) => ColorSpec::Rgb(c.r, c.g, c.b),
+    }
+}
+
+#[inline]
+fn to_semantic_style(style: Style) -> SemanticStyle {
+    let has_ul = style.flags.underline() != Underline::None;
+    let ul = if has_ul {
+        style_color_to_spec(style.underline_color)
+    } else {
+        ColorSpec::Default
+    };
+    SemanticStyle {
+        fg: style_color_to_spec(style.fg_color),
+        bg: style_color_to_spec(style.bg_color),
+        ul,
+        attrs: resolve_attrs(style),
+    }
+}
+
+#[inline]
+fn intern_style(
+    styles: &mut Vec<StyleEntry>,
+    styles_gen: &mut u64,
+    style_ids: &mut HashMap<SemanticStyle, u16>,
+    resolver: &StyleResolver,
+    semantic: SemanticStyle,
+) -> u16 {
+    if semantic == SemanticStyle::BLANK {
+        return 0;
+    }
+    if let Some(&idx) = style_ids.get(&semantic) {
+        return idx;
+    }
+    if styles.len() >= usize::from(u16::MAX) {
+        return 0;
+    }
+    let idx = styles.len() as u16;
+    styles.push(resolver.resolve(semantic));
+    *styles_gen = styles_gen.wrapping_add(1);
+    style_ids.insert(semantic, idx);
+    idx
+}
+
+#[inline]
+fn style_resolved_eq(a: StyleEntry, b: StyleEntry) -> bool {
+    a.fg == b.fg && a.bg == b.bg && a.ul == b.ul && a.attrs == b.attrs
+}
+
+#[inline]
+fn style_at(styles: &[StyleEntry], idx: u16, fallback_fg: u32) -> StyleEntry {
+    styles
+        .get(usize::from(idx))
+        .copied()
+        .unwrap_or_else(|| StyleEntry::blank(fallback_fg))
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "split-borrow fields of Vt keep row slice unaliased"
+    reason = "compares next vs prev row across differing style tables"
 )]
-fn resolve_styled_cell(
-    src: &term::page::Cell,
-    palette: &term::color::Palette,
-    bold_is_bright: bool,
-    panel_fg: u32,
-    panel_bg: u32,
-    clusters: &mut Vec<String>,
-    cluster_ids: &mut HashMap<String, u32>,
-    cluster_scratch: &mut String,
-) -> Cell {
-    let style = src.style;
-    let cell_attrs = resolve_attrs(style);
-    let conceal = cell_attrs & attrs::CONCEAL != 0;
-
-    let (content, width) = match &src.content {
-        CellContent::Empty => (0, 1),
-        CellContent::Char(ch) => (if conceal { 0 } else { *ch as u32 }, 1),
-        CellContent::WideChar(ch) => (if conceal { 0 } else { *ch as u32 }, 2),
-        CellContent::WideTail => (0, 0),
-        CellContent::WideSpacerHead => (0, 1),
-        CellContent::Cluster(cluster) => {
-            let cluster_width = cluster.width.clamp(1, 2);
-            if conceal || cluster.cps.is_empty() {
-                (0, cluster_width)
-            } else if cluster.cps.len() == 1 {
-                (cluster.cps[0] as u32, cluster_width)
-            } else {
-                cluster_scratch.clear();
-                cluster_scratch.extend(cluster.cps.iter().copied());
-                let fallback = cluster.cps[0] as u32;
-                let id = intern_cluster(clusters, cluster_ids, cluster_scratch, fallback);
-                (id, cluster_width)
-            }
+fn diff_row_span_resolved(
+    next: &[Cell],
+    prev: &[Cell],
+    new_styles: &[StyleEntry],
+    old_styles: &[StyleEntry],
+    new_fg: u32,
+    old_fg: u32,
+    next_wrapped: bool,
+    prev_wrapped: bool,
+) -> (u16, u16) {
+    let cols = next.len();
+    debug_assert_eq!(cols, prev.len());
+    let differs = |x: usize| -> bool {
+        let a = next[x];
+        let b = prev[x];
+        a != b
+            || !style_resolved_eq(
+                style_at(new_styles, a.style, new_fg),
+                style_at(old_styles, b.style, old_fg),
+            )
+    };
+    let mut span = (0u16, 0u16);
+    if let Some(lo) = (0..cols).find(|&x| differs(x)) {
+        let hi_inclusive = (lo..cols).rev().find(|&x| differs(x)).unwrap_or(lo);
+        let mut hi = hi_inclusive + 1;
+        if hi < cols && (next[hi_inclusive].width == 2 || prev[hi_inclusive].width == 2) {
+            hi += 1;
         }
-    };
+        span = (lo as u16, hi as u16);
+    }
+    if next_wrapped != prev_wrapped && cols > 0 {
+        span = union_col_span(span, ((cols - 1) as u16, cols as u16));
+    }
+    span
+}
 
-    let bold = cell_attrs & attrs::BOLD != 0;
-    let mut fg = match style.fg_color {
-        StyleColor::Rgb(c) => pack_rgb(c),
-        StyleColor::Palette(idx) => {
-            let effective = if bold_is_bright && bold && idx < 8 {
-                idx + 8
-            } else {
-                idx
-            };
-            pack_rgb(palette[usize::from(effective)])
+/// Compact unused entries from `screen.styles` keeping index 0 (`SemanticStyle::BLANK`) and every
+/// style referenced in rows `0..scan_rows`, remapping `screen.cells` in `0..scan_rows` in place.
+/// Returns `true` iff any row was touched (cells remapped).
+fn compact_screen_styles(
+    screen: &mut Screen,
+    style_ids: &mut HashMap<SemanticStyle, u16>,
+    scan_rows: u16,
+    rewritten_cols: &mut [(u16, u16)],
+    any_rewrites: &mut bool,
+) -> bool {
+    let n = screen.styles.len();
+    if n <= 1 {
+        return false;
+    }
+    let cols = usize::from(screen.cols);
+    let scan_cells = usize::from(scan_rows) * cols;
+    let mut remap = vec![u16::MAX; n];
+    remap[0] = 0;
+    let mut live = 1usize;
+    for cell in &screen.cells[..scan_cells] {
+        let idx = usize::from(cell.style);
+        if idx < n && remap[idx] == u16::MAX {
+            remap[idx] = 0;
+            live += 1;
         }
-        StyleColor::None => panel_fg,
-    };
-
-    let mut bg = match style.bg_color {
-        StyleColor::Rgb(c) => pack_rgb(c),
-        StyleColor::Palette(idx) => pack_rgb(palette[usize::from(idx)]),
-        StyleColor::None => 0,
-    };
-
-    let ul = if cell_attrs & attrs::UNDERLINE_COLOR != 0 {
-        match style.underline_color {
-            StyleColor::Rgb(c) => pack_rgb(c),
-            StyleColor::Palette(idx) => pack_rgb(palette[usize::from(idx)]),
-            StyleColor::None => 0,
+    }
+    if live == n {
+        return false;
+    }
+    let mut next_styles = Vec::with_capacity(live);
+    next_styles.push(screen.styles[0]);
+    for (i, slot) in remap.iter_mut().enumerate().skip(1) {
+        if *slot == 0 {
+            *slot = next_styles.len() as u16;
+            next_styles.push(screen.styles[i]);
         }
-    } else {
-        0
-    };
-
-    if cell_attrs & attrs::INVERSE != 0 {
-        let text_color = if bg != 0 { bg } else { panel_bg };
-        bg = fg;
-        fg = text_color;
+    }
+    screen.styles = next_styles;
+    screen.styles_gen = screen.styles_gen.wrapping_add(1);
+    style_ids.clear();
+    for (i, entry) in screen.styles.iter().enumerate() {
+        style_ids.entry(entry.semantic).or_insert(i as u16);
     }
 
-    Cell {
-        content,
-        fg,
-        bg,
-        ul,
-        attrs: cell_attrs,
-        width,
-        _pad: 0,
+    let mut any_touched = false;
+    for r in 0..scan_rows {
+        let base = usize::from(r) * cols;
+        let row = &mut screen.cells[base..base + cols];
+        let mut min_x: Option<usize> = None;
+        let mut max_x = 0usize;
+        for (x, cell) in row.iter_mut().enumerate() {
+            let idx = usize::from(cell.style);
+            let mapped = if idx < n { remap[idx] } else { 0 };
+            let mapped = if mapped == u16::MAX { 0 } else { mapped };
+            if cell.style != mapped {
+                cell.style = mapped;
+                if min_x.is_none() {
+                    min_x = Some(x);
+                }
+                max_x = x;
+            }
+        }
+        if let Some(lo) = min_x {
+            let mut hi = max_x + 1;
+            if hi < cols && screen.cells[base + max_x].width == 2 {
+                hi += 1;
+            }
+            screen.touch_row(r);
+            let y = usize::from(r);
+            if let Some(slot) = rewritten_cols.get_mut(y) {
+                *slot = union_col_span(*slot, (lo as u16, hi as u16));
+                *any_rewrites = true;
+            }
+            any_touched = true;
+        }
+    }
+    any_touched
+}
+
+fn build_terminal_resolver(terminal: &Terminal, bold_is_bright: bool) -> StyleResolver {
+    let reverse_screen = terminal.modes.get(Mode::ReverseColors);
+    let (panel_fg, panel_bg) = if reverse_screen {
+        (pack_rgb(terminal.default_bg), pack_rgb(terminal.default_fg))
+    } else {
+        (pack_rgb(terminal.default_fg), pack_rgb(terminal.default_bg))
+    };
+    let mut palette = [0u32; 256];
+    for (dst, &src) in palette.iter_mut().zip(terminal.palette.iter()) {
+        *dst = pack_rgb(src);
+    }
+    let cursor_color = match terminal.cursor_color.or(terminal.base_cursor) {
+        Some(color) => pack_rgb(color),
+        None => 0,
+    };
+    StyleResolver {
+        palette,
+        panel_fg,
+        panel_bg,
+        cursor_color,
+        bold_is_bright,
     }
 }
 
 fn intern_cluster(
     clusters: &mut Vec<String>,
-    cluster_ids: &mut HashMap<String, u32>,
+    cluster_ids: &mut StrIndex,
     cluster_scratch: &str,
     fallback_cp: u32,
 ) -> u32 {
-    if let Some(&id) = cluster_ids.get(cluster_scratch) {
-        return id;
+    let hash = cluster_ids.hash_str(cluster_scratch);
+    if let Some(idx) = cluster_ids.get_with_hash(clusters, hash, cluster_scratch) {
+        return CLUSTER_BASE + idx;
     }
     if clusters.len() >= CLUSTER_LIMIT {
         return fallback_cp;
     }
-    let id = CLUSTER_BASE + clusters.len() as u32;
-    let owned = cluster_scratch.to_owned();
-    clusters.push(owned.clone());
-    cluster_ids.insert(owned, id);
-    id
+    let idx = clusters.len() as u32;
+    clusters.push(cluster_scratch.to_owned());
+    cluster_ids.insert_hash(hash, idx);
+    CLUSTER_BASE + idx
 }
 
 #[inline]
@@ -1102,59 +1425,6 @@ fn unpack_rgb(packed: u32) -> Rgb {
         ((packed >> 8) & 0xff) as u8,
         ((packed >> 16) & 0xff) as u8,
     )
-}
-
-#[inline]
-fn union_col_span(a: (u16, u16), b: (u16, u16)) -> (u16, u16) {
-    if a.0 >= a.1 {
-        b
-    } else if b.0 >= b.1 {
-        a
-    } else {
-        (a.0.min(b.0), a.1.max(b.1))
-    }
-}
-
-#[inline]
-fn diff_row_span(
-    next: &[Cell],
-    prev: &[Cell],
-    next_wrapped: bool,
-    prev_wrapped: bool,
-) -> (u16, u16) {
-    let cols = next.len();
-    debug_assert_eq!(cols, prev.len());
-    let mut span = (0u16, 0u16);
-    if let Some(lo) = (0..cols).find(|&x| next[x] != prev[x]) {
-        let hi_inclusive = (lo..cols).rev().find(|&x| next[x] != prev[x]).unwrap_or(lo);
-        let mut hi = hi_inclusive + 1;
-        if hi < cols && (next[hi_inclusive].width == 2 || prev[hi_inclusive].width == 2) {
-            hi += 1;
-        }
-        span = (lo as u16, hi as u16);
-    }
-    if next_wrapped != prev_wrapped && cols > 0 {
-        span = union_col_span(span, ((cols - 1) as u16, cols as u16));
-    }
-    span
-}
-
-#[inline]
-fn diff_row_against_blank(next: &[Cell], blank: Cell, next_wrapped: bool) -> (u16, u16) {
-    let cols = next.len();
-    let mut span = (0u16, 0u16);
-    if let Some(lo) = (0..cols).find(|&x| next[x] != blank) {
-        let hi_inclusive = (lo..cols).rev().find(|&x| next[x] != blank).unwrap_or(lo);
-        let mut hi = hi_inclusive + 1;
-        if hi < cols && next[hi_inclusive].width == 2 {
-            hi += 1;
-        }
-        span = (lo as u16, hi as u16);
-    }
-    if next_wrapped && cols > 0 {
-        span = union_col_span(span, ((cols - 1) as u16, cols as u16));
-    }
-    span
 }
 
 fn apply_theme_baseline(terminal: &mut Terminal, theme: &Theme, reset_overrides: bool) {
@@ -1292,5 +1562,22 @@ mod parse_error_tests {
         vt.feed(b"\x1b[:1m\x1b[1:2H\x1b[31\x1b[0m");
         assert_eq!(vt.take_parse_errors(), 3);
         assert_eq!(vt.parse_errors(), 5);
+    }
+
+    #[test]
+    fn str_index_resolves_hash_collisions_by_exact_string_equality() {
+        let mut table = vec!["first".to_owned(), "second".to_owned(), "third".to_owned()];
+        let mut idx = StrIndex::default();
+        // Force all three entries into the same hash bucket to exercise the collision list.
+        idx.insert_hash(42, 0);
+        idx.insert_hash(42, 1);
+        idx.insert_hash(42, 2);
+        assert_eq!(idx.get_with_hash(&table, 42, "first"), Some(0));
+        assert_eq!(idx.get_with_hash(&table, 42, "second"), Some(1));
+        assert_eq!(idx.get_with_hash(&table, 42, "third"), Some(2));
+        assert_eq!(idx.get_with_hash(&table, 42, "missing"), None);
+        table.clear();
+        idx.clear();
+        assert_eq!(idx.get_with_hash(&table, 42, "first"), None);
     }
 }
