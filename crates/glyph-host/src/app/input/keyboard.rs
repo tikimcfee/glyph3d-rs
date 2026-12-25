@@ -1,0 +1,406 @@
+//! Keyboard event routing, IME commit delivery, overlay key dispatch, and focused surface
+//! input forwarding.
+
+use std::time::Instant;
+
+use glyph_port::{CompositorMessage, Modifiers, SurfaceInput};
+use glyph_wm::{OutputId, SurfaceId};
+use winit::event::{ElementState, KeyEvent};
+use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::CursorIcon;
+
+use super::route::{route_key, KeyRoute, KeyView};
+use crate::app::StageApp;
+use crate::input::key_event_to_surface_input;
+use crate::providers::HostProvider;
+
+/// Per-event immutable keyboard context shared across [`StageApp::apply_key_route`].
+struct KeyDispatchCtx<'a> {
+    event_loop: &'a ActiveEventLoop,
+    output_id: OutputId,
+    event: &'a KeyEvent,
+    code: Option<KeyCode>,
+    pressed: bool,
+    mods: Modifiers,
+}
+
+fn physical_key_code(physical_key: PhysicalKey) -> Option<KeyCode> {
+    match physical_key {
+        PhysicalKey::Code(c) => Some(c),
+        PhysicalKey::Unidentified(_) => None,
+    }
+}
+
+impl StageApp {
+    pub(in crate::app) fn route_surface_events(
+        &mut self,
+        events: Vec<(SurfaceId, SurfaceInput)>,
+    ) -> bool {
+        for (surface, event) in events {
+            if let Some(provider) = self.providers.get_mut(&surface) {
+                provider
+                    .as_provider_mut()
+                    .handle_message(CompositorMessage::Input { surface, event });
+            }
+        }
+        self.drain_terminal_side_effects()
+    }
+
+    /// Route a focused key [`SurfaceInput`] to the keyboard-focused surface (applying the
+    /// effective macOS `OptionAsAlt` setting for terminals) and drain terminal side effects.
+    /// Returns `true` when a local visual mutation (such as clearing a selection on typing)
+    /// marked a shown output dirty.
+    pub(in crate::app) fn route_focused_key_input(
+        &mut self,
+        _output_id: OutputId,
+        input: SurfaceInput,
+    ) -> bool {
+        let Some(win_id) = self.wm.seat.keyboard_focus else {
+            return false;
+        };
+        let Some(surface) = self.wm.windows.get(&win_id).map(|w| w.surface) else {
+            return false;
+        };
+        if let Some(HostProvider::Terminal(term)) = self.providers.get_mut(&surface) {
+            let opt_mode = self
+                .modifiers
+                .effective_macos_option_as_alt(self.live_config.terminal.macos_option_as_alt);
+            term.set_active_option_as_alt(opt_mode);
+        }
+        self.route_surface_events(vec![(surface, input)])
+    }
+
+    /// Route committed IME text (after Stage modal text boxes have been checked) to the
+    /// keyboard-focused surface and drain terminal side effects. Returns `true` when a local
+    /// visual mutation marked a shown output dirty.
+    pub(in crate::app) fn route_ime_text(&mut self, _output_id: OutputId, text: String) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let Some(win_id) = self.wm.seat.keyboard_focus else {
+            return false;
+        };
+        let Some(surface) = self.wm.windows.get(&win_id).map(|w| w.surface) else {
+            return false;
+        };
+        self.route_surface_events(vec![(surface, SurfaceInput::Paste(text))])
+    }
+
+    pub(super) fn on_ime_commit(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        output_id: OutputId,
+        text: String,
+    ) {
+        // The context menu is modal: composed text never reaches the window under it.
+        if text.is_empty() || self.context_menu.is_open() {
+            return;
+        }
+        if self.palette.is_open() {
+            let outcome = self.palette.handle_text(&text);
+            self.apply_palette_outcome(event_loop, output_id, outcome);
+            return;
+        }
+        if self.spawn_modal.is_open() {
+            let outcome = self.spawn_modal.insert_text(&text);
+            self.apply_spawn_modal_outcome(outcome);
+            return;
+        }
+        if self.viewer.is_search_focused() {
+            let outcome = self.viewer.handle_text(&text);
+            self.apply_viewer_outcome(outcome);
+            return;
+        }
+        if self.guide.is_search_focused() {
+            let outcome = self.guide.handle_text(&text);
+            self.apply_guide_outcome(outcome);
+            return;
+        }
+        if self.settings.is_recording() {
+            return;
+        }
+        if self.settings.is_open() {
+            let outcome = self.settings.handle_text(&text);
+            self.apply_settings_outcome(outcome);
+            return;
+        }
+        self.route_ime_text(output_id, text);
+    }
+
+    pub(super) fn on_key(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        output_id: OutputId,
+        event: &KeyEvent,
+    ) {
+        let pressed = event.state == ElementState::Pressed;
+        self.modifiers
+            .on_key_event(event.physical_key, &event.logical_key, pressed);
+        let mods = self.modifiers.modifiers();
+        let code = physical_key_code(event.physical_key);
+        if code.is_some_and(crate::keybinds::is_modifier_keycode) {
+            self.refresh_hovered_terminal_link_from_cursor();
+        }
+        let view = self.build_key_view(event, code, pressed, mods);
+        let (route, dismiss_notice) = route_key(&view);
+        if dismiss_notice {
+            self.dismiss_transient_notice_on_user_action();
+        }
+        // A key Stage takes on press is remembered so its release and repeats never leak.
+        if route.swallows_press() && pressed {
+            if let Some(c) = code {
+                self.swallowed_keys.insert(c);
+            }
+        }
+        let ctx = KeyDispatchCtx {
+            event_loop,
+            output_id,
+            event,
+            code,
+            pressed,
+            mods,
+        };
+        self.apply_key_route(&ctx, route);
+        self.sync_macos_option_as_alt();
+    }
+
+    fn build_key_view(
+        &self,
+        event: &KeyEvent,
+        code: Option<KeyCode>,
+        pressed: bool,
+        mods: Modifiers,
+    ) -> KeyView {
+        let viewer_blocked_by_other_search = !self.viewer.is_search_focused()
+            && (self.guide.is_search_focused() || self.settings.is_search_focused());
+        let guide_blocked_by_settings_search =
+            !self.guide.is_search_focused() && self.settings.is_search_focused();
+        let ui_text_focused = self.active_ui_text_target().is_some();
+        let looked_up = code.and_then(|c| self.keybinds.lookup_command(c, mods));
+        let keybind = looked_up.filter(|cmd| self.should_intercept_keybind(cmd, ui_text_focused));
+        KeyView {
+            pressed,
+            repeat: event.repeat,
+            code,
+            mods,
+            swallowed: code.is_some_and(|c| self.swallowed_keys.contains(&c)),
+            palette_open: self.palette.is_open(),
+            spawn_modal_open: self.spawn_modal.is_open(),
+            rename_open: self.palette.rename_prompt().is_some(),
+            context_menu_open: self.context_menu.is_open(),
+            viewer_open: self.viewer.is_open(),
+            viewer_key: !viewer_blocked_by_other_search
+                && self
+                    .viewer
+                    .handles_key(code, &event.logical_key, event.text.as_deref(), mods),
+            guide_open: self.guide.is_open(),
+            guide_key: !guide_blocked_by_settings_search
+                && self
+                    .guide
+                    .handles_key(code, &event.logical_key, event.text.as_deref(), mods),
+            settings_open: self.settings.is_open(),
+            settings_recording: self.settings.is_recording(),
+            settings_editing_text: self.settings.is_editing_text(),
+            settings_search_key: self.settings.handles_search_key(
+                code,
+                &event.logical_key,
+                event.text.as_deref(),
+                mods,
+            ),
+            ui_text_focused,
+            kill_armed: self.kill_arm.is_active(Instant::now()),
+            dock_dragging: self.dock.is_dragging(),
+            window_dragging: self.drag.is_active(),
+            keybind,
+            focus_moved_since_press: code
+                .and_then(|c| self.key_press_window.get(&c))
+                .is_some_and(|w| self.wm.seat.keyboard_focus != Some(*w)),
+        }
+    }
+
+    fn apply_key_route(&mut self, ctx: &KeyDispatchCtx<'_>, route: KeyRoute) {
+        let KeyDispatchCtx {
+            event_loop,
+            output_id,
+            event,
+            code,
+            pressed,
+            mods,
+        } = *ctx;
+        match route {
+            KeyRoute::SettingsRecord => {
+                match (code, pressed) {
+                    (Some(_), true) => self.wayland.release_all_keys(),
+                    (Some(c), false) => {
+                        self.swallowed_keys.remove(&c);
+                    }
+                    (None, _) => {}
+                }
+                self.settings_key(event, pressed);
+            }
+            KeyRoute::ReleaseSwallowed => {
+                if let Some(c) = code {
+                    self.swallowed_keys.remove(&c);
+                }
+            }
+            KeyRoute::ContextMenu => {
+                let input = key_event_to_surface_input(event, mods);
+                self.context_menu_key(output_id, &input);
+            }
+            KeyRoute::UiTextEdit(chord) => {
+                if pressed {
+                    self.handle_ui_text_chord(chord);
+                }
+            }
+            KeyRoute::ViewerEscape | KeyRoute::Viewer => {
+                if pressed {
+                    self.viewer_key(output_id, event);
+                }
+            }
+            KeyRoute::GuideEscape | KeyRoute::Guide => {
+                if pressed {
+                    self.guide_key(output_id, event);
+                }
+            }
+            KeyRoute::SettingsEdit | KeyRoute::SettingsEscape | KeyRoute::SettingsSearch => {
+                if pressed {
+                    self.settings_key(event, true);
+                }
+            }
+            KeyRoute::CancelKillArm => {
+                let _ = self.kill_arm.cancel();
+                self.screens.mark_redraw_all();
+            }
+            KeyRoute::CancelDockDrag => {
+                if self.dock.cancel_drag_revert() {
+                    self.sync_dock_layers_all();
+                    self.drain_wm_effects();
+                }
+                self.set_output_cursor(output_id, CursorIcon::Default);
+                self.screens.mark_redraw_all();
+            }
+            KeyRoute::CancelWindowDrag => {
+                let _ = self.cancel_window_drag();
+                self.set_output_cursor(output_id, CursorIcon::Default);
+                self.screens.mark_redraw_all();
+            }
+            KeyRoute::Keybind(cmd) => {
+                // Release any modifiers/keys held in the Wayland seat before a WM chord
+                // runs so switching focus or opening the palette never latches Ctrl/Alt.
+                self.wayland.release_all_keys();
+                self.dispatch_host_key_command_with_repeat(
+                    event_loop,
+                    output_id,
+                    cmd,
+                    event.repeat,
+                );
+            }
+            KeyRoute::IgnoreCommandRepeat
+            | KeyRoute::IgnoreMovedRepeat
+            | KeyRoute::IgnoreSwallowedRepeat => {}
+            KeyRoute::Palette => {
+                if pressed {
+                    let input = key_event_to_surface_input(event, mods);
+                    let outcome = self.palette.handle_key(&input);
+                    self.apply_palette_outcome(event_loop, output_id, outcome);
+                }
+            }
+            KeyRoute::SpawnModal => {
+                if pressed {
+                    let roster = self.fleet.roster();
+                    let outcome = self.spawn_modal.handle_key_event(
+                        code,
+                        event.text.as_deref(),
+                        mods,
+                        &roster,
+                    );
+                    self.apply_spawn_modal_outcome(outcome);
+                }
+            }
+            KeyRoute::Focused => {
+                if self.world_field.is_keyboard_focused() {
+                    if code == Some(KeyCode::Escape) && pressed {
+                        self.world_field.set_focused(false);
+                        self.screens.mark_redraw_all();
+                        return;
+                    }
+                    if let Some(c) = code {
+                        if self.world_field.handle_key(c, pressed) {
+                            self.screens.mark_redraw(output_id);
+                            return;
+                        }
+                    }
+                }
+                // Remember which window got each press so its repeats never follow focus.
+                match (code, pressed, event.repeat) {
+                    (Some(c), true, false) => match self.wm.seat.keyboard_focus {
+                        Some(w) => {
+                            self.key_press_window.insert(c, w);
+                        }
+                        None => {
+                            self.key_press_window.remove(&c);
+                        }
+                    },
+                    (Some(c), false, _) => {
+                        self.key_press_window.remove(&c);
+                    }
+                    _ => {}
+                }
+                let input = key_event_to_surface_input(event, mods);
+                self.route_focused_key_input(output_id, input);
+            }
+        }
+    }
+
+    /// Hand a key press to the floating File Viewer modal.
+    fn viewer_key(&mut self, output_id: OutputId, event: &KeyEvent) {
+        let code = physical_key_code(event.physical_key);
+        let viewport = self
+            .screens
+            .get(output_id)
+            .map_or((1600.0, 1000.0), |s| s.logical_size);
+        let outcome = self.viewer.handle_key_event(
+            code,
+            &event.logical_key,
+            event.text.as_deref(),
+            self.modifiers.modifiers(),
+            viewport,
+            &self.live_config.theme,
+        );
+        self.apply_viewer_outcome(outcome);
+    }
+
+    /// Hand a key press to the floating Guide window.
+    fn guide_key(&mut self, output_id: OutputId, event: &KeyEvent) {
+        let code = physical_key_code(event.physical_key);
+        let viewport = self
+            .screens
+            .get(output_id)
+            .map_or((1600.0, 1000.0), |s| s.logical_size);
+        let outcome = self.guide.handle_key_event(
+            code,
+            &event.logical_key,
+            event.text.as_deref(),
+            self.modifiers.modifiers(),
+            viewport,
+            &self.live_config.theme,
+        );
+        self.apply_guide_outcome(outcome);
+    }
+
+    /// Hand a key to the Settings window as a press (`pressed`) or release.
+    fn settings_key(&mut self, event: &KeyEvent, pressed: bool) {
+        let code = physical_key_code(event.physical_key);
+        let outcome = self.settings.handle_key_event(
+            code,
+            &event.logical_key,
+            event.text.as_deref(),
+            pressed,
+            self.modifiers.modifiers(),
+            &self.live_config,
+            &self.keybinds,
+        );
+        self.apply_settings_outcome(outcome);
+    }
+}
