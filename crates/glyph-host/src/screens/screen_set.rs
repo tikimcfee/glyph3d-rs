@@ -1,0 +1,693 @@
+//! Multi-output OS window / `wgpu::Surface` container ([`ScreenSet`]), per-output swapchain
+//! wrapper ([`OutputScreen`]), and swapchain / display-metric configuration helpers.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use glyph_compose::{StageCamera, STAGE_DEPTH_FORMAT};
+use glyph_gpu::gpu::GpuContext;
+use glyph_wm::OutputId;
+use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
+use winit::window::{Window, WindowId as WinitWindowId};
+
+#[cfg(test)]
+use super::camera::TestOutputCamera;
+use super::camera::{
+    default_camera_for_viewport, smooth_step_camera_with_rate, snap_camera_to_target,
+    CAMERA_LERP_RATE,
+};
+use super::draw_state::{log_acquire_event, OutputDrawState};
+use super::{OutputSyncMode, SyncEffect, DEFAULT_REFRESH_INTERVAL};
+use crate::app::HostUserEvent;
+use crate::live_config::MacosOptionAsAlt;
+
+/// Minimum allowed swapchain `desired_maximum_frame_latency`.
+pub const MIN_FRAME_LATENCY: u32 = 1;
+/// Maximum allowed swapchain `desired_maximum_frame_latency`.
+pub const MAX_FRAME_LATENCY: u32 = 3;
+
+/// Clamp a configured `frame_latency` into `1..=3`.
+#[must_use]
+pub const fn clamp_frame_latency(frame_latency: u32) -> u32 {
+    if frame_latency < MIN_FRAME_LATENCY {
+        MIN_FRAME_LATENCY
+    } else if frame_latency > MAX_FRAME_LATENCY {
+        MAX_FRAME_LATENCY
+    } else {
+        frame_latency
+    }
+}
+
+/// Build a hardware-vsynced `Fifo` [`wgpu::SurfaceConfiguration`] with
+/// `desired_maximum_frame_latency` clamped to `1..=3`.
+#[must_use]
+pub fn build_surface_config(
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    alpha_mode: wgpu::CompositeAlphaMode,
+    frame_latency: u32,
+) -> wgpu::SurfaceConfiguration {
+    wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        color_space: wgpu::SurfaceColorSpace::Auto,
+        width: width.max(1),
+        height: height.max(1),
+        present_mode: wgpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: clamp_frame_latency(frame_latency),
+        alpha_mode,
+        view_formats: vec![],
+    }
+}
+
+/// Per-output swapchain, depth target, display-sync handle, and camera state owned by [`ScreenSet`].
+pub struct OutputScreen {
+    pub window: Arc<Window>,
+    pub surface: wgpu::Surface<'static>,
+    pub config: wgpu::SurfaceConfiguration,
+    pub depth_view: wgpu::TextureView,
+    pub scale_factor: f32,
+    pub logical_size: (f32, f32),
+    pub camera: StageCamera,
+    pub target_camera: StageCamera,
+    pub camera_lerp_rate: f32,
+    #[cfg(target_os = "macos")]
+    pub display_link: Option<crate::macos_display_link::MacosDisplayLink>,
+}
+
+impl OutputScreen {
+    /// Physical surface dimensions `(width, height)`.
+    #[must_use]
+    pub fn physical_size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    /// Reconfigure the surface and rebuild its `Depth32Float` view to match `(width, height)`.
+    pub fn reconfigure(&mut self, gpu: &GpuContext, width: u32, height: u32) {
+        let max_dim = gpu.device.limits().max_texture_dimension_2d.max(1);
+        let w = width.clamp(1, max_dim);
+        let h = height.clamp(1, max_dim);
+        self.config.width = w;
+        self.config.height = h;
+        self.surface.configure(&gpu.device, &self.config);
+        self.depth_view = glyph_gpu::create_depth(&gpu.device, STAGE_DEPTH_FORMAT, w, h);
+        self.logical_size = physical_to_logical((w, h), self.scale_factor);
+    }
+
+    /// Advance `camera` smoothly toward `target_camera`; returns `true` if the camera moved.
+    pub fn step_camera(&mut self, dt_secs: f32) -> bool {
+        smooth_step_camera_with_rate(
+            &mut self.camera,
+            &self.target_camera,
+            dt_secs,
+            self.camera_lerp_rate,
+        )
+    }
+
+    /// Snap `camera` immediately to `target_camera`, eliminating any residual lerp delta.
+    pub fn snap_camera(&mut self) -> bool {
+        snap_camera_to_target(&mut self.camera, &self.target_camera)
+    }
+
+    /// Reset orbit/zoom parameters back to clean defaults for the current logical viewport.
+    pub fn reset_camera(&mut self) {
+        let proj = self.target_camera.projection;
+        let mut reset = default_camera_for_viewport(self.logical_size);
+        reset.projection = proj;
+        self.target_camera = reset;
+    }
+}
+
+/// Manages 1..N OS windows / `wgpu::Surface`s mapped bidirectionally to [`OutputId`]s.
+pub struct ScreenSet {
+    pub(super) screens: HashMap<OutputId, OutputScreen>,
+    pub(super) draw_states: HashMap<OutputId, OutputDrawState>,
+    by_window: HashMap<WinitWindowId, OutputId>,
+    preferred_format: Option<wgpu::TextureFormat>,
+    pub(super) camera_lerp_rate: f32,
+    frame_latency: u32,
+    /// Scoped tick timestamp active during `StageApp::tick_frame(now)` so all paced
+    /// `mark_redraw` calls inside a tick share `now` deterministically without extra syscalls.
+    tick_now: Option<Instant>,
+    #[cfg(not(target_os = "macos"))]
+    media_epoch: Instant,
+    #[cfg(test)]
+    pub(super) test_media_origin: Option<Instant>,
+    #[cfg(test)]
+    pub(super) test_cameras: HashMap<OutputId, TestOutputCamera>,
+    #[cfg(target_os = "macos")]
+    macos_option_as_alt: MacosOptionAsAlt,
+    #[cfg(target_os = "macos")]
+    event_loop_proxy: Option<EventLoopProxy<HostUserEvent>>,
+}
+
+impl Default for ScreenSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScreenSet {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            screens: HashMap::new(),
+            draw_states: HashMap::new(),
+            by_window: HashMap::new(),
+            preferred_format: None,
+            camera_lerp_rate: CAMERA_LERP_RATE,
+            frame_latency: clamp_frame_latency(glyph_config::settings().gpu.frame_latency()),
+            tick_now: None,
+            #[cfg(not(target_os = "macos"))]
+            media_epoch: Instant::now(),
+            #[cfg(test)]
+            test_media_origin: None,
+            #[cfg(test)]
+            test_cameras: HashMap::new(),
+            #[cfg(target_os = "macos")]
+            macos_option_as_alt: MacosOptionAsAlt::Both,
+            #[cfg(target_os = "macos")]
+            event_loop_proxy: None,
+        }
+    }
+
+    /// Provide the live `EventLoopProxy<HostUserEvent>` used by macOS 14+ `CADisplayLink`
+    /// callbacks to deliver [`HostUserEvent::Vsync`] events without re-entrancy.
+    pub fn set_event_loop_proxy(&mut self, proxy: EventLoopProxy<HostUserEvent>) {
+        #[cfg(target_os = "macos")]
+        {
+            self.event_loop_proxy = Some(proxy);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = proxy;
+        }
+    }
+
+    pub(super) fn media_time_for(&self, now: Instant) -> f64 {
+        #[cfg(test)]
+        if let Some(origin) = self.test_media_origin {
+            return now.saturating_duration_since(origin).as_secs_f64();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = now;
+            crate::macos_display_link::current_media_time_secs()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            now.saturating_duration_since(self.media_epoch)
+                .as_secs_f64()
+        }
+    }
+
+    pub(super) fn apply_sync_effect(&self, output_id: OutputId, effect: SyncEffect) {
+        if let Some(screen) = self.screens.get(&output_id) {
+            #[cfg(target_os = "macos")]
+            if let Some(paused) = effect.display_link_paused {
+                if let Some(link) = screen.display_link.as_ref() {
+                    link.set_paused(paused);
+                }
+            }
+            if effect.request_redraw {
+                screen.window.request_redraw();
+            }
+        }
+    }
+
+    /// Synchronize `output_id`'s hardware `CADisplayLink` paused state with its
+    /// [`crate::output_sync::OutputSyncState`] (no-op on non-macOS or outputs without a display link).
+    pub fn sync_output_display_link(&self, output_id: OutputId) {
+        #[cfg(target_os = "macos")]
+        if let (Some(screen), Some(state)) = (
+            self.screens.get(&output_id),
+            self.draw_states.get(&output_id),
+        ) {
+            if let Some(link) = screen.display_link.as_ref() {
+                link.set_paused(state.sync.is_display_link_paused());
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = output_id;
+        }
+    }
+
+    /// Active clamped swapchain `desired_maximum_frame_latency` (`1..=3`) applied to open and
+    /// newly created outputs.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn frame_latency(&self) -> u32 {
+        self.frame_latency
+    }
+
+    /// Update `desired_maximum_frame_latency` (`1..=3`) for future and live outputs.
+    ///
+    /// Always updates `screen.config.desired_maximum_frame_latency` and clears `state.next_slot`.
+    /// Calls `screen.surface.configure` only on renderable outputs whose live `window.inner_size()`
+    /// and `screen.config` dimensions are both non-zero; skipped outputs (`0x0`/minimized,
+    /// occluded, or `acquire_hold`) latch `reconfigure_pending` on their [`OutputDrawState`] so
+    /// `ScreenSet::resize` or `begin_output_render` reconfigures the swapchain once renderable
+    /// again. Returns `true` when the clamped value changed.
+    pub fn set_frame_latency(&mut self, gpu: Option<&GpuContext>, frame_latency: u32) -> bool {
+        let clamped = clamp_frame_latency(frame_latency);
+        if self.frame_latency == clamped {
+            return false;
+        }
+        self.frame_latency = clamped;
+        for (output_id, screen) in &mut self.screens {
+            screen.config.desired_maximum_frame_latency = clamped;
+            let live_size = screen.window.inner_size();
+            let config_size = (screen.config.width, screen.config.height);
+            let configure_now = self.draw_states.get_mut(output_id).is_some_and(|state| {
+                state.apply_surface_config_update(
+                    (live_size.width, live_size.height),
+                    config_size,
+                    gpu.is_some(),
+                )
+            });
+            if configure_now {
+                if let Some(gpu) = gpu {
+                    screen.surface.configure(&gpu.device, &screen.config);
+                }
+            }
+        }
+        #[cfg(test)]
+        for (output_id, state) in &mut self.draw_states {
+            if !self.screens.contains_key(output_id) {
+                let size = state.inner_size;
+                let _ = state.apply_surface_config_update(size, size, gpu.is_some());
+            }
+        }
+        true
+    }
+
+    /// Override the clock read by [`Self::mark_redraw`] / [`Self::mark_redraw_all`] for the
+    /// duration of one `tick_frame(now)`.
+    pub fn set_tick_now(&mut self, now: Option<Instant>) {
+        self.tick_now = now;
+    }
+
+    pub(super) fn current_now(&self) -> Instant {
+        self.tick_now.unwrap_or_else(Instant::now)
+    }
+
+    /// Surface color format shared across outputs (determined by the first created window).
+    #[must_use]
+    pub fn preferred_format(&self) -> Option<wgpu::TextureFormat> {
+        self.preferred_format
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.screens.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.screens.is_empty()
+    }
+
+    /// Create a new OS window + `wgpu::Surface` + `Depth32Float` target bound to `output_id`.
+    pub fn open_output(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        gpu: &GpuContext,
+        output_id: OutputId,
+        title: &str,
+        logical_size: (u32, u32),
+        initial_camera: StageCamera,
+    ) -> Result<(WinitWindowId, (f32, f32), f32, wgpu::TextureFormat), String> {
+        let attrs = Window::default_attributes()
+            .with_title(title)
+            .with_inner_size(LogicalSize::new(
+                f64::from(logical_size.0.max(320)),
+                f64::from(logical_size.1.max(240)),
+            ));
+        #[cfg(target_os = "macos")]
+        let attrs = {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            attrs
+                .with_titlebar_transparent(true)
+                .with_title_hidden(true)
+                .with_fullsize_content_view(true)
+        };
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .map_err(|e| format!("failed to create output window {title:?}: {e}"))?,
+        );
+        window.set_ime_allowed(true);
+        #[cfg(target_os = "macos")]
+        apply_macos_option_as_alt(&window, self.macos_option_as_alt);
+
+        let surface = gpu
+            .instance
+            .create_surface(Arc::clone(&window))
+            .map_err(|e| format!("failed to create wgpu surface for {title:?}: {e}"))?;
+
+        let caps = surface.get_capabilities(&gpu.adapter);
+        if caps.formats.is_empty() {
+            return Err(format!("adapter reports no surface formats for {title:?}"));
+        }
+
+        let format = pick_surface_format(&caps.formats, self.preferred_format);
+        if self.preferred_format.is_none() {
+            self.preferred_format = Some(format);
+        }
+
+        let phys = window.inner_size();
+        let width = phys.width.max(1);
+        let height = phys.height.max(1);
+        let scale_factor = (window.scale_factor() as f32).max(0.25);
+
+        let config = build_surface_config(
+            format,
+            width,
+            height,
+            caps.alpha_modes[0],
+            self.frame_latency,
+        );
+        surface.configure(&gpu.device, &config);
+
+        let depth_view = glyph_gpu::create_depth(&gpu.device, STAGE_DEPTH_FORMAT, width, height);
+        let actual_logical = physical_to_logical((width, height), scale_factor);
+        let refresh_interval = query_window_refresh_interval(&window);
+        #[cfg(target_os = "macos")]
+        let display_link = self.event_loop_proxy.as_ref().and_then(|proxy| {
+            crate::macos_display_link::MacosDisplayLink::new(&window, output_id, proxy.clone())
+        });
+        #[cfg(target_os = "macos")]
+        let sync_mode = if display_link.is_some() {
+            OutputSyncMode::DisplayLink
+        } else {
+            OutputSyncMode::TimerPaced
+        };
+        #[cfg(not(target_os = "macos"))]
+        let sync_mode = select_non_macos_sync_mode(&window);
+        let win_id = window.id();
+
+        let screen = OutputScreen {
+            window,
+            surface,
+            config,
+            depth_view,
+            scale_factor,
+            logical_size: actual_logical,
+            camera: initial_camera,
+            target_camera: initial_camera,
+            camera_lerp_rate: self.camera_lerp_rate,
+            #[cfg(target_os = "macos")]
+            display_link,
+        };
+
+        self.by_window.insert(win_id, output_id);
+        self.screens.insert(output_id, screen);
+        self.draw_states.insert(
+            output_id,
+            OutputDrawState::new_with_sync((phys.width, phys.height), refresh_interval, sync_mode),
+        );
+
+        Ok((win_id, actual_logical, scale_factor, format))
+    }
+
+    /// Resize one output's swapchain and depth buffer, taking a new scale factor when it has
+    /// one (a window moved to a monitor of another DPI). A zero size (minimized) only records
+    /// the scale, pauses any active `DisplayLink`, and clears any pending redraw. Returns
+    /// the output, its logical size and its scale.
+    pub fn resize(
+        &mut self,
+        gpu: &GpuContext,
+        window_id: WinitWindowId,
+        new_size: PhysicalSize<u32>,
+        scale_factor: Option<f64>,
+    ) -> Option<(OutputId, (f32, f32), f32)> {
+        let output_id = *self.by_window.get(&window_id)?;
+        let refresh_interval = {
+            let screen = self.screens.get_mut(&output_id)?;
+            if let Some(scale) = scale_factor {
+                screen.scale_factor = (scale as f32).max(0.25);
+            }
+            query_window_refresh_interval(&screen.window)
+        };
+        if let Some(state) = self.draw_states.get_mut(&output_id) {
+            state.sync.set_refresh_interval(refresh_interval);
+        }
+        let scale_changed = scale_factor.is_some();
+        if new_size.width == 0 || new_size.height == 0 {
+            self.note_output_resized(
+                output_id,
+                (new_size.width, new_size.height),
+                scale_changed,
+                false,
+            );
+            return None;
+        }
+        let screen = self.screens.get_mut(&output_id)?;
+        screen.reconfigure(gpu, new_size.width, new_size.height);
+        let logical = screen.logical_size;
+        let scale = screen.scale_factor;
+        // `screen.reconfigure` just reconfigured the swapchain at `(width, height)`, so avoid a
+        // redundant second pre-acquire reconfigure on a held output (R4).
+        self.note_output_resized(
+            output_id,
+            (new_size.width, new_size.height),
+            scale_changed,
+            true,
+        );
+        Some((output_id, logical, scale))
+    }
+
+    /// Re-query `output_id`'s monitor refresh rate (called on `WindowEvent::Moved` when a window
+    /// may have moved onto a monitor with a different refresh rate).
+    pub fn refresh_output_rate(&mut self, output_id: OutputId) {
+        let Some(screen) = self.screens.get(&output_id) else {
+            return;
+        };
+        let refresh = query_window_refresh_interval(&screen.window);
+        if let Some(state) = self.draw_states.get_mut(&output_id) {
+            state.sync.set_refresh_interval(refresh);
+        }
+    }
+
+    /// Cached display refresh interval for `output_id` (zero OS queries).
+    #[must_use]
+    pub fn output_refresh_interval(&self, output_id: OutputId) -> Duration {
+        self.draw_states
+            .get(&output_id)
+            .map_or(DEFAULT_REFRESH_INTERVAL, |s| s.sync.refresh_interval)
+    }
+
+    /// Update `output_id`'s draw state for a resize or scale-factor change and apply the resulting
+    /// [`SyncEffect`] (pausing `DisplayLink` on `0x0`, or requesting immediate Frame 0 on recovery).
+    /// Shared by [`Self::resize`] and headless tests.
+    pub fn note_output_resized(
+        &mut self,
+        output_id: OutputId,
+        inner_size: (u32, u32),
+        scale_changed: bool,
+        already_reconfigured: bool,
+    ) -> bool {
+        let Some(state) = self.draw_states.get_mut(&output_id) else {
+            return false;
+        };
+        let (eff, events) = state.on_resized(inner_size, scale_changed, already_reconfigured);
+        for ev in events.into_iter().flatten() {
+            log_acquire_event(output_id, ev);
+        }
+        self.apply_sync_effect(output_id, eff);
+        eff.request_redraw
+    }
+
+    /// Remove and drop an OS window + surface (invalidating any macOS `CADisplayLink` first),
+    /// returning its [`OutputId`].
+    pub fn close_window(&mut self, window_id: WinitWindowId) -> Option<OutputId> {
+        let output_id = self.by_window.remove(&window_id)?;
+        #[cfg(target_os = "macos")]
+        if let Some(screen) = self.screens.get(&output_id) {
+            if let Some(link) = screen.display_link.as_ref() {
+                link.invalidate();
+            }
+        }
+        self.screens.remove(&output_id);
+        self.draw_states.remove(&output_id);
+        Some(output_id)
+    }
+
+    /// Drop every OS window and GPU swapchain surface (invalidating every macOS `CADisplayLink`
+    /// before winit tears down the display connection during `ApplicationHandler::exiting`).
+    pub fn clear(&mut self) {
+        #[cfg(target_os = "macos")]
+        for screen in self.screens.values() {
+            if let Some(link) = screen.display_link.as_ref() {
+                link.invalidate();
+            }
+        }
+        self.by_window.clear();
+        self.screens.clear();
+        self.draw_states.clear();
+    }
+
+    #[must_use]
+    pub fn output_for_window(&self, window_id: WinitWindowId) -> Option<OutputId> {
+        self.by_window.get(&window_id).copied()
+    }
+
+    #[must_use]
+    pub fn get(&self, output_id: OutputId) -> Option<&OutputScreen> {
+        self.screens.get(&output_id)
+    }
+
+    pub fn get_mut(&mut self, output_id: OutputId) -> Option<&mut OutputScreen> {
+        self.screens.get_mut(&output_id)
+    }
+
+    #[must_use]
+    pub fn get_by_window(&self, window_id: WinitWindowId) -> Option<&OutputScreen> {
+        let id = self.output_for_window(window_id)?;
+        self.screens.get(&id)
+    }
+
+    pub fn output_ids(&self) -> Vec<OutputId> {
+        #[cfg(not(test))]
+        {
+            self.screens.keys().copied().collect()
+        }
+        #[cfg(test)]
+        {
+            let mut ids: Vec<OutputId> = self.screens.keys().copied().collect();
+            for &id in self.test_cameras.keys() {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            ids
+        }
+    }
+
+    /// All tracked outputs across both live OS windows and headless test outputs.
+    pub fn tracked_output_ids(&self) -> Vec<OutputId> {
+        self.draw_states.keys().copied().collect()
+    }
+
+    /// Refresh `output_id`'s cached `inner_size` from its live OS window when present.
+    pub fn sync_inner_size(&mut self, output_id: OutputId) {
+        if let (Some(screen), Some(state)) = (
+            self.screens.get(&output_id),
+            self.draw_states.get_mut(&output_id),
+        ) {
+            let sz = screen.window.inner_size();
+            state.inner_size = (sz.width, sz.height);
+        }
+    }
+
+    pub fn draw_state_mut(&mut self, output_id: OutputId) -> Option<&mut OutputDrawState> {
+        self.draw_states.get_mut(&output_id)
+    }
+
+    /// Shortest cached display refresh interval across open outputs (`30–360 Hz`; defaults to
+    /// [`DEFAULT_REFRESH_INTERVAL`] = 60 Hz when no outputs are open or refresh rate is unknown).
+    /// Reads per-output cached intervals without querying `Window::current_monitor()` per wake.
+    #[must_use]
+    pub fn min_frame_interval(&self) -> Duration {
+        self.draw_states
+            .values()
+            .map(|s| s.sync.refresh_interval)
+            .min()
+            .unwrap_or(DEFAULT_REFRESH_INTERVAL)
+    }
+
+    /// Synchronize macOS `OptionAsAlt` across every Stage OS window (no-op on non-macOS).
+    /// Call with [`MacosOptionAsAlt::None`] while a Stage UI text box has focus so macOS dead
+    /// keys and composed symbols remain usable in search inputs and the command palette.
+    pub fn sync_macos_option_as_alt(&mut self, mode: MacosOptionAsAlt) {
+        #[cfg(target_os = "macos")]
+        {
+            if self.macos_option_as_alt == mode {
+                return;
+            }
+            self.macos_option_as_alt = mode;
+            for screen in self.screens.values() {
+                apply_macos_option_as_alt(&screen.window, mode);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = mode;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_option_as_alt(window: &Window, mode: MacosOptionAsAlt) {
+    use winit::platform::macos::{OptionAsAlt as WinitOptAlt, WindowExtMacOS};
+    let want = match mode {
+        MacosOptionAsAlt::Both => WinitOptAlt::Both,
+        MacosOptionAsAlt::Left => WinitOptAlt::OnlyLeft,
+        MacosOptionAsAlt::Right => WinitOptAlt::OnlyRight,
+        MacosOptionAsAlt::None => WinitOptAlt::None,
+    };
+    window.set_option_as_alt(want);
+}
+
+/// Convert physical pixel size to logical coordinates using `scale_factor`.
+#[must_use]
+pub fn physical_to_logical(physical: (u32, u32), scale_factor: f32) -> (f32, f32) {
+    let s = scale_factor.max(0.25);
+    (physical.0 as f32 / s, physical.1 as f32 / s)
+}
+
+/// Choose a surface format matching `preferred` when supported, else first sRGB format.
+#[must_use]
+pub fn pick_surface_format(
+    offered: &[wgpu::TextureFormat],
+    preferred: Option<wgpu::TextureFormat>,
+) -> wgpu::TextureFormat {
+    if let Some(pref) = preferred {
+        if offered.contains(&pref) {
+            return pref;
+        }
+    }
+    offered
+        .iter()
+        .copied()
+        .find(|f| f.is_srgb())
+        .unwrap_or(offered[0])
+}
+
+/// Query `window`'s current monitor refresh interval, clamped to 30–360 Hz (60 Hz fallback).
+fn query_window_refresh_interval(window: &Window) -> Duration {
+    let mhz = window
+        .current_monitor()
+        .and_then(|m| m.refresh_rate_millihertz());
+    frame_interval_from_millihertz(mhz)
+}
+
+/// Select the [`OutputSyncMode`] on non-macOS hosts from `window`'s raw window handle:
+/// - **Wayland**: [`OutputSyncMode::WaylandFrame`] (winit paces `RedrawRequested` behind
+///   `wl_surface.frame` armed by `pre_present_notify()`).
+/// - **X11 (`Xlib`/`Xcb`) and all other backends**: [`OutputSyncMode::TimerPaced`].
+#[cfg(not(target_os = "macos"))]
+fn select_non_macos_sync_mode(window: &Window) -> OutputSyncMode {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match window.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Wayland(_)) => OutputSyncMode::WaylandFrame,
+        _ => OutputSyncMode::TimerPaced,
+    }
+}
+
+/// Convert an optional monitor refresh rate in millihertz into a clamped frame interval
+/// (`30–360 Hz`, defaulting to [`DEFAULT_REFRESH_INTERVAL`] = 60 Hz when unavailable).
+#[must_use]
+pub fn frame_interval_from_millihertz(mhz: Option<u32>) -> Duration {
+    match mhz.filter(|&v| v > 0) {
+        Some(raw) => {
+            let clamped = u64::from(raw.clamp(30_000, 360_000));
+            Duration::from_nanos(1_000_000_000_000 / clamped)
+        }
+        None => DEFAULT_REFRESH_INTERVAL,
+    }
+}

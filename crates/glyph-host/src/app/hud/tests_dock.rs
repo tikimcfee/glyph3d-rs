@@ -7,6 +7,12 @@ use crate::dock::DockConfig;
 use glyph_ui::DockTab;
 use term_session::{NsState, Snapshot, Target, TermInfo};
 
+fn all_texts(dl: &UiDrawList) -> impl Iterator<Item = &glyph_ui::UiText> {
+    dl.texts
+        .iter()
+        .chain(dl.clips.iter().flat_map(|c| c.texts.iter()))
+}
+
 pub(super) fn fake_term(id: &str) -> TermInfo {
     serde_json::from_value(serde_json::json!({
         "id": id,
@@ -187,10 +193,7 @@ fn dock_apps_tab_control_port_switches_tab_and_emits_apps_hit_boxes() {
     assert!(dock_dl.hit_boxes.iter().any(|h| h.id == "dock:tab:apps"));
     assert!(dock_dl.hit_boxes.iter().any(|h| h.id == "dock:app_list"));
     if !crate::live::runtime::LiveRuntime::is_available() {
-        assert!(dock_dl
-            .texts
-            .iter()
-            .any(|t| t.text == "Launch with cargo glyph live for live apps"));
+        assert!(all_texts(dock_dl).any(|t| t.text == "Launch with cargo glyph live for live apps"));
     }
 
     // SurfaceTree includes `active_tab: "apps"` on the dock layer.
@@ -336,7 +339,7 @@ pub fn hud(s: &mut State, h: Host<LiveCtx>) {
         pause_ev.actions,
         vec![DockAction::ToggleLiveApp("dock_prog".to_owned())]
     );
-    assert!(apps_dl.texts.iter().any(|t| t.text == "RUNNING"));
+    assert!(all_texts(&apps_dl).any(|t| t.text == "RUNNING"));
     assert!(!app.has_live_render_work());
     let (_, _, huds_paused) = app.run_presentation_forward_pass(out_id);
     assert!(!huds_paused
@@ -350,7 +353,7 @@ pub fn hud(s: &mut State, h: Host<LiveCtx>) {
         .iter()
         .find(|(id, _, _)| *id == dock_id)
         .unwrap();
-    assert!(paused_dock_dl.texts.iter().any(|t| t.text == "PAUSED"));
+    assert!(all_texts(paused_dock_dl).any(|t| t.text == "PAUSED"));
 
     // 3. Click `dock:app:toggle:dock_prog` again -> RUNNING with preserved Inst state (42 -> 43)!
     let _ = click_dock(&mut app, "dock:app:toggle:dock_prog");
@@ -375,7 +378,7 @@ pub fn hud(s: &mut State, h: Host<LiveCtx>) {
     assert!(store.is_kept("dock_prog"));
     let kept_huds = app.build_hud_for_output(out_id, None);
     let (_, _, kept_dl) = kept_huds.iter().find(|(id, _, _)| *id == dock_id).unwrap();
-    assert!(kept_dl.texts.iter().any(|t| t.text == "Kept"));
+    assert!(all_texts(kept_dl).any(|t| t.text == "Kept"));
 
     let _ = click_dock(&mut app, "dock:app:keep:dock_prog");
     assert!(!store.is_kept("dock_prog"));
