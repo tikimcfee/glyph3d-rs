@@ -1,0 +1,866 @@
+use std::path::{Path, PathBuf};
+
+use glam::Vec2;
+use glyph_port::{Modifiers, SurfaceInput};
+use glyph_ui::{build_palette, PaletteEntry, PaletteModel, ThemeTokens};
+use glyph_wm::WmAction;
+use winit::window::CursorIcon;
+
+use crate::input::HostKeyCommand;
+use crate::launcher::{AppEntry, TrackedAppInfo};
+use crate::StageModKey;
+
+use super::*;
+
+/// Platform-parameterized modifier label shown in shortcut hints
+/// (`"Cmd"` on macOS, `"Super"` elsewhere, or `"Ctrl+Alt"`).
+pub(crate) const fn mod_label_for(wm_mod: StageModKey, is_macos: bool) -> &'static str {
+    wm_mod.display_label_for(is_macos)
+}
+
+/// Modifier label shown in shortcut hints for the current OS.
+pub(crate) const fn mod_label(wm_mod: StageModKey) -> &'static str {
+    wm_mod.display_label()
+}
+
+fn model_items(model: &PaletteModel) -> Vec<(String, String)> {
+    model
+        .entries
+        .iter()
+        .filter_map(|e| match e {
+            PaletteEntry::Item {
+                label, shortcut, ..
+            } => Some((label.clone(), shortcut.clone())),
+            PaletteEntry::Header(_) => None,
+        })
+        .collect()
+}
+
+fn model_headers(model: &PaletteModel) -> Vec<String> {
+    model
+        .entries
+        .iter()
+        .filter_map(|e| match e {
+            PaletteEntry::Header(h) => Some(h.clone()),
+            PaletteEntry::Item { .. } => None,
+        })
+        .collect()
+}
+
+impl CommandPalette {
+    pub(crate) fn query(&self) -> &str {
+        self.query.as_str()
+    }
+
+    pub(crate) fn selected(&self) -> usize {
+        self.selected
+    }
+
+    pub(crate) fn commands(&self) -> &[PaletteCommand] {
+        self.catalog.commands()
+    }
+
+    /// Replace the cached launcher application entries (e.g. `"App: Firefox"`).
+    pub(crate) fn set_app_commands(&mut self, apps: Vec<PaletteCommand>) {
+        self.catalog.set_app_commands(apps);
+        self.clamp_selected();
+    }
+
+    pub(crate) fn toggle(&mut self) {
+        if self.open {
+            self.close();
+        } else {
+            self.open();
+        }
+    }
+
+    /// Indices into [`Self::commands`] whose label contains every whitespace-separated query
+    /// word, ignoring case, in command order.
+    pub(crate) fn filtered(&self) -> Vec<usize> {
+        let words: Vec<String> = self
+            .query
+            .as_str()
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        self.catalog
+            .commands()
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                let label = c.label.to_lowercase();
+                words.iter().all(|w| label.contains(w.as_str()))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Run visible row `row` directly (alias for [`Self::execute_row`]).
+    pub(crate) fn click_item(&mut self, row: usize) -> PaletteOutcome {
+        self.execute_row(row)
+    }
+}
+
+fn press(key: &str, text: Option<&str>) -> SurfaceInput {
+    SurfaceInput::Key {
+        key: key.to_owned(),
+        code: None,
+        text: text.map(str::to_owned),
+        pressed: true,
+        repeat: false,
+        mods: Modifiers::default(),
+    }
+}
+
+fn press_ctrl(key: &str, code: &str) -> SurfaceInput {
+    SurfaceInput::Key {
+        key: key.to_owned(),
+        code: Some(code.to_owned()),
+        text: None,
+        pressed: true,
+        repeat: false,
+        mods: Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+    }
+}
+
+fn type_str(p: &mut CommandPalette, s: &str) {
+    for ch in s.chars() {
+        let t = ch.to_string();
+        assert_eq!(p.handle_key(&press(&t, Some(&t))), PaletteOutcome::Updated);
+    }
+}
+
+#[test]
+fn builtins_cover_brief_commands_with_mod_hints() {
+    let cmds = builtin_commands(StageModKey::CtrlAlt);
+    let labels: Vec<&str> = cmds.iter().map(|c| c.label.as_str()).collect();
+    for want in [
+        "Toggle 3D Perspective",
+        "Toggle Overview",
+        "Fit-All Overview",
+        "New Terminal",
+        "Split Terminal Right (Vertical)",
+        "Split Terminal Down (Horizontal)",
+        "Open 3D Repo",
+        "Toggle Tabbed Column",
+        "Toggle Fullscreen",
+        "Toggle Floating",
+        "Cycle Width Preset",
+        "Full Width",
+        "Close Window",
+        "Open Second Output",
+        "Launch Alacritty (Wayland)",
+        "Launch Kate (Wayland)",
+        "Launch mpv (Wayland)",
+        "Reset Camera",
+        "Toggle Navigation Mode (Camera Pan / Row Slide)",
+        "Save Layout State",
+        "Refresh App Cache",
+    ] {
+        assert!(labels.contains(&want), "missing {want}");
+    }
+    assert_eq!(cmds[0].shortcut, "Ctrl+Alt+3");
+    let super_cmds = builtin_commands(StageModKey::Super);
+    let sup = mod_label(StageModKey::Super);
+    let by_label = |label: &str| {
+        super_cmds
+            .iter()
+            .find(|c| c.label == label)
+            .unwrap_or_else(|| panic!("missing builtin {label}"))
+    };
+    assert_eq!(by_label("Fit-All Overview").shortcut, format!("{sup}+G"));
+    assert_eq!(by_label("New Terminal").shortcut, format!("{sup}+T"));
+    assert_eq!(
+        by_label("Split Terminal Right (Vertical)").shortcut,
+        format!("{sup}+D")
+    );
+    assert_eq!(
+        by_label("Split Terminal Down (Horizontal)").shortcut,
+        format!("Shift+{sup}+D")
+    );
+    assert_eq!(by_label("Open 3D Repo").shortcut, format!("Shift+{sup}+B"));
+    assert_eq!(
+        by_label("Toggle Tabbed Column").shortcut,
+        format!("{sup}+E")
+    );
+    assert_eq!(by_label("Toggle Dock Sidebar").shortcut, format!("{sup}+B"));
+    assert_eq!(mod_label_for(StageModKey::Super, true), "Cmd");
+    assert_eq!(mod_label_for(StageModKey::Super, false), "Super");
+    assert_eq!(mod_label_for(StageModKey::CtrlAlt, true), "Ctrl+Alt");
+    let float_cmd = cmds
+        .iter()
+        .find(|c| c.label == "Toggle Floating")
+        .expect("Toggle Floating");
+    assert_eq!(float_cmd.shortcut, "Ctrl+Alt+Shift+F");
+    let save_cmd = cmds
+        .iter()
+        .find(|c| c.label == "Save Layout State")
+        .expect("Save Layout State");
+    assert_eq!(save_cmd.command, HostKeyCommand::SaveState);
+    let refresh_cmd = cmds
+        .iter()
+        .find(|c| c.label == "Refresh App Cache")
+        .expect("Refresh App Cache");
+    assert_eq!(refresh_cmd.command, HostKeyCommand::RefreshAppCache);
+}
+
+#[test]
+fn grouped_browsing_and_recent_promotion_order_sections_cleanly() {
+    let mut p = CommandPalette::new(StageModKey::Super);
+    p.open();
+    let m = p.model();
+    assert!(!m.show_category_tags);
+    assert_eq!(
+        model_headers(&m),
+        vec![
+            "Fleet & Terminals",
+            "Windows & Layout",
+            "View & Workspaces",
+            "Repos & Docs",
+            "Apps & Stage",
+        ]
+    );
+
+    // Execute "Reset Camera" then "Open Settings" -> both promote to `Recent` (newest first).
+    type_str(&mut p, "Reset Camera");
+    assert_eq!(
+        p.handle_key(&press("Enter", None)),
+        PaletteOutcome::Execute(HostKeyCommand::ResetCamera)
+    );
+    p.open();
+    type_str(&mut p, "Open Settings");
+    assert_eq!(
+        p.handle_key(&press("Enter", None)),
+        PaletteOutcome::Execute(HostKeyCommand::ToggleSettings)
+    );
+
+    p.open();
+    let m2 = p.model();
+    assert_eq!(model_headers(&m2)[0], "Recent");
+    let items = model_items(&m2);
+    assert_eq!(items[0].0, "Open Settings");
+    assert_eq!(items[1].0, "Reset Camera");
+
+    // Cap at PALETTE_MAX_RECENT (4) and deduplicate on repeat execution.
+    p.record_recent("Toggle Overview");
+    p.record_recent("New Terminal");
+    p.record_recent("Save Layout State");
+    assert_eq!(p.recent_labels().len(), PALETTE_MAX_RECENT);
+    assert_eq!(p.recent_labels()[0], "Save Layout State");
+}
+
+#[test]
+fn query_filters_case_insensitively_and_ranks_fuzzy_and_category_queries() {
+    let mut p = CommandPalette::new(StageModKey::Super);
+    p.open();
+    assert_eq!(p.filtered().len(), p.commands().len());
+    type_str(&mut p, "TOGGLE");
+    let m = p.model();
+    assert!(m.show_category_tags);
+    assert!(model_headers(&m).is_empty());
+    let labels: Vec<String> = model_items(&m).into_iter().map(|(l, _)| l).collect();
+    assert!(labels.iter().all(|l| l.to_lowercase().contains("toggle")));
+    assert!(labels.iter().any(|l| l == "Toggle Perf HUD"));
+    assert!(labels.iter().any(|l| l == "Toggle Dock Sidebar"));
+    assert!(labels.iter().any(|l| l == "Toggle Minimap"));
+    assert!(labels
+        .iter()
+        .any(|l| l == "Toggle Navigation Mode (Camera Pan / Row Slide)"));
+    assert_eq!(labels.len(), 9);
+    type_str(&mut p, " full");
+    assert_eq!(model_items(&p.model())[0].0, "Toggle Fullscreen");
+    assert_eq!(model_items(&p.model()).len(), 1);
+
+    // Backspace widens again.
+    for _ in 0..5 {
+        p.handle_key(&press("Backspace", None));
+    }
+    assert_eq!(p.query(), "TOGGLE");
+
+    // Unmatched query yields a safe non-executing hint row.
+    type_str(&mut p, "zzz");
+    assert!(p.filtered().is_empty());
+    assert_eq!(
+        model_items(&p.model()),
+        vec![(
+            "No match — type '> TOGGLEzzz' to run".to_owned(),
+            "hint".to_owned()
+        )]
+    );
+    assert_eq!(p.handle_key(&press("Enter", None)), PaletteOutcome::Ignored);
+    assert!(p.is_open());
+
+    // Category search (`"fleet"`) surfaces `Fleet & Terminals` items with category tags.
+    p.clear_query();
+    type_str(&mut p, "fleet");
+    let fleet_m = p.model();
+    assert!(fleet_m.show_category_tags);
+    let fleet_labels: Vec<String> = model_items(&fleet_m).into_iter().map(|(l, _)| l).collect();
+    assert!(fleet_labels.iter().any(|l| l == "New Terminal"));
+    assert!(fleet_labels
+        .iter()
+        .any(|l| l == "Split Terminal Right (Vertical)"));
+
+    // Fuzzy subsequence (`"t3d"`) finds `"Toggle 3D Perspective"`.
+    p.clear_query();
+    type_str(&mut p, "t3d");
+    assert_eq!(model_items(&p.model())[0].0, "Toggle 3D Perspective");
+}
+
+#[test]
+fn keyboard_ergonomics_ctrl_nav_word_delete_caret_and_page_jumps_work() {
+    let mut p = CommandPalette::new(StageModKey::Super);
+    let theme = ThemeTokens::default();
+    p.open();
+    p.sync_layout((1280.0, 800.0), (480.0, 520.0), &theme);
+
+    // Ctrl+N / Ctrl+J advance; Ctrl+P / Ctrl+K go back and wrap.
+    assert_eq!(p.selected(), 0);
+    assert_eq!(
+        p.handle_key(&press_ctrl("n", "KeyN")),
+        PaletteOutcome::Updated
+    );
+    assert_eq!(p.selected(), 1);
+    assert_eq!(
+        p.handle_key(&press_ctrl("j", "KeyJ")),
+        PaletteOutcome::Updated
+    );
+    assert_eq!(p.selected(), 2);
+    assert_eq!(
+        p.handle_key(&press_ctrl("p", "KeyP")),
+        PaletteOutcome::Updated
+    );
+    assert_eq!(p.selected(), 1);
+    assert_eq!(
+        p.handle_key(&press_ctrl("k", "KeyK")),
+        PaletteOutcome::Updated
+    );
+    assert_eq!(p.selected(), 0);
+    assert_eq!(
+        p.handle_key(&press_ctrl("p", "KeyP")),
+        PaletteOutcome::Updated
+    );
+    let last = model_items(&p.model()).len() - 1;
+    assert_eq!(p.selected(), last);
+
+    // PageUp / PageDown move by viewport page without panicking.
+    assert_eq!(
+        p.handle_key(&press("PageUp", None)),
+        PaletteOutcome::Updated
+    );
+    assert!(p.selected() < last);
+    assert_eq!(
+        p.handle_key(&press("PageDown", None)),
+        PaletteOutcome::Updated
+    );
+    assert_eq!(p.selected(), last);
+
+    // Cursor editing: Left, Right, Home, End, Delete, Ctrl+W, Ctrl+U.
+    type_str(&mut p, "alpha beta");
+    assert_eq!(p.query(), "alpha beta");
+    assert_eq!(p.query_cursor(), 10);
+    p.handle_key(&press("Home", None));
+    assert_eq!(p.query_cursor(), 0);
+    p.handle_key(&press("Delete", None));
+    assert_eq!(p.query(), "lpha beta");
+    p.handle_key(&press("ArrowRight", None));
+    assert_eq!(p.query_cursor(), 1);
+    p.handle_key(&press("End", None));
+    assert_eq!(p.query_cursor(), 9);
+    assert_eq!(
+        p.handle_key(&press_ctrl("w", "KeyW")),
+        PaletteOutcome::Updated
+    );
+    assert_eq!(p.query(), "lpha ");
+    assert_eq!(
+        p.handle_key(&press_ctrl("u", "KeyU")),
+        PaletteOutcome::Updated
+    );
+    assert_eq!(p.query(), "");
+    assert_eq!(p.query_cursor(), 0);
+}
+
+#[test]
+fn move_only_hover_wheel_isolation_and_backdrop_dismiss_work() {
+    let mut p = CommandPalette::new(StageModKey::Super);
+    let theme = ThemeTokens::default();
+    p.open();
+    p.seed_pointer(Some(Vec2::new(640.0, 260.0)));
+    p.sync_layout((1280.0, 800.0), (480.0, 420.0), &theme);
+
+    // Stationary pointer (delta <= 0.5px) must NOT steal hover.
+    let (changed, _) = p.on_pointer_move(Vec2::new(640.2, 260.1), Some("palette:3"));
+    assert!(!changed);
+    assert_eq!(p.model().hovered, None);
+
+    // Real pointer move (> 0.5px) highlights the hovered row and shows Pointer cursor.
+    let (changed, cursor) = p.on_pointer_move(Vec2::new(644.0, 262.0), Some("palette:3"));
+    assert!(changed);
+    assert_eq!(cursor, CursorIcon::Pointer);
+    assert_eq!(p.model().hovered, Some(3));
+
+    // Keyboard navigation clears hover without changing `last_pointer_pt`.
+    assert_eq!(
+        p.handle_key(&press("ArrowDown", None)),
+        PaletteOutcome::Updated
+    );
+    assert_eq!(p.selected(), 1);
+    assert_eq!(p.model().hovered, None);
+
+    // Wheel scrolling scrolls pixels cleanly without changing keyboard `selected`.
+    assert!(p.on_pixel_scroll(84.5));
+    assert!((p.scroll_px() - 84.5).abs() < 1e-3);
+    assert_eq!(p.selected(), 1);
+
+    // Clicking interior card absorbs; clicking backdrop dismisses.
+    assert_eq!(p.click_hit("palette:card"), PaletteOutcome::Ignored);
+    assert!(p.is_open());
+    assert_eq!(p.click_hit("palette:backdrop"), PaletteOutcome::Closed);
+    assert!(!p.is_open());
+}
+
+#[test]
+fn selection_wraps_and_enter_executes_and_closes() {
+    let mut p = CommandPalette::new(StageModKey::Super);
+    p.open();
+    type_str(&mut p, "launch");
+    assert_eq!(p.filtered().len(), 3);
+    assert_eq!(
+        p.handle_key(&press("ArrowUp", None)),
+        PaletteOutcome::Updated
+    );
+    assert_eq!(p.selected(), 2);
+    assert_eq!(
+        p.handle_key(&press("ArrowDown", None)),
+        PaletteOutcome::Updated
+    );
+    assert_eq!(p.selected(), 0);
+    p.handle_key(&press("ArrowDown", None));
+    let expected_cmd = match p.execute_row(1) {
+        PaletteOutcome::Execute(cmd) => cmd,
+        other => panic!("expected execute, got {other:?}"),
+    };
+    assert!(matches!(expected_cmd, HostKeyCommand::LaunchApp(_)));
+    assert!(!p.is_open());
+    assert_eq!(p.query(), "");
+}
+
+#[test]
+fn escape_closes_modified_and_release_keys_are_ignored() {
+    let mut p = CommandPalette::new(StageModKey::Super);
+    assert_eq!(
+        p.handle_key(&press("a", Some("a"))),
+        PaletteOutcome::Ignored
+    );
+    p.toggle();
+    assert!(p.is_open());
+    let ctrl_a = SurfaceInput::Key {
+        key: "a".to_owned(),
+        code: Some("KeyA".to_owned()),
+        text: Some("a".to_owned()),
+        pressed: true,
+        repeat: false,
+        mods: Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+    };
+    assert_eq!(p.handle_key(&ctrl_a), PaletteOutcome::Ignored);
+    let release = SurfaceInput::Key {
+        key: "a".to_owned(),
+        code: Some("KeyA".to_owned()),
+        text: None,
+        pressed: false,
+        repeat: false,
+        mods: Modifiers::default(),
+    };
+    assert_eq!(p.handle_key(&release), PaletteOutcome::Ignored);
+    assert_eq!(p.query(), "");
+    assert_eq!(p.handle_key(&press("Escape", None)), PaletteOutcome::Closed);
+    assert!(!p.is_open());
+}
+
+#[test]
+fn handle_text_appends_ime_commit_and_filters_commands() {
+    let mut p = CommandPalette::new(StageModKey::Super);
+    assert_eq!(p.handle_text("term"), PaletteOutcome::Ignored);
+    p.open();
+    assert_eq!(p.handle_text("term\n"), PaletteOutcome::Updated);
+    assert_eq!(p.query(), "term");
+    assert!(!p.filtered().is_empty());
+}
+
+#[test]
+fn clicks_on_built_rows_execute_the_filtered_command() {
+    let mut p = CommandPalette::new(StageModKey::Super);
+    p.open();
+    type_str(&mut p, "camera");
+    let theme = ThemeTokens::default();
+    let dl = build_palette(&p.model(), (1280.0, 800.0), &theme);
+    let row = dl
+        .hit_boxes
+        .iter()
+        .find(|hb| parse_palette_hit(&hb.id) == Some(0))
+        .expect("row 0 hit box");
+    let hit = dl
+        .hit_test(
+            row.rect[0] + row.rect[2] * 0.5,
+            row.rect[1] + row.rect[3] * 0.5,
+        )
+        .expect("hit inside row")
+        .to_owned();
+    assert_eq!(
+        p.click_hit(&hit),
+        PaletteOutcome::Execute(HostKeyCommand::ResetCamera)
+    );
+    assert!(!p.is_open());
+    assert_eq!(parse_palette_hit("palette:3:hint"), Some(3));
+    assert_eq!(parse_palette_hit("palette:query"), None);
+    assert_eq!(parse_palette_hit("ws:1"), None);
+}
+
+#[test]
+fn app_and_dynamic_commands_filter_navigate_clamp_and_execute() {
+    let mut p = CommandPalette::new(StageModKey::Super);
+    p.set_launcher_apps(&[
+        AppEntry {
+            id: "firefox.desktop".to_owned(),
+            name: "Firefox".to_owned(),
+            generic_name: Some("Web Browser".to_owned()),
+            exec: vec!["firefox".to_owned()],
+            keywords: vec!["internet".to_owned(), "mozilla".to_owned()],
+            terminal: false,
+            source_path: None,
+            working_dir: None,
+        },
+        AppEntry {
+            id: "gimp.desktop".to_owned(),
+            name: "GIMP".to_owned(),
+            generic_name: Some("Image Editor".to_owned()),
+            exec: vec!["gimp".to_owned()],
+            keywords: vec!["graphics".to_owned()],
+            terminal: false,
+            source_path: None,
+            working_dir: None,
+        },
+    ]);
+    p.set_dynamic_commands(vec![
+        running_app_command(&TrackedAppInfo {
+            pid: 1234,
+            name: "firefox".to_owned(),
+            argv: vec!["firefox".to_owned()],
+            launched_at_unix_ms: 1,
+            isolated_profile: None,
+            log_path: None,
+            terminating: false,
+        }),
+        PaletteCommand {
+            label: "Jump: agent-lead".to_owned(),
+            shortcut: "fleet".to_owned(),
+            command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(42))),
+        },
+    ]);
+
+    // Keyword search finds Firefox via its indexed `generic_name`/`keywords`.
+    p.open();
+    type_str(&mut p, "browser");
+    assert_eq!(
+        model_items(&p.model()),
+        vec![("App: Firefox".to_owned(), "app".to_owned())]
+    );
+    assert_eq!(
+        p.click_item(0),
+        PaletteOutcome::Execute(HostKeyCommand::LaunchApp(vec!["firefox".to_owned()]))
+    );
+
+    // Dynamic running app command matches and executes KillApp(1234).
+    p.open();
+    type_str(&mut p, "kill 1234");
+    assert_eq!(
+        model_items(&p.model()),
+        vec![("Kill: firefox (pid 1234)".to_owned(), "kill".to_owned())]
+    );
+    assert_eq!(
+        p.handle_key(&press("Enter", None)),
+        PaletteOutcome::Execute(HostKeyCommand::KillApp(1234))
+    );
+
+    // Dynamic fleet command matches and selection clamps safely when dynamic list shrinks.
+    p.open();
+    p.handle_key(&press("ArrowUp", None));
+    assert!(p.selected() > 0);
+    p.set_app_commands(Vec::new());
+    p.set_dynamic_commands(Vec::new());
+    assert!(p.selected() < model_items(&p.model()).len());
+}
+
+#[test]
+fn explicit_run_prefixes_and_unmatched_freeform_queries_execute_or_hint() {
+    let mut p = CommandPalette::new(StageModKey::Super);
+    p.set_app_commands(vec![PaletteCommand {
+        label: "App: Firefox".to_owned(),
+        shortcut: "app".to_owned(),
+        command: HostKeyCommand::LaunchApp(vec!["firefox".to_owned()]),
+    }]);
+
+    // `run <cmd>` prepends top-priority Run entry even when apps match.
+    p.open();
+    type_str(&mut p, "run firefox --private-window");
+    let items = model_items(&p.model());
+    assert_eq!(
+        items[0],
+        (
+            "Run: firefox --private-window".to_owned(),
+            "exec".to_owned()
+        )
+    );
+    assert_eq!(
+        p.handle_key(&press("Enter", None)),
+        PaletteOutcome::Execute(HostKeyCommand::LaunchApp(vec![
+            "firefox".to_owned(),
+            "--private-window".to_owned(),
+        ]))
+    );
+
+    // `> <cmd>` parses quoted arguments and works with click_hit too.
+    p.open();
+    type_str(&mut p, "> kate \"my notes.txt\"");
+    assert_eq!(
+        model_items(&p.model())[0],
+        ("Run: kate \"my notes.txt\"".to_owned(), "exec".to_owned())
+    );
+    assert_eq!(
+        p.click_hit("palette:0"),
+        PaletteOutcome::Execute(HostKeyCommand::LaunchApp(vec![
+            "kate".to_owned(),
+            "my notes.txt".to_owned(),
+        ]))
+    );
+
+    // Unclosed quote shows parse hint and ignores Enter without closing palette.
+    p.open();
+    type_str(&mut p, "run echo \"unclosed");
+    let items = model_items(&p.model());
+    assert_eq!(items[0].1, "hint");
+    assert!(items[0].0.contains("unclosed double quote"));
+    assert_eq!(p.handle_key(&press("Enter", None)), PaletteOutcome::Ignored);
+    assert!(p.is_open(), "palette stays open on parse hint");
+
+    // Bare `>` does not execute a bogus `>` binary.
+    p.close();
+    p.open();
+    type_str(&mut p, ">");
+    assert_eq!(model_items(&p.model())[0].1, "hint");
+    assert_eq!(p.handle_key(&press("Enter", None)), PaletteOutcome::Ignored);
+    assert!(p.is_open());
+
+    // `> firefox` prepends `Run: firefox` at row 0 and keeps matching `App: Firefox` at row 1.
+    p.open();
+    type_str(&mut p, "> firefox");
+    let items = model_items(&p.model());
+    assert_eq!(items[0], ("Run: firefox".to_owned(), "exec".to_owned()));
+    assert_eq!(items[1], ("App: Firefox".to_owned(), "app".to_owned()));
+    assert_eq!(
+        p.handle_key(&press("ArrowDown", None)),
+        PaletteOutcome::Updated
+    );
+    assert_eq!(p.selected(), 1);
+    assert_eq!(
+        p.handle_key(&press("Enter", None)),
+        PaletteOutcome::Execute(HostKeyCommand::LaunchApp(vec!["firefox".to_owned()]))
+    );
+
+    // Unmatched bare command `shutdown` NEVER executes without explicit `>` / `run ` prefix.
+    p.close();
+    p.open();
+    type_str(&mut p, "shutdown");
+    assert_eq!(
+        model_items(&p.model()),
+        vec![(
+            "No match — type '> shutdown' to run".to_owned(),
+            "hint".to_owned()
+        )]
+    );
+    assert_eq!(p.handle_key(&press("Enter", None)), PaletteOutcome::Ignored);
+    assert!(p.is_open());
+
+    // `Terminal=true` launcher entries emit LaunchTerminalApp instead of LaunchApp.
+    let term_app = AppEntry {
+        id: "htop.desktop".to_owned(),
+        name: "htop".to_owned(),
+        generic_name: Some("Process Viewer".to_owned()),
+        exec: vec!["htop".to_owned()],
+        keywords: vec![],
+        terminal: true,
+        source_path: None,
+        working_dir: None,
+    };
+    assert_eq!(
+        app_entry_command(&term_app),
+        PaletteCommand {
+            label: "App: htop".to_owned(),
+            shortcut: "term".to_owned(),
+            command: HostKeyCommand::LaunchTerminalApp {
+                title: "htop".to_owned(),
+                argv: vec!["htop".to_owned()],
+            },
+        }
+    );
+
+    // Multi-byte UTF-8 where byte index 4 lies inside a char never panics.
+    p.close();
+    p.open();
+    assert_eq!(p.handle_text("a😀b"), PaletteOutcome::Updated);
+    assert_eq!(
+        model_items(&p.model()),
+        vec![(
+            "No match — type '> a😀b' to run".to_owned(),
+            "hint".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn repo_command_prefill_and_tilde_expansion() {
+    let home = Path::new("/tmp/test-home");
+    assert_eq!(
+        expand_tilde_path_with_home("~/dev/project", Some(home)),
+        PathBuf::from("/tmp/test-home/dev/project")
+    );
+    assert_eq!(
+        expand_tilde_path_with_home("~", Some(home)),
+        PathBuf::from("/tmp/test-home")
+    );
+    assert_eq!(
+        expand_tilde_path_with_home("\"/tmp/my repo\"", Some(home)),
+        PathBuf::from("/tmp/my repo")
+    );
+    assert_eq!(
+        expand_tilde_path_with_home("'/var/src/app'", Some(home)),
+        PathBuf::from("/var/src/app")
+    );
+
+    let mut p = CommandPalette::new(StageModKey::Super);
+    p.open_prefilled("repo ");
+    assert!(p.is_open());
+    assert_eq!(p.query(), "repo ");
+    assert_eq!(model_items(&p.model()).len(), 1);
+    assert_eq!(model_items(&p.model())[0].1, "hint");
+    assert_eq!(
+        p.handle_key(&press("Enter", None)),
+        PaletteOutcome::Ignored,
+        "empty `repo ` must show hint only and not execute on Enter"
+    );
+
+    type_str(&mut p, "/tmp/demo-repo");
+    assert_eq!(
+        model_items(&p.model()),
+        vec![("Open 3D Repo: /tmp/demo-repo".to_owned(), "repo".to_owned())]
+    );
+    assert_eq!(
+        p.handle_key(&press("Enter", None)),
+        PaletteOutcome::Execute(HostKeyCommand::SpawnRepoAt(PathBuf::from("/tmp/demo-repo")))
+    );
+    assert!(!p.is_open());
+
+    // Case-insensitive `REPO ` prefix works too; bare `repo` still matches built-in command.
+    p.open_prefilled("REPO ");
+    type_str(&mut p, "/opt/code");
+    assert_eq!(
+        p.handle_key(&press("Enter", None)),
+        PaletteOutcome::Execute(HostKeyCommand::SpawnRepoAt(PathBuf::from("/opt/code")))
+    );
+
+    p.open();
+    type_str(&mut p, "repo");
+    assert!(
+        model_items(&p.model())
+            .iter()
+            .any(|(label, _)| label == "Open 3D Repo"),
+        "bare `repo` query must still match built-in Open 3D Repo entry"
+    );
+}
+
+#[test]
+fn the_rename_prompt_starts_at_the_label_and_enter_returns_the_trimmed_text() {
+    let mut p = CommandPalette::new(StageModKey::Super);
+    p.open_rename(RenamePrompt {
+        key: "dev/t3".to_owned(),
+        current: "builder".to_owned(),
+    });
+    assert_eq!(p.query_text(), "builder");
+    let model = p.model();
+    assert!(model.rename_mode);
+    let items = model_items(&model);
+    assert_eq!(items[0].0, "Keep dev/t3 as “builder”");
+    assert!(items[1].0.starts_with("Esc cancels"));
+
+    // Typing edits the label; the commands are not searched.
+    let key = |k: &str, text: Option<&str>| SurfaceInput::Key {
+        key: k.to_owned(),
+        code: None,
+        text: text.map(str::to_owned),
+        pressed: true,
+        repeat: false,
+        mods: Modifiers::default(),
+    };
+    for _ in 0..7 {
+        let _ = p.handle_key(&key("Backspace", None));
+    }
+    let _ = p.handle_text(" split ");
+    let items = model_items(&p.model());
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert_eq!(items[0].0, "Rename dev/t3 to “split”");
+    // The hint row does nothing, and arrows never move selection off row 0.
+    assert_eq!(p.execute_row(1), PaletteOutcome::Ignored);
+    assert_eq!(
+        p.handle_key(&key("ArrowDown", None)),
+        PaletteOutcome::Ignored
+    );
+    assert_eq!(p.handle_key(&key("ArrowUp", None)), PaletteOutcome::Ignored);
+    assert_eq!(p.model().selected, 0);
+    assert_eq!(
+        p.handle_key(&key("Enter", None)),
+        PaletteOutcome::Rename {
+            key: "dev/t3".to_owned(),
+            label: "split".to_owned(),
+        }
+    );
+    assert!(!p.is_open() && p.rename_prompt().is_none());
+
+    // Emptied, Enter clears the label; Escape cancels without renaming.
+    p.open_rename(RenamePrompt {
+        key: "dev/t3".to_owned(),
+        current: "x".to_owned(),
+    });
+    let _ = p.clear_query();
+    assert_eq!(model_items(&p.model())[0].0, "Clear the label of dev/t3");
+    assert_eq!(
+        p.click_hit("palette:0"),
+        PaletteOutcome::Rename {
+            key: "dev/t3".to_owned(),
+            label: String::new(),
+        }
+    );
+    p.open_rename(RenamePrompt {
+        key: "dev/t3".to_owned(),
+        current: "x".to_owned(),
+    });
+    assert_eq!(p.handle_key(&key("Escape", None)), PaletteOutcome::Closed);
+    assert!(p.rename_prompt().is_none());
+
+    // Opening the palette normally leaves rename mode behind.
+    p.open_rename(RenamePrompt {
+        key: "dev/t3".to_owned(),
+        current: String::new(),
+    });
+    p.open();
+    assert!(p.rename_prompt().is_none());
+    assert!(!p.model().rename_mode);
+    assert!(model_items(&p.model())
+        .iter()
+        .any(|(l, _)| l == "Rename Terminal…"));
+}

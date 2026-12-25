@@ -1,0 +1,369 @@
+//! Stage dock sidebar controller state, per-list scroll manager, and drag lifecycle helpers.
+
+use std::collections::BTreeSet;
+
+use glam::Vec2;
+use glyph_port::MouseButton;
+use glyph_ui::{DockListScrollBounds, DockSide, DockTab, DockViewportBounds, ScrollState};
+use glyph_wm::OutputId;
+use winit::window::CursorIcon;
+
+use super::actions::DockAction;
+use super::config::DockConfig;
+
+/// Default discrete wheel steps (logical px per notch) for each dock list viewport.
+pub(super) const DOCK_SURFACE_WHEEL_PX: f32 = 46.0;
+const DOCK_HIDDEN_WHEEL_PX: f32 = 40.0;
+const DOCK_APP_WHEEL_PX: f32 = 53.0;
+
+/// Outcome of routing one pointer event through [`DockController`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DockPointerOutcome {
+    pub consumed: bool,
+    pub actions: Vec<DockAction>,
+    pub cursor: Option<CursorIcon>,
+    /// Live dock geometry or visibility changed (needs layer relayout/redraw).
+    pub config_mutated: bool,
+    /// A discrete button toggle or completed drag changed `DockConfig` and should be persisted to
+    /// `stage.json` (`false` during mid-drag motion or when a drag returned to its starting value).
+    pub config_committed: bool,
+    pub redraw: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum DockDragState {
+    Idle,
+    /// Press landed inside the dock on a non-drag region; swallow matching release.
+    ButtonCapture {
+        output: OutputId,
+        button: MouseButton,
+    },
+    /// Dragging the inner vertical edge to adjust sidebar width live.
+    Resize {
+        output: OutputId,
+        side: DockSide,
+        start_x: f32,
+        start_width: f32,
+        original_width: f32,
+    },
+    /// Left press landed on the header move grip; promotes to `MoveSide` past deadzone.
+    PendingMove {
+        output: OutputId,
+        start_pt: Vec2,
+        original_side: DockSide,
+    },
+    /// Actively dragging the dock across the viewport midpoint to snap Left <-> Right.
+    MoveSide {
+        output: OutputId,
+        original_side: DockSide,
+    },
+}
+
+/// Cohesive scroll state bundle for the three independent scrollable dock lists
+/// (`OTHER WINDOWS`, `GROUPS`, and `RESIDENT APPS`).
+#[derive(Clone, Debug)]
+pub(super) struct DockScrollSet {
+    pub(super) surface: ScrollState,
+    pub(super) hidden: ScrollState,
+    pub(super) app: ScrollState,
+}
+
+impl DockScrollSet {
+    fn new() -> Self {
+        Self {
+            surface: ScrollState::with_line_height(DOCK_SURFACE_WHEEL_PX),
+            hidden: ScrollState::with_line_height(DOCK_HIDDEN_WHEEL_PX),
+            app: ScrollState::with_line_height(DOCK_APP_WHEEL_PX),
+        }
+    }
+
+    fn is_animating(&self) -> bool {
+        self.surface.is_animating() || self.hidden.is_animating() || self.app.is_animating()
+    }
+
+    fn step(&mut self, dt_secs: f32) -> (bool, bool) {
+        let (m1, a1) = self.surface.step_with_change(dt_secs);
+        let (m2, a2) = self.hidden.step_with_change(dt_secs);
+        let (m3, a3) = self.app.step_with_change(dt_secs);
+        (m1 || m2 || m3, a1 || a2 || a3)
+    }
+
+    fn snap(&mut self) -> bool {
+        let s1 = self.surface.snap();
+        let s2 = self.hidden.snap();
+        let s3 = self.app.snap();
+        s1 || s2 || s3
+    }
+}
+
+/// Pure, deterministic Stage dock sidebar controller (config + resize/move drag + smooth scroll).
+#[derive(Clone, Debug)]
+pub struct DockController {
+    pub(super) config: DockConfig,
+    pub(super) active_tab: DockTab,
+    pub(super) scroll: DockScrollSet,
+    collapsed_machines: BTreeSet<String>,
+    pub(super) drag: DockDragState,
+}
+
+impl Default for DockController {
+    fn default() -> Self {
+        Self::new(DockConfig::default())
+    }
+}
+
+impl DockController {
+    /// Construct a dock controller from initial validated [`DockConfig`].
+    #[must_use]
+    pub fn new(config: DockConfig) -> Self {
+        Self {
+            config,
+            active_tab: DockTab::Workspace,
+            scroll: DockScrollSet::new(),
+            collapsed_machines: BTreeSet::new(),
+            drag: DockDragState::Idle,
+        }
+    }
+
+    /// Normalize a host name for case-insensitive collapsed-machine lookup.
+    fn machine_key(host: &str) -> String {
+        host.trim().to_ascii_lowercase()
+    }
+
+    /// Whether the machine section `host` is currently folded in the dock `GROUPS` tree.
+    #[must_use]
+    pub fn is_machine_collapsed(&self, host: &str) -> bool {
+        self.collapsed_machines.contains(&Self::machine_key(host))
+    }
+
+    /// Fold or unfold machine section `host`, returning the new folded state.
+    pub fn toggle_machine_collapsed(&mut self, host: &str) -> bool {
+        let key = Self::machine_key(host);
+        if key.is_empty() {
+            return false;
+        }
+        if self.collapsed_machines.remove(&key) {
+            false
+        } else {
+            self.collapsed_machines.insert(key);
+            true
+        }
+    }
+
+    /// Persisted set of folded machine keys (lowercased host names).
+    #[must_use]
+    pub fn collapsed_machines(&self) -> &BTreeSet<String> {
+        &self.collapsed_machines
+    }
+
+    /// Restore folded machine keys from session state.
+    pub fn set_collapsed_machines(&mut self, hosts: BTreeSet<String>) {
+        self.collapsed_machines = hosts
+            .into_iter()
+            .map(|h| Self::machine_key(&h))
+            .filter(|k| !k.is_empty())
+            .collect();
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &DockConfig {
+        &self.config
+    }
+
+    #[must_use]
+    pub fn active_tab(&self) -> DockTab {
+        self.active_tab
+    }
+
+    pub fn set_active_tab(&mut self, tab: DockTab) {
+        self.active_tab = tab;
+    }
+
+    pub fn set_config(&mut self, config: DockConfig) {
+        if config != self.config {
+            self.drag = DockDragState::Idle;
+        }
+        self.config = config;
+    }
+
+    #[must_use]
+    pub fn surface_scroll_px(&self) -> f32 {
+        self.scroll.surface.offset_px()
+    }
+
+    #[must_use]
+    pub fn hidden_scroll_px(&self) -> f32 {
+        self.scroll.hidden.offset_px()
+    }
+
+    #[must_use]
+    pub fn app_scroll_px(&self) -> f32 {
+        self.scroll.app.offset_px()
+    }
+
+    /// Sync live pixel `(content_height, viewport_height)` bounds for the currently visible dock
+    /// tab so shrinking lists or resizing the output never leave stale scroll overshoot.
+    pub fn sync_scroll_bounds(&mut self, bounds: DockListScrollBounds) {
+        match self.active_tab {
+            DockTab::Workspace => {
+                self.sync_surface_bounds(bounds.open_surfaces);
+                self.sync_hidden_bounds(bounds.hidden_terminals);
+            }
+            DockTab::Apps => {
+                self.sync_app_bounds(bounds.live_apps);
+            }
+        }
+    }
+
+    /// Sync pixel scroll bounds for `OTHER WINDOWS`.
+    pub fn sync_surface_bounds(&mut self, bounds: DockViewportBounds) {
+        self.scroll
+            .surface
+            .set_bounds(bounds.content_height, bounds.viewport_height);
+    }
+
+    /// Sync pixel scroll bounds for `GROUPS`.
+    pub fn sync_hidden_bounds(&mut self, bounds: DockViewportBounds) {
+        self.scroll
+            .hidden
+            .set_bounds(bounds.content_height, bounds.viewport_height);
+    }
+
+    /// Sync pixel scroll bounds for `RESIDENT APPS`.
+    pub fn sync_app_bounds(&mut self, bounds: DockViewportBounds) {
+        self.scroll
+            .app
+            .set_bounds(bounds.content_height, bounds.viewport_height);
+    }
+
+    /// Whether any dock list scroll ease is currently animating.
+    #[must_use]
+    pub fn is_scroll_animating(&self) -> bool {
+        self.scroll.is_animating()
+    }
+
+    /// Start a deterministic discrete-wheel smooth scroll ease on `hidden_scroll` (`GROUPS` list)
+    /// for unit tests.
+    #[cfg(test)]
+    pub fn start_hidden_scroll_ease_for_test(
+        &mut self,
+        content_height: f32,
+        viewport_height: f32,
+        lines: f32,
+        now: std::time::Instant,
+    ) {
+        self.scroll
+            .hidden
+            .set_bounds(content_height, viewport_height);
+        let _ = self.scroll.hidden.on_line_delta(lines, now);
+    }
+
+    /// Advance all active dock scroll eases by `dt_secs`, returning `(moved, still_animating)`.
+    pub fn step_scroll(&mut self, dt_secs: f32) -> (bool, bool) {
+        self.scroll.step(dt_secs)
+    }
+
+    /// Snap any in-flight dock scroll eases immediately (used when `anim.enabled == false`).
+    pub fn snap_scroll(&mut self) -> bool {
+        self.scroll.snap()
+    }
+
+    /// Whether a dock pointer capture, resize drag, or side-move drag is active.
+    #[must_use]
+    pub fn is_pointer_active(&self) -> bool {
+        !matches!(self.drag, DockDragState::Idle)
+    }
+
+    /// Whether a resize or Left <-> Right move drag is actively underway (cancellable by `Escape`).
+    #[must_use]
+    pub fn is_dragging(&self) -> bool {
+        matches!(
+            self.drag,
+            DockDragState::Resize { .. }
+                | DockDragState::PendingMove { .. }
+                | DockDragState::MoveSide { .. }
+        )
+    }
+
+    /// Whether the user is actively moving the dock Left <-> Right.
+    #[must_use]
+    pub fn is_moving(&self) -> bool {
+        matches!(self.drag, DockDragState::MoveSide { .. })
+    }
+
+    /// Whether the user is actively dragging the inner resize edge.
+    #[must_use]
+    pub fn is_resizing(&self) -> bool {
+        matches!(self.drag, DockDragState::Resize { .. })
+    }
+
+    /// Toggle dock collapsed <-> expanded.
+    pub fn toggle_collapsed(&mut self) -> bool {
+        self.config.collapsed = !self.config.collapsed;
+        self.drag = DockDragState::Idle;
+        self.config.collapsed
+    }
+
+    /// Toggle minimap visibility.
+    pub fn toggle_minimap(&mut self) -> bool {
+        self.config.minimap_visible = !self.config.minimap_visible;
+        self.config.minimap_visible
+    }
+
+    /// Cancel an active resize/move drag (e.g. on `Escape`) and restore the pre-drag width/side.
+    /// Returns `true` if a drag was active and cancelled.
+    pub fn cancel_drag_revert(&mut self) -> bool {
+        match std::mem::replace(&mut self.drag, DockDragState::Idle) {
+            DockDragState::Resize { original_width, .. } => {
+                self.config.width = original_width;
+                true
+            }
+            DockDragState::PendingMove { original_side, .. }
+            | DockDragState::MoveSide { original_side, .. } => {
+                self.config.side = original_side;
+                true
+            }
+            DockDragState::ButtonCapture { .. } | DockDragState::Idle => false,
+        }
+    }
+
+    /// End any active pointer capture or drag (keeping current width/side).
+    /// Returns `(was_active, config_committed)` where `config_committed` is `true` only when a
+    /// resize or side-move drag ended with a width/side different from before the drag began.
+    pub(super) fn finish_drag(&mut self) -> (bool, bool) {
+        match std::mem::replace(&mut self.drag, DockDragState::Idle) {
+            DockDragState::Idle => (false, false),
+            DockDragState::ButtonCapture { .. } => (true, false),
+            DockDragState::Resize { original_width, .. } => {
+                (true, (self.config.width - original_width).abs() > 0.25)
+            }
+            DockDragState::PendingMove { original_side, .. }
+            | DockDragState::MoveSide { original_side, .. } => {
+                (true, self.config.side != original_side)
+            }
+        }
+    }
+
+    /// Clear any active pointer capture/drag on window blur or overlay open (keeping current
+    /// width/side). Returns `(was_active, config_committed)`.
+    pub fn clear_interaction(&mut self) -> (bool, bool) {
+        self.finish_drag()
+    }
+
+    /// Clear active interaction if it belonged to a closed `output_id` (keeping current
+    /// width/side). Returns `(was_active, config_committed)`.
+    pub fn clear_output(&mut self, output_id: OutputId) -> (bool, bool) {
+        let matches = match self.drag {
+            DockDragState::Idle => false,
+            DockDragState::ButtonCapture { output, .. }
+            | DockDragState::Resize { output, .. }
+            | DockDragState::PendingMove { output, .. }
+            | DockDragState::MoveSide { output, .. } => output == output_id,
+        };
+        if matches {
+            self.finish_drag()
+        } else {
+            (false, false)
+        }
+    }
+}
