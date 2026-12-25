@@ -1933,7 +1933,7 @@ dependencies = [
 [[package]]
 name = "g3d-vt"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/g3d-termd?rev=8ce250f2295915db10f24dec26a6d73ab5eca827#8ce250f2295915db10f24dec26a6d73ab5eca827"
+source = "git+https://github.com/tikimcfee/g3d-termd?rev=519eba8031fb6a2c53446db5fa4e8200ea1007e0#519eba8031fb6a2c53446db5fa4e8200ea1007e0"
 dependencies = [
  "glyph-unicode",
 ]
@@ -1941,7 +1941,7 @@ dependencies = [
 [[package]]
 name = "g3d-wire"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/g3d-termd?rev=8ce250f2295915db10f24dec26a6d73ab5eca827#8ce250f2295915db10f24dec26a6d73ab5eca827"
+source = "git+https://github.com/tikimcfee/g3d-termd?rev=519eba8031fb6a2c53446db5fa4e8200ea1007e0#519eba8031fb6a2c53446db5fa4e8200ea1007e0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2404,7 +2404,7 @@ dependencies = [
 [[package]]
 name = "glyph-unicode"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/g3d-termd?rev=8ce250f2295915db10f24dec26a6d73ab5eca827#8ce250f2295915db10f24dec26a6d73ab5eca827"
+source = "git+https://github.com/tikimcfee/g3d-termd?rev=519eba8031fb6a2c53446db5fa4e8200ea1007e0#519eba8031fb6a2c53446db5fa4e8200ea1007e0"
 
 [[package]]
 name = "glyph-verify"

@@ -48,9 +48,9 @@ push-scan = { git = "https://github.com/tikimcfee/rmuxai", rev = "eb4a01285d2e53
 # - g3d-wire: wire protocol 1.16 crate (zero I/O, serde-only)
 # - g3d-vt: pure-Rust zero-I/O VT emulator core (packed 8B cells, RowView, reflow)
 # - glyph-unicode: zero-dependency UCD 15.1.0 width & UAX #29 grapheme tables
-g3d-wire = { git = "https://github.com/tikimcfee/g3d-termd", rev = "8ce250f2295915db10f24dec26a6d73ab5eca827" }
-g3d-vt = { git = "https://github.com/tikimcfee/g3d-termd", rev = "8ce250f2295915db10f24dec26a6d73ab5eca827" }
-glyph-unicode = { git = "https://github.com/tikimcfee/g3d-termd", rev = "8ce250f2295915db10f24dec26a6d73ab5eca827" }
+g3d-wire = { git = "https://github.com/tikimcfee/g3d-termd", rev = "519eba8031fb6a2c53446db5fa4e8200ea1007e0" }
+g3d-vt = { git = "https://github.com/tikimcfee/g3d-termd", rev = "519eba8031fb6a2c53446db5fa4e8200ea1007e0" }
+glyph-unicode = { git = "https://github.com/tikimcfee/g3d-termd", rev = "519eba8031fb6a2c53446db5fa4e8200ea1007e0" }
 
 # The one place lint levels are set (2026-10-11); every member opts in with
 # `[lints] workspace = true`. cargo-build and cargo-clippy are zero-warning
