@@ -709,10 +709,11 @@ fn fmt_cell(screen: &Screen, cell: &Cell) -> String {
     } else {
         screen.content_str(cell).into_owned()
     };
-    let ul = attrs::underline(cell.attrs);
+    let st = screen.cell_style(cell);
+    let ul = attrs::underline(st.attrs);
     format!(
         "txt={txt:?} w={} fg={:#010x} bg={:#010x} attrs={:#06x}(ul={ul}) ul_col={:#010x}",
-        cell.width, cell.fg, cell.bg, cell.attrs, cell.ul
+        cell.width, st.fg, st.bg, st.attrs, st.ul
     )
 }
 
@@ -737,14 +738,16 @@ fn diff_screens(live: &Screen, rp: &Screen) -> Vec<(&'static str, String)> {
         for c in 0..usize::from(live.cols) {
             let lc = &lr[c];
             let rc = &rr[c];
+            let ls = live.cell_style(lc);
+            let rs = rp.cell_style(rc);
             let l_txt = live.content_str(lc);
             let r_txt = rp.content_str(rc);
-            let ul_diff = (lc.attrs & attrs::UNDERLINE_COLOR != 0) && lc.ul != rc.ul;
+            let ul_diff = (ls.attrs & attrs::UNDERLINE_COLOR != 0) && ls.ul != rs.ul;
             if l_txt != r_txt
                 || lc.width != rc.width
-                || lc.fg != rc.fg
-                || lc.bg != rc.bg
-                || lc.attrs != rc.attrs
+                || ls.fg != rs.fg
+                || ls.bg != rs.bg
+                || ls.attrs != rs.attrs
                 || ul_diff
             {
                 total_cell_diffs += 1;

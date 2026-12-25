@@ -81,6 +81,7 @@ pub(super) fn write_screen_line(screen: &mut Screen, row: u16, text: &str, fg: u
     for cell in &mut screen.cells[row_start..row_start + cols] {
         *cell = Cell::BLANK;
     }
+    let style = screen.push_resolved_style(fg, 0, 0, 0);
     let mut col = 0usize;
     for (cluster, width) in glyph_ui::grapheme_clusters(text) {
         if width == 0 {
@@ -102,20 +103,14 @@ pub(super) fn write_screen_line(screen: &mut Screen, row: u16, text: &str, fg: u
         };
         screen.cells[row_start + col] = Cell {
             content,
-            fg,
-            bg: 0,
-            ul: 0,
-            attrs: 0,
+            style,
             width: width as u8,
             _pad: 0,
         };
         if width == 2 {
             screen.cells[row_start + col + 1] = Cell {
                 content: 0,
-                fg: 0,
-                bg: 0,
-                ul: 0,
-                attrs: 0,
+                style,
                 width: 0,
                 _pad: 0,
             };

@@ -1503,22 +1503,17 @@ mod tests {
                 term_screen.clusters.push(cluster.to_owned());
                 term_cells::CLUSTER_BASE + idx
             };
+            let style = term_screen.push_resolved_style(term_cells::rgb(0xee, 0xf2, 0xf7), 0, 0, 0);
             term_screen.row_mut(0)[col] = term_cells::Cell {
                 content,
-                fg: term_cells::rgb(0xee, 0xf2, 0xf7),
-                bg: 0,
-                ul: 0,
-                attrs: 0,
+                style,
                 width: width as u8,
                 _pad: 0,
             };
             if width == 2 {
                 term_screen.row_mut(0)[col + 1] = term_cells::Cell {
                     content: 0,
-                    fg: 0,
-                    bg: 0,
-                    ul: 0,
-                    attrs: 0,
+                    style,
                     width: 0,
                     _pad: 0,
                 };

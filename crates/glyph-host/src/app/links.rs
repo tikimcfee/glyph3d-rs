@@ -83,18 +83,22 @@ fn apply_link_underlines_to_screen(
         if span.row >= cloned.rows {
             continue;
         }
-        let cols = cloned.cols;
-        let start = span.col_start.min(cols) as usize;
-        let end = span.col_end.min(cols) as usize;
-        let row_cells = cloned.row_mut(span.row);
-        for cell in row_cells.iter_mut().take(end).skip(start) {
+        let cols = usize::from(cloned.cols);
+        let row_start = usize::from(span.row) * cols;
+        let start = span.col_start.min(cloned.cols) as usize;
+        let end = span.col_end.min(cloned.cols) as usize;
+        for col in start..end {
+            let cell = cloned.cells[row_start + col];
             if cell.width == 0 {
                 continue;
             }
-            cell.attrs = (cell.attrs & !attrs::UNDERLINE_MASK)
+            let mut entry = cloned.style(cell.style);
+            entry.attrs = (entry.attrs & !attrs::UNDERLINE_MASK)
                 | (attrs::UNDERLINE_SINGLE << attrs::UNDERLINE_SHIFT)
                 | attrs::UNDERLINE_COLOR;
-            cell.ul = ul_color;
+            entry.ul = ul_color;
+            let new_style = cloned.push_style(entry);
+            cloned.cells[row_start + col].style = new_style;
         }
         if let Some(rg) = cloned.row_gen.get_mut(usize::from(span.row)) {
             *rg = tagged_gen;
@@ -790,13 +794,11 @@ mod tests {
     fn apply_link_underlines_to_screen_stamps_only_target_spans_and_bumps_row_gen() {
         let mut screen = Screen::new(20, 3);
         screen.generation = 7;
+        let white_style = screen.push_resolved_style(0xFFFF_FFFF, 0, 0, 0);
         for (i, ch) in "open https://a.co ok".chars().enumerate() {
             screen.row_mut(1)[i] = term_cells::Cell {
                 content: ch as u32,
-                fg: 0xFFFF_FFFF,
-                bg: 0,
-                ul: 0,
-                attrs: 0,
+                style: white_style,
                 width: 1,
                 _pad: 0,
             };
@@ -822,12 +824,13 @@ mod tests {
 
         for col in 0..20 {
             let cell = accented.row(1)[col];
+            let st = accented.cell_style(&cell);
             if (5..17).contains(&col) {
-                assert_eq!(attrs::underline(cell.attrs), attrs::UNDERLINE_SINGLE);
-                assert_ne!(cell.attrs & attrs::UNDERLINE_COLOR, 0);
-                assert_ne!(cell.ul, 0);
+                assert_eq!(attrs::underline(st.attrs), attrs::UNDERLINE_SINGLE);
+                assert_ne!(st.attrs & attrs::UNDERLINE_COLOR, 0);
+                assert_ne!(st.ul, 0);
             } else {
-                assert_eq!(attrs::underline(cell.attrs), attrs::UNDERLINE_NONE);
+                assert_eq!(attrs::underline(st.attrs), attrs::UNDERLINE_NONE);
             }
         }
     }

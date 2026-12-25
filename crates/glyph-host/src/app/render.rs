@@ -586,20 +586,20 @@ mod terminal_color_tests {
         s.default_bg = 0xFF10_141C;
         s.default_fg = 0xFFE0_E4EC;
         s.cursor_color = 0xFFFF_FFFF;
+        let st_default = s.push_resolved_style(s.default_fg, s.default_bg, 0, 0);
+        let st_explicit = s.push_resolved_style(0xFFFF_5555, 0xFF22_3344, 0, 0);
+        let st_inverse =
+            s.push_resolved_style(s.default_bg, s.default_fg, 0, term_cells::attrs::INVERSE);
         s.cells[0] = Cell {
-            fg: s.default_fg,
-            bg: s.default_bg,
+            style: st_default,
             ..Cell::default()
         };
         s.cells[1] = Cell {
-            fg: 0xFFFF_5555,
-            bg: 0xFF22_3344,
+            style: st_explicit,
             ..Cell::default()
         };
         s.cells[2] = Cell {
-            fg: s.default_bg,
-            bg: s.default_fg,
-            attrs: term_cells::attrs::INVERSE,
+            style: st_inverse,
             ..Cell::default()
         };
         let orig_row_gen = s.row_gen[0];
@@ -619,12 +619,12 @@ mod terminal_color_tests {
         assert_eq!(out.default_bg, rgba_f32_to_u32(cfg.bg_color) | 0xFF00_0000);
         assert_eq!(out.default_fg, rgba_f32_to_u32(cfg.fg_color) | 0xFF00_0000);
         assert_eq!(out.cursor_color, rgba_f32_to_u32(cfg.cursor_color));
-        assert_eq!(out.cells[0].bg, out.default_bg);
-        assert_eq!(out.cells[0].fg, out.default_fg);
-        assert_eq!(out.cells[1].fg, 0xFFFF_5555);
-        assert_eq!(out.cells[1].bg, 0xFF22_3344);
-        assert_eq!(out.cells[2].fg, out.default_bg);
-        assert_eq!(out.cells[2].bg, out.default_fg);
+        assert_eq!(out.cell_style(&out.cells[0]).bg, out.default_bg);
+        assert_eq!(out.cell_style(&out.cells[0]).fg, out.default_fg);
+        assert_eq!(out.cell_style(&out.cells[1]).fg, 0xFFFF_5555);
+        assert_eq!(out.cell_style(&out.cells[1]).bg, 0xFF22_3344);
+        assert_eq!(out.cell_style(&out.cells[2]).fg, out.default_bg);
+        assert_eq!(out.cell_style(&out.cells[2]).bg, out.default_fg);
         assert_ne!(out.generation, arc.generation);
         assert_ne!(out.row_gen[0], orig_row_gen);
     }

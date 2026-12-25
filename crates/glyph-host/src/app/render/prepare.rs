@@ -595,27 +595,28 @@ pub(in crate::app) fn apply_terminal_color_overrides(
     cloned.default_bg = new_bg;
     cloned.default_fg = new_fg;
     cloned.cursor_color = new_cursor;
-    for cell in &mut cloned.cells {
-        let inverse = (cell.attrs & term_cells::attrs::INVERSE) != 0;
+    for style in &mut cloned.styles {
+        let inverse = (style.attrs & term_cells::attrs::INVERSE) != 0;
         let bg_match = if inverse { old_fg_rgb } else { old_bg_rgb };
         let bg_repl = if inverse { new_fg } else { new_bg };
         let fg_match = if inverse { old_bg_rgb } else { old_fg_rgb };
         let fg_repl = if inverse { new_bg } else { new_fg };
-        if (cell.bg & 0x00FF_FFFF) == bg_match && (cell.bg >> 24) != 0 {
-            cell.bg = bg_repl;
+        if (style.bg & 0x00FF_FFFF) == bg_match && (style.bg >> 24) != 0 {
+            style.bg = bg_repl;
         }
-        if (cell.fg & 0x00FF_FFFF) == fg_match && (cell.fg >> 24) != 0 {
-            cell.fg = fg_repl;
+        if (style.fg & 0x00FF_FFFF) == fg_match && (style.fg >> 24) != 0 {
+            style.fg = fg_repl;
         }
     }
-    // Fold override values deterministically into `generation` AND every `row_gen` entry so
-    // unchanged frames preserve incremental updates while live Color Picker drags (including
-    // fg-only edits) force a full row rebuild immediately.
+    // Fold override values deterministically into `generation`, `styles_gen`, AND every `row_gen`
+    // entry so unchanged frames preserve incremental updates while live Color Picker drags
+    // (including fg-only edits) force a full row rebuild immediately.
     let tag = ((u64::from(new_bg) << 32)
         ^ u64::from(new_fg)
         ^ u64::from(new_cursor).rotate_left(17)
         ^ 0x9E37_79B9_7F4A_7C15)
         .max(1);
+    cloned.styles_gen = cloned.styles_gen.wrapping_add(tag);
     cloned.generation = cloned.generation.wrapping_add(tag);
     for rg in &mut cloned.row_gen {
         *rg = rg.wrapping_add(tag);
