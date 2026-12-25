@@ -165,6 +165,10 @@ impl StyleEntry {
 
     /// Construct a pre-resolved style entry with explicit colours and flags
     /// (for synthetic screens, status bars, and tests).
+    ///
+    /// Note: synthetic entries carry already-resolved colours (including any
+    /// `INVERSE` swap) and are not intended to be passed back through
+    /// [`StyleResolver::resolve`].
     #[inline]
     pub const fn resolved(fg: u32, bg: u32, ul: u32, attrs: u16) -> Self {
         Self {
@@ -613,6 +617,10 @@ pub struct Screen {
     pub cells: Vec<Cell>,
     /// Style palette indexed by [`Cell::style`]. Index `0` is always the default
     /// blank style (`SemanticStyle::BLANK`, `fg = default_fg`, `bg = 0`).
+    ///
+    /// Up to `u16::MAX` (`65_535`) distinct live styles can coexist on one
+    /// screen (unused styles are compacted automatically); past saturation new
+    /// styles fall back to index `0`.
     pub styles: Vec<StyleEntry>,
     /// Monotonic generation bumped whenever [`Screen::styles`] is mutated,
     /// re-resolved (theme / OSC / DECSCNM), or compacted, so double-buffered
@@ -714,26 +722,32 @@ impl Screen {
         self.styles_gen = self.styles_gen.wrapping_add(1);
     }
 
-    /// Intern a [`StyleEntry`] into [`Screen::styles`] via linear lookup
+    /// Try to intern a [`StyleEntry`] into [`Screen::styles`] via linear lookup
     /// (intended for synthetic screens, status lines, and tests; hot paths in
     /// `glyph-vt` and `term-session` maintain a side `HashMap`).
     ///
-    /// Returns the index (`0` on `u16::MAX` saturation).
-    pub fn push_style(&mut self, entry: StyleEntry) -> u16 {
+    /// Returns `None` if [`Screen::styles`] is already saturated at `u16::MAX`.
+    pub fn try_push_style(&mut self, entry: StyleEntry) -> Option<u16> {
         if self.styles.is_empty() {
             self.styles.push(StyleEntry::blank(self.default_fg));
             self.styles_gen = self.styles_gen.wrapping_add(1);
         }
         if let Some(pos) = self.styles.iter().position(|e| *e == entry) {
-            return pos as u16;
+            return Some(pos as u16);
         }
         if self.styles.len() >= usize::from(u16::MAX) {
-            return 0;
+            return None;
         }
         let idx = self.styles.len() as u16;
         self.styles.push(entry);
         self.styles_gen = self.styles_gen.wrapping_add(1);
-        idx
+        Some(idx)
+    }
+
+    /// Intern a [`StyleEntry`] into [`Screen::styles`] via linear lookup,
+    /// falling back to default style `0` on `u16::MAX` saturation.
+    pub fn push_style(&mut self, entry: StyleEntry) -> u16 {
+        self.try_push_style(entry).unwrap_or(0)
     }
 
     /// Intern a pre-resolved `(fg, bg, ul, attrs)` style into [`Screen::styles`].

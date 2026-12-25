@@ -597,6 +597,7 @@ impl Vt {
                 None
             };
 
+        let mut compaction_exhausted = false;
         for row_idx in 0..rows {
             let y = usize::from(row_idx);
             if incremental_rows && !self.terminal.screen().row(y).dirty {
@@ -604,8 +605,11 @@ impl Vt {
             }
 
             // Compact before `u16::MAX` saturation so a long-running or style-heavy screen can
-            // always intern new styles when older ones are dead.
-            if screen.styles.len().saturating_add(cols_usize) >= usize::from(u16::MAX) {
+            // always intern new styles when older ones are dead. Latch exhaustion for the rest of
+            // this fill so a genuinely >65k-live-style frame does not rescan on every row.
+            if !compaction_exhausted
+                && screen.styles.len().saturating_add(cols_usize) >= usize::from(u16::MAX)
+            {
                 let scan_rows = if incremental_rows {
                     rows
                 } else {
@@ -616,15 +620,20 @@ impl Vt {
                     }
                     row_idx
                 };
+                let before_len = screen.styles.len();
                 if compact_screen_styles(
                     screen,
                     &mut self.style_ids,
                     scan_rows,
+                    true,
                     &mut self.last_delta.rewritten_cols,
                     &mut any_rewrites,
                 ) {
                     any_changed = true;
                     generation_bumped = true;
+                }
+                if screen.styles.len() >= before_len {
+                    compaction_exhausted = true;
                 }
             }
 
@@ -729,12 +738,14 @@ impl Vt {
             }
         }
 
-        // Compact unused styles once the table grows to `STYLE_COMPACT_MIN`.
-        if screen.styles.len() >= STYLE_COMPACT_MIN
+        // Compact unused styles once the table grows to `STYLE_COMPACT_MIN` and over half are dead.
+        if !compaction_exhausted
+            && screen.styles.len() >= STYLE_COMPACT_MIN
             && compact_screen_styles(
                 screen,
                 &mut self.style_ids,
                 rows,
+                false,
                 &mut self.last_delta.rewritten_cols,
                 &mut any_rewrites,
             )
@@ -1298,6 +1309,7 @@ fn compact_screen_styles(
     screen: &mut Screen,
     style_ids: &mut HashMap<SemanticStyle, u16>,
     scan_rows: u16,
+    force: bool,
     rewritten_cols: &mut [(u16, u16)],
     any_rewrites: &mut bool,
 ) -> bool {
@@ -1317,7 +1329,7 @@ fn compact_screen_styles(
             live += 1;
         }
     }
-    if live == n {
+    if live == n || (!force && n <= live.saturating_mul(2)) {
         return false;
     }
     let mut next_styles = Vec::with_capacity(live);

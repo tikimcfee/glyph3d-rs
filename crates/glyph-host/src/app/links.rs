@@ -97,8 +97,9 @@ fn apply_link_underlines_to_screen(
                 | (attrs::UNDERLINE_SINGLE << attrs::UNDERLINE_SHIFT)
                 | attrs::UNDERLINE_COLOR;
             entry.ul = ul_color;
-            let new_style = cloned.push_style(entry);
-            cloned.cells[row_start + col].style = new_style;
+            if let Some(new_style) = cloned.try_push_style(entry) {
+                cloned.cells[row_start + col].style = new_style;
+            }
         }
         if let Some(rg) = cloned.row_gen.get_mut(usize::from(span.row)) {
             *rg = tagged_gen;

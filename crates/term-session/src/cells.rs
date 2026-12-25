@@ -798,7 +798,7 @@ impl CellsState {
             }
 
             // Reclaim any styles left unreferenced by this FULL frame and remap live cells.
-            self.compact_styles(screen, Some(&mut rewritten[..]));
+            self.compact_styles(screen, Some(&mut rewritten[..]), true);
         }
 
         let mut uris: Vec<String> = Vec::new();
@@ -882,10 +882,15 @@ impl CellsState {
         }
 
         // Compact styles before `u16::MAX` saturation so dead styles never block new styles.
+        let mut compaction_exhausted = false;
         if !frame.styles.is_empty()
             && screen.styles.len().saturating_add(frame.styles.len()) >= usize::from(u16::MAX)
         {
-            self.compact_styles(screen, Some(&mut rewritten[..]));
+            let before_len = screen.styles.len();
+            self.compact_styles(screen, Some(&mut rewritten[..]), true);
+            if screen.styles.len() >= before_len {
+                compaction_exhausted = true;
+            }
         }
 
         self.wire_style_map_scratch.clear();
@@ -894,9 +899,15 @@ impl CellsState {
         self.cluster_map_scratch.resize(frame.clusters.len(), None);
 
         for row in &frame.rows {
-            if screen.styles.len().saturating_add(usize::from(cols)) >= usize::from(u16::MAX) {
-                self.compact_styles(screen, Some(&mut rewritten[..]));
+            if !compaction_exhausted
+                && screen.styles.len().saturating_add(usize::from(cols)) >= usize::from(u16::MAX)
+            {
+                let before_len = screen.styles.len();
+                self.compact_styles(screen, Some(&mut rewritten[..]), true);
                 self.wire_style_map_scratch.fill(None);
+                if screen.styles.len() >= before_len {
+                    compaction_exhausted = true;
+                }
             }
             self.decode_wire_row(row, frame, screen);
             let r = row.row_y;
@@ -917,8 +928,8 @@ impl CellsState {
             }
         }
 
-        if screen.styles.len() >= self.style_compact_min {
-            self.compact_styles(screen, Some(&mut rewritten[..]));
+        if !compaction_exhausted && screen.styles.len() >= self.style_compact_min {
+            self.compact_styles(screen, Some(&mut rewritten[..]), false);
         }
 
         let mut links_changed = false;
@@ -1168,7 +1179,12 @@ impl CellsState {
     /// Compacts unreferenced entries out of `screen.styles`, keeping index `0`
     /// (`SemanticStyle::BLANK`), bumping `screen.styles_gen`, remapping `screen.cells` in place,
     /// and touching / recording rewrites on every row whose cell style index moved.
-    fn compact_styles(&mut self, screen: &mut Screen, mut rewritten: Option<&mut [(u16, u16)]>) {
+    fn compact_styles(
+        &mut self,
+        screen: &mut Screen,
+        mut rewritten: Option<&mut [(u16, u16)]>,
+        force: bool,
+    ) {
         let n = screen.styles.len();
         if n <= 1 {
             return;
@@ -1183,7 +1199,7 @@ impl CellsState {
                 live += 1;
             }
         }
-        if live == n {
+        if live == n || (!force && n <= live.saturating_mul(2)) {
             return;
         }
         let mut next_styles = Vec::with_capacity(live);

@@ -882,14 +882,30 @@ fn cursor_wide_tail_tracks_wide_character_continuation_cell() {
 #[test]
 fn style_table_compacts_unused_styles_and_remaps_live_cells() {
     let (mut vt, mut screen, _theme) = setup(10, 2);
-    // Keep a styled cell at (0, 1) alive while churning > 4096 distinct truecolor styles on row 0.
+    // Intern 4090 dead styles on row 0 BEFORE writing the kept cell on row 1 so the live style
+    // lands at a high index (>= 4091) and must actually move down during compaction.
+    for i in 0..4090u32 {
+        let r = (i & 0xff) as u8;
+        let g = ((i >> 8) & 0xff) as u8;
+        let b = ((i.wrapping_mul(17)) & 0xff) as u8;
+        vt.feed(format!("\x1b[1;1H\x1b[38;2;{r};{g};{b}mX\x1b[0m").as_bytes());
+        vt.fill(&mut screen);
+    }
     vt.feed(b"\x1b[2;1H\x1b[38;2;11;22;33;48;2;44;55;66mK\x1b[0m");
     vt.fill(&mut screen);
+    let idx_before = screen.row(1)[0].style;
+    assert!(
+        idx_before >= 4000,
+        "kept style must start at a high index before compaction, got {idx_before}"
+    );
     let kept_style_before = screen.cell_style(&screen.row(1)[0]);
     assert_eq!(kept_style_before.fg, rgb(11, 22, 33));
     assert_eq!(kept_style_before.bg, rgb(44, 55, 66));
+    let row1_gen_before = screen.row_gen[1];
+    let styles_gen_before = screen.styles_gen;
 
-    for i in 0..4200u32 {
+    // Trigger compaction by pushing past STYLE_COMPACT_MIN (4096) with row 0 edits only.
+    for i in 4090..4110u32 {
         let r = (i & 0xff) as u8;
         let g = ((i >> 8) & 0xff) as u8;
         let b = ((i.wrapping_mul(17)) & 0xff) as u8;
@@ -898,9 +914,23 @@ fn style_table_compacts_unused_styles_and_remaps_live_cells() {
     }
 
     assert!(
-        screen.styles.len() < 4096,
-        "unused styles must compact below 4096, got {}",
+        screen.styles.len() < 32,
+        "unused styles must compact down to live set, got {}",
         screen.styles.len()
+    );
+    assert!(
+        screen.row(1)[0].style < idx_before,
+        "kept cell style index must have been remapped down ({} -> {})",
+        idx_before,
+        screen.row(1)[0].style
+    );
+    assert!(
+        screen.row_gen[1] > row1_gen_before,
+        "compaction must touch remapped row 1"
+    );
+    assert!(
+        screen.styles_gen > styles_gen_before,
+        "compaction must bump styles_gen"
     );
     let kept_style_after = screen.cell_style(&screen.row(1)[0]);
     assert_eq!(kept_style_after.fg, rgb(11, 22, 33));
