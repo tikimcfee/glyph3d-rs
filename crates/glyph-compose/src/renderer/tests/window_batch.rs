@@ -15,11 +15,12 @@ fn gpu_batched_opaque_and_translucent_overlapping_painter_order_parity() {
     let mut term_a = Screen::new(26, 8);
     term_a.default_bg = rgb(14, 20, 30);
     term_a.default_fg = rgb(220, 235, 245);
+    let style_a_bg = term_a.push_resolved_style(term_a.default_fg, rgb(40, 70, 120), 0, 0);
+    let style_a_plain = term_a.push_resolved_style(term_a.default_fg, 0, 0, 0);
     for (c, ch) in "Terminal A batched 🔥".chars().enumerate() {
         term_a.row_mut(0)[c] = Cell {
             content: ch as u32,
-            fg: term_a.default_fg,
-            bg: if c < 8 { rgb(40, 70, 120) } else { 0 },
+            style: if c < 8 { style_a_bg } else { style_a_plain },
             ..Cell::BLANK
         };
     }
@@ -28,10 +29,11 @@ fn gpu_batched_opaque_and_translucent_overlapping_painter_order_parity() {
     let mut term_b = Screen::new(26, 8);
     term_b.default_bg = rgb(24, 14, 28);
     term_b.default_fg = rgb(245, 225, 190);
+    let style_b_plain = term_b.push_resolved_style(term_b.default_fg, 0, 0, 0);
     for (c, ch) in "Terminal B batched 123".chars().enumerate() {
         term_b.row_mut(1)[c] = Cell {
             content: ch as u32,
-            fg: term_b.default_fg,
+            style: style_b_plain,
             ..Cell::BLANK
         };
     }
@@ -400,17 +402,14 @@ fn gpu_batched_outset_frame_full_bleed_texture_and_terminal_parity() {
     let mut term = Screen::new(24, 10);
     term.default_bg = rgb(220, 60, 180);
     term.default_fg = rgb(250, 250, 250);
+    let style_edge = term.push_resolved_style(rgb(255, 240, 120), rgb(30, 210, 140), 0, 0);
+    let style_inner = term.push_resolved_style(term.default_fg, 0, 0, 0);
     for r in 0..10 {
         for c in 0..24 {
             let is_edge = r == 0 || r == 9 || c == 0 || c == 23;
             term.row_mut(r)[c] = Cell {
                 content: if is_edge { b'#' as u32 } else { b'.' as u32 },
-                fg: if is_edge {
-                    rgb(255, 240, 120)
-                } else {
-                    term.default_fg
-                },
-                bg: if is_edge { rgb(30, 210, 140) } else { 0 },
+                style: if is_edge { style_edge } else { style_inner },
                 ..Cell::BLANK
             };
         }
@@ -638,10 +637,11 @@ fn gpu_batched_cached_before_field_blend_order_parity() {
     let mut term = Screen::new(18, 4);
     term.default_bg = rgb(16, 20, 28);
     term.default_fg = rgb(230, 235, 245);
+    let style_term = term.push_resolved_style(term.default_fg, 0, 0, 0);
     for (c, ch) in "Cached + 🔥".chars().enumerate() {
         term.row_mut(0)[c] = Cell {
             content: ch as u32,
-            fg: term.default_fg,
+            style: style_term,
             ..Cell::BLANK
         };
     }

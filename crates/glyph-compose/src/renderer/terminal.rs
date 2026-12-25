@@ -54,9 +54,10 @@ impl TermView<'_> {
             .then_some(cursor)
     }
 
-    /// Resolved cursor `(cursor, head_col, span_cols)`: when the cursor sits on a wide cell
-    /// (`width == 2`) or its trailing spacer (`width == 0` right after `width == 2`), snap to the
-    /// head column with `span_cols = 2` so block/underline cursors cover the entire wide glyph.
+    /// Resolved cursor `(cursor, head_col, span_cols)`: honors `cursor.wide_tail` directly
+    /// (snapping left to `cursor.col - 1` with `span_cols = 2`), and also snaps on wide heads
+    /// (`width == 2`) or trailing spacers (`width == 0` right after `width == 2`) so
+    /// block/hollow/underline cursors cover the entire wide glyph.
     fn resolved_cursor(&self) -> Option<(Cursor, u16, u8)> {
         let cursor = self.cursor()?;
         let cols = usize::from(self.screen.cols);
@@ -64,7 +65,9 @@ impl TermView<'_> {
         let col = usize::from(cursor.col);
         let cells = self.screen.cells.get(row * cols..(row + 1) * cols)?;
         let cell = cells.get(col)?;
-        if cell.width == 2 {
+        if cursor.wide_tail && cursor.col > 0 {
+            Some((cursor, cursor.col - 1, 2))
+        } else if cell.width == 2 {
             Some((cursor, cursor.col, 2))
         } else if cell.width == 0 && col > 0 && cells[col - 1].width == 2 {
             Some((cursor, cursor.col - 1, 2))
@@ -113,7 +116,7 @@ impl TermView<'_> {
         )
     }
 
-    /// The cursor hard-rect (`z::TERM_CURSOR = 0.03`), emitted AFTER row cell fills (`z::TERM_FILL`)
+    /// The cursor shape (`z::TERM_CURSOR = 0.03`), emitted AFTER row cell fills (`z::TERM_FILL`)
     /// and BEFORE style lines / glyph ink (`z::TERM_LINES`, `z::TERM_INK`) so translucent cursors
     /// blend cleanly over per-cell backgrounds under reverse-Z depth writing.
     fn cursor_shape(&self) -> Option<ShapeInstance> {
@@ -125,18 +128,38 @@ impl TermView<'_> {
         } else {
             screen.default_fg | 0xFF00_0000
         };
+        let rgba = unpack_rgba(color);
         let (x, y) = (f32::from(head_col) * cw, f32::from(cursor.row) * ch);
         let span = f32::from(span_cols.max(1));
-        let rect = match cursor.shape {
-            CursorShape::Block => [x, y, span * cw, ch],
-            CursorShape::Bar => [x, y, 0.12 * cw, ch],
-            CursorShape::Underline => [x, y + 0.88 * ch, span * cw, 0.12 * ch],
-        };
-        Some(ShapeInstance::hard_rect(
-            rect,
-            unpack_rgba(color),
-            z::TERM_CURSOR,
-        ))
+        match cursor.shape {
+            CursorShape::Block => Some(ShapeInstance::hard_rect(
+                [x, y, span * cw, ch],
+                rgba,
+                z::TERM_CURSOR,
+            )),
+            CursorShape::BlockHollow => {
+                let w = span * cw;
+                let border_w = 1.0_f32.min(0.5 * w.min(ch)).max(0.0);
+                Some(ShapeInstance::new(
+                    [x, y, w, ch],
+                    [0.0; 4],
+                    rgba,
+                    border_w,
+                    0.0,
+                    z::TERM_CURSOR,
+                ))
+            }
+            CursorShape::Bar => Some(ShapeInstance::hard_rect(
+                [x, y, 0.12 * cw, ch],
+                rgba,
+                z::TERM_CURSOR,
+            )),
+            CursorShape::Underline => Some(ShapeInstance::hard_rect(
+                [x, y + 0.88 * ch, span * cw, 0.12 * ch],
+                rgba,
+                z::TERM_CURSOR,
+            )),
+        }
     }
 }
 
@@ -777,5 +800,143 @@ impl TermCache {
         }
 
         (fills_bytes_uploaded, cached_bytes_uploaded)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::batch::SHAPE_MODE_HARD_RECT;
+    use term_cells::{rgb, Cell};
+
+    fn make_view<'a>(screen: &'a Screen, cell: (f32, f32)) -> TermView<'a> {
+        TermView {
+            screen,
+            cell,
+            content_origin: (0.0, 0.0),
+            group_id: 0,
+            cursor_visible: true,
+            selection: None,
+            atlas: None,
+        }
+    }
+
+    #[test]
+    fn resolved_cursor_honors_wide_tail_and_wide_head_and_clamps_col_zero() {
+        let mut screen = Screen::new(8, 2);
+        screen.row_mut(0)[2] = Cell {
+            content: '漢' as u32,
+            width: 2,
+            ..Cell::BLANK
+        };
+        screen.row_mut(0)[3] = Cell {
+            content: 0,
+            width: 0,
+            ..Cell::BLANK
+        };
+
+        // Explicit `wide_tail: true` snaps left to `col - 1` with `span_cols = 2`, even on a row
+        // without a wide spacer cell.
+        screen.cursor = Cursor {
+            col: 5,
+            row: 1,
+            visible: true,
+            shape: CursorShape::BlockHollow,
+            blink: false,
+            wide_tail: true,
+        };
+        let (c, head, span) = make_view(&screen, (10.0, 20.0))
+            .resolved_cursor()
+            .expect("visible cursor");
+        assert_eq!((c.col, head, span), (5, 4, 2));
+
+        // `wide_tail: true` at `col == 0` must not underflow; falls back to narrow span.
+        screen.cursor = Cursor {
+            col: 0,
+            row: 1,
+            visible: true,
+            shape: CursorShape::BlockHollow,
+            blink: false,
+            wide_tail: true,
+        };
+        let (_, head0, span0) = make_view(&screen, (10.0, 20.0))
+            .resolved_cursor()
+            .expect("visible cursor at col 0");
+        assert_eq!((head0, span0), (0, 1));
+
+        // Wide head (`width == 2`) with `wide_tail: false` spans 2 cols from head.
+        screen.cursor = Cursor {
+            col: 2,
+            row: 0,
+            visible: true,
+            shape: CursorShape::Block,
+            blink: false,
+            wide_tail: false,
+        };
+        let (_, head_w, span_w) = make_view(&screen, (10.0, 20.0))
+            .resolved_cursor()
+            .expect("wide head cursor");
+        assert_eq!((head_w, span_w), (2, 2));
+
+        // Wide spacer (`width == 0` after `width == 2`) still snaps left even if `wide_tail` is false.
+        screen.cursor.col = 3;
+        let (_, head_t, span_t) = make_view(&screen, (10.0, 20.0))
+            .resolved_cursor()
+            .expect("wide tail spacer cursor");
+        assert_eq!((head_t, span_t), (2, 2));
+    }
+
+    #[test]
+    fn cursor_shape_emits_hollow_outline_for_block_hollow_and_spans_wide_tail() {
+        let mut screen = Screen::new(8, 2);
+        screen.cursor_color = rgb(255, 180, 40);
+        let cw = 12.0;
+        let ch = 24.0;
+
+        // Narrow BlockHollow: transparent fill, 1px crisp border, standard SDF rect mode (0.0).
+        screen.cursor = Cursor {
+            col: 2,
+            row: 1,
+            visible: true,
+            shape: CursorShape::BlockHollow,
+            blink: false,
+            wide_tail: false,
+        };
+        let hollow = make_view(&screen, (cw, ch))
+            .cursor_shape()
+            .expect("hollow cursor shape");
+        assert_eq!(hollow.rect, [2.0 * cw, ch, cw, ch]);
+        assert_eq!(hollow.fill, [0.0; 4]);
+        assert_eq!(hollow.border, unpack_rgba(screen.cursor_color));
+        assert_eq!(hollow.style, [1.0, 0.0, z::TERM_CURSOR, 0.0]);
+
+        // Wide-tail BlockHollow: snaps left by 1 column and spans 2 columns.
+        screen.cursor = Cursor {
+            col: 4,
+            row: 0,
+            visible: true,
+            shape: CursorShape::BlockHollow,
+            blink: false,
+            wide_tail: true,
+        };
+        let hollow_wide = make_view(&screen, (cw, ch))
+            .cursor_shape()
+            .expect("wide hollow cursor shape");
+        assert_eq!(hollow_wide.rect, [3.0 * cw, 0.0, 2.0 * cw, ch]);
+        assert_eq!(hollow_wide.fill, [0.0; 4]);
+        assert_eq!(hollow_wide.border, unpack_rgba(screen.cursor_color));
+        assert_eq!(hollow_wide.style, [1.0, 0.0, z::TERM_CURSOR, 0.0]);
+
+        // Solid Block uses hard-rect mode with filled color.
+        screen.cursor.shape = CursorShape::Block;
+        let solid_wide = make_view(&screen, (cw, ch))
+            .cursor_shape()
+            .expect("wide solid cursor shape");
+        assert_eq!(solid_wide.rect, [3.0 * cw, 0.0, 2.0 * cw, ch]);
+        assert_eq!(solid_wide.fill, unpack_rgba(screen.cursor_color));
+        assert_eq!(
+            solid_wide.style,
+            [0.0, 0.0, z::TERM_CURSOR, SHAPE_MODE_HARD_RECT]
+        );
     }
 }

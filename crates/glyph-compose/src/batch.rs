@@ -715,7 +715,14 @@ pub fn build_terminal_row_unified(
     let mut st_color = 0u32;
     let mut stats = TerminalRowBuildStats::default();
 
+    let mut last_style_idx = 0u16;
+    let mut style = screen.style(0);
+
     for (col, cell) in cells.iter().enumerate() {
+        if cell.style != last_style_idx {
+            last_style_idx = cell.style;
+            style = screen.style(last_style_idx);
+        }
         let x_grid = col as f32;
         let x_px = x_grid * cw;
         let span_u8 = cell.width.max(1);
@@ -756,9 +763,9 @@ pub fn build_terminal_row_unified(
                 );
                 fill_end = 0;
             }
-        } else if cell.bg >> 24 != 0 && cell.bg != default_bg_opaque {
-            if !(cell.width == 0 && fill_end > col && fill_color == cell.bg) {
-                if fill_end == col && fill_color == cell.bg {
+        } else if style.bg >> 24 != 0 && style.bg != default_bg_opaque {
+            if !(cell.width == 0 && fill_end > col && fill_color == style.bg) {
+                if fill_end == col && fill_color == style.bg {
                     fill_end = col + span_usize;
                 } else {
                     if fill_end != 0 {
@@ -775,7 +782,7 @@ pub fn build_terminal_row_unified(
                     }
                     fill_start = col;
                     fill_end = col + span_usize;
-                    fill_color = cell.bg;
+                    fill_color = style.bg;
                 }
             }
         } else if fill_end != 0 && !(cell.width == 0 && fill_end > col) {
@@ -797,11 +804,11 @@ pub fn build_terminal_row_unified(
         }
 
         let mut fg = if selected {
-            sel_fg.unwrap_or(cell.fg)
+            sel_fg.unwrap_or(style.fg)
         } else {
-            cell.fg
+            style.fg
         };
-        let cell_attrs = cell.attrs;
+        let cell_attrs = style.attrs;
         if block_cursor_col == Some(col) {
             // Ink under a block cursor reads inverted.
             fg = default_bg_opaque;
@@ -813,7 +820,7 @@ pub fn build_terminal_row_unified(
         if cell_attrs != 0 || (ul_end | st_end) != 0 {
             if attrs::underline(cell_attrs) != attrs::UNDERLINE_NONE {
                 let color = if cell_attrs & attrs::UNDERLINE_COLOR != 0 {
-                    cell.ul
+                    style.ul
                 } else {
                     fg
                 };
@@ -1634,16 +1641,18 @@ mod tests {
         assert!(font.emoji_source().is_some(), "bundled emoji sheet wired");
 
         let mut screen = Screen::new(6, 1);
+        let white = screen.push_resolved_style(term_cells::rgb(255, 255, 255), 0, 0, 0);
         screen.row_mut(0)[0].content = 'A' as u32;
         screen.row_mut(0)[1] = term_cells::Cell {
             content: '🔥' as u32,
             width: 2,
-            fg: term_cells::rgb(255, 255, 255),
+            style: white,
             ..term_cells::Cell::BLANK
         };
         screen.row_mut(0)[2] = term_cells::Cell {
             content: 0,
             width: 0,
+            style: white,
             ..term_cells::Cell::BLANK
         };
 
@@ -1709,46 +1718,56 @@ mod tests {
         let bg_a = term_cells::rgb(40, 60, 90);
         let bg_b = term_cells::rgb(90, 45, 55);
         let ul_custom = term_cells::rgb(255, 190, 60);
+        let fg_a = term_cells::rgb(230, 236, 244);
+        let fg_b = term_cells::rgb(200, 240, 200);
+        let ul_single = attrs::UNDERLINE_SINGLE << attrs::UNDERLINE_SHIFT;
+        let style_a = screen.push_resolved_style(fg_a, bg_a, 0, 0);
+        let style_a_ul = screen.push_resolved_style(fg_a, bg_a, 0, ul_single);
+        let style_b = screen.push_resolved_style(fg_b, bg_b, 0, 0);
+        let style_b_ul =
+            screen.push_resolved_style(fg_b, bg_b, ul_custom, ul_single | attrs::UNDERLINE_COLOR);
+        let style_b_ul_st = screen.push_resolved_style(
+            fg_b,
+            bg_b,
+            ul_custom,
+            ul_single | attrs::UNDERLINE_COLOR | attrs::STRIKE,
+        );
+        let style_b_st = screen.push_resolved_style(fg_b, bg_b, 0, attrs::STRIKE);
         let row = screen.row_mut(0);
 
         // Band 1: cols 0..30 (includes wide CJK at cols 10..12) in bg_a, with underline on 2..14.
         for (c, cell) in row.iter_mut().enumerate().take(30) {
             cell.content = b'A' as u32;
-            cell.fg = term_cells::rgb(230, 236, 244);
-            cell.bg = bg_a;
-            if (2..14).contains(&c) {
-                cell.attrs |= attrs::UNDERLINE_SINGLE << attrs::UNDERLINE_SHIFT;
-            }
+            cell.style = if (2..14).contains(&c) {
+                style_a_ul
+            } else {
+                style_a
+            };
         }
         row[10].content = '漢' as u32;
         row[10].width = 2;
         row[11] = term_cells::Cell {
             content: 0,
             width: 0,
-            bg: 0,
+            style: 0,
             ..term_cells::Cell::BLANK
         };
 
         // Band 2: cols 40..70 in bg_b with custom underline color on 42..50 and strike on 45..60.
         for (c, cell) in row.iter_mut().enumerate().take(70).skip(40) {
             cell.content = b'B' as u32;
-            cell.fg = term_cells::rgb(200, 240, 200);
-            cell.bg = bg_b;
-            if (42..50).contains(&c) {
-                cell.attrs |=
-                    (attrs::UNDERLINE_SINGLE << attrs::UNDERLINE_SHIFT) | attrs::UNDERLINE_COLOR;
-                cell.ul = ul_custom;
-            }
-            if (45..60).contains(&c) {
-                cell.attrs |= attrs::STRIKE;
-            }
+            cell.style = match ((42..50).contains(&c), (45..60).contains(&c)) {
+                (true, true) => style_b_ul_st,
+                (true, false) => style_b_ul,
+                (false, true) => style_b_st,
+                (false, false) => style_b,
+            };
         }
 
         // Band 3: cols 90..120 in bg_a again (separate non-adjacent band).
         for cell in row.iter_mut().skip(90) {
             cell.content = b'C' as u32;
-            cell.fg = term_cells::rgb(230, 236, 244);
-            cell.bg = bg_a;
+            cell.style = style_a;
         }
 
         let cw = 9.0f32;
@@ -1821,5 +1840,109 @@ mod tests {
             "full-row selection must merge into 1 rect: {fills:?}"
         );
         assert_eq!(fills[0].rect, [0.0, 0.0, 120.0 * cw, ch]);
+    }
+
+    #[test]
+    fn build_terminal_row_unified_handles_style_dim_conceal_cursor_inversion_and_wide_tail_style() {
+        let dir = crate::fonts::find_bundled_fonts_dir().expect("bundled fonts");
+        let mut font = crate::fonts::load_stage_font(Some(&dir)).expect("load stage font");
+        let metrics = StageFontMetrics::from_atlas(&font.atlas, font.family, None);
+
+        let mut screen = Screen::new(8, 1);
+        let default_bg = term_cells::rgb(12, 16, 22);
+        screen.default_bg = default_bg;
+        let fg = term_cells::rgb(200, 220, 240);
+        let bg = term_cells::rgb(40, 80, 120);
+        let st_plain = screen.push_resolved_style(fg, bg, 0, 0);
+        let st_dim = screen.push_resolved_style(fg, bg, 0, attrs::DIM);
+        let st_conceal = screen.push_resolved_style(fg, bg, 0, attrs::CONCEAL);
+
+        {
+            let row = screen.row_mut(0);
+            row[0] = term_cells::Cell {
+                content: 'A' as u32,
+                style: st_plain,
+                width: 1,
+                _pad: 0,
+            };
+            row[1] = term_cells::Cell {
+                content: 'B' as u32,
+                style: st_dim,
+                width: 1,
+                _pad: 0,
+            };
+            row[2] = term_cells::Cell {
+                content: 'C' as u32,
+                style: st_conceal,
+                width: 1,
+                _pad: 0,
+            };
+            // Wide head + tail carrying the same style index merge smoothly into the single fill band.
+            row[3] = term_cells::Cell {
+                content: '漢' as u32,
+                style: st_plain,
+                width: 2,
+                _pad: 0,
+            };
+            row[4] = term_cells::Cell {
+                content: 0,
+                style: st_plain,
+                width: 0,
+                _pad: 0,
+            };
+            row[5] = term_cells::Cell {
+                content: 'D' as u32,
+                style: st_plain,
+                width: 1,
+                _pad: 0,
+            };
+        }
+
+        let mut fills = Vec::new();
+        let mut lines = Vec::new();
+        let mut slots = Vec::new();
+        let stats = build_terminal_row_unified(
+            &mut font.atlas,
+            &metrics,
+            &screen,
+            0,
+            (10.0, 20.0),
+            Some(0),
+            None,
+            &mut fills,
+            &mut lines,
+            &mut slots,
+            None,
+        );
+
+        // Cols 0..6 all share `bg` across plain, dim, conceal, wide head+tail, and trailing cell -> 1 fill rect.
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].rect, [0.0, 0.0, 60.0, 20.0]);
+        // Concealed col 2 emits no glyph slot -> 4 visible glyphs (cols 0, 1, 3, 5).
+        assert_eq!(stats.field_slots, 4);
+        assert_eq!(slots[2].glyph_id(), BLANK_SLOT);
+        // Col 0 under solid block cursor has inverted fg == default_bg_opaque.
+        assert_eq!(slots[0].color, default_bg | 0xFF00_0000);
+        // Col 1 with DIM has halved alpha (255 / 2 = 127).
+        assert_eq!(slots[1].color, term_cells::rgba(200, 220, 240, 127));
+        // Col 3 & col 5 have full un-inverted fg.
+        assert_eq!(slots[3].color, fg);
+        assert_eq!(slots[5].color, fg);
+
+        // With `block_cursor_col == None` (e.g. BlockHollow), col 0 keeps its normal fg.
+        let _ = build_terminal_row_unified(
+            &mut font.atlas,
+            &metrics,
+            &screen,
+            0,
+            (10.0, 20.0),
+            None,
+            None,
+            &mut fills,
+            &mut lines,
+            &mut slots,
+            None,
+        );
+        assert_eq!(slots[0].color, fg);
     }
 }

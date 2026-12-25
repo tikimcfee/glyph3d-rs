@@ -283,9 +283,10 @@ fn gpu_a_full_glyph_atlas_keeps_drawing_and_is_rebuilt_from_what_is_on_screen() 
     // where each such stack is its letter.
     let mut stack_screen = Screen::new(20, 6);
     stack_screen.default_bg = rgb(0x10, 0x14, 0x1c);
+    let white = stack_screen.push_resolved_style(rgb(255, 255, 255), 0, 0, 0);
     stack_screen.row_mut(1)[0] = Cell {
         content: 'a' as u32,
-        fg: rgb(255, 255, 255),
+        style: white,
         ..Cell::BLANK
     };
     stack_screen.cursor.visible = false;
@@ -299,7 +300,7 @@ fn gpu_a_full_glyph_atlas_keeps_drawing_and_is_rebuilt_from_what_is_on_screen() 
             stack_screen.clusters.push(stacks(5_000_000 + index, 1));
             stack_screen.row_mut(row)[col] = Cell {
                 content: CLUSTER_BASE + index as u32,
-                fg: rgb(255, 255, 255),
+                style: white,
                 ..Cell::BLANK
             };
         }
@@ -578,9 +579,10 @@ fn gpu_a_compositor_that_kept_its_atlas_rebuilds_it_as_a_frame_begins() {
     // it drew nothing for the stacks that did not fit, and the next draws their letters.
     let mut screen = Screen::new(20, 6);
     screen.default_bg = rgb(0x10, 0x14, 0x1c);
+    let white = screen.push_resolved_style(rgb(255, 255, 255), 0, 0, 0);
     screen.row_mut(1)[0] = Cell {
         content: 'a' as u32,
-        fg: rgb(255, 255, 255),
+        style: white,
         ..Cell::BLANK
     };
     screen.cursor.visible = false;
@@ -592,7 +594,7 @@ fn gpu_a_compositor_that_kept_its_atlas_rebuilds_it_as_a_frame_begins() {
             screen.clusters.push(stacks(5_000_000 + index, 1));
             screen.row_mut(row)[col] = Cell {
                 content: CLUSTER_BASE + index as u32,
-                fg: rgb(255, 255, 255),
+                style: white,
                 ..Cell::BLANK
             };
         }

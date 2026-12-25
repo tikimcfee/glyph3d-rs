@@ -84,22 +84,23 @@ fn gpu_render_batch_multi_target_matches_individual_renders_desktop_and_gles() {
     screen.default_bg = rgb(14, 18, 26);
     screen.default_fg = rgb(230, 240, 250);
     screen.cursor.visible = false;
+    let st_fg = screen.push_resolved_style(screen.default_fg, 0, 0, 0);
     for (c, ch) in "termd live batch".chars().enumerate() {
         screen.row_mut(0)[c] = Cell {
             content: ch as u32,
-            fg: screen.default_fg,
+            style: st_fg,
             ..Cell::BLANK
         };
     }
     screen.row_mut(2)[2] = Cell {
         content: '🚀' as u32,
-        fg: screen.default_fg,
+        style: st_fg,
         width: 2,
         ..Cell::BLANK
     };
     screen.row_mut(2)[3] = Cell {
         content: 0,
-        fg: screen.default_fg,
+        style: st_fg,
         width: 0,
         ..Cell::BLANK
     };
@@ -307,10 +308,11 @@ fn gpu_render_batch_splits_duplicate_terminal_window_id_without_corruption() {
     let mut screen_red = Screen::new(16, 2);
     screen_red.default_bg = rgb(10, 10, 14);
     screen_red.cursor.visible = false;
+    let st_red = screen_red.push_resolved_style(rgb(255, 40, 40), 0, 0, 0);
     for (c, ch) in "RED TERMINAL".chars().enumerate() {
         screen_red.row_mut(0)[c] = Cell {
             content: ch as u32,
-            fg: rgb(255, 40, 40),
+            style: st_red,
             ..Cell::BLANK
         };
     }
@@ -319,10 +321,11 @@ fn gpu_render_batch_splits_duplicate_terminal_window_id_without_corruption() {
     let mut screen_blue = Screen::new(16, 2);
     screen_blue.default_bg = rgb(10, 10, 14);
     screen_blue.cursor.visible = false;
+    let st_blue = screen_blue.push_resolved_style(rgb(40, 120, 255), 0, 0, 0);
     for (c, ch) in "BLUE TERMINAL".chars().enumerate() {
         screen_blue.row_mut(0)[c] = Cell {
             content: ch as u32,
-            fg: rgb(40, 120, 255),
+            style: st_blue,
             ..Cell::BLANK
         };
     }

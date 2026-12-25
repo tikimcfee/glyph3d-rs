@@ -17,11 +17,12 @@ fn gpu_slug_vertical_stems_have_smooth_midtones_and_live_text_config_takes_effec
         "=== --- ___ ooo eee ccc sss ggg",
     ];
     let default_fg = screen.default_fg;
+    let st_default = screen.push_resolved_style(default_fg, 0, 0, 0);
     for (r, line) in rows.iter().enumerate() {
         for (c, ch) in line.chars().enumerate() {
             let cell = &mut screen.row_mut(r as u16)[c];
             cell.content = ch as u32;
-            cell.fg = default_fg;
+            cell.style = st_default;
         }
         screen.touch_row(r as u16);
     }
@@ -171,38 +172,36 @@ fn gpu_terminal_emoji_clusters_cjk_sprites_and_tofu_render_in_both_modes() {
 
     let put_ch =
         |screen: &mut Screen, row: u16, col: usize, ch: char, width: u8, bg: u32, a: u16| {
+            let style = screen.push_resolved_style(fg, bg, 0, a);
             screen.row_mut(row)[col] = Cell {
                 content: ch as u32,
-                fg,
-                bg,
-                attrs: a,
+                style,
                 width,
                 ..Cell::BLANK
             };
             if width == 2 {
                 screen.row_mut(row)[col + 1] = Cell {
                     content: 0,
-                    fg,
-                    bg,
-                    attrs: a,
+                    style,
                     width: 0,
                     ..Cell::BLANK
                 };
             }
         };
     let put_cluster = |screen: &mut Screen, row: u16, col: usize, text: &str, width: u8| {
+        let style = screen.push_resolved_style(fg, 0, 0, 0);
         let idx = screen.clusters.len() as u32;
         screen.clusters.push(text.to_owned());
         screen.row_mut(row)[col] = Cell {
             content: CLUSTER_BASE + idx,
-            fg,
+            style,
             width,
             ..Cell::BLANK
         };
         if width == 2 {
             screen.row_mut(row)[col + 1] = Cell {
                 content: 0,
-                fg,
+                style,
                 width: 0,
                 ..Cell::BLANK
             };
@@ -692,75 +691,76 @@ fn gpu_gles_downlevel_zero_storage_buffers_matches_desktop_in_both_modes() {
     let fg = rgb(220, 240, 255);
     screen.default_fg = fg;
     screen.cursor.visible = false;
+    let st_fg = screen.push_resolved_style(fg, 0, 0, 0);
     for (col, ch) in "GLES3.1".chars().enumerate() {
         screen.row_mut(0)[col] = Cell {
             content: ch as u32,
-            fg,
+            style: st_fg,
             ..Cell::BLANK
         };
     }
     screen.row_mut(0)[8] = Cell {
         content: '漢' as u32,
-        fg,
+        style: st_fg,
         width: 2,
         ..Cell::BLANK
     };
     screen.row_mut(0)[9] = Cell {
         content: 0,
-        fg,
+        style: st_fg,
         width: 0,
         ..Cell::BLANK
     };
     screen.row_mut(0)[11] = Cell {
         content: '🔥' as u32,
-        fg,
+        style: st_fg,
         width: 2,
         ..Cell::BLANK
     };
     screen.row_mut(0)[12] = Cell {
         content: 0,
-        fg,
+        style: st_fg,
         width: 0,
         ..Cell::BLANK
     };
     screen.clusters.push("👨\u{200D}👩\u{200D}👧".to_owned());
     screen.row_mut(0)[14] = Cell {
         content: CLUSTER_BASE,
-        fg,
+        style: st_fg,
         width: 2,
         ..Cell::BLANK
     };
     screen.row_mut(0)[15] = Cell {
         content: 0,
-        fg,
+        style: st_fg,
         width: 0,
         ..Cell::BLANK
     };
     screen.row_mut(0)[17] = Cell {
         content: '⚡' as u32,
-        fg,
+        style: st_fg,
         width: 2,
         ..Cell::BLANK
     };
     screen.row_mut(0)[18] = Cell {
         content: 0,
-        fg,
+        style: st_fg,
         width: 0,
         ..Cell::BLANK
     };
     screen.row_mut(1)[0] = Cell {
         content: '┌' as u32,
-        fg,
+        style: st_fg,
         ..Cell::BLANK
     };
     screen.row_mut(1)[1] = Cell {
         content: '─' as u32,
-        fg,
+        style: st_fg,
         ..Cell::BLANK
     };
     screen.row_mut(1)[2] = Cell {
         content: '┐' as u32,
-        fg,
+        style: st_fg,
         ..Cell::BLANK
     };
     screen.touch_row(0);
@@ -882,19 +882,21 @@ fn gpu_live_font_weight_applies_to_active_non_default_variable_family_and_keeps_
     let mut screen = Screen::new(20, 2);
     screen.default_bg = rgb(10, 14, 22);
     screen.default_fg = rgb(235, 240, 248);
+    let st_default = screen.push_resolved_style(screen.default_fg, 0, 0, 0);
+    let st_green = screen.push_resolved_style(rgb(30, 255, 110), 0, 0, 0);
     for (c, ch) in "HHH MMM NNN".chars().enumerate() {
         screen.row_mut(0)[c].content = ch as u32;
-        screen.row_mut(0)[c].fg = screen.default_fg;
+        screen.row_mut(0)[c].style = st_default;
     }
     screen.row_mut(0)[13] = Cell {
         content: '🔥' as u32,
-        fg: rgb(30, 255, 110),
+        style: st_green,
         width: 2,
         ..Cell::BLANK
     };
     screen.row_mut(0)[14] = Cell {
         content: 0,
-        fg: rgb(30, 255, 110),
+        style: st_green,
         width: 0,
         ..Cell::BLANK
     };

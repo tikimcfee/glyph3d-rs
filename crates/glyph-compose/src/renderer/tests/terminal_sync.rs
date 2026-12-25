@@ -63,10 +63,11 @@ fn gpu_stage2_incremental_row_gen_rebuilds_only_dirty_rows() {
     let mut screen = Screen::new(16, 12);
     screen.default_bg = term_cells::rgb(10, 12, 16);
     screen.default_fg = term_cells::rgb(235, 235, 235);
+    let st_default = screen.push_resolved_style(screen.default_fg, 0, 0, 0);
     for r in 0..12u16 {
         for (c, ch) in format!("row-{r:02} ok").chars().enumerate() {
             screen.row_mut(r)[c].content = ch as u32;
-            screen.row_mut(r)[c].fg = screen.default_fg;
+            screen.row_mut(r)[c].style = st_default;
         }
         screen.touch_row(r);
     }
@@ -76,6 +77,7 @@ fn gpu_stage2_incremental_row_gen_rebuilds_only_dirty_rows() {
         visible: true,
         shape: term_cells::CursorShape::Block,
         blink: false,
+        wide_tail: false,
     };
 
     let cell_size = (10.0f32, 20.0f32);
@@ -128,8 +130,10 @@ fn gpu_stage2_incremental_row_gen_rebuilds_only_dirty_rows() {
     assert_eq!(px1, px2);
 
     // Touch only row 4 -> only 1 row rebuilt, and rendered pixels update on row 4.
+    let st_red_bg =
+        screen.push_resolved_style(screen.default_fg, term_cells::rgb(220, 40, 40), 0, 0);
     screen.row_mut(4)[0].content = 'X' as u32;
-    screen.row_mut(4)[0].bg = term_cells::rgb(220, 40, 40);
+    screen.row_mut(4)[0].style = st_red_bg;
     screen.touch_row(4);
     let (px3, s3) = render(&mut comp, &screen, true);
     assert_eq!(s3.terminal_uploads, 1);
@@ -175,11 +179,11 @@ fn gpu_screen_swap_same_window_and_size_with_colliding_row_gen_rebuilds_all_rows
         let mut s = Screen::new(16, 8);
         s.default_bg = term_cells::rgb(10, 12, 16);
         s.default_fg = fg;
+        let st = s.push_resolved_style(fg, bg, 0, 0);
         for r in 0..8u16 {
             for (c, ch) in format!("{prefix}-{r:02} item").chars().enumerate() {
                 s.row_mut(r)[c].content = ch as u32;
-                s.row_mut(r)[c].fg = fg;
-                s.row_mut(r)[c].bg = bg;
+                s.row_mut(r)[c].style = st;
             }
         }
         for r in touch_rows {
@@ -201,6 +205,7 @@ fn gpu_screen_swap_same_window_and_size_with_colliding_row_gen_rebuilds_all_rows
         visible: true,
         shape: term_cells::CursorShape::Block,
         blink: false,
+        wide_tail: false,
     };
 
     // Screen B: brand-new Screen at IDENTICAL (16, 8) with colliding row_gen[0..4] (gens 2..=5),
@@ -219,6 +224,7 @@ fn gpu_screen_swap_same_window_and_size_with_colliding_row_gen_rebuilds_all_rows
         visible: true,
         shape: term_cells::CursorShape::Block,
         blink: false,
+        wide_tail: false,
     };
     assert_eq!(screen_a.row_gen[0..4], screen_b.row_gen[0..4]);
     assert_ne!(screen_a.screen_id, screen_b.screen_id);
@@ -318,13 +324,14 @@ fn gpu_dirty_row_subrange_upload_and_titlebar_origin_shift_zero_slot_bytes() {
     let mut screen = Screen::new(COLS, ROWS);
     screen.default_bg = rgb(12, 16, 22);
     screen.default_fg = rgb(235, 240, 248);
+    let st_fg = screen.push_resolved_style(screen.default_fg, 0, 0, 0);
     for r in 0..ROWS {
         for (c, ch) in format!("line-{r:02}: unified DerivedField sub-range sync")
             .chars()
             .enumerate()
         {
             screen.row_mut(r)[c].content = ch as u32;
-            screen.row_mut(r)[c].fg = screen.default_fg;
+            screen.row_mut(r)[c].style = st_fg;
         }
         screen.touch_row(r);
     }
@@ -388,9 +395,10 @@ fn gpu_dirty_row_subrange_upload_and_titlebar_origin_shift_zero_slot_bytes() {
     assert_eq!(sync1.item_bytes_uploaded, 0);
 
     // 3. Touch ONLY row 17: sub-range sync must upload EXACTLY `cols * 20` = 2,400 B (NOT 96 KiB).
+    let st_orange = screen.push_resolved_style(rgb(255, 80, 40), 0, 0, 0);
     for c in 0..8 {
         screen.row_mut(17)[c].content = 'W' as u32;
-        screen.row_mut(17)[c].fg = rgb(255, 80, 40);
+        screen.row_mut(17)[c].style = st_orange;
     }
     screen.touch_row(17);
     let (px2, s2, sync2) = render(&mut comp, &screen, false);
@@ -471,12 +479,13 @@ fn gpu_cached_atlas_subrange_dirty_row_upload_cursor_blink_and_screen_id() {
         s.screen_id = screen_id;
         s.default_bg = rgb(10, 14, 22);
         s.default_fg = rgb(230, 236, 245);
+        let st_fg = s.push_resolved_style(s.default_fg, 0, 0, 0);
         for r in 0..ROWS {
             let line = format!("{tag} row-{r:02}: cached atlas sub-range sync test 0123456789");
             for (c, ch) in line.chars().enumerate() {
                 s.row_mut(r)[c] = Cell {
                     content: ch as u32,
-                    fg: s.default_fg,
+                    style: st_fg,
                     ..Cell::BLANK
                 };
             }
@@ -488,6 +497,7 @@ fn gpu_cached_atlas_subrange_dirty_row_upload_cursor_blink_and_screen_id() {
             visible: true,
             shape: CursorShape::Block,
             blink: false,
+            wide_tail: false,
         };
         s
     };
@@ -592,6 +602,7 @@ fn gpu_cached_atlas_subrange_dirty_row_upload_cursor_blink_and_screen_id() {
         visible: true,
         shape: CursorShape::Block,
         blink: false,
+        wide_tail: false,
     };
     let _ = render(&mut comp, &screen, true);
     let _ = render(&mut comp, &screen, false);
@@ -608,6 +619,7 @@ fn gpu_cached_atlas_subrange_dirty_row_upload_cursor_blink_and_screen_id() {
         visible: true,
         shape: CursorShape::Block,
         blink: false,
+        wide_tail: false,
     };
     let _ = render(&mut comp, &screen, true);
     let _ = render(&mut comp, &screen, false);

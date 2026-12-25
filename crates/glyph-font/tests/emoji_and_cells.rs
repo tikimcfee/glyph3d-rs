@@ -217,26 +217,39 @@ fn resolve_cell_handles_all_terminal_cell_classes() {
     let neon = atlas.family_id(MONASPACE_NEON_FAMILY).unwrap();
 
     let mut screen = Screen::new(12, 2);
-    let make_cell = |content: u32, cell_attrs: u16, width: u8| Cell {
-        content,
-        fg: rgb(0xff, 0xff, 0xff),
-        bg: rgb(0x10, 0x20, 0x30),
-        ul: 0,
-        attrs: cell_attrs,
-        width,
-        _pad: 0,
+    let put_cell = |screen: &mut Screen,
+                    row: u16,
+                    col: usize,
+                    content: u32,
+                    cell_attrs: u16,
+                    width: u8| {
+        let style =
+            screen.push_resolved_style(rgb(0xff, 0xff, 0xff), rgb(0x10, 0x20, 0x30), 0, cell_attrs);
+        screen.row_mut(row)[col] = Cell {
+            content,
+            style,
+            width,
+            _pad: 0,
+        };
     };
 
     // Row 0: blank, space, regular/bold/italic/bold-italic 'A', bold sprite '╭', wide emoji + trail.
     screen.row_mut(0)[0] = Cell::BLANK;
-    screen.row_mut(0)[1] = make_cell(' ' as u32, attrs::STRIKE, 1);
-    screen.row_mut(0)[2] = make_cell('A' as u32, 0, 1);
-    screen.row_mut(0)[3] = make_cell('A' as u32, attrs::BOLD, 1);
-    screen.row_mut(0)[4] = make_cell('A' as u32, attrs::ITALIC, 1);
-    screen.row_mut(0)[5] = make_cell('A' as u32, attrs::BOLD | attrs::ITALIC, 1);
-    screen.row_mut(0)[6] = make_cell('╭' as u32, attrs::BOLD, 1);
-    screen.row_mut(0)[7] = make_cell('🚀' as u32, 0, 2);
-    screen.row_mut(0)[8] = make_cell('X' as u32, attrs::STRIKE, 0); // trailing wide cell
+    put_cell(&mut screen, 0, 1, ' ' as u32, attrs::STRIKE, 1);
+    put_cell(&mut screen, 0, 2, 'A' as u32, 0, 1);
+    put_cell(&mut screen, 0, 3, 'A' as u32, attrs::BOLD, 1);
+    put_cell(&mut screen, 0, 4, 'A' as u32, attrs::ITALIC, 1);
+    put_cell(
+        &mut screen,
+        0,
+        5,
+        'A' as u32,
+        attrs::BOLD | attrs::ITALIC,
+        1,
+    );
+    put_cell(&mut screen, 0, 6, '╭' as u32, attrs::BOLD, 1);
+    put_cell(&mut screen, 0, 7, '🚀' as u32, 0, 2);
+    put_cell(&mut screen, 0, 8, 'X' as u32, attrs::STRIKE, 0); // trailing wide cell
 
     assert_eq!(
         atlas.resolve_cell(neon, &screen, &screen.row(0)[0]),
@@ -302,13 +315,13 @@ fn resolve_cell_handles_all_terminal_cell_classes() {
     screen.clusters.push("\u{2764}\u{FE0F}".to_owned());
     screen.clusters.push("\u{2764}\u{FE0E}".to_owned());
 
-    screen.row_mut(1)[0] = make_cell(CLUSTER_BASE, 0, 2);
-    screen.row_mut(1)[1] = make_cell(0, 0, 0);
-    screen.row_mut(1)[2] = make_cell(CLUSTER_BASE + 1, attrs::BOLD, 1);
-    screen.row_mut(1)[3] = make_cell(CLUSTER_BASE + 2, attrs::ITALIC, 1);
-    screen.row_mut(1)[4] = make_cell(CLUSTER_BASE + 3, 0, 2);
-    screen.row_mut(1)[5] = make_cell(CLUSTER_BASE + 4, 0, 1);
-    screen.row_mut(1)[6] = make_cell(CLUSTER_BASE + 99, 0, 1); // out-of-bounds cluster index
+    put_cell(&mut screen, 1, 0, CLUSTER_BASE, 0, 2);
+    put_cell(&mut screen, 1, 1, 0, 0, 0);
+    put_cell(&mut screen, 1, 2, CLUSTER_BASE + 1, attrs::BOLD, 1);
+    put_cell(&mut screen, 1, 3, CLUSTER_BASE + 2, attrs::ITALIC, 1);
+    put_cell(&mut screen, 1, 4, CLUSTER_BASE + 3, 0, 2);
+    put_cell(&mut screen, 1, 5, CLUSTER_BASE + 4, 0, 1);
+    put_cell(&mut screen, 1, 6, CLUSTER_BASE + 99, 0, 1); // out-of-bounds cluster index
 
     let c_fam = atlas.resolve_cell(neon, &screen, &screen.row(1)[0]);
     assert_eq!(c_fam.span_cols, 2);

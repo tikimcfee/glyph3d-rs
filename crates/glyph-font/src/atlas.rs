@@ -1042,7 +1042,7 @@ impl FontAtlas {
     /// - Trailing halves of wide characters (`cell.width == 0`) return `(BLANK_SLOT, 0)`.
     /// - Empty cells (`content == 0`) and ASCII spaces (`0x20`) return `(BLANK_SLOT, span_cols)`
     ///   so the shader skips the glyph-map texture load while still drawing style lines.
-    /// - Extracts bold/italic [`Face`] from `cell.attrs` (`term_cells::attrs::face`).
+    /// - Extracts bold/italic [`Face`] from `screen.cell_style(cell).attrs` (`term_cells::attrs::face`).
     /// - Resolves scalars through [`Self::glyph_u32`] and clusters (`>= CLUSTER_BASE`) through
     ///   [`Self::cluster`], covering sprites, outline glyphs, composites, and colour emoji.
     #[cfg(feature = "term-cells")]
@@ -1055,7 +1055,7 @@ impl FontAtlas {
             };
         }
 
-        let face = Face::from_bits(attrs::face(cell.attrs));
+        let face = Face::from_bits(attrs::face(screen.cell_style(cell).attrs));
         let slot = if cell.content < CLUSTER_BASE {
             self.glyph_u32(family, face, cell.content)
         } else {

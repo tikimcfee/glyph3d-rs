@@ -92,16 +92,18 @@ fn dump_sized(name: &str, w: u32, h: u32, buf: &[u8]) {
 fn terminal_screen() -> Screen {
     let mut screen = Screen::new(20, 6);
     screen.default_bg = rgb(0x10, 0x14, 0x1c);
+    let white = screen.push_resolved_style(rgb(255, 255, 255), 0, 0, 0);
+    let red_bg = screen.push_resolved_style(screen.default_fg, rgb(220, 30, 30), 0, 0);
     for (col, ch) in "HELLO WORLD".chars().enumerate() {
         let cell = &mut screen.row_mut(0)[col];
         *cell = Cell {
             content: ch as u32,
-            fg: rgb(255, 255, 255),
+            style: white,
             ..Cell::BLANK
         };
     }
     for cell in &mut screen.row_mut(2)[0..6] {
-        cell.bg = rgb(220, 30, 30);
+        cell.style = red_bg;
     }
     screen.cursor.visible = false;
     screen

@@ -23,22 +23,28 @@ fn gpu_stage2_cached_atlas_matches_analytic_slug_and_hits_steady_state() {
         "{}[];:,.<>/?!@#$%^&*()",
     ];
     let default_fg = screen.default_fg;
+    let st_default = screen.push_resolved_style(default_fg, 0, 0, 0);
+    let st_green = screen.push_resolved_style(term_cells::rgb(90, 230, 140), 0, 0, 0);
+    let st_red_bg = screen.push_resolved_style(default_fg, term_cells::rgb(140, 35, 50), 0, 0);
+    let st_ul = screen.push_resolved_style(
+        default_fg,
+        0,
+        0,
+        term_cells::attrs::UNDERLINE_SINGLE << term_cells::attrs::UNDERLINE_SHIFT,
+    );
     for (r, line) in lines.iter().enumerate() {
         for (c, ch) in line.chars().enumerate() {
             let cell = &mut screen.row_mut(r as u16)[c];
             cell.content = ch as u32;
-            cell.fg = if r == 1 {
-                term_cells::rgb(90, 230, 140)
+            cell.style = if r == 1 {
+                st_green
+            } else if r == 2 && c < 6 {
+                st_red_bg
+            } else if r == 3 && c < 8 {
+                st_ul
             } else {
-                default_fg
+                st_default
             };
-            if r == 2 && c < 6 {
-                cell.bg = term_cells::rgb(140, 35, 50);
-            }
-            if r == 3 && c < 8 {
-                cell.attrs |=
-                    term_cells::attrs::UNDERLINE_SINGLE << term_cells::attrs::UNDERLINE_SHIFT;
-            }
         }
         screen.touch_row(r as u16);
     }
@@ -48,6 +54,7 @@ fn gpu_stage2_cached_atlas_matches_analytic_slug_and_hits_steady_state() {
         visible: true,
         shape: term_cells::CursorShape::Block,
         blink: false,
+        wide_tail: false,
     };
 
     let cell_size = (12.0f32, 24.0f32);
@@ -208,9 +215,10 @@ fn gpu_stage2_explicit_mode_precedence_and_oversized_fallback() {
     let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
 
     let mut screen = Screen::new(8, 2);
+    let st_hi = screen.push_resolved_style(term_cells::rgb(240, 240, 240), 0, 0, 0);
     for (c, ch) in "Hi!".chars().enumerate() {
         screen.row_mut(0)[c].content = ch as u32;
-        screen.row_mut(0)[c].fg = term_cells::rgb(240, 240, 240);
+        screen.row_mut(0)[c].style = st_hi;
     }
     screen.touch_row(0);
 
@@ -434,15 +442,17 @@ fn gpu_stage2_midframe_atlas_wrap_replans_both_windows_cleanly() {
     comp.set_glyph_mode(GlyphRenderMode::CachedAtlas);
 
     let mut s1 = Screen::new(8, 2);
+    let st1 = s1.push_resolved_style(term_cells::rgb(240, 240, 240), 0, 0, 0);
     for (c, ch) in "WIN_ONE".chars().enumerate() {
         s1.row_mut(0)[c].content = ch as u32;
-        s1.row_mut(0)[c].fg = term_cells::rgb(240, 240, 240);
+        s1.row_mut(0)[c].style = st1;
     }
     s1.touch_row(0);
     let mut s2 = Screen::new(8, 2);
+    let st2 = s2.push_resolved_style(term_cells::rgb(120, 240, 160), 0, 0, 0);
     for (c, ch) in "WIN_TWO!".chars().enumerate() {
         s2.row_mut(0)[c].content = ch as u32;
-        s2.row_mut(0)[c].fg = term_cells::rgb(120, 240, 160);
+        s2.row_mut(0)[c].style = st2;
     }
     s2.touch_row(0);
 
@@ -668,6 +678,7 @@ fn gpu_cached_atlas_terminal_overflow_is_compacted_to_exact_sparse_slots() {
     screen.default_bg = rgb(10, 14, 20);
     screen.default_fg = rgb(225, 235, 245);
     screen.cursor.visible = false;
+    let st_fg = screen.push_resolved_style(screen.default_fg, 0, 0, 0);
     for r in 0..ROWS {
         for (c, ch) in format!("row-{r:02}: cached monochrome terminal text")
             .chars()
@@ -675,7 +686,7 @@ fn gpu_cached_atlas_terminal_overflow_is_compacted_to_exact_sparse_slots() {
         {
             screen.row_mut(r)[c] = Cell {
                 content: ch as u32,
-                fg: screen.default_fg,
+                style: st_fg,
                 ..Cell::BLANK
             };
         }
@@ -686,13 +697,13 @@ fn gpu_cached_atlas_terminal_overflow_is_compacted_to_exact_sparse_slots() {
     let place_emoji = |s: &mut Screen, row: u16, col: usize, ch: char| {
         s.row_mut(row)[col] = Cell {
             content: ch as u32,
-            fg: s.default_fg,
+            style: st_fg,
             width: 2,
             ..Cell::BLANK
         };
         s.row_mut(row)[col + 1] = Cell {
             content: 0,
-            fg: s.default_fg,
+            style: st_fg,
             width: 0,
             ..Cell::BLANK
         };
