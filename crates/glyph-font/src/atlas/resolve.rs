@@ -96,6 +96,38 @@ impl LookupCaches {
             .copied()
     }
 
+    /// Look up a cached scalar slot on the non-frozen path, falling through to `lookup_cache`
+    /// even when `fam_idx` has no `ascii_cache` table or its ASCII entry is unset.
+    #[inline]
+    pub(super) fn get_scalar_or_map(
+        &self,
+        fam_idx: usize,
+        face_bits: u8,
+        codepoint: u32,
+    ) -> Option<Slot> {
+        if codepoint < 128 {
+            let table_idx = fam_idx
+                .saturating_mul(4)
+                .saturating_add(usize::from(face_bits));
+            if let Some(table) = self.ascii_cache.get(table_idx) {
+                let cached = table[codepoint as usize];
+                if cached != u32::MAX {
+                    return Some(cached);
+                }
+            }
+        } else if (SPRITE_LUT_BASE..SPRITE_LUT_BASE + SPRITE_LUT_LEN as u32).contains(&codepoint) {
+            if let Some(table) = self.sprite_lut.get(fam_idx) {
+                let cached = table[(codepoint - SPRITE_LUT_BASE) as usize];
+                if cached != u32::MAX {
+                    return Some(cached);
+                }
+            }
+        }
+        self.lookup_cache
+            .get(&(fam_idx, face_bits, codepoint))
+            .copied()
+    }
+
     #[inline]
     pub(super) fn insert_scalar(
         &mut self,
@@ -488,7 +520,7 @@ impl FontAtlas {
                 .filter(|&slot| self.handed_out(slot))
                 .unwrap_or(BLANK_SLOT);
         }
-        if let Some(slot) = self.caches.get_scalar(fam_idx, face_bits, codepoint) {
+        if let Some(slot) = self.caches.get_scalar_or_map(fam_idx, face_bits, codepoint) {
             return slot;
         }
 

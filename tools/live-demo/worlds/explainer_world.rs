@@ -8,7 +8,7 @@
 //!                          actual written Rust source code + live call counters & trace
 //!                          (auto-updates the instant any plugin is loaded, patched, or called!).
 //! - West  (`2 Engine`):    Curved 3D gallery of Stage's actual live world-engine Rust source
-//!                          (`app/world.rs`, `glyph-live-api/lib.rs`, `glyph_scene/world.rs`,
+//!                          (`app/world.rs`, `glyph-live-api/snapshots.rs`, `glyph_scene/world.rs`,
 //!                          `live/runtime.rs`, `glyph-compose/renderer.rs`).
 //! - South (`3 Shield`):    Interactive 7/7 adversarial Sandbox Shield Wall (`Fire 7 Attacks`).
 //! - Above (`4 Plaza`):     Panoramic courtyard overview of the entire living code world.
@@ -249,7 +249,12 @@ fn emit_shared_plaza(h: Host<LiveCtx>) {
     let engine_pages: [(&str, u32, u32, [f32; 4]); 6] = [
         ("crates/glyph-host/src/app/world.rs", 1, CODE_LINES, CYAN),
         ("crates/glyph-host/src/app/world.rs", 285, CODE_LINES, CYAN),
-        ("crates/glyph-live-api/src/lib.rs", 665, CODE_LINES, AMBER),
+        (
+            "crates/glyph-live-api/src/snapshots.rs",
+            129,
+            CODE_LINES,
+            AMBER,
+        ),
         (
             "crates/glyph-engine/src/glyph_scene/world.rs",
             79,
