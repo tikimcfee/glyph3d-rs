@@ -375,12 +375,15 @@ fn dial_data_socket_split_and_remote_media_provider_nv12_renders_on_tick_n() {
         assert_eq!(req["mode"], "latest_wins");
         let reply = b"{\"ok\":true,\"mode\":\"latest_wins\",\"paired_control\":true}\n";
         send_split_pair(&stream, reply, &ctrl_pass, &data_pass).expect("send split pair");
+        // Kept open until the dial has them: macOS can flush a socket whose sender closed its
+        // copy while it was still in transit, and the receiver then reads EOF at once.
+        (ctrl_pass, data_pass)
     });
 
     let (ctrl_cli, data_cli) =
         dial_data_socket_split(&sock_path, "node-1", "stage.media/v1", "latest_wins")
             .expect("dial split");
-    server.join().expect("server join");
+    drop(server.join().expect("server join"));
 
     let wake = Arc::new(WakeSignal::default());
     let mut app = test_app_waking(&dir.0, wake.waker());
