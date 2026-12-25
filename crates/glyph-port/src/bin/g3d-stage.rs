@@ -4,7 +4,7 @@
 //! ```text
 //! g3d-stage [STAGE_ARGS...]        start Stage and return
 //! g3d-stage --fg [STAGE_ARGS...]   run Stage in this terminal
-//! g3d-stage --installed            what is installed: its path and its BUILD stamp
+//! g3d-stage --installed [--short]  what is installed: its path and BUILD stamp (or stamp only)
 //! ```
 //!
 //! It finds Stage from its own location, links resolved, so no path is compiled in: the program
@@ -44,7 +44,9 @@ impl Installed {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Ask {
-    Installed,
+    Installed {
+        short: bool,
+    },
     /// Run Stage in place of this process.
     Foreground(Vec<OsString>),
     Detached(Vec<OsString>),
@@ -53,7 +55,10 @@ enum Ask {
 fn parse(args: impl IntoIterator<Item = OsString>) -> Ask {
     let mut args: Vec<OsString> = args.into_iter().collect();
     match args.first().and_then(|a| a.to_str()) {
-        Some("--installed") => Ask::Installed,
+        Some("--installed") => {
+            let short = args.get(1).and_then(|a| a.to_str()) == Some("--short");
+            Ask::Installed { short }
+        }
         Some("--fg") => {
             args.remove(0);
             Ask::Foreground(args)
@@ -63,6 +68,13 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Ask {
     }
 }
 
+fn format_installed_stamp<'a>(raw: &'a str, path: &Path) -> Result<&'a str, String> {
+    raw.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .ok_or_else(|| format!("empty BUILD stamp at {}", path.display()))
+}
+
 #[cfg(unix)]
 fn start(stage: &Installed, ask: Ask) -> Result<(), String> {
     use std::os::unix::process::CommandExt as _;
@@ -70,14 +82,19 @@ fn start(stage: &Installed, ask: Ask) -> Result<(), String> {
 
     let failed = |what: &Path, e: std::io::Error| format!("cannot run {}: {e}", what.display());
     match ask {
-        Ask::Installed => {
-            println!(
-                "{}",
-                stage.app.as_deref().unwrap_or(&stage.program).display()
-            );
+        Ask::Installed { short } => {
             let stamp = std::fs::read_to_string(&stage.build_stamp)
                 .map_err(|e| format!("no BUILD stamp at {}: {e}", stage.build_stamp.display()))?;
-            print!("{stamp}");
+            if short {
+                let line = format_installed_stamp(&stamp, &stage.build_stamp)?;
+                println!("{line}");
+            } else {
+                println!(
+                    "{}",
+                    stage.app.as_deref().unwrap_or(&stage.program).display()
+                );
+                print!("{stamp}");
+            }
             Ok(())
         }
         Ask::Foreground(args) => Err(failed(
@@ -163,7 +180,11 @@ mod tests {
     fn only_the_first_argument_is_the_launchers_own() {
         let ask = |args: &[&str]| parse(args.iter().map(OsString::from));
         let own = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
-        assert_eq!(ask(&["--installed"]), Ask::Installed);
+        assert_eq!(ask(&["--installed"]), Ask::Installed { short: false });
+        assert_eq!(
+            ask(&["--installed", "--short"]),
+            Ask::Installed { short: true }
+        );
         assert_eq!(
             ask(&["--fg", "--stage-ns", "a b"]),
             Ask::Foreground(own(&["--stage-ns", "a b"]))
@@ -177,5 +198,24 @@ mod tests {
             ask(&["--stage-ns", "--fg"]),
             Ask::Detached(own(&["--stage-ns", "--fg"]))
         );
+    }
+
+    #[test]
+    fn installed_short_stamp_returns_first_nonempty_line_and_rejects_empty() {
+        let p = Path::new("/p/share/glyph3d/BUILD");
+        assert_eq!(
+            format_installed_stamp("v0.1.0-105-ge56c4701 main 2026-12-25 03:26\n", p).unwrap(),
+            "v0.1.0-105-ge56c4701 main 2026-12-25 03:26"
+        );
+        assert_eq!(
+            format_installed_stamp("\n  e56c4701 main  \nsecond\n", p).unwrap(),
+            "e56c4701 main"
+        );
+        assert!(format_installed_stamp("", p)
+            .unwrap_err()
+            .contains("empty BUILD stamp"));
+        assert!(format_installed_stamp("   \n\t\n", p)
+            .unwrap_err()
+            .contains("empty BUILD stamp"));
     }
 }
