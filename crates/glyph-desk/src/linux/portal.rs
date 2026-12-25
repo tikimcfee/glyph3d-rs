@@ -8,13 +8,16 @@
 //! - Persistence (`persist_mode = 2` + `restore_token`) is passed **exclusively** to
 //!   `RemoteDesktop.SelectDevices` (never to `ScreenCast.SelectSources` on a combined session).
 //! - Restore tokens are single-use: every successful `Start` returns a fresh `restore_token`
-//!   which is atomically persisted (`0600`) before streaming begins.
+//!   which is atomically persisted (`0600`) before streaming begins. `SelectDevices` spends the
+//!   old one, so from there setup runs on to the save even if the viewer has gone
+//!   ([`negotiate_session`]), and sessions sharing a token file take turns ([`wait_for_turn`]).
 //! - Signal match rules on `/org/freedesktop/portal/desktop/request/{sender}/{token}` are
 //!   subscribed **before** calling each portal method so instant silent restores never race.
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -146,6 +149,58 @@ fn save_restore_token(path: &Path, token: &str) -> Result<(), String> {
         .map_err(|e| format!("write token {}: {e}", path.display()))
 }
 
+/// The lock file sessions sharing the token at `path` take turns on.
+fn open_token_lock(path: &Path) -> Result<File, String> {
+    if let Some(parent) = path.parent() {
+        local_sock::ensure_private_dir(parent, "g3d-desk portal token dir")?;
+    }
+    let lock_path = path.with_extension("lock");
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .map_err(|e| format!("open token lock {}: {e}", lock_path.display()))
+}
+
+/// Wait for this process's turn on a single-use token, held until the returned file drops (the
+/// kernel drops it if the process dies). Two sessions reading one token would leave the second
+/// facing an approval prompt.
+fn wait_for_turn(
+    lock: File,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<File, String> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("g3d-portal-turn".to_owned())
+        .spawn(move || {
+            let res = lock.lock().map(|()| lock);
+            let _ = tx.send(res.map_err(|e| format!("lock portal token: {e}")));
+        })
+        .map_err(|e| format!("spawn portal token waiter: {e}"))?;
+    recv_or_cancel(&rx, "portal token turn", timeout, cancel)
+}
+
+/// Replace the saved token after a session spent it: with its successor, or with nothing, so the
+/// next session waits the full approval time instead of offering a dead token.
+fn store_token(path: &Path, successor: Option<&str>) {
+    let res = match successor {
+        Some(tok) => save_restore_token(path, tok),
+        None => fs::remove_file(path).map_err(|e| format!("remove {}: {e}", path.display())),
+    };
+    match (res, successor) {
+        (Ok(()), Some(_)) => log::info!("g3d-desk: persisted rotated portal restore_token"),
+        (Ok(()), None) => log::warn!(
+            "g3d-desk: portal restore_token was spent without a replacement; \
+             the next session needs approval on this host's screen"
+        ),
+        (Err(err), _) => log::warn!("g3d-desk: failed updating portal restore_token: {err}"),
+    }
+}
+
 /// Print read-only portal versions and restore-token status for `g3d-desk probe`.
 pub fn probe_portal_summary() {
     match Connection::session() {
@@ -199,9 +254,28 @@ pub fn open_portal_session(
     with_input: bool,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<PortalSession, String> {
-    let conn = Connection::session().map_err(|e| format!("connect D-Bus session bus: {e}"))?;
+    /// As long as one session can hold the token: three 10 s requests and a 60 s prompt.
+    const TURN_TIMEOUT: Duration = Duration::from_secs(90);
+    // A portal that stops answering must not hold the token's turn for good.
+    let conn = zbus::blocking::connection::Builder::session()
+        .map(|b| b.method_timeout(Duration::from_secs(10)))
+        .and_then(zbus::blocking::connection::Builder::build)
+        .map_err(|e| format!("connect D-Bus session bus: {e}"))?;
     let token_path = token_file_path(virtual_output);
+    let mut turn = match token_path.as_deref().map(open_token_lock) {
+        Some(Ok(lock)) => Some(wait_for_turn(lock, TURN_TIMEOUT, cancel.as_deref())?),
+        Some(Err(err)) => {
+            log::warn!("g3d-desk: sharing the portal token without taking turns: {err}");
+            None
+        }
+        None => None,
+    };
     let saved_token = token_path.as_deref().and_then(load_restore_token);
+    if !with_input && saved_token.is_none() {
+        // A snapshot without a token neither spends nor saves one.
+        turn = None;
+    }
+    let _turn = turn;
 
     if with_input {
         open_combined_session(
@@ -221,6 +295,59 @@ pub fn open_portal_session(
     }
 }
 
+type PortalResults = HashMap<String, OwnedValue>;
+
+/// The portal requests that set up a combined session, in the order they are made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetupStep {
+    CreateSession,
+    /// Hands over the saved restore token, which spends it.
+    SelectDevices,
+    SelectSources,
+    /// Returns the token's successor.
+    Start,
+}
+
+/// Make the setup requests in order and return `Start`'s results.
+///
+/// A viewer hanging up (`cancel`) ends setup at once, except between spending `saved_token` and
+/// storing its successor: abandoning that stretch would lose the host's standing approval, and
+/// every later session would wait on a prompt nobody is there to answer. The requests' own
+/// timeouts still bound it.
+fn negotiate_session(
+    has_saved_token: bool,
+    cancel: Option<&AtomicBool>,
+    mut request: impl FnMut(SetupStep, Option<&AtomicBool>) -> Result<PortalResults, String>,
+    mut store_token: impl FnMut(Option<&str>),
+) -> Result<PortalResults, String> {
+    let still_wanted = || match cancel {
+        Some(c) if c.load(Ordering::Acquire) => {
+            Err("portal setup aborted: viewer disconnected".to_owned())
+        }
+        _ => Ok(()),
+    };
+    still_wanted()?;
+    request(SetupStep::CreateSession, cancel)?;
+    still_wanted()?;
+
+    let cancel_setup = if has_saved_token { None } else { cancel };
+    // A failure here may have come before the portal took the token, so the token stays: if it
+    // is dead after all, the next session's `Start` finds out and forgets it.
+    request(SetupStep::SelectDevices, cancel_setup)?;
+    let started = request(SetupStep::SelectSources, cancel_setup)
+        .and_then(|_| request(SetupStep::Start, cancel_setup));
+    let successor = started
+        .as_ref()
+        .ok()
+        .and_then(|res| extract_string(res, "restore_token"));
+    if has_saved_token || successor.is_some() {
+        store_token(successor.as_deref());
+    }
+    let results = started?;
+    still_wanted()?;
+    Ok(results)
+}
+
 fn open_combined_session(
     conn: Connection,
     virtual_output: bool,
@@ -234,95 +361,98 @@ fn open_combined_session(
     } else {
         Duration::from_secs(60)
     };
-    // 1. RemoteDesktop.CreateSession
-    let session_token = next_token("g3ddesk_sess");
-    let handle_token = next_token("req");
-    let mut create_opts: HashMap<&str, Value<'_>> = HashMap::new();
-    create_opts.insert("handle_token", Value::from(handle_token.as_str()));
-    create_opts.insert("session_handle_token", Value::from(session_token.as_str()));
-    let create_res = portal_call_and_wait(
-        &conn,
-        IFACE_REMOTE_DESKTOP,
-        "CreateSession",
-        &handle_token,
-        &(create_opts,),
-        SETUP_TIMEOUT,
+    let mut session_path: Option<OwnedObjectPath> = None;
+    let start_res = negotiate_session(
+        saved_token.is_some(),
         cancel,
+        |step, cancel| {
+            let handle_token = next_token("req");
+            let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
+            opts.insert("handle_token", Value::from(handle_token.as_str()));
+            if step == SetupStep::CreateSession {
+                let session_token = next_token("g3ddesk_sess");
+                opts.insert("session_handle_token", Value::from(session_token.as_str()));
+                let res = portal_call_and_wait(
+                    &conn,
+                    IFACE_REMOTE_DESKTOP,
+                    "CreateSession",
+                    &handle_token,
+                    &(opts,),
+                    SETUP_TIMEOUT,
+                    cancel,
+                )?;
+                let handle = extract_string(&res, "session_handle").ok_or_else(|| {
+                    "RemoteDesktop.CreateSession did not return session_handle".to_owned()
+                })?;
+                session_path = Some(
+                    OwnedObjectPath::try_from(handle)
+                        .map_err(|e| format!("invalid session_handle path: {e}"))?,
+                );
+                return Ok(res);
+            }
+            let session = session_path
+                .as_ref()
+                .ok_or_else(|| format!("portal {step:?} before CreateSession"))?
+                .as_ref();
+            match step {
+                SetupStep::CreateSession => unreachable!("returned above"),
+                SetupStep::SelectDevices => {
+                    // Holds persist_mode & restore_token for the combined session!
+                    opts.insert("types", Value::from(DEVICE_TYPES_ALL));
+                    opts.insert("persist_mode", Value::from(PERSIST_MODE_REVOKED));
+                    if let Some(tok) = saved_token {
+                        opts.insert("restore_token", Value::from(tok));
+                    }
+                    portal_call_and_wait(
+                        &conn,
+                        IFACE_REMOTE_DESKTOP,
+                        "SelectDevices",
+                        &handle_token,
+                        &(session, opts),
+                        SETUP_TIMEOUT,
+                        cancel,
+                    )
+                }
+                SetupStep::SelectSources => {
+                    // NO persist_mode/restore_token on combined sessions per spec!
+                    let source_type = if virtual_output {
+                        SOURCE_TYPE_VIRTUAL
+                    } else {
+                        SOURCE_TYPE_MONITOR
+                    };
+                    opts.insert("types", Value::from(source_type));
+                    opts.insert("multiple", Value::from(!virtual_output));
+                    opts.insert("cursor_mode", Value::from(CURSOR_MODE_METADATA));
+                    portal_call_and_wait(
+                        &conn,
+                        IFACE_SCREEN_CAST,
+                        "SelectSources",
+                        &handle_token,
+                        &(session, opts),
+                        SETUP_TIMEOUT,
+                        cancel,
+                    )
+                }
+                // Restores silently when the token is valid; prompts once otherwise.
+                SetupStep::Start => portal_call_and_wait(
+                    &conn,
+                    IFACE_REMOTE_DESKTOP,
+                    "Start",
+                    &handle_token,
+                    &(session, "", opts),
+                    start_timeout,
+                    cancel,
+                ),
+            }
+        },
+        |successor| {
+            if let Some(path) = token_path {
+                store_token(path, successor);
+            }
+        },
     )?;
-    let session_handle_str: String = extract_string(&create_res, "session_handle")
-        .ok_or_else(|| "RemoteDesktop.CreateSession did not return session_handle".to_owned())?;
-    let session_path = OwnedObjectPath::try_from(session_handle_str)
-        .map_err(|e| format!("invalid session_handle path: {e}"))?;
-
-    // 2. RemoteDesktop.SelectDevices (holds persist_mode & restore_token for the combined session!)
-    {
-        let handle_token = next_token("req");
-        let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
-        opts.insert("handle_token", Value::from(handle_token.as_str()));
-        opts.insert("types", Value::from(DEVICE_TYPES_ALL));
-        opts.insert("persist_mode", Value::from(PERSIST_MODE_REVOKED));
-        if let Some(tok) = saved_token {
-            opts.insert("restore_token", Value::from(tok));
-        }
-        let _ = portal_call_and_wait(
-            &conn,
-            IFACE_REMOTE_DESKTOP,
-            "SelectDevices",
-            &handle_token,
-            &(session_path.as_ref(), opts),
-            SETUP_TIMEOUT,
-            cancel,
-        )?;
-    }
-
-    // 3. ScreenCast.SelectSources (NO persist_mode/restore_token on combined sessions per spec!)
-    let source_type = if virtual_output {
-        SOURCE_TYPE_VIRTUAL
-    } else {
-        SOURCE_TYPE_MONITOR
-    };
-    {
-        let handle_token = next_token("req");
-        let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
-        opts.insert("handle_token", Value::from(handle_token.as_str()));
-        opts.insert("types", Value::from(source_type));
-        opts.insert("multiple", Value::from(!virtual_output));
-        opts.insert("cursor_mode", Value::from(CURSOR_MODE_METADATA));
-        let _ = portal_call_and_wait(
-            &conn,
-            IFACE_SCREEN_CAST,
-            "SelectSources",
-            &handle_token,
-            &(session_path.as_ref(), opts),
-            SETUP_TIMEOUT,
-            cancel,
-        )?;
-    }
-
-    // 4. RemoteDesktop.Start (restores silently when token valid; prompts once otherwise)
-    let start_res = {
-        let handle_token = next_token("req");
-        let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
-        opts.insert("handle_token", Value::from(handle_token.as_str()));
-        portal_call_and_wait(
-            &conn,
-            IFACE_REMOTE_DESKTOP,
-            "Start",
-            &handle_token,
-            &(session_path.as_ref(), "", opts),
-            start_timeout,
-            cancel,
-        )?
-    };
-
-    // Atomically persist rotated single-use restore_token immediately!
-    if let (Some(path), Some(new_tok)) = (token_path, extract_string(&start_res, "restore_token")) {
-        if let Err(err) = save_restore_token(path, &new_tok) {
-            log::warn!("g3d-desk: failed saving rotated portal restore_token: {err}");
-        } else {
-            log::info!("g3d-desk: persisted rotated portal restore_token");
-        }
-    }
+    let session_path =
+        session_path.ok_or_else(|| "portal setup finished without a session".to_owned())?;
 
     let streams = parse_all_streams(&start_res)?;
 
@@ -553,23 +683,30 @@ where
             let _ = tx.send(res);
         });
 
+    recv_or_cancel(&rx, &format!("{iface}.{method}"), timeout, cancel)
+}
+
+/// Wait for a helper thread's one result, giving up at `timeout` or when the viewer leaves.
+fn recv_or_cancel<T>(
+    rx: &mpsc::Receiver<Result<T, String>>,
+    what: &str,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<T, String> {
     let deadline = Instant::now() + timeout;
     loop {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err(format!("{iface}.{method} aborted: viewer disconnected"));
+            return Err(format!("{what} aborted: viewer disconnected"));
         }
         let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-            return Err(format!(
-                "{iface}.{method} timed out after {}s",
-                timeout.as_secs()
-            ));
+            return Err(format!("{what} timed out after {}s", timeout.as_secs()));
         };
         let slice = rem.min(Duration::from_millis(200));
         match rx.recv_timeout(slice) {
             Ok(res) => return res,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(format!("{iface}.{method} wait thread terminated"));
+                return Err(format!("{what} wait thread terminated"));
             }
         }
     }
@@ -618,4 +755,138 @@ fn parse_all_streams(
     // Deterministic left-to-right, top-to-bottom ordering so Monitor 1 is always the leftmost display.
     parsed.sort_by_key(|s| (s.position.unwrap_or((0, 0)), s.node_id));
     Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    /// The portal's token rule and nothing else: `SelectDevices` spends the token it is given,
+    /// and only a `Start` that is waited for hands back the next one.
+    struct FakePortal {
+        valid: Option<String>,
+        saved: Option<String>,
+        /// `SelectDevices` fails before it looks at the token.
+        broken: bool,
+        steps: Vec<SetupStep>,
+    }
+
+    /// Run one session against `portal`; the viewer hangs up while `hangup_at` is being served.
+    fn session(
+        portal: &RefCell<FakePortal>,
+        hangup_at: Option<SetupStep>,
+    ) -> Result<PortalResults, String> {
+        let gone = AtomicBool::new(false);
+        let offered = portal.borrow().saved.clone();
+        let mut restored = false;
+        negotiate_session(
+            offered.is_some(),
+            Some(&gone),
+            |step, cancel| {
+                let mut p = portal.borrow_mut();
+                p.steps.push(step);
+                if step == SetupStep::SelectDevices {
+                    if p.broken {
+                        return Err("Invalid session".to_owned());
+                    }
+                    restored = p.valid.take() == offered;
+                }
+                if hangup_at == Some(step) {
+                    gone.store(true, Ordering::Release);
+                }
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err(format!("{step:?} aborted: viewer disconnected"));
+                }
+                if step == SetupStep::Start && !restored {
+                    return Err("the host would be prompting".to_owned());
+                }
+                let mut res = PortalResults::new();
+                if step == SetupStep::Start {
+                    let next = format!("tok{}", p.steps.len());
+                    p.valid = Some(next.clone());
+                    let val = OwnedValue::try_from(Value::from(next)).expect("string value");
+                    res.insert("restore_token".to_owned(), val);
+                }
+                Ok(res)
+            },
+            |successor| portal.borrow_mut().saved = successor.map(str::to_owned),
+        )
+    }
+
+    fn portal(token: Option<&str>) -> RefCell<FakePortal> {
+        RefCell::new(FakePortal {
+            valid: token.map(str::to_owned),
+            saved: token.map(str::to_owned),
+            broken: false,
+            steps: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn a_viewer_leaving_at_any_step_never_costs_the_saved_token() {
+        for step in [
+            SetupStep::CreateSession,
+            SetupStep::SelectDevices,
+            SetupStep::SelectSources,
+            SetupStep::Start,
+        ] {
+            let p = portal(Some("tok0"));
+            let err = session(&p, Some(step)).expect_err("nobody is watching any more");
+            assert!(err.contains("viewer disconnected"), "{step:?}: {err}");
+            {
+                let p = p.borrow();
+                assert!(p.saved.is_some(), "{step:?} lost the standing approval");
+                assert_eq!(p.saved, p.valid, "{step:?} left a dead token behind");
+            }
+            session(&p, None).unwrap_or_else(|e| panic!("next session after {step:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_viewer_leaving_an_unapproved_prompt_ends_it_at_once() {
+        let p = portal(None);
+        session(&p, Some(SetupStep::SelectDevices)).expect_err("viewer left");
+        assert_eq!(
+            p.borrow().steps,
+            [SetupStep::CreateSession, SetupStep::SelectDevices]
+        );
+    }
+
+    #[test]
+    fn a_token_the_portal_no_longer_honours_is_forgotten() {
+        let p = portal(Some("tok0"));
+        p.borrow_mut().valid = Some("someone else's".to_owned());
+        session(&p, None).expect_err("prompt unanswered");
+        assert_eq!(p.borrow().saved, None);
+    }
+
+    #[test]
+    fn a_portal_that_fails_before_taking_the_token_leaves_it_saved() {
+        let p = portal(Some("tok0"));
+        p.borrow_mut().broken = true;
+        session(&p, None).expect_err("SelectDevices refused");
+        p.borrow_mut().broken = false;
+        session(&p, None).expect("the approval still stands");
+    }
+
+    #[test]
+    fn sessions_take_turns_on_one_token_and_a_departed_viewer_stops_waiting() {
+        let dir = std::env::temp_dir().join(format!("g3d-desk-turn-{}", std::process::id()));
+        let path = dir.join("portal-token-test.json");
+        let long = Duration::from_secs(30);
+        let lock = || open_token_lock(&path).expect("open lock file");
+        let turn = wait_for_turn(lock(), long, None).expect("first session's turn");
+
+        let err = wait_for_turn(lock(), Duration::ZERO, None).expect_err("must wait");
+        assert!(err.contains("timed out"), "{err}");
+        let gone = AtomicBool::new(true);
+        let err = wait_for_turn(lock(), long, Some(&gone)).expect_err("viewer left");
+        assert!(err.contains("viewer disconnected"), "{err}");
+
+        drop(turn);
+        wait_for_turn(lock(), long, None).expect("its turn once the first is done");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
