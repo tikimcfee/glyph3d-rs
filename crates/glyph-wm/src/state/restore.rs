@@ -362,7 +362,7 @@ impl<'a> Restore<'a> {
     /// Settle the rebuilt state: focus, what changed for the host, dynamic workspaces, and views
     /// refitted so no surviving window is left scrolled off-screen.
     pub(super) fn normalise(mut self) {
-        self.wm.resizing_windows.clear();
+        self.wm.resize_drag.clear();
         let focus = self.restore_focus();
         self.wm.projection = self.snap.projection;
         self.announce();
