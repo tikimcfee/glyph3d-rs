@@ -130,18 +130,19 @@ pub enum VtEvent {
     Notification { title: String, body: String },
 }
 
-impl From<TermEvent> for VtEvent {
-    fn from(event: TermEvent) -> Self {
+impl VtEvent {
+    fn from_term_event(event: TermEvent) -> Option<Self> {
         match event {
-            TermEvent::Bell => Self::Bell,
-            TermEvent::ClipboardSet { kind, text } => Self::ClipboardWrite {
+            TermEvent::Bell => Some(Self::Bell),
+            TermEvent::ClipboardSet { kind, text } => Some(Self::ClipboardWrite {
                 selection: kind,
                 text,
-            },
-            TermEvent::ClipboardRead { kind } => Self::ClipboardRead { selection: kind },
-            TermEvent::PwdChanged(url) => Self::PwdChanged(url),
-            TermEvent::TitleChanged(title) => Self::TitleChanged(title),
-            TermEvent::Notification { title, body } => Self::Notification { title, body },
+            }),
+            TermEvent::ClipboardRead { kind } => Some(Self::ClipboardRead { selection: kind }),
+            TermEvent::PwdChanged(url) => Some(Self::PwdChanged(url)),
+            TermEvent::TitleChanged(title) => Some(Self::TitleChanged(title)),
+            TermEvent::Notification { title, body } => Some(Self::Notification { title, body }),
+            TermEvent::Reset => None,
         }
     }
 }
@@ -411,12 +412,18 @@ impl Vt {
 
     /// Whether any host side-channel events ([`VtEvent`]) are queued.
     pub fn has_events(&self) -> bool {
-        !self.terminal.events.is_empty()
+        self.terminal
+            .events
+            .iter()
+            .any(|e| !matches!(e, TermEvent::Reset))
     }
 
     /// Drain all queued [`VtEvent`]s in arrival order without allocating a `Vec`.
     pub fn drain_events(&mut self) -> impl Iterator<Item = VtEvent> + '_ {
-        self.terminal.events.drain(..).map(VtEvent::from)
+        self.terminal
+            .events
+            .drain(..)
+            .filter_map(VtEvent::from_term_event)
     }
 
     /// Take all queued [`VtEvent`]s in arrival order.
