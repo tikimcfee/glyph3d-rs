@@ -4,6 +4,7 @@
 use super::*;
 use crate::app::control::tests::{private_dir, test_app};
 use crate::dock::DockConfig;
+use glyph_ui::DockTab;
 use term_session::{NsState, Snapshot, Target, TermInfo};
 
 pub(super) fn fake_term(id: &str) -> TermInfo {

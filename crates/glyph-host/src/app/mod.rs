@@ -44,7 +44,7 @@ use glyph_port::{
 };
 use glyph_ui::{
     build_dock_collapsed_tab, build_dock_sidebar_with_bounds, build_empty_viewport_cue,
-    DockHiddenTerminalEntry, DockLiveAppEntry, DockLiveSummary, DockSidebarModel, DockTab,
+    DockHiddenTerminalEntry, DockLiveAppEntry, DockLiveSummary, DockSidebarModel,
     EmptyViewportCueModel, MinimapModel, MinimapWindow, MinimapWorkspace, UiDrawList, UiTemplate,
 };
 use glyph_wm::{
