@@ -4,9 +4,9 @@
 //! 1. `fmt` — `cargo fmt --all --check`
 //! 2. `clippy` — `cargo clippy --workspace --all-targets -- -D warnings`
 //! 3. `doc-refs` — `glyph gate doc-refs` (dead doc/pixi/explainer_world/Cargo.toml refs)
-//! 4. `nextest` — `cargo nextest run --workspace --no-fail-fast` + `test_floor` ratchet check
-//! 5. `doctest` — `cargo test --workspace --doc`
-//! 6. `cargo-doc` — `cargo doc --workspace --no-deps` (`RUSTDOCFLAGS="-D warnings"`)
+//! 4. `nextest` — `cargo nextest run --workspace --no-fail-fast`
+//! 5. `doctest` — `cargo test --workspace --doc`, summed with nextest against `test_floor`
+//! 6. `cargo-doc` — `cargo-doc` gate from `build.toml` (zero rustdoc warnings)
 //! 7. `cargo-check-no-ui` — bare & windowed `--no-default-features` + no winit/egui/wgpu check
 //! 8. `orphans` — rustc dep-info orphan `.rs` check
 //! 9. `clean-tree` — `git status --porcelain` empty (unless `--allow-dirty`)
@@ -109,13 +109,37 @@ pub(crate) fn parse_nextest_passed(output: &str) -> Option<u32> {
     passed
 }
 
-/// Evaluate `passed` against `build.toml [settings] test_floor`, returning `(ok, message)`.
+/// Sum every `test result: ok. N passed; ...` line from `cargo test --workspace --doc` output,
+/// matching `glyph/src/gates.rs`'s `cargo-test` floor accounting (`D1`).
+pub(crate) fn parse_doctest_passed(output: &str) -> Option<u32> {
+    let clean = strip_ansi(output);
+    let mut saw_any = false;
+    let mut total: u32 = 0;
+    for line in clean.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("test result: ") {
+            saw_any = true;
+            if let Some((_, after_dot)) = rest.split_once('.') {
+                let words: Vec<&str> = after_dot.split_whitespace().collect();
+                if words.len() >= 2 && words[1].starts_with("passed") {
+                    if let Ok(n) = words[0].parse::<u32>() {
+                        total = total.saturating_add(n);
+                    }
+                }
+            }
+        }
+    }
+    saw_any.then_some(total)
+}
+
+/// Evaluate combined `passed` (`nextest + doctest`) against `build.toml [settings] test_floor`,
+/// returning `(ok, message)`.
 pub(crate) fn evaluate_floor_delta(passed: u32, floor: u32) -> (bool, String) {
     if passed < floor {
         (
             false,
             format!(
-                "FAIL  test_floor regression: {passed} passed < floor {floor} (-{}); fix or run `cargo glyph floor --set {passed} --reason ...`",
+                "FAIL  test_floor regression: {passed} passed < floor {floor} (-{}); branches leave build.toml alone — restore missing tests or coordinate a deliberate reduction on main (`cargo glyph floor --set`)",
                 floor - passed
             ),
         )
@@ -191,7 +215,7 @@ pub(crate) fn cmd_check(m: &Manifest, args: &CheckArgs) -> ExitCode {
         }
     }
 
-    // 4. nextest + test_floor delta
+    // 4. nextest
     let mut nextest = Command::new("cargo");
     nextest
         .args(["nextest", "run", "--workspace", "--no-fail-fast"])
@@ -200,36 +224,52 @@ pub(crate) fn cmd_check(m: &Manifest, args: &CheckArgs) -> ExitCode {
     if !nextest_ok {
         fail = true;
     }
-    match parse_nextest_passed(&nextest_out) {
-        Some(passed) => {
-            let (floor_ok, msg) = evaluate_floor_delta(passed, m.settings.test_floor);
-            println!("{msg}");
-            if !floor_ok {
-                fail = true;
-            }
-        }
-        None => {
-            eprintln!("FAIL  could not parse passed test count from cargo-nextest summary");
-            fail = true;
-        }
-    }
 
-    // 5. doctest
+    // 5. doctest (summed with nextest to match `cargo-test`'s exact floor count, `D1`)
     let mut doctest = Command::new("cargo");
     doctest
         .args(["test", "--workspace", "--doc"])
         .current_dir(&repo);
-    if !run_streamed("doctest", doctest).0 {
+    let (doctest_ok, doctest_out) = run_streamed("doctest", doctest);
+    if !doctest_ok {
         fail = true;
     }
 
-    // 6. cargo-doc (zero rustdoc warnings across workspace)
-    let mut doc = Command::new("cargo");
-    doc.args(["doc", "--workspace", "--no-deps"])
-        .env("RUSTDOCFLAGS", "-D warnings")
-        .current_dir(&repo);
-    if !run_streamed("cargo-doc", doc).0 {
-        fail = true;
+    match (
+        parse_nextest_passed(&nextest_out),
+        parse_doctest_passed(&doctest_out),
+    ) {
+        (Some(nextest_n), Some(doc_n)) => {
+            let total = nextest_n.saturating_add(doc_n);
+            let (floor_ok, msg) = evaluate_floor_delta(total, m.settings.test_floor);
+            println!("{msg} (nextest {nextest_n} + doctest {doc_n})");
+            if !floor_ok {
+                fail = true;
+            }
+        }
+        (None, _) => {
+            eprintln!("FAIL  could not parse passed test count from cargo-nextest summary");
+            fail = true;
+        }
+        (_, None) => {
+            eprintln!("FAIL  could not parse passed doctest count from cargo test --doc output");
+            fail = true;
+        }
+    }
+
+    // 6. cargo-doc (reuses build.toml's canonical cargo-doc gate definition)
+    {
+        let t0 = Instant::now();
+        println!("== cargo-doc");
+        let ok = gate_cargo_by_name(m, "cargo-doc");
+        println!(
+            "== cargo-doc exit {} ({} s)",
+            if ok { 0 } else { 1 },
+            t0.elapsed().as_secs()
+        );
+        if !ok {
+            fail = true;
+        }
     }
 
     // 7. cargo-check-no-ui
@@ -286,7 +326,7 @@ pub(crate) fn cmd_check(m: &Manifest, args: &CheckArgs) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{evaluate_floor_delta, parse_nextest_passed};
+    use super::{evaluate_floor_delta, parse_doctest_passed, parse_nextest_passed};
 
     #[test]
     fn parses_plain_and_ansi_nextest_summary_lines() {
@@ -300,14 +340,28 @@ mod tests {
     }
 
     #[test]
-    fn floor_delta_reports_regression_equal_and_surplus() {
-        let (ok, msg) = evaluate_floor_delta(2510, 2513);
-        assert!(!ok && msg.contains("(-3)") && msg.contains("glyph floor --set"));
+    fn parses_and_sums_doctest_passed_counts() {
+        let sample = "\
+running 0 tests\n\
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\
+running 1 test\n\
+test crates/glyph-font/src/lib.rs - (line 12) - compile ... ok\n\
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+        assert_eq!(parse_doctest_passed(sample), Some(3));
+        assert_eq!(parse_doctest_passed("no result lines"), None);
+    }
 
-        let (ok, msg) = evaluate_floor_delta(2513, 2513);
-        assert!(ok && msg.contains("2513 == floor 2513"));
+    #[test]
+    fn floor_delta_includes_doctests_and_reports_regression_equal_and_surplus() {
+        // Exact floor match when nextest (2512) + doctest (1) == floor (2513) (D1).
+        let (ok, msg) = evaluate_floor_delta(2512 + 1, 2513);
+        assert!(ok && msg.contains("2513 == floor 2513"), "{msg}");
+
+        let (ok, msg) = evaluate_floor_delta(2510, 2513);
+        assert!(!ok && msg.contains("(-3)"), "{msg}");
 
         let (ok, msg) = evaluate_floor_delta(2525, 2513);
-        assert!(ok && msg.contains("(+12"));
+        assert!(ok && msg.contains("(+12"), "{msg}");
     }
 }

@@ -197,9 +197,27 @@ floor might have noticed, by count. `tests-mod-dropped` proves it. Until
 2026-10-26 it was a shell script over cargo-modules, which loaded
 the workspace again for each of its 9 targets (24 s after an edit, 48 s
 with nothing changed, measured under load) and could not check the
-renderer's bin (its modules live in the lib). Blind to a file reached only
-under a cfg the host does not set (target_os branches; non-default
-features, of which there are none today).
+renderer's bin (its modules live in the lib). Custom build scripts (`build.rs`)
+are excluded and inactive platform-cfg modules (`target_os`, `target_arch`,
+`unix`, `windows`) declared in a compiled parent module are exempted so Linux
+and macOS runs stay symmetric; `#[cfg(any())]` and `#[cfg(feature = ...)]` are
+NOT exempted so hidden dead code or test modules still fail loud.
+
+**doc-refs** (`cargo glyph gate doc-refs`, `glyph/src/doc_refs.rs`). Verifies
+backticked repo paths and `:line` bounds in `README.md`, `AGENTS.md`,
+`docs/**/*.md`, `.agents/**/*.md`, `assets/atlas/FORMAT.md`, and `pixi.toml`,
+fails on unclosed fenced code blocks, checks
+`tools/live-demo/worlds/explainer_world.rs` source-file line bounds and
+item-start alignment, and checks `Cargo.toml` cross-repo SHA comments against
+actual git `rev` pins.
+
+**`cargo glyph check`** (`glyph/src/check.rs`). Unified single-call Rust check
+running `fmt`, `clippy --all-targets -D warnings`, `doc-refs`, `cargo nextest`
++ `cargo test --doc` summed against `test_floor`, `cargo-doc`,
+`cargo-check-no-ui`, `orphans`, and clean-tree check (`--allow-dirty` to skip
+locally). Use `cargo glyph floor --raise` on `main` after landing new tests,
+and `cargo glyph floor --set <N> --reason "..."` for deliberate floor
+reductions (writing an audit comment directly above `test_floor = <N>`).
 
 **cargo-test.** Every test binary in the workspace: naga WGSL validation (the
 renderer's and each field-mode crate's), CLI parity, encase lane layout,

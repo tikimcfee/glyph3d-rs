@@ -690,6 +690,27 @@ fn is_cfg_gated_mod(
     false
 }
 
+/// Returns true ONLY for inactive platform cfg attributes (`target_os`, `target_arch`,
+/// `unix`, `windows`). Deliberately rejects `#[cfg(any())]`, `#[cfg(test)]`, `#[cfg(feature = ...)]`
+/// so a never-true cfg can never hide dead code or skipped test modules from `orphans` (`D2`).
+fn is_platform_cfg_attr(attr: &str) -> bool {
+    let Some(inner) = attr
+        .strip_prefix("#[cfg(")
+        .and_then(|s| s.strip_suffix(")]"))
+        .map(str::trim)
+    else {
+        return false;
+    };
+    let inner = inner
+        .strip_prefix("not(")
+        .and_then(|s| s.strip_suffix(')'))
+        .map_or(inner, str::trim);
+    inner == "unix"
+        || inner == "windows"
+        || inner.starts_with("target_os")
+        || inner.starts_with("target_arch")
+}
+
 fn has_cfg_mod_decl(src: &str, mod_name: &str) -> bool {
     let needle = format!("mod {mod_name};");
     let lines: Vec<&str> = src.lines().collect();
@@ -700,12 +721,12 @@ fn has_cfg_mod_decl(src: &str, mod_name: &str) -> bool {
         if !is_decl {
             continue;
         }
-        // Walk upward across attributes / doc comments looking for a `#[cfg(...)]`.
+        // Walk upward across attributes / doc comments looking for a platform `#[cfg(...)]`.
         let mut j = i;
         while j > 0 {
             j -= 1;
             let prev = lines[j].trim();
-            if prev.starts_with("#[cfg(") {
+            if is_platform_cfg_attr(prev) {
                 return true;
             }
             if prev.starts_with("#[") || prev.starts_with("//") || prev.is_empty() {
@@ -1103,7 +1124,7 @@ mod tests {
     }
 
     #[test]
-    fn cfg_gated_mod_recognizes_inactive_target_os_modules_and_rejects_unreferenced_files() {
+    fn cfg_gated_mod_recognizes_platform_cfgs_and_rejects_any_feature_and_unreferenced() {
         let src = "\
 mod logging;
 #[cfg(target_os = \"macos\")]
@@ -1111,9 +1132,18 @@ pub(crate) mod macos_display_link;
 #[cfg(target_os = \"macos\")]
 /// Platform video path.
 pub mod macos_vt;
+#[cfg(unix)]
+mod unix_only;
+#[cfg(any())]
+mod hidden_dead_tests;
+#[cfg(feature = \"secret\")]
+mod feature_gated;
 ";
         assert!(has_cfg_mod_decl(src, "macos_display_link"));
         assert!(has_cfg_mod_decl(src, "macos_vt"));
+        assert!(has_cfg_mod_decl(src, "unix_only"));
+        assert!(!has_cfg_mod_decl(src, "hidden_dead_tests"));
+        assert!(!has_cfg_mod_decl(src, "feature_gated"));
         assert!(!has_cfg_mod_decl(src, "logging"));
         assert!(!has_cfg_mod_decl(src, "truly_orphaned"));
     }

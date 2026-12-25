@@ -16,8 +16,8 @@ the checks themselves (what each gate runs and cannot see) live in the root
 
 ## 3. GPU & Shaders
 - **WGSL**: Use `wgsl-analyzer` for your edits if modifying WGSL.
-- **Validation**: `cargo test` validates every shader with the naga wgpu bundles (`native/tests/wgsl.rs` and each field-mode crate's `tests/wgsl.rs`); that pins the shader set, not what it draws. Only pixel-ab sees pixels.
-- **Byte-Identical Pipeline**: The layout seam (`native/src/layout.rs`) and fold logic are tightly fenced. A change to layout or rendering must leave every golden byte-equal (`cargo glyph test`), or re-baseline on the owner's say-so with every moved pixel attributed.
+- **Validation**: `cargo test` validates every shader with the naga wgpu bundles (`crates/glyph-engine/tests/wgsl.rs` and `crates/glyph-field-derived/tests/wgsl.rs`); that pins the shader set, not what it draws. Only pixel-ab sees pixels.
+- **Byte-Identical Pipeline**: The layout seam (`crates/glyph-layout/src/layout.rs`) and fold logic are tightly fenced. A change to layout or rendering must leave every golden byte-equal (`cargo glyph test`), or re-baseline on the owner's say-so with every moved pixel attributed.
 
 ## 4. Testing
 - `pixi run test` (`cargo nextest run --workspace`) is fine for a fast manual loop.

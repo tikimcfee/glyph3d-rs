@@ -97,16 +97,20 @@ cost several review rounds.
 files: use neutral names in fixtures, docs and commits.
 
 **The tool** (`cargo glyph`, `docs/agents/build-and-tools.md`): `cargo glyph
-build`, `test` (everything), `test --inner` (all but the merge tier), `test rust
-| render | corpus` (a scope), `test --frozen` (assert currency instead of
-building), `run [args]` (name a scene; a bare run prints help). Use it rather
-than the pieces for the battery: the ordering between them is what it holds. It works in
-nested worktrees; keep the alias in `.cargo/config.toml` an array.
+build`, `check` (unified Rust verification: `fmt`, `clippy`, `doc-refs`,
+`nextest` + `doctest` vs `test_floor`, `cargo-doc`, `cargo-check-no-ui`,
+`orphans`, `clean-tree`), `test` (everything), `test --inner` (all but the merge
+tier), `test rust | render | corpus` (a scope), `test --frozen` (assert currency
+instead of building), `floor --raise` / `floor --set <N> --reason ...`, `run
+[args]` (name a scene; a bare run prints help). Use it rather than the pieces
+for the battery: the ordering between them is what it holds. It works in nested
+worktrees; keep the alias in `.cargo/config.toml` an array.
 
 **Reading and editing code**, in order of preference: rust-analyzer (the LSP;
-about 30 s to index cold), `pixi run outline <file.rs>`, ast-grep for syntactic
-sweeps (it doesn't see inside macros), `rg` for prose, TOML and WGSL, `naga` for a
-quick shader check. Details: `docs/agents/build-and-tools.md` § Tools.
+about 30 s to index cold), `agent code outline <file.rs>` (from `rmuxai`),
+ast-grep for syntactic sweeps (it doesn't see inside macros), `rg` for prose,
+TOML and WGSL, `naga` for a quick shader check. Details:
+`docs/agents/build-and-tools.md` § Tools.
 
 ## Layout
 

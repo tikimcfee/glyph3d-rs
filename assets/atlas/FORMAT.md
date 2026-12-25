@@ -21,8 +21,8 @@ emoji slots (2026-09-10). Both are recovered from the build-time baked asset
 payload format `SLUG_BUFFER_FORMAT = 2`).
 
 The codepoint→slot mapping and per-slot metrics are **not** in that envelope; the
-exporter reproduces the bake boot headlessly (`tools/headlessFontChain.mjs` in the
-reference repo: font chain `Cousine → MesloLGS NF Mono → DejaVu Sans`, stub emoji
+exporter reproduces the bake boot headlessly (the reference repo's headless
+font-chain helper: font chain `Cousine → MesloLGS NF Mono → DejaVu Sans`, stub emoji
 atlas, prime the shape cache over `LARGE_CORE_RANGES` from
 `packages/glyph3d-r3f/src/coreRanges.js`). Slot allocation is a dense counter in
 prime order, so the reproduction is deterministic — and the exporter **aborts** if
@@ -313,8 +313,8 @@ it — every layout backend resolves through `codepoints.bin` and converts with
 `text::fu_to_world` — so it was deleted with its generator (D9). Its checks
 survive: the tables' consistency and pins are the `atlas-tables` gate
 (`tools/check_atlas.py`), and its domain sweep is
-`text::tests::fu_to_world_is_the_nearest_f32`. The format is in git history
-(`tools/gen_real_trie.py`, before the retirement commit).
+`text::tests::fu_to_world_is_the_nearest_f32`. The retired generator format is in git
+history (before the D9 retirement commit).
 
 ## File: `emoji-sheet.bin` (magic `G3ES`) — the colour-emoji bitmaps
 
@@ -381,7 +381,7 @@ Then, in order, all u32 little-endian:
   bytes. Debug/log use only.
 - **PNG blob** — the cells' PNG files, concatenated in cell order, verbatim.
 
-**Renderer contract (`native/src/atlas.rs`, `EmojiSheet` / `EmojiTexture`,
+**Renderer contract (`crates/glyph-text/src/atlas.rs`, `EmojiSheet` / `EmojiTexture`,
 2026-09-10):** every cell is decoded at load (the `image` crate's PNG path;
 the PNGs are palette + tRNS) into an `Rgba8UnormSrgb` 2D-array texture of
 `layers` × `layerW` × `layerH`, **straight alpha**, with `mip_levels_for(cell)`

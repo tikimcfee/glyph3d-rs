@@ -984,10 +984,13 @@ mod tests {
         assert_eq!(&decoded[..rgba.len()], rgba.as_slice());
         let _ = fs::remove_file(&tmp);
 
-        // Deterministic RGBA SHA-256 across invocations.
-        let h1 = Sha256::digest(&rgba);
-        let h2 = Sha256::digest(render_stage_icon(128));
-        assert_eq!(h1, h2);
+        // Pinned RGBA8 SHA-256 verified byte-identical to retired `tools/gen_stage_icon.py` (D4).
+        let digest = Sha256::digest(&rgba);
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex, "f1274bb16319e44de3cf8314a5fb950558d1a13b12b70b4cd2d50a48d24a0cad",
+            "128x128 stage icon RGBA8 pixels drifted from pinned reference"
+        );
     }
 
     #[test]

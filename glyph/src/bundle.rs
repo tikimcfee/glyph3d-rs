@@ -336,12 +336,7 @@ fn scale_png(src: &Path, px: u32, dst: &Path) -> Result<(), String> {
 }
 
 /// Writes `AppIcon.icns` and returns the 512-pixel PNG it holds.
-fn make_icon(
-    _repo: &Path,
-    given: Option<&Path>,
-    work: &Path,
-    icns: &Path,
-) -> Result<PathBuf, String> {
+fn make_icon(given: Option<&Path>, work: &Path, icns: &Path) -> Result<PathBuf, String> {
     let master = work.join("icon-1024.png");
     match given {
         Some(icon) if !icon.is_file() => {
@@ -553,7 +548,6 @@ pub fn bundle(repo: &Path, args: &BundleArgs) -> Result<PathBuf, String> {
     );
     install_text(&stamp, &resources.join("BUILD"), 0o644)?;
     let icon = make_icon(
-        repo,
         args.icon.as_deref(),
         &work.0,
         &resources.join("AppIcon.icns"),

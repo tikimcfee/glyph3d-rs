@@ -580,8 +580,8 @@ scope = "rust"
 tier = "merge"
 kind = "orphans"
 needs = []
-compare = "every .rs file under each workspace package's src/ vs the union of the source files its units read, from rustc's dep-info for every unit `cargo test --release --no-run` builds (lib, its cfg(test) harness, bins and their harnesses, integration tests) — the same build cargo-test runs"
-blind_to = "a file reached only under a cfg the host does not set (cfg(test) and the default features are compiled; target_os branches and non-default features are not); experiments/, its own workspace"
+compare = "every .rs file under each workspace package's src/ vs the union of the source files its non-build-script units read, from rustc's dep-info for `cargo test --release --no-run`, exempting only inactive platform-cfg (`target_os`/`target_arch`/`unix`/`windows`) `mod` declarations in compiled parent modules"
+blind_to = "non-default feature-gated modules not enabled in default builds; experiments/, its own workspace"
 
 [[gate]]
 name = "doc-refs"
@@ -589,8 +589,8 @@ scope = "rust"
 tier = "merge"
 kind = "doc-refs"
 needs = []
-compare = "backticked repo paths in README.md, AGENTS.md, docs/**/*.md, pixi.toml, plus tools/live-demo/worlds/explainer_world.rs source-file line mounts and Cargo.toml cross-repo SHA comments"
-blind_to = "prose truth around valid file paths, non-backticked paths outside pixi.toml, and comments inside fenced code blocks"
+compare = "backticked repo paths and `:line` bounds in README.md, AGENTS.md, docs/**/*.md, .agents/**/*.md, assets/atlas/FORMAT.md, and pixi.toml, unclosed code fences, tools/live-demo/worlds/explainer_world.rs source-file mounts (including typed line suffixes and mid-block heuristic), and Cargo.toml cross-repo SHA comments"
+blind_to = "prose truth around valid file paths, markdown link targets outside backticks, and paths inside closed fenced code blocks"
 
 [[gate]]
 name = "cargo-test"
