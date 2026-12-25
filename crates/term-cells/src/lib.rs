@@ -1,13 +1,16 @@
 //! A terminal's screen as plain data: what an emulator hands a renderer.
 //!
 //! This crate is the seam between the two (2026-11-26, the wall): `glyph-vt`
-//! fills a [`Screen`] from a terminal's bytes, and the cell renderer in
-//! `native/src/wall` draws one. Neither knows the other. Nothing here does
-//! any work beyond holding and indexing the data, so it has no dependencies.
+//! and `term-session` fill a [`Screen`] from a terminal's bytes or wire cells,
+//! and renderers draw one. Neither knows the other. Nothing here does any
+//! work beyond holding, resolving, and indexing the data, so it has no
+//! dependencies.
 //!
-//! A [`Cell`] is drawn as its producer resolved it: colours are final sRGB,
-//! with inverse, conceal and "bold is bright" already applied. A renderer
-//! never looks at a palette.
+//! Each [`Cell`] is 8 bytes (`content`, 16-bit `style` index into
+//! [`Screen::styles`], `width`). Each [`StyleEntry`] stores both its semantic
+//! colours/flags (for zero-round-trip theme, OSC 4/10/11, and DECSCNM
+//! re-resolution) and its final resolved sRGB colours, so a renderer reads
+//! [`Screen::style`] directly and never looks at a palette.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -100,50 +103,252 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 /// Unicode scalar value (every one is under 0x11_0000).
 pub const CLUSTER_BASE: u32 = 0x11_0000;
 
-/// One cell of the screen.
+/// A semantic colour before theme resolution: terminal default, 256-colour
+/// palette index, or 24-bit sRGB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum ColorSpec {
+    #[default]
+    Default,
+    Palette(u8),
+    Rgb(u8, u8, u8),
+}
+
+/// Semantic cell style (colours + SGR flags) before theme resolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct SemanticStyle {
+    pub fg: ColorSpec,
+    pub bg: ColorSpec,
+    pub ul: ColorSpec,
+    pub attrs: u16,
+}
+
+impl SemanticStyle {
+    /// Unstyled default text on transparent background.
+    pub const BLANK: Self = Self {
+        fg: ColorSpec::Default,
+        bg: ColorSpec::Default,
+        ul: ColorSpec::Default,
+        attrs: 0,
+    };
+}
+
+/// One entry in [`Screen::styles`]: carries its semantic origin beside the
+/// final resolved sRGB colours and effective [`attrs`] word.
+///
+/// Index `0` of [`Screen::styles`] is always the default blank style.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StyleEntry {
+    /// Semantic colours and raw SGR flags (for O(styles) theme / OSC / DECSCNM re-resolution).
+    pub semantic: SemanticStyle,
+    /// Resolved text colour ([`rgba`] packing).
+    pub fg: u32,
+    /// Resolved cell fill ([`rgba`] packing; alpha 0 means no fill).
+    pub bg: u32,
+    /// Resolved underline colour; read only under `attrs::UNDERLINE_COLOR`.
+    pub ul: u32,
+    /// Effective [`attrs`] flags (`attrs::UNDERLINE_COLOR` derived from `semantic`).
+    pub attrs: u16,
+}
+
+impl StyleEntry {
+    /// Default blank style for a screen whose panel foreground is `default_fg`.
+    #[inline]
+    pub const fn blank(default_fg: u32) -> Self {
+        Self {
+            semantic: SemanticStyle::BLANK,
+            fg: default_fg,
+            bg: 0,
+            ul: 0,
+            attrs: 0,
+        }
+    }
+
+    /// Construct a pre-resolved style entry with explicit colours and flags
+    /// (for synthetic screens, status bars, and tests).
+    #[inline]
+    pub const fn resolved(fg: u32, bg: u32, ul: u32, attrs: u16) -> Self {
+        Self {
+            semantic: SemanticStyle {
+                fg: if fg >> 24 != 0 {
+                    ColorSpec::Rgb(
+                        (fg & 0xff) as u8,
+                        ((fg >> 8) & 0xff) as u8,
+                        ((fg >> 16) & 0xff) as u8,
+                    )
+                } else {
+                    ColorSpec::Default
+                },
+                bg: if bg >> 24 != 0 {
+                    ColorSpec::Rgb(
+                        (bg & 0xff) as u8,
+                        ((bg >> 8) & 0xff) as u8,
+                        ((bg >> 16) & 0xff) as u8,
+                    )
+                } else {
+                    ColorSpec::Default
+                },
+                ul: if ul >> 24 != 0 {
+                    ColorSpec::Rgb(
+                        (ul & 0xff) as u8,
+                        ((ul >> 8) & 0xff) as u8,
+                        ((ul >> 16) & 0xff) as u8,
+                    )
+                } else {
+                    ColorSpec::Default
+                },
+                attrs,
+            },
+            fg,
+            bg,
+            ul,
+            attrs,
+        }
+    }
+}
+
+impl Default for StyleEntry {
+    fn default() -> Self {
+        Self::blank(0)
+    }
+}
+
+/// Resolves [`SemanticStyle`] values into final sRGB [`StyleEntry`] values for
+/// one theme + OSC 4/10/11/12 override set + DECSCNM (`reverse_video`) state.
+///
+/// Single shared colour resolver used by both `glyph-vt` and `term-session`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StyleResolver {
+    pub palette: [u32; 256],
+    pub panel_fg: u32,
+    pub panel_bg: u32,
+    pub cursor_color: u32,
+    pub bold_is_bright: bool,
+}
+
+impl StyleResolver {
+    /// Build the standard 256-colour xterm palette from a theme's 16 ANSI colours
+    /// (opaque alpha forced), the 6×6×6 RGB cube (`16..232`), and the 24-step grey ramp (`232..256`).
+    pub fn base_palette_from_ansi16(ansi16: &[u32; 16]) -> [u32; 256] {
+        let mut p = [0u32; 256];
+        for (dst, &src) in p.iter_mut().zip(ansi16.iter()) {
+            *dst = src | 0xff00_0000;
+        }
+        let level = |v: usize| -> u8 {
+            if v == 0 {
+                0
+            } else {
+                (v * 40 + 55) as u8
+            }
+        };
+        for r in 0..6usize {
+            for g in 0..6usize {
+                for b in 0..6usize {
+                    p[16 + r * 36 + g * 6 + b] = rgb(level(r), level(g), level(b));
+                }
+            }
+        }
+        for i in 0..24usize {
+            let v = (i * 10 + 8) as u8;
+            p[232 + i] = rgb(v, v, v);
+        }
+        p
+    }
+
+    /// Resolve a single [`ColorSpec`] against this resolver's palette (`Default` -> `None`).
+    #[inline]
+    pub fn color(&self, spec: ColorSpec) -> Option<u32> {
+        match spec {
+            ColorSpec::Default => None,
+            ColorSpec::Palette(i) => Some(self.palette[usize::from(i)]),
+            ColorSpec::Rgb(r, g, b) => Some(rgb(r, g, b)),
+        }
+    }
+
+    /// Resolve a [`SemanticStyle`] into a [`StyleEntry`].
+    ///
+    /// Applies `bold_is_bright` on palette `0..8`, `UNDERLINE_COLOR` only when
+    /// an underline style and non-default underline colour are both set, and
+    /// `INVERSE` fg/bg swap (falling back to `panel_bg` when `bg == 0`).
+    #[inline]
+    pub fn resolve(&self, semantic: SemanticStyle) -> StyleEntry {
+        let mut cell_attrs = semantic.attrs & !attrs::UNDERLINE_COLOR;
+        let has_ul_color = attrs::underline(semantic.attrs) != attrs::UNDERLINE_NONE
+            && semantic.ul != ColorSpec::Default;
+        if has_ul_color {
+            cell_attrs |= attrs::UNDERLINE_COLOR;
+        }
+        let bold = cell_attrs & attrs::BOLD != 0;
+        let mut fg = match semantic.fg {
+            ColorSpec::Palette(i) if self.bold_is_bright && bold && i < 8 => {
+                self.palette[usize::from(i) + 8]
+            }
+            spec => self.color(spec).unwrap_or(self.panel_fg),
+        };
+        let mut bg = self.color(semantic.bg).unwrap_or(0);
+        let ul = if has_ul_color {
+            self.color(semantic.ul).unwrap_or(0)
+        } else {
+            0
+        };
+        if cell_attrs & attrs::INVERSE != 0 {
+            let text_color = if bg != 0 { bg } else { self.panel_bg };
+            bg = fg;
+            fg = text_color;
+        }
+        StyleEntry {
+            semantic,
+            fg,
+            bg,
+            ul,
+            attrs: cell_attrs,
+        }
+    }
+
+    /// Re-resolve every entry in `styles` in place from its stored [`StyleEntry::semantic`].
+    pub fn resolve_styles(&self, styles: &mut [StyleEntry]) {
+        for entry in styles.iter_mut() {
+            *entry = self.resolve(entry.semantic);
+        }
+    }
+}
+
+/// One cell of the screen (8 bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[repr(C)]
 pub struct Cell {
     /// What the cell shows: 0 for nothing, a Unicode scalar value, or a
     /// cluster (a base and its combining marks, or an emoji sequence) as
-    /// `CLUSTER_BASE + index` into [`Screen::clusters`].
+    /// `CLUSTER_BASE + index` into [`Screen::clusters`]. Always `0` when
+    /// `attrs::CONCEAL` is set on the cell's [`StyleEntry`].
     pub content: u32,
-    /// The colour the text draws in ([`rgba`] packing), always resolved.
-    pub fg: u32,
-    /// The cell's fill. Alpha 0 means no fill: the terminal's own
-    /// background shows.
-    pub bg: u32,
-    /// The underline's own colour; read only under `attrs::UNDERLINE_COLOR`.
-    pub ul: u32,
-    /// The `attrs` flags.
-    pub attrs: u16,
+    /// Index into [`Screen::styles`]. Index `0` is always the default blank style.
+    pub style: u16,
     /// How many columns the content spans: 1, or 2 for a wide character's
     /// first cell. Its second cell has width 0 and content 0, and carries
-    /// the same `bg`.
+    /// the same `style` as its head.
     pub width: u8,
     pub _pad: u8,
 }
 
 impl Cell {
-    /// A blank cell that draws nothing and fills nothing.
+    /// A blank cell that draws nothing and fills nothing (default style `0`).
     pub const BLANK: Cell = Cell {
         content: 0,
-        fg: 0,
-        bg: 0,
-        ul: 0,
-        attrs: 0,
+        style: 0,
         width: 1,
         _pad: 0,
     };
 }
 
-/// The cursor's shape (DECSCUSR).
+/// The cursor's shape (DECSCUSR + unfocused hollow block).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum CursorShape {
     #[default]
     Block,
     Bar,
     Underline,
+    /// Hollow block cursor (e.g. unfocused terminal indicator from the daemon wire).
+    BlockHollow,
 }
 
 /// Where the cursor is and how it draws.
@@ -156,6 +361,69 @@ pub struct Cursor {
     pub visible: bool,
     pub shape: CursorShape,
     pub blink: bool,
+    /// True when the cursor sits on the trailing half of a wide character;
+    /// the renderer snaps the cursor rect left by 1 column across both cells.
+    pub wide_tail: bool,
+}
+
+/// Union of two half-open column spans `[lo, hi)` (`lo >= hi` means empty).
+#[inline]
+pub fn union_col_span(a: (u16, u16), b: (u16, u16)) -> (u16, u16) {
+    if a.0 >= a.1 {
+        b
+    } else if b.0 >= b.1 {
+        a
+    } else {
+        (a.0.min(b.0), a.1.max(b.1))
+    }
+}
+
+/// Minimal half-open column span `[lo, hi)` covering every cell where `next`
+/// differs from `prev` (within a shared style table), widened by 1 if the
+/// right-most changed cell is a wide-character head, and including the last
+/// column if `wrapped` changed.
+#[inline]
+pub fn diff_row_span(
+    next: &[Cell],
+    prev: &[Cell],
+    next_wrapped: bool,
+    prev_wrapped: bool,
+) -> (u16, u16) {
+    let cols = next.len();
+    debug_assert_eq!(cols, prev.len());
+    let mut span = (0u16, 0u16);
+    if let Some(lo) = (0..cols).find(|&x| next[x] != prev[x]) {
+        let hi_inclusive = (lo..cols).rev().find(|&x| next[x] != prev[x]).unwrap_or(lo);
+        let mut hi = hi_inclusive + 1;
+        if hi < cols && (next[hi_inclusive].width == 2 || prev[hi_inclusive].width == 2) {
+            hi += 1;
+        }
+        span = (lo as u16, hi as u16);
+    }
+    if next_wrapped != prev_wrapped && cols > 0 {
+        span = union_col_span(span, ((cols - 1) as u16, cols as u16));
+    }
+    span
+}
+
+/// Minimal half-open column span `[lo, hi)` where `next` differs from `blank`
+/// (or `next_wrapped` is true).
+#[inline]
+pub fn diff_row_against_blank(next: &[Cell], blank: Cell, next_wrapped: bool) -> (u16, u16) {
+    let cols = next.len();
+    let mut span = (0u16, 0u16);
+    if let Some(lo) = (0..cols).find(|&x| next[x] != blank) {
+        let hi_inclusive = (lo..cols).rev().find(|&x| next[x] != blank).unwrap_or(lo);
+        let mut hi = hi_inclusive + 1;
+        if hi < cols && next[hi_inclusive].width == 2 {
+            hi += 1;
+        }
+        span = (lo as u16, hi as u16);
+    }
+    if next_wrapped && cols > 0 {
+        span = union_col_span(span, ((cols - 1) as u16, cols as u16));
+    }
+    span
 }
 
 /// Which pointer events the program asked to hear.
@@ -343,6 +611,13 @@ pub struct Screen {
     pub cols: u16,
     pub rows: u16,
     pub cells: Vec<Cell>,
+    /// Style palette indexed by [`Cell::style`]. Index `0` is always the default
+    /// blank style (`SemanticStyle::BLANK`, `fg = default_fg`, `bg = 0`).
+    pub styles: Vec<StyleEntry>,
+    /// Monotonic generation bumped whenever [`Screen::styles`] is mutated,
+    /// re-resolved (theme / OSC / DECSCNM), or compacted, so double-buffered
+    /// screen sync and downstream views detect style-table updates in O(1).
+    pub styles_gen: u64,
     /// Per row: `generation` when it last changed.
     pub row_gen: Vec<u64>,
     /// Per row: the row continues on the next one (a soft wrap). Selection
@@ -376,6 +651,8 @@ impl Default for Screen {
             cols: 0,
             rows: 0,
             cells: Vec::new(),
+            styles: vec![StyleEntry::blank(0)],
+            styles_gen: 0,
             row_gen: Vec::new(),
             wrapped: Vec::new(),
             generation: 0,
@@ -395,9 +672,12 @@ impl Default for Screen {
 impl Screen {
     /// A blank screen of `cols` by `rows`.
     pub fn new(cols: u16, rows: u16) -> Screen {
+        let default_fg = rgb(0xd8, 0xde, 0xe9);
         let mut s = Screen {
-            default_fg: rgb(0xd8, 0xde, 0xe9),
+            default_fg,
             default_bg: rgb(0x0d, 0x10, 0x17),
+            styles: vec![StyleEntry::blank(default_fg)],
+            styles_gen: 1,
             ..Screen::default()
         };
         s.resize(cols, rows);
@@ -410,6 +690,57 @@ impl Screen {
         self.screen_id = next_screen_id();
     }
 
+    /// Look up the [`StyleEntry`] for style index `idx`, falling back safely to
+    /// the default blank style if out of bounds.
+    #[inline]
+    pub fn style(&self, idx: u16) -> StyleEntry {
+        self.styles
+            .get(usize::from(idx))
+            .copied()
+            .unwrap_or_else(|| StyleEntry::blank(self.default_fg))
+    }
+
+    /// Convenience helper returning the [`StyleEntry`] referenced by `cell.style`.
+    #[inline]
+    pub fn cell_style(&self, cell: &Cell) -> StyleEntry {
+        self.style(cell.style)
+    }
+
+    /// Reset [`Screen::styles`] to only the default blank entry (`index 0`) and
+    /// bump [`Screen::styles_gen`].
+    pub fn reset_styles(&mut self, default_fg: u32) {
+        self.styles.clear();
+        self.styles.push(StyleEntry::blank(default_fg));
+        self.styles_gen = self.styles_gen.wrapping_add(1);
+    }
+
+    /// Intern a [`StyleEntry`] into [`Screen::styles`] via linear lookup
+    /// (intended for synthetic screens, status lines, and tests; hot paths in
+    /// `glyph-vt` and `term-session` maintain a side `HashMap`).
+    ///
+    /// Returns the index (`0` on `u16::MAX` saturation).
+    pub fn push_style(&mut self, entry: StyleEntry) -> u16 {
+        if self.styles.is_empty() {
+            self.styles.push(StyleEntry::blank(self.default_fg));
+            self.styles_gen = self.styles_gen.wrapping_add(1);
+        }
+        if let Some(pos) = self.styles.iter().position(|e| *e == entry) {
+            return pos as u16;
+        }
+        if self.styles.len() >= usize::from(u16::MAX) {
+            return 0;
+        }
+        let idx = self.styles.len() as u16;
+        self.styles.push(entry);
+        self.styles_gen = self.styles_gen.wrapping_add(1);
+        idx
+    }
+
+    /// Intern a pre-resolved `(fg, bg, ul, attrs)` style into [`Screen::styles`].
+    pub fn push_resolved_style(&mut self, fg: u32, bg: u32, ul: u32, attrs: u16) -> u16 {
+        self.push_style(StyleEntry::resolved(fg, bg, ul, attrs))
+    }
+
     /// Change the size, blanking every cell. Bumps `generation` and marks
     /// every row changed.
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -419,6 +750,7 @@ impl Screen {
         self.cells.clear();
         self.cells
             .resize(cols as usize * rows as usize, Cell::BLANK);
+        self.reset_styles(self.default_fg);
         self.row_gen.clear();
         self.row_gen.resize(rows as usize, self.generation);
         self.wrapped.clear();
@@ -682,8 +1014,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cell_stays_20_bytes() {
-        assert_eq!(std::mem::size_of::<Cell>(), 20);
+    fn cell_stays_8_bytes() {
+        assert_eq!(std::mem::size_of::<Cell>(), 8);
+    }
+
+    #[test]
+    fn style_resolver_handles_bold_is_bright_inverse_underline_and_re_resolve() {
+        let mut ansi16 = [0u32; 16];
+        for (i, c) in ansi16.iter_mut().enumerate() {
+            *c = rgb((i as u8) * 10, 20, 30);
+        }
+        let mut resolver = StyleResolver {
+            palette: StyleResolver::base_palette_from_ansi16(&ansi16),
+            panel_fg: rgb(0xee, 0xee, 0xee),
+            panel_bg: rgb(0x10, 0x11, 0x12),
+            cursor_color: 0,
+            bold_is_bright: true,
+        };
+        let sem = SemanticStyle {
+            fg: ColorSpec::Palette(1),
+            bg: ColorSpec::Default,
+            ul: ColorSpec::Rgb(0xaa, 0xbb, 0xcc),
+            attrs: attrs::BOLD
+                | attrs::INVERSE
+                | (attrs::UNDERLINE_CURLY << attrs::UNDERLINE_SHIFT),
+        };
+        let entry = resolver.resolve(sem);
+        assert_eq!(entry.fg, resolver.panel_bg);
+        assert_eq!(entry.bg, resolver.palette[9]);
+        assert_eq!(entry.ul, rgb(0xaa, 0xbb, 0xcc));
+        assert_ne!(entry.attrs & attrs::UNDERLINE_COLOR, 0);
+
+        // Theme switch re-resolves in place from stored semantic fields.
+        resolver.bold_is_bright = false;
+        resolver.panel_bg = rgb(0x20, 0x21, 0x22);
+        let mut styles = vec![StyleEntry::blank(resolver.panel_fg), entry];
+        resolver.resolve_styles(&mut styles);
+        assert_eq!(styles[1].fg, resolver.panel_bg);
+        assert_eq!(styles[1].bg, resolver.palette[1]);
     }
 
     #[test]
