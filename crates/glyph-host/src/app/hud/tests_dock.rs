@@ -264,7 +264,7 @@ pub fn on_command(s: &mut State, h: Host<LiveCtx>) {
 
 pub fn arrange(_s: &mut State, _h: Host<LiveCtx>) {}
 
-pub fn hud(s: &State, h: Host<LiveCtx>) {
+pub fn hud(s: &mut State, h: Host<LiveCtx>) {
     live::canvas_card(h, 24.0, 24.0, 160.0, 42.0);
     let label = format!("CNT {}", s.count);
     live::canvas_text(h, 8.0, 12.0, &label, 13.0, [1.0; 4]);
