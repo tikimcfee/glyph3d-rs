@@ -950,14 +950,14 @@ fn scenario_less_search(
                 "/usr/bin/less".to_owned(),
                 "-R".to_owned(),
                 "-N".to_owned(),
-                "crates/glyph-vt/src/term/terminal.rs".to_owned(),
+                "crates/glyph-vt/src/lib.rs".to_owned(),
             ],
             env: Some(env),
             verbose,
         },
     );
     sess.checkpoint("open@80x24");
-    sess.send_bytes(b"/scroll_up\r");
+    sess.send_bytes(b"/scrolled_top\r");
     sess.checkpoint("search-match-1@80x24");
     sess.send_bytes(b"nn");
     run_resize_trio(&mut sess, "search-match-3");
@@ -1359,7 +1359,7 @@ struct FloodResult {
 
 fn build_20mb_source_corpus() -> Vec<u8> {
     let seed_files = [
-        "crates/glyph-vt/src/term/terminal.rs",
+        "crates/glyph-vt/tests/seam.rs",
         "crates/glyph-vt/src/lib.rs",
         "crates/term-session/src/session.rs",
         "crates/termd-client/src/client.rs",
