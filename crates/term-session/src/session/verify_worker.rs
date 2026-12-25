@@ -207,17 +207,17 @@ fn step_real_worker_publish(
     now: Instant,
     mutants: ClearHoldMutants,
 ) -> PublishStepOutcome {
-    if mutants.drop_clear_hold_before_publish && worker.clear_awaits_frame {
-        worker.clear_awaits_frame = false;
+    if mutants.drop_clear_hold_before_publish && worker.hold.clear_awaits_frame {
+        worker.hold.clear_awaits_frame = false;
     }
     let clear_timed_out = mutants.restore_clear_hold_after_timeout
-        && worker.clear_awaits_frame
+        && worker.hold.clear_awaits_frame
         && worker.coalescer.sync_timed_out(now);
-    let saved_uses_sync = worker.uses_sync_frames;
+    let saved_uses_sync = worker.hold.uses_sync_frames;
     let outcome = worker.step_publish(true, now);
     if clear_timed_out && outcome == PublishStepOutcome::PublishedScreen {
-        worker.clear_awaits_frame = true;
-        worker.uses_sync_frames = saved_uses_sync;
+        worker.hold.clear_awaits_frame = true;
+        worker.hold.uses_sync_frames = saved_uses_sync;
     }
     outcome
 }
@@ -282,17 +282,29 @@ fn drain_worker_step(
     track_overflow_reach: bool,
 ) {
     let refusals = worker.drain_controls(controls);
-    let acks_before = worker.shared.window_acks.load(Ordering::Relaxed);
-    let overflows_before = worker.shared.inbox_overflows.load(Ordering::Relaxed);
+    let acks_before = worker.shared.counters.window_acks.load(Ordering::Relaxed);
+    let overflows_before = worker
+        .shared
+        .counters
+        .inbox_overflows
+        .load(Ordering::Relaxed);
 
     let _ = worker.drain_events(batch);
 
     worker.apply_refusals(&refusals);
-    let acks_after = worker.shared.window_acks.load(Ordering::Relaxed);
-    let overflows_after = worker.shared.inbox_overflows.load(Ordering::Relaxed);
+    let acks_after = worker.shared.counters.window_acks.load(Ordering::Relaxed);
+    let overflows_after = worker
+        .shared
+        .counters
+        .inbox_overflows
+        .load(Ordering::Relaxed);
     if overflows_after > overflows_before && acks_after > acks_before {
         if mutants.leak_overflow_ack {
-            worker.shared.window_acks.fetch_sub(1, Ordering::Relaxed);
+            worker
+                .shared
+                .counters
+                .window_acks
+                .fetch_sub(1, Ordering::Relaxed);
         }
         if track_overflow_reach {
             rt.sometimes("overflow_dropped_live_cells", true);
@@ -366,12 +378,12 @@ fn run_worker_live_ack_conservation_trial(
         }
         worker.inbox.adopt(early);
         drain_worker_step(&mut worker, &mut controls, &mut batch, mutants, rt, true);
-        if shared.inbox_overflows.load(Ordering::Relaxed) > 0 {
+        if shared.counters.inbox_overflows.load(Ordering::Relaxed) > 0 {
             rt.sometimes("adopted_early_overflow", true);
         }
         if !rt.always(
             "acks_never_exceed_pushed",
-            shared.window_acks.load(Ordering::Relaxed) <= total_live_pushed,
+            shared.counters.window_acks.load(Ordering::Relaxed) <= total_live_pushed,
         ) {
             return false;
         }
@@ -405,7 +417,8 @@ fn run_worker_live_ack_conservation_trial(
                         cols,
                         rows,
                         worker
-                            .cells_state
+                            .cells
+                            .state
                             .last_frame_id
                             .map_or(next_frame_id, |f| f + 1),
                         if fault_mask.enabled(0) || tape.pick(3) == 0 {
@@ -417,14 +430,15 @@ fn run_worker_live_ack_conservation_trial(
                     1 => (
                         cols,
                         rows,
-                        worker.cells_state.last_frame_id.map_or(5, |f| f + 3),
+                        worker.cells.state.last_frame_id.map_or(5, |f| f + 3),
                         0,
                     ),
                     2 => (
                         cols + 1,
                         rows,
                         worker
-                            .cells_state
+                            .cells
+                            .state
                             .last_frame_id
                             .map_or(next_frame_id, |f| f + 1),
                         0,
@@ -433,7 +447,8 @@ fn run_worker_live_ack_conservation_trial(
                         cols,
                         rows,
                         worker
-                            .cells_state
+                            .cells
+                            .state
                             .last_frame_id
                             .map_or(next_frame_id, |f| f + 1),
                         0,
@@ -492,13 +507,13 @@ fn run_worker_live_ack_conservation_trial(
             // Connection lifecycle + lag + metadata events.
             5 => match tape.pick(4) {
                 0 => {
-                    if worker.conn_state.is_live() {
+                    if worker.link.conn_state.is_live() {
                         assert!(worker.inbox.push_unbounded(Event::Reconnecting {
                             planned: false,
                             code: None,
                             reason: format!("reconn-{step}"),
                         }));
-                    } else if worker.pending_live.is_none() {
+                    } else if worker.link.pending_live.is_none() {
                         assert!(worker.inbox.push_unbounded(Event::Reconnected {
                             restart: false,
                             instance: Some("inst".to_owned()),
@@ -563,7 +578,7 @@ fn run_worker_live_ack_conservation_trial(
                             true,
                         );
                     }
-                    if !worker.gap.wanted && !worker.cells_state.awaiting_resync && times > 1 {
+                    if !worker.gap.wanted && !worker.cells.state.awaiting_resync && times > 1 {
                         rt.sometimes("gap_exhausted_by_repaint_failed", true);
                     }
                 }
@@ -578,16 +593,16 @@ fn run_worker_live_ack_conservation_trial(
                 drain_worker_step(&mut worker, &mut controls, &mut batch, mutants, rt, true);
                 if !rt.always(
                     "all_live_frames_conserved_at_drain",
-                    shared.window_acks.load(Ordering::Relaxed) == total_live_pushed,
+                    shared.counters.window_acks.load(Ordering::Relaxed) == total_live_pushed,
                 ) {
                     return false;
                 }
 
                 let not_may_paint = !worker.may_paint();
                 let pending_live_only =
-                    worker.pending_live.is_some() && !worker.conn_state.is_live();
-                let awaiting_resync = worker.cells_state.awaiting_resync;
-                let acks_before_probe = shared.window_acks.load(Ordering::Relaxed);
+                    worker.link.pending_live.is_some() && !worker.link.conn_state.is_live();
+                let awaiting_resync = worker.cells.state.awaiting_resync;
+                let acks_before_probe = shared.counters.window_acks.load(Ordering::Relaxed);
                 let delta_payload =
                     encode_worker_cells_frame(next_frame_id, seq, cols, rows, 0, "branch-probe", 0);
                 next_frame_id += 1;
@@ -598,7 +613,7 @@ fn run_worker_live_ack_conservation_trial(
                     payload: delta_payload,
                 }));
                 drain_worker_step(&mut worker, &mut controls, &mut batch, mutants, rt, true);
-                let acks_after_probe = shared.window_acks.load(Ordering::Relaxed);
+                let acks_after_probe = shared.counters.window_acks.load(Ordering::Relaxed);
                 if acks_after_probe == acks_before_probe + 1 {
                     rt.sometimes("acked_while_not_may_paint", not_may_paint);
                     rt.sometimes("acked_delta_while_pending_live", pending_live_only);
@@ -621,7 +636,7 @@ fn run_worker_live_ack_conservation_trial(
 
         if !rt.always(
             "acks_never_exceed_pushed",
-            shared.window_acks.load(Ordering::Relaxed) <= total_live_pushed,
+            shared.counters.window_acks.load(Ordering::Relaxed) <= total_live_pushed,
         ) {
             return false;
         }
@@ -657,13 +672,13 @@ fn run_worker_live_ack_conservation_trial(
 
     if !rt.always(
         "acks_never_exceed_pushed",
-        shared.window_acks.load(Ordering::Relaxed) <= total_live_pushed,
+        shared.counters.window_acks.load(Ordering::Relaxed) <= total_live_pushed,
     ) {
         return false;
     }
     rt.always(
         "all_live_frames_conserved_at_drain",
-        shared.window_acks.load(Ordering::Relaxed) == total_live_pushed,
+        shared.counters.window_acks.load(Ordering::Relaxed) == total_live_pushed,
     )
 }
 
@@ -728,7 +743,7 @@ fn run_worker_view_no_ack_trial(
         drain_worker_step(&mut worker, &mut controls, &mut batch, mutants, rt, false);
         if !rt.always(
             "acks_equal_live_only",
-            shared.window_acks.load(Ordering::Relaxed) == total_live_pushed,
+            shared.counters.window_acks.load(Ordering::Relaxed) == total_live_pushed,
         ) {
             return false;
         }
@@ -750,8 +765,8 @@ fn run_worker_view_no_ack_trial(
                 );
                 drain_worker_step(&mut worker, &mut controls, &mut batch, mutants, rt, false);
                 let not_may_paint = !worker.may_paint();
-                let awaiting_resync = worker.cells_state.awaiting_resync;
-                let acks_before = shared.window_acks.load(Ordering::Relaxed);
+                let awaiting_resync = worker.cells.state.awaiting_resync;
+                let acks_before = shared.counters.window_acks.load(Ordering::Relaxed);
                 let payload = encode_worker_cells_frame(
                     1,
                     seq,
@@ -775,7 +790,7 @@ fn run_worker_view_no_ack_trial(
                 if mutants.ack_view_frame {
                     worker.ack_cells(1);
                 }
-                let acks_after = shared.window_acks.load(Ordering::Relaxed);
+                let acks_after = shared.counters.window_acks.load(Ordering::Relaxed);
                 if !rt.always("view_never_acks", acks_after == acks_before) {
                     return false;
                 }
@@ -794,7 +809,7 @@ fn run_worker_view_no_ack_trial(
                     false,
                 );
                 drain_worker_step(&mut worker, &mut controls, &mut batch, mutants, rt, false);
-                let acks_before = shared.window_acks.load(Ordering::Relaxed);
+                let acks_before = shared.counters.window_acks.load(Ordering::Relaxed);
                 let mut truncated_view = encode_worker_cells_frame(
                     1,
                     seq,
@@ -819,7 +834,7 @@ fn run_worker_view_no_ack_trial(
                     rt,
                     false,
                 );
-                let acks_after = shared.window_acks.load(Ordering::Relaxed);
+                let acks_after = shared.counters.window_acks.load(Ordering::Relaxed);
                 if !rt.always("view_never_acks", acks_after == acks_before) {
                     return false;
                 }
@@ -836,7 +851,7 @@ fn run_worker_view_no_ack_trial(
                     false,
                 );
                 drain_worker_step(&mut worker, &mut controls, &mut batch, mutants, rt, false);
-                let acks_before = shared.window_acks.load(Ordering::Relaxed);
+                let acks_before = shared.counters.window_acks.load(Ordering::Relaxed);
                 let v1 = encode_worker_cells_frame(
                     1,
                     seq,
@@ -876,7 +891,7 @@ fn run_worker_view_no_ack_trial(
                     false,
                 );
                 drain_worker_step(&mut worker, &mut controls, &mut batch, mutants, rt, false);
-                let acks_after = shared.window_acks.load(Ordering::Relaxed);
+                let acks_after = shared.counters.window_acks.load(Ordering::Relaxed);
                 if !rt.always("view_never_acks", acks_after == acks_before) {
                     return false;
                 }
@@ -928,7 +943,7 @@ fn run_worker_view_no_ack_trial(
                         awaiting_unsuspend: false,
                     });
                 } else {
-                    worker.cells_state.on_frames_dropped();
+                    worker.cells.state.on_frames_dropped();
                 }
             }
             // Drain step.
@@ -943,7 +958,7 @@ fn run_worker_view_no_ack_trial(
     drain_worker_step(&mut worker, &mut controls, &mut batch, mutants, rt, false);
     if !rt.always(
         "acks_equal_live_only",
-        shared.window_acks.load(Ordering::Relaxed) == total_live_pushed,
+        shared.counters.window_acks.load(Ordering::Relaxed) == total_live_pushed,
     ) {
         return false;
     }
@@ -959,7 +974,7 @@ fn run_worker_view_no_ack_trial(
             ended: None,
         }));
     }
-    let acks_before_closed_view = shared.window_acks.load(Ordering::Relaxed);
+    let acks_before_closed_view = shared.counters.window_acks.load(Ordering::Relaxed);
     let trailing_view = encode_worker_cells_frame(
         1,
         seq + 10,
@@ -975,7 +990,7 @@ fn run_worker_view_no_ack_trial(
     }));
     drain_worker_until_empty(&mut worker, &mut controls, &mut batch, mutants, rt, false);
     drain_worker_step(&mut worker, &mut controls, &mut batch, mutants, rt, false);
-    let acks_after_closed_view = shared.window_acks.load(Ordering::Relaxed);
+    let acks_after_closed_view = shared.counters.window_acks.load(Ordering::Relaxed);
     if !rt.always(
         "view_never_acks",
         acks_after_closed_view == acks_before_closed_view,
@@ -1166,14 +1181,14 @@ fn run_worker_clear_hold_trial(
             // 0. Non-lifecycle blank clear frame (same-size FULL or DELTA emptying row 0).
             0 => {
                 let was_visible = worker.visible();
-                let uses_sync_before = worker.uses_sync_frames;
+                let uses_sync_before = worker.hold.uses_sync_frames;
                 let prev_sync = worker.sync_active();
                 let prev_working_has_text = screen_text::has_visible_text(&worker.working_screen);
                 let prev_pub_has_text = published_has_visible_text(&shared);
-                let was_clear_hold = worker.clear_awaits_frame;
+                let was_clear_hold = worker.hold.clear_awaits_frame;
 
                 let use_full = tape.bool();
-                let is_lifecycle = use_full && worker.unsuspend_screen_due;
+                let is_lifecycle = use_full && worker.hold.unsuspend_screen_due;
                 let fid = if use_full { 1 } else { next_frame_id };
                 let with_uses_sync = fault_mask.enabled(3) && tape.pick(4) == 2;
                 let mut flags = if use_full { cells_flags::FULL } else { 0 };
@@ -1196,7 +1211,7 @@ fn run_worker_clear_hold_trial(
                     let dec = step_real_worker_publish(&mut worker, now, mutants);
                     // Must NEVER publish the blank screen right away (WaitUntil, or PublishedMeta
                     // leaving `published.screen` intact with visible text!).
-                    let held_ok = worker.clear_awaits_frame
+                    let held_ok = worker.hold.clear_awaits_frame
                         && !matches!(dec, PublishStepOutcome::PublishedScreen)
                         && (!prev_pub_has_text || published_has_visible_text(&shared));
                     if !rt.always("clear_hold_blocks_blank_flash", held_ok) {
@@ -1246,7 +1261,7 @@ fn run_worker_clear_hold_trial(
                         rt.sometimes(
                             "post_timeout_plain_clear_publishes_immediately",
                             dec == PublishStepOutcome::PublishedScreen
-                                && !worker.clear_awaits_frame,
+                                && !worker.hold.clear_awaits_frame,
                         );
                     }
                     if dec == PublishStepOutcome::PublishedScreen {
@@ -1257,7 +1272,7 @@ fn run_worker_clear_hold_trial(
             }
             // 1. Plain redraw frame (`USES_SYNC = 0, SYNC_ACTIVE = 0`) with visible text.
             1 => {
-                let was_clear_hold = worker.clear_awaits_frame;
+                let was_clear_hold = worker.hold.clear_awaits_frame;
                 let was_sync = worker.sync_active();
                 let was_visible = worker.visible();
                 let in_resize_hold =
@@ -1272,7 +1287,7 @@ fn run_worker_clear_hold_trial(
                 let dec = step_real_worker_publish(&mut worker, now, mutants);
                 if was_clear_hold {
                     let immediate_expected = was_visible && !in_resize_hold;
-                    let ok = !worker.clear_awaits_frame
+                    let ok = !worker.hold.clear_awaits_frame
                         && (!immediate_expected
                             || (dec == PublishStepOutcome::PublishedScreen
                                 && published_has_visible_text(&shared)));
@@ -1306,7 +1321,7 @@ fn run_worker_clear_hold_trial(
             }
             // 2. Atomic `USES_SYNC` redraw with visible text (`SYNC_ACTIVE = 0`).
             2 => {
-                let was_clear_hold = worker.clear_awaits_frame;
+                let was_clear_hold = worker.hold.clear_awaits_frame;
                 let was_visible = worker.visible();
                 let line = format!("{}{}", "U".repeat(36), step % 10);
                 let use_full = tape.bool();
@@ -1318,7 +1333,7 @@ fn run_worker_clear_hold_trial(
                 worker.on_cells_at(&payload, now);
 
                 if was_clear_hold && !worker.sync_active() {
-                    let released = !worker.clear_awaits_frame;
+                    let released = !worker.hold.clear_awaits_frame;
                     let dec = step_real_worker_publish(&mut worker, now, mutants);
                     let ok = released
                         && (!was_visible
@@ -1376,7 +1391,7 @@ fn run_worker_clear_hold_trial(
                     }
                     rt.sometimes(
                         "meta_published_during_clear_hold",
-                        worker.clear_awaits_frame,
+                        worker.hold.clear_awaits_frame,
                     );
                 } else if dec == PublishStepOutcome::PublishedScreen {
                     clear_hold_armed_at = None;
@@ -1385,14 +1400,14 @@ fn run_worker_clear_hold_trial(
             }
             // 4. Resize (`note_resize` + `on_state_at` + optional immediate resized `CELLS (FULL)`).
             4 => {
-                let was_clear_hold = worker.clear_awaits_frame;
+                let was_clear_hold = worker.hold.clear_awaits_frame;
                 let was_visible = worker.visible();
                 let next_cols = if cols == 80 { 96 } else { 80 };
                 let next_rows = if rows == 24 { 28 } else { 24 };
                 state_ver += 1;
                 worker.coalescer.note_resize(now);
-                worker.text_at_resize = worker.text_weight();
-                worker.output_since_resize_ask = false;
+                worker.hold.text_at_resize = worker.text_weight();
+                worker.hold.output_since_resize_ask = false;
                 worker.on_state_at(
                     make_worker_state_event(state_ver, next_cols, next_rows, false),
                     now,
@@ -1410,7 +1425,7 @@ fn run_worker_clear_hold_trial(
                     worker.on_cells_at(&payload, now);
                     let dec = step_real_worker_publish(&mut worker, now, mutants);
                     if was_visible {
-                        let ok = !worker.clear_awaits_frame
+                        let ok = !worker.hold.clear_awaits_frame
                             && dec == PublishStepOutcome::PublishedScreen
                             && published_has_visible_text(&shared);
                         if !rt.always("redraw_releases_clear_hold_immediately", ok) {
@@ -1483,7 +1498,7 @@ fn run_worker_clear_hold_trial(
                 } else {
                     let awaiting_unsuspend = tape.bool();
                     worker.on_visibility(true, awaiting_unsuspend);
-                    if !rt.always("hidden_never_arms_hold", !worker.clear_awaits_frame) {
+                    if !rt.always("hidden_never_arms_hold", !worker.hold.clear_awaits_frame) {
                         return false;
                     }
                     if awaiting_unsuspend && tape.bool() {
@@ -1519,7 +1534,7 @@ fn run_worker_clear_hold_trial(
                 };
                 clock_ms += dt;
                 let later = at(clock_ms);
-                let was_clear_hold = worker.clear_awaits_frame;
+                let was_clear_hold = worker.hold.clear_awaits_frame;
                 let was_sync = worker.sync_active();
                 let clear_past_due = clear_hold_armed_at
                     .is_some_and(|armed| clock_ms >= armed + WORKER_SYNC_TIMEOUT_MS)
@@ -1531,8 +1546,8 @@ fn run_worker_clear_hold_trial(
                 let dec = step_real_worker_publish(&mut worker, later, mutants);
                 if worker.visible() && clear_past_due {
                     let released_ok = dec == PublishStepOutcome::PublishedScreen
-                        && !worker.clear_awaits_frame
-                        && (was_sync || !worker.uses_sync_frames);
+                        && !worker.hold.clear_awaits_frame
+                        && (was_sync || !worker.hold.uses_sync_frames);
                     if !rt.always("never_stalls_past_timeout", released_ok) {
                         return false;
                     }
@@ -1547,7 +1562,7 @@ fn run_worker_clear_hold_trial(
                     sync_hold_armed_at = None;
                     rt.sometimes("sync_active_released_by_timeout", was_sync);
                 } else if dec == PublishStepOutcome::PublishedScreen {
-                    if was_clear_hold && !worker.clear_awaits_frame {
+                    if was_clear_hold && !worker.hold.clear_awaits_frame {
                         clear_hold_timed_out_once = true;
                         rt.sometimes("clear_hold_released_by_timeout", true);
                     }
@@ -1563,14 +1578,14 @@ fn run_worker_clear_hold_trial(
     if worker.visible() && (clear_hold_armed_at.is_some() || sync_hold_armed_at.is_some()) {
         clock_ms += WORKER_SYNC_TIMEOUT_MS + WORKER_RESIZE_MAX_MS;
         let end_now = at(clock_ms);
-        let was_clear = worker.clear_awaits_frame;
+        let was_clear = worker.hold.clear_awaits_frame;
         let was_sync = worker.sync_active();
         let dec = step_real_worker_publish(&mut worker, end_now, mutants);
         let drained_ok = matches!(
             dec,
             PublishStepOutcome::PublishedScreen | PublishStepOutcome::Idle(_)
-        ) && !worker.clear_awaits_frame
-            && (!was_clear || was_sync || !worker.uses_sync_frames);
+        ) && !worker.hold.clear_awaits_frame
+            && (!was_clear || was_sync || !worker.hold.uses_sync_frames);
         if !rt.always("never_stalls_past_timeout", drained_ok) {
             return false;
         }
@@ -1672,7 +1687,7 @@ fn step_publish_flushes_held_screen_and_exits_when_inbox_closes() {
         worker2.step_publish(true, t0),
         PublishStepOutcome::Idle(None)
     );
-    worker2.closed = true;
+    worker2.meta.closed = true;
     assert_eq!(worker2.step_publish(true, t0), PublishStepOutcome::Exit);
 }
 
@@ -1724,7 +1739,7 @@ fn step_publish_wait_until_clamps_to_earlier_grow_repaint_due() {
 
     // Earlier `grow_repaint_due` (10 ms < 40 ms) pulls the `WaitUntil` wake earlier.
     let earlier_grow = t0 + Duration::from_millis(10);
-    worker.grow_repaint_due = Some(earlier_grow);
+    worker.hold.grow_repaint_due = Some(earlier_grow);
     assert_eq!(
         worker.step_publish(true, t0),
         PublishStepOutcome::WaitUntil(earlier_grow)
@@ -1732,7 +1747,7 @@ fn step_publish_wait_until_clamps_to_earlier_grow_repaint_due() {
 
     // Later `grow_repaint_due` (100 ms > 40 ms) never delays the coalescer's earlier deadline.
     let later_grow = t0 + Duration::from_millis(100);
-    worker.grow_repaint_due = Some(later_grow);
+    worker.hold.grow_repaint_due = Some(later_grow);
     assert_eq!(
         worker.step_publish(true, t0),
         PublishStepOutcome::WaitUntil(coalescer_deadline)
