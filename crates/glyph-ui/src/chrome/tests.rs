@@ -1,0 +1,988 @@
+use serde::{Deserialize, Serialize};
+
+use super::*;
+use crate::draw::{UiDrawList, UiHitBox, UiRect};
+use crate::layout::{solve_layout, Edges, Flow, LayoutNode, Walk};
+use crate::theme::ThemeTokens;
+
+fn center_of(rect: [f32; 4]) -> (f32, f32) {
+    (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5)
+}
+
+fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    let eps = 1e-3;
+    a[0] + eps < b[0] + b[2]
+        && b[0] + eps < a[0] + a[2]
+        && a[1] + eps < b[1] + b[3]
+        && b[1] + eps < a[1] + a[3]
+}
+
+fn assert_valid_draw_list(dl: &UiDrawList) {
+    assert!(dl.size.0.is_finite() && dl.size.0 >= 0.0);
+    assert!(dl.size.1.is_finite() && dl.size.1 >= 0.0);
+    let eps = 1e-3;
+    for r in &dl.rects {
+        for v in r.rect {
+            assert!(v.is_finite() && v >= 0.0, "invalid rect: {r:?}");
+        }
+        assert!(
+            r.rect[0] + r.rect[2] <= dl.size.0 + eps,
+            "rect overflows width: {:?} > {}",
+            r.rect,
+            dl.size.0
+        );
+        assert!(
+            r.rect[1] + r.rect[3] <= dl.size.1 + eps,
+            "rect overflows height: {:?} > {}",
+            r.rect,
+            dl.size.1
+        );
+        assert!(r.border_width.is_finite() && r.border_width >= 0.0);
+        assert!(r.radius.is_finite() && r.radius >= 0.0);
+        assert!(r.z.is_finite());
+    }
+    for t in &dl.texts {
+        assert!(t.pos[0].is_finite() && t.pos[0] >= 0.0);
+        assert!(t.pos[1].is_finite() && t.pos[1] >= 0.0);
+        assert!(t.font_px.is_finite() && t.font_px > 0.0);
+        if let Some(mw) = t.max_width {
+            assert!(mw.is_finite() && mw >= 0.0);
+        }
+    }
+    for hb in &dl.hit_boxes {
+        for v in hb.rect {
+            assert!(v.is_finite() && v >= 0.0, "invalid hitbox: {hb:?}");
+        }
+        assert!(hb.rect[0] + hb.rect[2] <= dl.size.0 + eps);
+        assert!(hb.rect[1] + hb.rect[3] <= dl.size.1 + eps);
+    }
+}
+
+#[test]
+fn title_bar_styling_and_tabbed_chips_hit_priority() {
+    let theme = ThemeTokens::dark();
+
+    // Single-window titlebar: app_id badge, title, drag handle, close button.
+    let single = TitleBarModel {
+        window_id: 42,
+        title: "Editor".into(),
+        app_id: "nvim".into(),
+        focused: true,
+        urgent: false,
+        tabs: vec![],
+        status_badge: None,
+        leading_inset: 0.0,
+    };
+    let dl = build_title_bar(&single, 520.0, &theme);
+    assert_valid_draw_list(&dl);
+    // No duplicate full-box focus border around the titlebar; tonal lift + slim left accent cue instead.
+    assert_eq!(dl.rects[0].fill, theme.bg_raised.0);
+    assert_eq!(dl.rects[0].border_width, 0.0);
+    assert!(!dl.rects.iter().any(|r| r.border == theme.border_focused.0));
+    assert!(dl
+        .rects
+        .iter()
+        .any(|r| r.fill == theme.accent.with_alpha(0.78).0 && r.rect[2] <= 3.0));
+    assert!(dl.texts.iter().any(|t| t.text == "nvim"));
+    assert!(dl.texts.iter().any(|t| t.text == "Editor"));
+
+    // Unfocused titlebar drops to quieter recessed surface and muted title without accent stripe.
+    let unfocused = TitleBarModel {
+        focused: false,
+        ..single.clone()
+    };
+    let dl_unfocused = build_title_bar(&unfocused, 520.0, &theme);
+    assert_valid_draw_list(&dl_unfocused);
+    assert_eq!(dl_unfocused.rects[0].fill, theme.bg_bar.with_alpha(0.96).0);
+    assert!(!dl_unfocused
+        .rects
+        .iter()
+        .any(|r| r.fill == theme.accent.with_alpha(0.78).0));
+    let unfoc_title = dl_unfocused
+        .texts
+        .iter()
+        .find(|t| t.text == "Editor")
+        .unwrap();
+    assert_eq!(unfoc_title.color, theme.text_muted.0);
+
+    let close_hb = dl.hit_boxes.iter().find(|h| h.id == "close:42").unwrap();
+    let (cx, cy) = center_of(close_hb.rect);
+    assert_eq!(dl.hit_test(cx, cy), Some("close:42"));
+    assert_eq!(
+        dl.hit_test(120.0, theme.titlebar_height * 0.5),
+        Some("titlebar:42")
+    );
+
+    // Urgent titlebar shows warm coral left accent bar & bottom hairline without a heavy full-box border.
+    let urgent = TitleBarModel {
+        urgent: true,
+        ..single
+    };
+    let dl_urgent = build_title_bar(&urgent, 520.0, &theme);
+    assert_eq!(dl_urgent.rects[0].border_width, 0.0);
+    assert!(dl_urgent
+        .rects
+        .iter()
+        .any(|r| r.fill == theme.border_urgent.0));
+
+    // Tabbed column titlebar: tabs.len() > 1 produces non-overlapping tab chips above drag handle.
+    let tabbed = TitleBarModel {
+        window_id: 10,
+        title: "Column".into(),
+        app_id: "term".into(),
+        focused: true,
+        urgent: false,
+        tabs: vec![
+            (10, "shell-1".into(), false),
+            (11, "shell-2".into(), true),
+            (12, "shell-3".into(), false),
+        ],
+        status_badge: None,
+        leading_inset: 0.0,
+    };
+    let dl_tabs = build_title_bar(&tabbed, 640.0, &theme);
+    assert_valid_draw_list(&dl_tabs);
+
+    let tab_hbs: Vec<&UiHitBox> = dl_tabs
+        .hit_boxes
+        .iter()
+        .filter(|h| h.id.starts_with("tab:"))
+        .collect();
+    assert_eq!(tab_hbs.len(), 3);
+    for i in 0..tab_hbs.len() {
+        for j in (i + 1)..tab_hbs.len() {
+            assert!(!rects_overlap(tab_hbs[i].rect, tab_hbs[j].rect));
+        }
+        let (tx, ty) = center_of(tab_hbs[i].rect);
+        assert_eq!(dl_tabs.hit_test(tx, ty), Some(tab_hbs[i].id.as_str()));
+    }
+    let close_tabbed = dl_tabs
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "close:10")
+        .unwrap();
+    let (ccx, ccy) = center_of(close_tabbed.rect);
+    assert_eq!(dl_tabs.hit_test(ccx, ccy), Some("close:10"));
+    assert!(dl_tabs
+        .rects
+        .iter()
+        .any(|r| r.fill == theme.bg_selected.0 && r.border_width == 0.0));
+}
+
+#[test]
+fn title_bar_status_badge_renders_cleanly_without_overlap_and_preserves_close_hit_priority() {
+    let theme = ThemeTokens::dark();
+    let accent = [0.2, 0.8, 0.5, 1.0];
+
+    // Single-window titlebar with status badge.
+    let model = TitleBarModel {
+        window_id: 42,
+        title: "Editor".into(),
+        app_id: "term".into(),
+        focused: true,
+        urgent: false,
+        tabs: vec![],
+        status_badge: Some(("RUN".into(), accent)),
+        leading_inset: 0.0,
+    };
+    let dl = build_title_bar(&model, 520.0, &theme);
+    assert_valid_draw_list(&dl);
+
+    let badge_rect = dl
+        .rects
+        .iter()
+        .find(|r| r.fill == [0.2, 0.8, 0.5, 0.18] && r.border_width == 0.0)
+        .expect("status badge rect");
+    assert!((badge_rect.z - 0.1).abs() < 1e-6);
+
+    let badge_text = dl
+        .texts
+        .iter()
+        .find(|t| t.text == "RUN")
+        .expect("status badge text");
+    assert_eq!(badge_text.color, [0.2, 0.8, 0.5, 0.95]);
+    assert!(badge_text.pos[0] >= badge_rect.rect[0]);
+    assert!(badge_text.pos[0] <= badge_rect.rect[0] + badge_rect.rect[2]);
+
+    // Close button stays strictly to the right of the badge and retains hit-test priority.
+    let close_hb = dl.hit_boxes.iter().find(|h| h.id == "close:42").unwrap();
+    assert!(!rects_overlap(badge_rect.rect, close_hb.rect));
+    assert!(badge_rect.rect[0] + badge_rect.rect[2] <= close_hb.rect[0] + 1e-3);
+    let (cx, cy) = center_of(close_hb.rect);
+    assert_eq!(dl.hit_test(cx, cy), Some("close:42"));
+
+    // Clicking on the status pill falls through to the titlebar drag handle.
+    let (bx, by) = center_of(badge_rect.rect);
+    assert_eq!(dl.hit_test(bx, by), Some("titlebar:42"));
+
+    // Tabbed titlebar at normal and tight (120px) widths: no overlap with tabs or close button.
+    let wait_accent = [0.95, 0.68, 0.18, 1.0];
+    let tabbed = TitleBarModel {
+        window_id: 10,
+        title: "Column".into(),
+        app_id: "term".into(),
+        focused: true,
+        urgent: false,
+        tabs: vec![
+            (10, "shell-1".into(), false),
+            (11, "shell-2".into(), true),
+            (12, "shell-3".into(), false),
+        ],
+        status_badge: Some(("WAIT".into(), wait_accent)),
+        leading_inset: 0.0,
+    };
+    for width in [640.0, 120.0] {
+        let dl_tabs = build_title_bar(&tabbed, width, &theme);
+        assert_valid_draw_list(&dl_tabs);
+        let pill = dl_tabs
+            .rects
+            .iter()
+            .find(|r| r.fill == [0.95, 0.68, 0.18, 0.18] && r.border_width == 0.0)
+            .expect("tabbed status badge rect");
+        assert!(dl_tabs.texts.iter().any(|t| t.text == "WAIT"));
+
+        let close_hb = dl_tabs
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "close:10")
+            .unwrap();
+        assert!(!rects_overlap(pill.rect, close_hb.rect));
+        let (ccx, ccy) = center_of(close_hb.rect);
+        assert_eq!(dl_tabs.hit_test(ccx, ccy), Some("close:10"));
+
+        for hb in dl_tabs
+            .hit_boxes
+            .iter()
+            .filter(|h| h.id.starts_with("tab:"))
+        {
+            assert!(
+                !rects_overlap(pill.rect, hb.rect),
+                "badge {:?} overlapped tab {:?} at width {width}",
+                pill.rect,
+                hb.rect
+            );
+        }
+    }
+}
+
+#[test]
+fn title_bar_status_badge_omitted_on_narrow_width_and_empty_label() {
+    let theme = ThemeTokens::dark();
+    let accent = [0.2, 0.8, 0.5, 1.0];
+
+    let base = TitleBarModel {
+        window_id: 7,
+        title: "Narrow".into(),
+        app_id: "term".into(),
+        focused: true,
+        urgent: false,
+        tabs: vec![],
+        status_badge: None,
+        leading_inset: 0.0,
+    };
+    let with_badge = TitleBarModel {
+        status_badge: Some(("RUN".into(), accent)),
+        ..base.clone()
+    };
+    let with_empty = TitleBarModel {
+        status_badge: Some((String::new(), accent)),
+        ..base.clone()
+    };
+
+    // Narrow width (< 120px) omits badge gracefully and matches None identically.
+    let dl_narrow_badge = build_title_bar(&with_badge, 90.0, &theme);
+    let dl_narrow_none = build_title_bar(&base, 90.0, &theme);
+    assert_valid_draw_list(&dl_narrow_badge);
+    assert!(!dl_narrow_badge.texts.iter().any(|t| t.text == "RUN"));
+    assert_eq!(dl_narrow_badge, dl_narrow_none);
+
+    // Empty badge label renders bit-for-bit identically to None.
+    let dl_empty = build_title_bar(&with_empty, 520.0, &theme);
+    let dl_none = build_title_bar(&base, 520.0, &theme);
+    assert_valid_draw_list(&dl_empty);
+    assert_eq!(dl_empty, dl_none);
+
+    // Non-finite color channels are sanitized without panicking.
+    let bad_color = TitleBarModel {
+        status_badge: Some(("RUN".into(), [f32::NAN, f32::INFINITY, -2.0, 1.0])),
+        ..base
+    };
+    let dl_bad = build_title_bar(&bad_color, 300.0, &theme);
+    assert_valid_draw_list(&dl_bad);
+}
+
+#[test]
+fn minimap_scales_viewport_outline_and_windows_proportionally() {
+    let theme = ThemeTokens::dark();
+    let model = MinimapModel {
+        workspaces: vec![MinimapWorkspace {
+            workspace_id: 7,
+            name: "main".into(),
+            active: true,
+            view_offset: 1000.0,
+            view_width: 1000.0,
+            windows: vec![
+                MinimapWindow {
+                    window_id: 101,
+                    rect: [0.0, 0.0, 1000.0, 1000.0],
+                    focused: false,
+                    urgent: false,
+                },
+                MinimapWindow {
+                    window_id: 102,
+                    rect: [1000.0, 0.0, 1000.0, 1000.0],
+                    focused: true,
+                    urgent: false,
+                },
+                MinimapWindow {
+                    window_id: 103,
+                    rect: [2000.0, 0.0, 2000.0, 1000.0],
+                    focused: false,
+                    urgent: true,
+                },
+            ],
+        }],
+    };
+
+    let dl = build_minimap(&model, (320.0, 96.0), &theme);
+    assert_valid_draw_list(&dl);
+
+    let w1 = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "minimap:win:101")
+        .unwrap();
+    let w2 = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "minimap:win:102")
+        .unwrap();
+    let w3 = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "minimap:win:103")
+        .unwrap();
+
+    // Proportional horizontal scaling: w3 (2000px) is 2x w1 (1000px).
+    assert!(((w3.rect[2] / w1.rect[2]) - 2.0).abs() < 0.05);
+    assert!((w1.rect[2] - w2.rect[2]).abs() < 0.05);
+
+    // Viewport outline in accent color matches window 2's `[1000..2000]` span.
+    let vp_rect = dl
+        .rects
+        .iter()
+        .find(|r| r.border == theme.accent.0)
+        .expect("viewport outline rect");
+    assert!((vp_rect.rect[0] - w2.rect[0]).abs() < 0.5);
+    assert!((vp_rect.rect[2] - w2.rect[2]).abs() < 0.5);
+
+    // Urgent & focused window colors present.
+    assert!(dl.rects.iter().any(|r| r.border == theme.border_urgent.0));
+    assert!(dl.rects.iter().any(|r| r.border == theme.border_focused.0));
+
+    // Hit testing window hits window id; hitting workspace label hits workspace id.
+    let (wx, wy) = center_of(w2.rect);
+    assert_eq!(dl.hit_test(wx, wy), Some("minimap:win:102"));
+    let ws_hb = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "minimap:ws:7")
+        .unwrap();
+    assert_eq!(
+        dl.hit_test(ws_hb.rect[0] + 6.0, ws_hb.rect[1] + ws_hb.rect[3] * 0.5),
+        Some("minimap:ws:7")
+    );
+}
+
+#[test]
+fn palette_height_for_rows_fits_exactly_that_many_rows() {
+    for theme in [ThemeTokens::dark(), ThemeTokens::high_contrast()] {
+        let model = PaletteModel {
+            query: "rename".into(),
+            entries: (0..5)
+                .map(|i| PaletteEntry::Item {
+                    index: i,
+                    label: format!("Row {i}"),
+                    category: String::new(),
+                    shortcut: String::new(),
+                })
+                .collect(),
+            selected: 0,
+            ..PaletteModel::default()
+        };
+        for rows in 1..=3 {
+            let h = palette_height_for_rows(rows, &theme);
+            let sized = PaletteModel {
+                card_height: h,
+                ..model.clone()
+            };
+            let metrics = crate::palette::palette_list_metrics(&sized, (1280.0, 720.0), &theme);
+            assert!(metrics.viewport_rect[3] > 0.0);
+            let dl = build_palette(&sized, (1280.0, 720.0), &theme);
+            assert_valid_draw_list(&dl);
+        }
+    }
+}
+
+#[test]
+fn palette_renders_query_selected_row_shortcuts_and_scroll_window() {
+    let theme = ThemeTokens::dark();
+    let model = PaletteModel {
+        query: "split".into(),
+        entries: vec![
+            PaletteEntry::Item {
+                index: 0,
+                label: "Split Horizontal".into(),
+                category: "Windows & Layout".into(),
+                shortcut: "Mod+H".into(),
+            },
+            PaletteEntry::Item {
+                index: 1,
+                label: "Split Vertical".into(),
+                category: "Windows & Layout".into(),
+                shortcut: "Mod+V".into(),
+            },
+            PaletteEntry::Item {
+                index: 2,
+                label: "Toggle Overview".into(),
+                category: "View & Workspaces".into(),
+                shortcut: "Mod+O".into(),
+            },
+        ],
+        selected: 1,
+        filtered_count: 3,
+        total_count: 3,
+        show_category_tags: true,
+        ..PaletteModel::default()
+    };
+
+    let dl = build_palette(&model, (1280.0, 720.0), &theme);
+    assert_valid_draw_list(&dl);
+    assert!(dl.texts.iter().any(|t| t.text == "split"));
+    assert_eq!(dl.clips.len(), 1);
+    assert!(dl.clips[0].texts.iter().any(|t| t.text == "Split Vertical"));
+    assert!(dl.clips[0].texts.iter().any(|t| t.text == "Mod+V"));
+
+    // Selected row highlighted with borderless tonal `bg_selected` + left accent pip.
+    let selected_rows: Vec<&UiRect> = dl.clips[0]
+        .rects
+        .iter()
+        .filter(|r| r.fill[..3] == theme.bg_selected.0[..3])
+        .collect();
+    assert_eq!(selected_rows.len(), 1);
+
+    // Each row has its own palette:<index> hit box.
+    for idx in 0..3 {
+        let id = format!("palette:{idx}");
+        let hb = dl.hit_boxes.iter().find(|h| h.id == id).expect(&id);
+        let (cx, cy) = center_of(hb.rect);
+        assert_eq!(dl.hit_test(cx, cy), Some(id.as_str()));
+    }
+
+    // Scrolling down brings item 10 cleanly into the clipped viewport.
+    let mut long_model = PaletteModel {
+        query: "cmd".into(),
+        entries: (0..18)
+            .map(|i| PaletteEntry::Item {
+                index: i,
+                label: format!("Command {i}"),
+                category: "Apps & Stage".into(),
+                shortcut: format!("Alt+{i}"),
+            })
+            .collect(),
+        selected: 10,
+        card_height: 260.0,
+        ..PaletteModel::default()
+    };
+    let metrics = crate::palette::palette_list_metrics(&long_model, (1280.0, 720.0), &theme);
+    let (y0, _) = metrics.item_y_span(10).expect("item 10 span");
+    long_model.scroll_px = (y0 - 20.0).clamp(0.0, metrics.max_scroll_px);
+    let dl_long = build_palette(&long_model, (1280.0, 720.0), &theme);
+    assert_valid_draw_list(&dl_long);
+    let sel_hb = dl_long
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "palette:10")
+        .expect("scrolled selected row visible");
+    let (sx, sy) = center_of(sel_hb.rect);
+    assert_eq!(dl_long.hit_test(sx, sy), Some("palette:10"));
+}
+
+#[test]
+fn tiny_and_degenerate_viewports_never_emit_nan_or_negative_rects() {
+    let theme = ThemeTokens::dark();
+    let title = TitleBarModel {
+        window_id: 1,
+        title: "Tiny".into(),
+        app_id: "app".into(),
+        focused: true,
+        urgent: false,
+        tabs: vec![(1, "A".into(), true), (2, "B".into(), false)],
+        status_badge: None,
+        leading_inset: 0.0,
+    };
+    let minimap = MinimapModel {
+        workspaces: vec![MinimapWorkspace {
+            workspace_id: 1,
+            name: "ws".into(),
+            active: true,
+            view_offset: 0.0,
+            view_width: 1000.0,
+            windows: vec![MinimapWindow {
+                window_id: 1,
+                rect: [0.0, 0.0, 500.0, 500.0],
+                focused: true,
+                urgent: false,
+            }],
+        }],
+    };
+    let palette = PaletteModel {
+        query: "q".into(),
+        entries: vec![PaletteEntry::Item {
+            index: 0,
+            label: "Run".into(),
+            category: String::new(),
+            shortcut: "Enter".into(),
+        }],
+        selected: 0,
+        ..PaletteModel::default()
+    };
+
+    for (w, h) in [
+        (0.0, 0.0),
+        (1.0, 1.0),
+        (6.0, 6.0),
+        (20.0, 10.0),
+        (-10.0, -5.0),
+        (f32::NAN, f32::INFINITY),
+    ] {
+        assert_valid_draw_list(&build_title_bar(&title, w, &theme));
+        assert_valid_draw_list(&build_minimap(&minimap, (w, h), &theme));
+        assert_valid_draw_list(&build_palette(&palette, (w, h), &theme));
+    }
+}
+
+fn perf_model() -> PerfHudModel {
+    PerfHudModel {
+        fps: 59.94,
+        frame_p50_ms: 4.2,
+        frame_p95_ms: 9.81,
+        frame_max_ms: 21.5,
+        jank20: 2,
+        wake_hz: 61.0,
+        phase_ms: vec![
+            ("input".into(), 0.2),
+            ("wm".into(), 0.4),
+            ("wayland".into(), 1.1),
+            ("upload".into(), 0.8),
+            ("plan".into(), 0.6),
+            ("encode".into(), 0.3),
+            ("present".into(), 2.0),
+        ],
+        gpu_passes_ms: vec![("stage_world".into(), 1.25), ("stage_hud".into(), 0.12)],
+        rss_mib: 412.0,
+        vram_used_mib: Some(900.0),
+        vram_budget_mib: Some(32_000.0),
+        window_count: 4,
+        gpu_textures: 6,
+        dmabuf_frames: 120,
+        shm_frames: 30,
+        config_gen: 3,
+        shader_gen: 7,
+        notices: vec![("stage_quad.wgsl: parse error".into(), [1.0, 0.3, 0.2, 1.0])],
+    }
+}
+
+#[test]
+fn perf_hud_floats_top_right_with_every_section_and_a_close_button() {
+    let theme = ThemeTokens::dark();
+    let bounds = (1920.0, 1080.0);
+    let dl = build_perf_hud(&perf_model(), bounds, &theme);
+    assert_valid_draw_list(&dl);
+    assert_eq!(dl.size, bounds);
+
+    let card = dl.rects[0].rect;
+    assert!(
+        (card[0] + card[2] - (bounds.0 - 12.0)).abs() < 1e-3,
+        "{card:?}"
+    );
+    assert!((card[1] - 12.0).abs() < 1e-3, "{card:?}");
+    assert!((card[2] - PERF_HUD_WIDTH).abs() < 1e-3, "{card:?}");
+    for r in &dl.rects {
+        let inside = r.rect[0] >= card[0] - 1e-3
+            && r.rect[1] >= card[1] - 1e-3
+            && r.rect[0] + r.rect[2] <= card[0] + card[2] + 1e-3
+            && r.rect[1] + r.rect[3] <= card[1] + card[3] + 1e-3;
+        assert!(inside, "{:?} escapes the card {card:?}", r.rect);
+    }
+
+    let texts: Vec<&str> = dl.texts.iter().map(|t| t.text.as_str()).collect();
+    for want in [
+        "STAGE PERF",
+        "FPS 59.9  jank20: 2  wake: 61/s",
+        "p50 4.20  p95 9.81  max 21.50 ms",
+        "present",
+        "stage_world",
+        "RSS 412 MiB  VRAM 900/32000 MiB",
+        "win: 4  tex: 6  dma: 120  shm: 30",
+        "cfg#3  shd#7",
+        "stage_quad.wgsl: parse error",
+    ] {
+        assert!(texts.contains(&want), "missing {want:?} in {texts:?}");
+    }
+    assert_eq!(dl.hit_test_close(), Some("close_perf_hud"));
+}
+
+impl UiDrawList {
+    /// Hit-test the centre of the `close_perf_hud` box (test helper).
+    fn hit_test_close(&self) -> Option<&str> {
+        let hb = self.hit_boxes.iter().find(|h| h.id == "close_perf_hud")?;
+        let (x, y) = center_of(hb.rect);
+        self.hit_test(x, y)
+    }
+}
+
+#[test]
+fn perf_hud_bars_are_proportional_and_survive_hostile_numbers() {
+    let theme = ThemeTokens::dark();
+    let mut model = perf_model();
+    model.phase_ms = vec![("a".into(), 1.0), ("b".into(), 3.0)];
+    model.gpu_passes_ms.clear();
+    model.notices.clear();
+    let dl = build_perf_hud(&model, (1280.0, 720.0), &theme);
+    assert_valid_draw_list(&dl);
+    // Bars: (track, fill) pairs at z 0.1 / 0.15; fills are 1/4 and 3/4 of their tracks.
+    let tracks: Vec<[f32; 4]> = dl
+        .rects
+        .iter()
+        .filter(|r| (r.z - 0.1).abs() < 1e-6 && r.border_width == 0.0)
+        .map(|r| r.rect)
+        .collect();
+    let fills: Vec<[f32; 4]> = dl
+        .rects
+        .iter()
+        .filter(|r| (r.z - 0.15).abs() < 1e-6)
+        .map(|r| r.rect)
+        .collect();
+    assert_eq!((tracks.len(), fills.len()), (2, 2), "{:?}", dl.rects);
+    assert!((fills[0][2] / tracks[0][2] - 0.25).abs() < 1e-3);
+    assert!((fills[1][2] / tracks[1][2] - 0.75).abs() < 1e-3);
+    assert!(!dl.texts.iter().any(|t| t.text.contains("GPU passes")));
+
+    model.fps = f64::NAN;
+    model.frame_max_ms = f64::INFINITY;
+    model.rss_mib = -5.0;
+    model.phase_ms = vec![("nan".into(), f64::NAN), ("neg".into(), -1.0)];
+    model.notices = vec![("bad colour".into(), [f32::NAN, 2.0, -1.0, 1.0])];
+    let dl = build_perf_hud(&model, (1280.0, 720.0), &theme);
+    assert_valid_draw_list(&dl);
+    for r in &dl.rects {
+        assert!(
+            r.fill.iter().chain(&r.border).all(|c| c.is_finite()),
+            "{r:?}"
+        );
+    }
+    assert!(dl.texts.iter().any(|t| t.text.starts_with("FPS 0.0")));
+}
+
+#[test]
+fn perf_hud_degenerate_and_tiny_bounds_stay_inside_or_empty() {
+    let theme = ThemeTokens::dark();
+    let model = perf_model();
+    for bounds in [
+        (0.0, 0.0),
+        (-10.0, 500.0),
+        (f32::NAN, f32::INFINITY),
+        (40.0, 40.0),
+        (60.0, 50.0),
+    ] {
+        let dl = build_perf_hud(&model, bounds, &theme);
+        assert_valid_draw_list(&dl);
+        assert!(dl.rects.is_empty(), "{bounds:?}: {:?}", dl.rects);
+    }
+    // Small but usable: the card shrinks to fit and drops rows that do not fit.
+    for bounds in [(120.0, 120.0), (200.0, 90.0), (340.0, 200.0)] {
+        let dl = build_perf_hud(&model, bounds, &theme);
+        assert_valid_draw_list(&dl);
+        assert!(!dl.rects.is_empty(), "{bounds:?}");
+        assert!(dl.texts.len() < 20, "{bounds:?}: rows must be dropped");
+        let card = dl.rects[0].rect;
+        assert!(card[2] <= bounds.0 - 24.0 + 1e-3, "{bounds:?}: {card:?}");
+    }
+}
+
+#[test]
+fn chrome_models_and_layout_types_round_trip_through_json() {
+    fn round_trip<T>(v: &T)
+    where
+        T: Serialize + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
+    {
+        let json = serde_json::to_string(v).expect("serialize");
+        let back: T = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(&back, v, "{json}");
+    }
+    round_trip(&TitleBarModel {
+        window_id: 9,
+        title: "shell".into(),
+        tabs: vec![(1, "x".into(), false)],
+        status_badge: Some(("b".into(), [1.0; 4])),
+        ..TitleBarModel::default()
+    });
+    round_trip(&MinimapModel {
+        workspaces: vec![MinimapWorkspace {
+            workspace_id: 1,
+            name: "w".into(),
+            ..MinimapWorkspace::default()
+        }],
+    });
+    round_trip(&PaletteModel {
+        query: "q".into(),
+        entries: vec![PaletteEntry::Item {
+            index: 0,
+            label: "a".into(),
+            category: "cat".into(),
+            shortcut: "b".into(),
+        }],
+        selected: 0,
+        ..PaletteModel::default()
+    });
+    round_trip(&perf_model());
+    round_trip(&build_perf_hud(
+        &perf_model(),
+        (1280.0, 720.0),
+        &ThemeTokens::dark(),
+    ));
+    let node = LayoutNode::new("root")
+        .with_flow(Flow::Row)
+        .with_padding(Edges::all(2.0))
+        .with_children(vec![LayoutNode::new("child").with_walk(Walk::fill())]);
+    round_trip(&node);
+    round_trip(&solve_layout(&node, (100.0, 20.0)));
+    // A model missing newer fields still parses (all `#[serde(default)]`).
+    let old: PerfHudModel = serde_json::from_str(r#"{"fps": 30.0}"#).expect("partial");
+    assert_eq!(old.fps, 30.0);
+}
+
+#[test]
+fn empty_viewport_cue_draws_content_boundary_dashes_without_title_and_scales_opacity() {
+    let theme = ThemeTokens::dark();
+    let model = EmptyViewportCueModel {
+        grid_row: 1,
+        grid_col: 2,
+        spawn_shortcut: "Super+T".into(),
+        nav_hint: "Super+Arrows / H J L to navigate".into(),
+        pad: 8.0,
+        opacity: 1.0,
+        fleet_enabled: false,
+    };
+    for &(w, h) in &[
+        (3840.0, 2160.0),
+        (1360.0, 1000.0),
+        (640.0, 480.0),
+        (240.0, 140.0),
+        (80.0, 60.0),
+    ] {
+        let dl = build_empty_viewport_cue(&model, (w, h), &theme);
+        assert_valid_draw_list(&dl);
+        crate::validate_draw_list(&dl).expect("plugin wire validation");
+    }
+    let dl = build_empty_viewport_cue(&model, (1360.0, 1000.0), &theme);
+    // No "Empty viewport" title anywhere.
+    assert!(
+        !dl.texts
+            .iter()
+            .any(|t| t.text.to_ascii_lowercase().contains("empty viewport")),
+        "empty viewport cue must not display 'Empty viewport' text: {:?}",
+        dl.texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+    );
+    // Quiet top-left coordinate whisper + centered shortcut hint + "+ Terminal" pill.
+    assert!(dl.texts.iter().any(|t| t.text == "1, 2"));
+    assert!(dl
+        .texts
+        .iter()
+        .any(|t| t.text.contains("Super+T for terminal")));
+    assert!(dl.texts.iter().any(|t| t.text == "+ Terminal"));
+
+    // 1px dashed boundary frame sits right on [pad, pad, w - 2*pad, h - 2*pad].
+    let top_dashes: Vec<_> = dl
+        .rects
+        .iter()
+        .filter(|r| (r.rect[1] - 8.0).abs() < 0.5 && (r.rect[3] - 1.0).abs() < 0.1)
+        .collect();
+    let bottom_dashes: Vec<_> = dl
+        .rects
+        .iter()
+        .filter(|r| (r.rect[1] - 991.0).abs() < 0.5 && (r.rect[3] - 1.0).abs() < 0.1)
+        .collect();
+    let left_dashes: Vec<_> = dl
+        .rects
+        .iter()
+        .filter(|r| (r.rect[0] - 8.0).abs() < 0.5 && (r.rect[2] - 1.0).abs() < 0.1)
+        .collect();
+    let right_dashes: Vec<_> = dl
+        .rects
+        .iter()
+        .filter(|r| (r.rect[0] - 1351.0).abs() < 0.5 && (r.rect[2] - 1.0).abs() < 0.1)
+        .collect();
+    assert!(
+        top_dashes.len() >= 10
+            && bottom_dashes.len() >= 10
+            && left_dashes.len() >= 10
+            && right_dashes.len() >= 10,
+        "all four content-boundary edges should carry dashed border segments"
+    );
+
+    // Button hit-box stays centered and clickable.
+    assert_eq!(dl.hit_boxes.len(), 1);
+    let hb = &dl.hit_boxes[0];
+    assert_eq!(hb.id, EMPTY_VIEWPORT_SPAWN_HIT_ID);
+    let (cx, cy) = center_of(hb.rect);
+    assert!(
+        (cx - 680.0).abs() < 2.0,
+        "button centered horizontally: {cx}"
+    );
+    assert_eq!(dl.hit_test(cx, cy), Some(EMPTY_VIEWPORT_SPAWN_HIT_ID));
+
+    // Opacity scaling: 0.0 hides visual primitives while preserving click hit-box; 0.5 halves alpha.
+    let zero_dl = build_empty_viewport_cue(
+        &EmptyViewportCueModel {
+            opacity: 0.0,
+            ..model.clone()
+        },
+        (1360.0, 1000.0),
+        &theme,
+    );
+    assert!(zero_dl.rects.is_empty() && zero_dl.texts.is_empty());
+    assert_eq!(zero_dl.hit_boxes.len(), 1);
+
+    let half_dl = build_empty_viewport_cue(
+        &EmptyViewportCueModel {
+            opacity: 0.5,
+            ..model
+        },
+        (1360.0, 1000.0),
+        &theme,
+    );
+    let full_dash_alpha = top_dashes[0].fill[3];
+    let half_dash_alpha = half_dl
+        .rects
+        .iter()
+        .find(|r| (r.rect[1] - 8.0).abs() < 0.5 && (r.rect[3] - 1.0).abs() < 0.1)
+        .expect("half-opacity top dash")
+        .fill[3];
+    assert!(
+        (half_dash_alpha - full_dash_alpha * 0.5).abs() < 1e-4,
+        "dash alpha should scale linearly with opacity ({half_dash_alpha} vs {})",
+        full_dash_alpha * 0.5
+    );
+}
+
+#[test]
+fn empty_viewport_cue_renders_secondary_agent_pill_when_fleet_enabled() {
+    let theme = ThemeTokens::dark();
+    let model = EmptyViewportCueModel {
+        grid_row: 1,
+        grid_col: 1,
+        spawn_shortcut: "Super+T".into(),
+        nav_hint: "Super+Arrows to navigate".into(),
+        pad: 8.0,
+        opacity: 1.0,
+        fleet_enabled: true,
+    };
+
+    for (w, h) in [
+        (1920.0, 1080.0),
+        (1280.0, 720.0),
+        (320.0, 240.0),
+        (220.0, 140.0),
+        (160.0, 120.0),
+    ] {
+        let dl = build_empty_viewport_cue(&model, (w, h), &theme);
+        assert_valid_draw_list(&dl);
+        crate::validate_draw_list(&dl)
+            .unwrap_or_else(|e| panic!("fleet empty cue invalid at {w}x{h}: {e}"));
+
+        let term_hb = dl
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == EMPTY_VIEWPORT_SPAWN_HIT_ID)
+            .expect("terminal button hit box");
+        let agent_hb = dl
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID)
+            .expect("agent button hit box");
+        let (tx, ty) = center_of(term_hb.rect);
+        let (ax, ay) = center_of(agent_hb.rect);
+        assert_eq!(dl.hit_test(tx, ty), Some(EMPTY_VIEWPORT_SPAWN_HIT_ID));
+        assert_eq!(dl.hit_test(ax, ay), Some(EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID));
+        // Buttons must never overlap each other.
+        let x_sep = term_hb.rect[0] + term_hb.rect[2] <= agent_hb.rect[0] + 0.01
+            || agent_hb.rect[0] + agent_hb.rect[2] <= term_hb.rect[0] + 0.01;
+        let y_sep = term_hb.rect[1] + term_hb.rect[3] <= agent_hb.rect[1] + 0.01
+            || agent_hb.rect[1] + agent_hb.rect[3] <= term_hb.rect[1] + 0.01;
+        assert!(x_sep || y_sep, "buttons overlap at {w}x{h}");
+    }
+
+    let wide = build_empty_viewport_cue(&model, (1280.0, 720.0), &theme);
+    assert!(wide.texts.iter().any(|t| t.text == "+ Terminal"));
+    assert!(wide.texts.iter().any(|t| t.text == "+ Agent"));
+
+    let zero = build_empty_viewport_cue(
+        &EmptyViewportCueModel {
+            opacity: 0.0,
+            ..model
+        },
+        (1280.0, 720.0),
+        &theme,
+    );
+    assert!(zero.rects.is_empty() && zero.texts.is_empty());
+    assert_eq!(zero.hit_boxes.len(), 2);
+}
+
+#[test]
+fn title_bar_leading_inset_shifts_content_and_keeps_full_drag_bar() {
+    let theme = ThemeTokens::dark();
+    let base = TitleBarModel {
+        window_id: 7,
+        title: "user@host:~".to_owned(),
+        app_id: "glyph.terminal".to_owned(),
+        focused: true,
+        urgent: false,
+        tabs: vec![],
+        status_badge: None,
+        leading_inset: 0.0,
+    };
+    let shifted = TitleBarModel {
+        leading_inset: 72.0,
+        ..base.clone()
+    };
+    let dl_base = build_title_bar(&base, 520.0, &theme);
+    let dl_shifted = build_title_bar(&shifted, 520.0, &theme);
+    assert_valid_draw_list(&dl_shifted);
+
+    let base_title = dl_base
+        .texts
+        .iter()
+        .find(|t| t.text == "user@host:~")
+        .unwrap();
+    let shifted_title = dl_shifted
+        .texts
+        .iter()
+        .find(|t| t.text == "user@host:~")
+        .unwrap();
+    assert!(
+        (shifted_title.pos[0] - base_title.pos[0] - 72.0).abs() < 0.01,
+        "expected title shifted right by 72px ({} vs {})",
+        shifted_title.pos[0],
+        base_title.pos[0]
+    );
+    // Drag hit box still spans the full width starting at x = 0.
+    let drag = dl_shifted
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "titlebar:7")
+        .unwrap();
+    assert_eq!(drag.rect[0], 0.0);
+    assert_eq!(drag.rect[2], 520.0);
+}
