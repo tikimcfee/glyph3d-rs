@@ -169,7 +169,7 @@
 # 2726 -> 2505 on purpose (2026-12-24): Wave 4 Stage 1b/2b (t640) deduplicated
 # crates/glyph-unicode (4), glyph-vt::cell_width (17), and glyph-vt::term (200) unit tests
 # onto upstream g3d-termd (where g3d-vt + glyph-unicode run 262 tests).
-test_floor = 2505
+test_floor = 2513
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # test target `test --relax` runs, each golden render, each kind = "cmd"
