@@ -104,7 +104,28 @@ struct SharedMailbox {
     pending_monitors: Mutex<Vec<DeskMonitorSpec>>,
     last_good_gop: AtomicU32,
     reveal_pending: AtomicBool,
+    /// Why the stream ended, recorded once by whichever thread saw it end first.
+    close_reason: Mutex<Option<String>>,
     closed: AtomicBool,
+}
+
+impl SharedMailbox {
+    /// Mark the stream closed. The first `reason` wins: later ones are its aftermath.
+    fn close(&self, reason: impl Into<String>) {
+        self.close_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(|| reason.into());
+        self.closed.store(true, Ordering::Release);
+    }
+
+    /// The host said goodbye. This beats a reason already there: it shuts both sockets as it
+    /// goes, and the data reader can notice that first.
+    fn close_by_host(&self) {
+        *self.close_reason.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some("the remote host ended the session".to_owned());
+        self.closed.store(true, Ordering::Release);
+    }
 }
 
 struct MediaCtrlPolicy;
@@ -227,6 +248,8 @@ pub struct RemoteMediaProvider {
     scale_factor: f32,
     max_kbps: u32,
     lifecycle: SurfaceLifecycle,
+    /// Set when the stream ended on its own, until [`Self::take_close_reason`] reports it.
+    close_reason: Option<String>,
     _session_thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -334,6 +357,7 @@ impl RemoteMediaProvider {
             pending_monitors: Mutex::new(Vec::new()),
             last_good_gop: AtomicU32::new(0),
             reveal_pending: AtomicBool::new(false),
+            close_reason: Mutex::new(None),
             closed: AtomicBool::new(false),
         });
 
@@ -353,7 +377,7 @@ impl RemoteMediaProvider {
                     Ok(pair) => pair,
                     Err(err) => {
                         log::warn!("glyph-host: remote media {bg_label} dial failed: {err}");
-                        bg_mailbox.closed.store(true, Ordering::Release);
+                        bg_mailbox.close(format!("dial failed: {err}"));
                         bg_ctl.mark_closed();
                         bg_ctrl_out.close();
                         bg_data_out.close();
@@ -374,7 +398,7 @@ impl RemoteMediaProvider {
                     (Ok(r), Ok(w), Ok(c)) => (r, w, c),
                     (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                         log::warn!("glyph-host: clone media ctrl_fd for {bg_label}: {e}");
-                        bg_mailbox.closed.store(true, Ordering::Release);
+                        bg_mailbox.close(format!("clone ctrl_fd: {e}"));
                         bg_ctl.mark_closed();
                         bg_ctrl_out.close();
                         bg_data_out.close();
@@ -390,7 +414,7 @@ impl RemoteMediaProvider {
                     (Ok(r), Ok(w), Ok(c)) => (r, w, c),
                     (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                         log::warn!("glyph-host: clone media data_fd for {bg_label}: {e}");
-                        bg_mailbox.closed.store(true, Ordering::Release);
+                        bg_mailbox.close(format!("clone data_fd: {e}"));
                         bg_ctl.mark_closed();
                         bg_ctrl_out.close();
                         bg_data_out.close();
@@ -422,7 +446,7 @@ impl RemoteMediaProvider {
                     Arc::clone(&bg_ctrl_out),
                     Arc::clone(&bg_ctl),
                     move || {
-                        cw_mailbox.closed.store(true, Ordering::Release);
+                        cw_mailbox.close("control channel write failed");
                         cw_data_out.close();
                         cw_wake_pipe.signal();
                     },
@@ -497,7 +521,7 @@ impl RemoteMediaProvider {
                                             "glyph-host: remote media {cr_label} unsupported Hello codec {cid:?}: {err}"
                                         );
                                         let _ = cr_ctrl_out.push(PairedControlMsg::Close);
-                                        cr_mailbox.closed.store(true, Ordering::Release);
+                                        cr_mailbox.close(format!("unsupported codec {cid:?}: {err}"));
                                         cr_ctrl_out.close();
                                         cr_data_out.close();
                                         cr_ctl.mark_closed_and_shutdown();
@@ -606,8 +630,11 @@ impl RemoteMediaProvider {
                                     }
                                 }
                             }
-                            Ok(PairedControlMsg::Close) | Err(_) => {
-                                cr_mailbox.closed.store(true, Ordering::Release);
+                            end @ (Ok(PairedControlMsg::Close) | Err(_)) => {
+                                match end {
+                                    Err(e) => cr_mailbox.close(format!("control channel lost: {e}")),
+                                    Ok(_) => cr_mailbox.close_by_host(),
+                                }
                                 cr_ctrl_out.close();
                                 cr_data_out.close();
                                 cr_ctl.mark_closed_and_shutdown();
@@ -641,8 +668,8 @@ impl RemoteMediaProvider {
 
                     let ready = match poll_fd_or_wake(data_reader.as_raw_fd(), bg_wake_pipe.read_fd()) {
                         Ok(r) => r,
-                        Err(_) => {
-                            bg_mailbox.closed.store(true, Ordering::Release);
+                        Err(e) => {
+                            bg_mailbox.close(format!("poll media data channel: {e}"));
                             bg_ctl.mark_closed();
                             bg_wake();
                             break;
@@ -669,8 +696,8 @@ impl RemoteMediaProvider {
 
                     let frame = match read_data_frame(&mut data_reader) {
                         Ok(f) => f,
-                        Err(_) => {
-                            bg_mailbox.closed.store(true, Ordering::Release);
+                        Err(e) => {
+                            bg_mailbox.close(format!("data channel lost: {e}"));
                             bg_ctl.mark_closed();
                             bg_wake();
                             break;
@@ -700,7 +727,10 @@ impl RemoteMediaProvider {
                                                 direction: ResetDirection::Inbound,
                                                 error_code: ERR_STALE_GOP,
                                             });
-                                            bg_mailbox.closed.store(true, Ordering::Release);
+                                            bg_mailbox.close(format!(
+                                                "unsupported stream codec {:?}: {err}",
+                                                hdr.codec_id
+                                            ));
                                             bg_wake();
                                             break;
                                         }
@@ -800,6 +830,7 @@ impl RemoteMediaProvider {
             scale_factor: 1.0,
             max_kbps: 20_000,
             lifecycle: SurfaceLifecycle::new(),
+            close_reason: None,
             _session_thread: Some(session_thread),
         })
     }
@@ -856,6 +887,11 @@ impl RemoteMediaProvider {
     #[must_use]
     pub fn cursor_shape(&self) -> Option<&RemoteCursorShape> {
         self.cursor_shape.as_ref()
+    }
+
+    /// Why the stream ended, once, when it ended without Stage closing the pane.
+    pub fn take_close_reason(&mut self) -> Option<String> {
+        self.close_reason.take()
     }
 
     /// Drain sibling monitor descriptors advertised by a multi-monitor `g3d-desk` host.
@@ -1116,6 +1152,19 @@ impl RemoteMediaProvider {
         }
         if self.mailbox.closed.load(Ordering::Acquire) && !self.lifecycle.is_closed() {
             self.lifecycle.mark_closed();
+            let reason = self
+                .mailbox
+                .close_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap_or_else(|| "no reason recorded".to_owned());
+            let shown = self.mailbox.last_good_gop.load(Ordering::Acquire) > 0;
+            self.close_reason = Some(if shown {
+                reason
+            } else {
+                format!("{reason} (before the first frame)")
+            });
             if let Some(active) = self.active_gpu_lease.take() {
                 self.retired_gpu_leases.push(active);
             }

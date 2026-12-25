@@ -158,6 +158,7 @@ impl StageApp {
     pub(in crate::app) fn drain_remote_stream_events(&mut self) -> bool {
         let mut any = false;
         let mut sibling_spawns: Vec<(String, crate::media::DeskMonitorSpec)> = Vec::new();
+        let mut ended: Vec<(&'static str, String)> = Vec::new();
         for provider in self.providers.values_mut() {
             match provider {
                 HostProvider::RemoteStream(remote) => any |= remote.drain_client_events(),
@@ -167,6 +168,16 @@ impl StageApp {
                     // (`D15`), never arbitrary non-desk `media://` streams.
                     let is_desk =
                         media.app_id() == "glyph.desk" || media.label().contains("/stage.desk.");
+                    if let Some(reason) = media.take_close_reason() {
+                        let tag = if media.label().contains("/stage.desk.virtual/") {
+                            "VIRT ERR"
+                        } else if is_desk {
+                            "DESK ERR"
+                        } else {
+                            "MEDIA ERR"
+                        };
+                        ended.push((tag, format!("{} closed: {reason}", media.label())));
+                    }
                     let specs = media.take_pending_monitors();
                     if is_desk && !specs.is_empty() {
                         if let Some(host) = media.remote_host() {
@@ -179,6 +190,11 @@ impl StageApp {
                 }
                 _ => {}
             }
+        }
+        // The pane goes away with its stream, so the notice and the log are all that say why.
+        for (tag, message) in ended {
+            log::warn!("glyph-host: {message}");
+            self.record_diagnostic_error("desk", tag, message);
         }
         for (host, spec) in sibling_spawns {
             let expected_label = format!("media:{host}/{}", spec.capability);

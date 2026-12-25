@@ -30,7 +30,7 @@ use crate::state_store::{sanitize_namespace, stage_state_dir};
 /// crate's module path, so a crate not named here is off.
 const DEFAULT_LOG_FILTER: &str = "glyph_host=info,glyph_wm=info,glyph_port=info,glyph_ui=info,\
 glyph_compose=info,glyph_wayland=info,glyph_text=info,glyph_gpu=info,glyph_scene_data=info,\
-glyph_layout=info,glyph_library=info,agent_scene=info,glyph_engine=info,wgpu=info,naga=warn";
+glyph_layout=info,glyph_library=info,glyph_media=info,agent_scene=info,glyph_engine=info,wgpu=info,naga=warn";
 
 /// Single-step boot rotation threshold (`5 MiB`) for persistent Stage session logs.
 pub const MAX_STAGE_LOG_BYTES: u64 = 5 * 1024 * 1024;
@@ -408,6 +408,15 @@ mod tests {
         assert!(!is_closed_stdio_panic(
             "failed printing to stdout: No space left on device"
         ));
+    }
+
+    #[test]
+    fn default_filter_keeps_remote_stream_warnings() {
+        let sub = tracing_subscriber::registry().with(EnvFilter::new(DEFAULT_LOG_FILTER));
+        tracing::subscriber::with_default(sub, || {
+            assert!(tracing::enabled!(target: "glyph_media::transport", tracing::Level::WARN));
+            assert!(!tracing::enabled!(target: "a_crate_not_named", tracing::Level::ERROR));
+        });
     }
 
     struct TempDir {

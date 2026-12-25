@@ -826,3 +826,70 @@ fn update_meta_app_id_updates_wm_window_and_marks_output_for_desk_stream() {
         "app_id promotion on shown window must mark owning output dirty for titlebar/dock redraw"
     );
 }
+
+/// A desk stream whose peer hangs up takes its pane with it; the HUD notice and the diagnostics
+/// ring must say why. A pane Stage closes itself must stay quiet.
+#[test]
+fn desk_stream_that_ends_on_its_own_says_why_and_a_user_close_does_not() {
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+
+    let dir = crate::app::control::tests::private_dir("desk-close-reason");
+    let (mut app, _out_a, ws_a1, _out_b, _ws_b1) = two_output_app(&dir.0);
+    let open = |app: &mut StageApp, cap: &str| {
+        let (ctrl, ctrl_peer) = UnixStream::pair().expect("ctrl socket pair");
+        let (data, data_peer) = UnixStream::pair().expect("data socket pair");
+        let (woke_tx, woke_rx) = mpsc::channel();
+        let (sid, tex) = (app.alloc_surface_id(), app.alloc_texture_id());
+        let media = crate::media::RemoteMediaProvider::from_split_streams(
+            sid,
+            tex,
+            ctrl,
+            data,
+            Box::new(glyph_media::RawBgraCodec::new()),
+            format!("media:peer/{cap}"),
+            None,
+            Arc::new(move || {
+                let _ = woke_tx.send(());
+            }),
+        )
+        .expect("create RemoteMediaProvider");
+        let (win, _) = app
+            .register_provider_window_split(
+                HostProvider::RemoteMedia(Box::new(media)),
+                Some(ws_a1),
+                SplitPlacement::Default,
+                true,
+            )
+            .expect("register window");
+        (win, sid, ctrl_peer, data_peer, woke_rx)
+    };
+
+    // Stage closes the pane: nothing to report.
+    let (win, sid, _ctrl_peer, _data_peer, _woke) = open(&mut app, "stage.desk.screen/v1");
+    assert!(app.wm.close_window(win));
+    app.drain_wm_effects();
+    assert!(!app.providers.contains_key(&sid), "the pane is gone");
+    let _ = app.drain_remote_stream_events();
+    assert_eq!(app.diagnostics.notice(), None);
+
+    // The peer goes away before a frame: the reader threads wake Stage, which reports it.
+    let (_win, _sid, ctrl_peer, data_peer, woke) = open(&mut app, "stage.desk.virtual/v1");
+    drop(ctrl_peer);
+    drop(data_peer);
+    woke.recv_timeout(Duration::from_secs(5))
+        .expect("a hangup must wake Stage");
+    let _ = app.drain_remote_stream_events();
+    let (label, _) = app
+        .diagnostics
+        .notice()
+        .expect("a notice names the failure");
+    assert_eq!(label, "VIRT ERR");
+    let why = app.diagnostics.last_error().expect("recorded error");
+    assert!(
+        why.starts_with("media:peer/stage.desk.virtual/v1 closed: ")
+            && why.contains("channel lost")
+            && why.ends_with("(before the first frame)"),
+        "unhelpful reason: {why}"
+    );
+}
