@@ -199,6 +199,10 @@ fn primary_vs_secondary_dock_persistence_and_live_config_reload_semantics() {
     assert!(!app.live_config.dock.minimap_visible);
     assert_eq!(read_json(&config_path)["dock"]["minimap_visible"], false);
     assert!(
+        !app.dock_config_for(out2).minimap_visible,
+        "untouched secondary must mirror primary default dock commit live (N1)"
+    );
+    assert!(
         !app.outputs[&out2].dock_customized,
         "primary dock commit must not mark untouched secondary customized"
     );

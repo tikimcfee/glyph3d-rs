@@ -437,6 +437,21 @@ impl StageApp {
             out.dock_customized = false;
         }
         self.live_config.dock = cfg.clone();
+        // Propagate the new default live to untouched secondary outputs so what is shown matches
+        // what persists (`dock: None` -> follows `stage.json` on restart/reload).
+        let synced_outputs: Vec<OutputId> = self
+            .outputs
+            .iter()
+            .filter(|&(&id, out)| id != output_id && !out.dock_customized)
+            .map(|(&id, _)| id)
+            .collect();
+        for other_id in synced_outputs {
+            if let Some(out) = self.outputs.get_mut(&other_id) {
+                out.dock.set_config(cfg.clone());
+            }
+            self.sync_dock_layer_for_output(other_id);
+            self.screens.mark_redraw(other_id);
+        }
         let Some(target) = self.config_path.clone() else {
             return;
         };

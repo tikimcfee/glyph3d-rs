@@ -348,25 +348,35 @@ fn move_window_to_output_without_follow_preserves_source_seat_focus() {
 
     let w1 = open_on(&mut wm, ws1, 1, "w1");
     let w2 = open_on(&mut wm, ws1, 2, "w2");
+    let w_mid = open_on(&mut wm, ws1, 4, "w-mid");
     let w3 = open_on(&mut wm, ws2, 3, "w3");
+    // Focus `w1`, then `w_mid` (leaving `w2` as strip neighbor of `w_mid` while `w1` is newer in
+    // focus_history) so non-following move of `w_mid` tests N2: strip active syncs to `w1` too!
     wm.dispatch(WmAction::FocusWindow(w1));
+    wm.dispatch(WmAction::FocusWindow(w_mid));
+    assert_eq!(wm.seat.active_output, Some(out1));
+    assert_eq!(wm.seat.keyboard_focus, Some(w_mid));
+
+    // Non-following move (Wayland mode): `w_mid` moves to `out2` and is remembered in
+    // `seat.output_focus[out2]`, while seat stays on `out1` focused on `w1` (history fallback)
+    // AND `ws1.layout.active_window()` stays aligned with `w1` (N2).
+    assert!(wm.move_window_to_output_with_follow(w_mid, out2, false));
+    assert_eq!(wm.window_workspace.get(&w_mid), Some(&ws2));
     assert_eq!(wm.seat.active_output, Some(out1));
     assert_eq!(wm.seat.keyboard_focus, Some(w1));
+    assert_eq!(
+        wm.workspaces[&ws1].layout.active_window(),
+        Some(w1),
+        "strip active window must match history-fallback keyboard focus (N2)"
+    );
+    assert_eq!(wm.seat.output_focus.get(&out1), Some(&w1));
+    assert_eq!(wm.seat.output_focus.get(&out2), Some(&w_mid));
 
-    // Non-following move (Wayland mode): `w1` moves to `out2` and is remembered in
-    // `seat.output_focus[out2]`, while seat stays on `out1` focused on remaining `w2`.
-    assert!(wm.move_window_to_output_with_follow(w1, out2, false));
-    assert_eq!(wm.window_workspace.get(&w1), Some(&ws2));
-    assert_eq!(wm.seat.active_output, Some(out1));
-    assert_eq!(wm.seat.keyboard_focus, Some(w2));
-    assert_eq!(wm.seat.output_focus.get(&out1), Some(&w2));
-    assert_eq!(wm.seat.output_focus.get(&out2), Some(&w1));
-
-    // When OS later focuses `out2`, `w1` (not old `w3`) receives focus.
+    // When OS later focuses `out2`, `w_mid` (not old `w3`) receives focus.
     wm.dispatch(WmAction::FocusOutput(out2));
     assert_eq!(wm.seat.active_output, Some(out2));
-    assert_eq!(wm.seat.keyboard_focus, Some(w1));
-    assert_ne!(w3, w1);
+    assert_eq!(wm.seat.keyboard_focus, Some(w_mid));
+    assert_ne!(w3, w_mid);
 
     // "Move Here" while already active on `out2`: moving `w2` from `out1` onto active `out2`
     // focuses `w2` immediately even with `follow_focus = false`.

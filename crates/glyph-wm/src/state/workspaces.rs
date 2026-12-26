@@ -643,6 +643,16 @@ impl WmState {
             } else {
                 self.focused_window_for_output(active_out)
             };
+            if let Some(stay_win) = stay_focus {
+                if let Some(ws_id) = self.workspace_of(stay_win) {
+                    if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+                        if !ws.floating.contains(&stay_win) {
+                            let _ = ws.layout.focus_window(stay_win);
+                        }
+                    }
+                    self.update_view_target(ws_id);
+                }
+            }
             self.update_focus_state(stay_focus)
         } else {
             None
