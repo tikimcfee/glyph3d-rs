@@ -31,6 +31,14 @@ mod bundle;
 mod check;
 mod dist;
 mod doc_refs;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "emoji subcommands are wired into main CLI in the coordinator integration commit"
+    )
+)]
+mod emoji;
 mod floor;
 mod gates;
 mod golden;
