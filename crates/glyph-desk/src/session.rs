@@ -701,12 +701,8 @@ pub fn run_desk_session(
             last_frame.as_ref()
         } else if (idr_trigger || stall_probe_due) && gop_sender.is_visible() {
             if let Some(ref mut cached) = last_frame {
-                match cached {
-                    MediaFrameInput::BgraCpu { pts_us, .. }
-                    | MediaFrameInput::Nv12Cpu { pts_us, .. } => {
-                        *pts_us = pts_us.saturating_add(1);
-                    }
-                }
+                let pts = cached.pts_us_mut();
+                *pts = pts.saturating_add(1);
             }
             last_frame.as_ref()
         } else {

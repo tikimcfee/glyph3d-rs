@@ -315,6 +315,16 @@ impl MediaFrameInput {
             Self::CvPixelBuffer { pts_us, .. } => *pts_us,
         }
     }
+
+    /// Mutable access to the presentation timestamp in microseconds.
+    #[must_use]
+    pub fn pts_us_mut(&mut self) -> &mut u64 {
+        match self {
+            Self::BgraCpu { pts_us, .. } | Self::Nv12Cpu { pts_us, .. } => pts_us,
+            #[cfg(target_os = "macos")]
+            Self::CvPixelBuffer { pts_us, .. } => pts_us,
+        }
+    }
 }
 
 /// Decoded surface returned by [`MediaDecoder::decode`], ready for Stage GPU upload or import.
