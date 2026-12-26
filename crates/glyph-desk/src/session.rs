@@ -685,6 +685,13 @@ pub fn run_desk_session(
             && gop_sender
                 .next_stall_probe_deadline()
                 .is_none_or(|d| Instant::now() >= d);
+        if stall_probe_due {
+            // Consume the pending probe up front so any zero-output path (encoder Err, empty
+            // units, target_hz == 0, or failed resize Configure) never busy-spins on a past
+            // deadline.
+            stall_resend_pending = false;
+        }
+        let had_fresh_frame = batch.frame.is_some();
         let frame_to_encode = if let Some(fresh) = batch.frame {
             let (fw, fh) = fresh.size();
             if fw == 0 || fh == 0 {
@@ -746,7 +753,12 @@ pub fn run_desk_session(
         match gop_sender.submit_frame(frame) {
             Ok(out_frames) => {
                 if out_frames.is_empty() {
-                    if gop_sender.is_visible() && gop_sender.next_stall_probe_deadline().is_some() {
+                    if had_fresh_frame
+                        && gop_sender.is_visible()
+                        && gop_sender
+                            .next_stall_probe_deadline()
+                            .is_some_and(|d| Instant::now() < d)
+                    {
                         stall_resend_pending = true;
                     }
                 } else {
@@ -762,6 +774,7 @@ pub fn run_desk_session(
                 }
             }
             Err(err) => {
+                stall_resend_pending = false;
                 log::warn!("g3d-desk: encode_frame failed: {err}");
             }
         }
@@ -1699,6 +1712,147 @@ mod tests {
             "re-probed frame must carry cached frame 3's pts_us, got {}",
             probe_unit.pts_us
         );
+
+        write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::Close).unwrap();
+        worker.join().expect("worker joined cleanly");
+    }
+
+    #[test]
+    fn desk_session_stall_probe_failure_does_not_busy_spin() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct FailOnProbeEncoder {
+            inner: RawBgraCodec,
+            calls: Arc<AtomicUsize>,
+            fail_from_call: usize,
+            probe_tx: std::sync::mpsc::SyncSender<usize>,
+        }
+        impl glyph_media::MediaEncoder for FailOnProbeEncoder {
+            fn codec_id(&self) -> CodecId {
+                self.inner.codec_id()
+            }
+            fn configure(&mut self, cfg: glyph_media::MediaEncoderConfig) -> Result<(), String> {
+                self.inner.configure(cfg)
+            }
+            fn reconfigure_bitrate(&mut self, bitrate_kbps: u32) -> Result<(), String> {
+                self.inner.reconfigure_bitrate(bitrate_kbps)
+            }
+            fn request_idr(&mut self) {
+                self.inner.request_idr();
+            }
+            fn encode(
+                &mut self,
+                frame: &MediaFrameInput,
+            ) -> Result<Vec<glyph_media::EncodedUnit>, String> {
+                let n = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+                if n >= self.fail_from_call {
+                    let _ = self.probe_tx.try_send(n);
+                    return Err("simulated encoder failure on probe".to_owned());
+                }
+                self.inner.encode(frame)
+            }
+        }
+
+        let (host_ctrl, mut peer_ctrl) = UnixStream::pair().expect("ctrl pair");
+        let (host_data, mut peer_data) = UnixStream::pair().expect("data pair");
+        peer_ctrl
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        peer_data
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let encode_calls = Arc::new(AtomicUsize::new(0));
+        let calls_enc = Arc::clone(&encode_calls);
+        let (probe_tx, probe_rx) = std::sync::mpsc::sync_channel::<usize>(4);
+        let mailbox = Arc::new(FrameMailbox::new());
+        let mb_tx = Arc::clone(&mailbox);
+        let worker = thread::spawn(move || {
+            run_desk_session(
+                host_ctrl,
+                host_data,
+                DeskSessionConfig {
+                    title: "stall probe no-spin test".to_owned(),
+                    codec_id: CodecId::Raw,
+                    initial_width: 16,
+                    initial_height: 16,
+                    target_fps: 60,
+                    initial_bitrate_kbps: 8_000,
+                    max_bitrate_kbps: 20_000,
+                    min_bitrate_kbps: 2_000,
+                    virtual_output: false,
+                    max_virtual_dim: 4096,
+                    sibling_monitors: Vec::new(),
+                },
+                Box::new(FailOnProbeEncoder {
+                    inner: RawBgraCodec::new(),
+                    calls: calls_enc,
+                    fail_from_call: 4, // calls 1..=3 succeed; call 4 (the due stall probe) fails
+                    probe_tx,
+                }),
+                mailbox,
+                Box::new(NullInputSink),
+                None,
+            )
+            .expect("run_desk_session");
+        });
+
+        let _hello = read_ctrl_msg(&mut peer_ctrl).expect("Hello");
+        let mk = |pts_us: u64, byte: u8| MediaFrameInput::BgraCpu {
+            width: 16,
+            height: 16,
+            stride: 16 * 4,
+            pts_us,
+            data: vec![byte; 16 * 16 * 4],
+        };
+
+        // Call 1: initial GOP 1.
+        mb_tx.push_frame(mk(50, 0x01));
+        assert!(matches!(
+            read_data_frame(&mut peer_data).expect("GOP 1"),
+            DataFrame::StreamNew(_)
+        ));
+        // Trigger STALLED_50MS (250 ms probe window).
+        let stalled = agent_dp_wire::PathTelemetry {
+            srtt_us: 10_000,
+            cwnd_bytes: 16_384,
+            lost_packets: 1,
+            max_datagram_payload: 1_200,
+            tx_queue_age_ms: 60,
+            flags: agent_dp_wire::TELEMETRY_FLAG_STALLED_50MS,
+            pacing_rate_kbps: 2_000,
+        };
+        write_data_frame(&mut peer_data, &DataFrame::PathTelemetry(stalled)).unwrap();
+        assert!(matches!(
+            read_data_frame(&mut peer_data).expect("shed reset"),
+            DataFrame::StreamReset { .. }
+        ));
+        // Calls 2 & 3 saturate max_inflight_frames = 2.
+        mb_tx.push_frame(mk(100, 0x11));
+        assert!(matches!(
+            read_data_frame(&mut peer_data).expect("frame 2"),
+            DataFrame::StreamNew(_)
+        ));
+        mb_tx.push_frame(mk(200, 0x22));
+        assert!(matches!(
+            read_data_frame(&mut peer_data).expect("frame 3"),
+            DataFrame::StreamAppend(_)
+        ));
+        // Frame 4 is shed by stall cap -> arms stall_resend_pending for ~250 ms.
+        mb_tx.push_frame(mk(300, 0x33));
+
+        // Due stall probe fires once (call 4), then session must go idle with zero re-entry.
+        assert_eq!(
+            probe_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(4),
+            "due stall probe must fire once"
+        );
+        assert_eq!(
+            probe_rx.recv_timeout(Duration::from_millis(120)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "failed stall probe must NOT busy-spin on a past deadline"
+        );
+        assert_eq!(encode_calls.load(Ordering::Acquire), 4);
 
         write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::Close).unwrap();
         worker.join().expect("worker joined cleanly");

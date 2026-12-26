@@ -707,10 +707,14 @@ impl MediaGopSender {
     }
 
     /// Next silence-supervision deadline at which a frame dropped under the stall cap may be
-    /// re-probed if capture goes idle, or `None` when not currently stall-capped.
+    /// re-probed if capture goes idle, or `None` when not currently stall-capped (or paused).
     #[must_use]
     pub fn next_stall_probe_deadline(&self) -> Option<Instant> {
-        if self.stalled_episode && self.inflight_frames >= self.max_inflight_frames {
+        if self.visible
+            && self.target_hz > 0
+            && self.stalled_episode
+            && self.inflight_frames >= self.max_inflight_frames
+        {
             self.last_stalled_send_at
                 .map(|t| t + self.stall_probe_interval())
         } else {
