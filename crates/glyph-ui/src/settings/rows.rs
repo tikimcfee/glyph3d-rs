@@ -9,7 +9,7 @@ use super::model::{
     SettingsSearchItem,
 };
 use super::painter::{Look, Painter};
-use crate::draw::{approx_text_width, clip_to_bounds, text_y_centered};
+use crate::draw::{clip_to_bounds, text_y_centered};
 use crate::scroll::SCROLLBAR_GUTTER_PX;
 
 impl Painter<'_> {
@@ -123,7 +123,7 @@ impl Painter<'_> {
         if heading.is_empty() || rect[2] <= 16.0 {
             return;
         }
-        let label_w = approx_text_width(&heading, tiny_px);
+        let label_w = self.theme.text_width(&heading, tiny_px);
         let max_w = (rect[2] - 8.0).max(0.0);
         self.text(
             [rect[0] + 2.0, text_y_centered(rect, tiny_px)],

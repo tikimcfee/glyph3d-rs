@@ -4,8 +4,7 @@ use super::painter::{BoxStyle, Ink, Painter, TextStyle, SECTION_GAP};
 use super::{DockHiddenTerminalEntry, DockListScrollBounds, DockSurfaceEntry, DockViewportBounds};
 use crate::display_width::display_width;
 use crate::draw::{
-    approx_cols_width, approx_text_width, clean_color, clip_to_bounds, decimal_digits,
-    join_prefix_str, join_prefix_u64, join_u64_suffix,
+    clean_color, clip_to_bounds, decimal_digits, join_prefix_str, join_prefix_u64, join_u64_suffix,
 };
 use crate::scroll::SCROLLBAR_GUTTER_PX;
 use crate::theme::Color;
@@ -291,7 +290,7 @@ impl Painter<'_> {
         let model = self.model;
         let row = [self.x, self.y, self.w, GROUPS_HEADER_H];
         let label = "GROUPS";
-        let label_w = approx_text_width(label, self.caption_px);
+        let label_w = self.theme.text_width(label, self.caption_px);
         let min_left = self.x + label_w + 6.0;
         let right = self.x + self.w;
         let avail = (right - min_left).max(0.0);
@@ -314,8 +313,8 @@ impl Painter<'_> {
                 6
             };
             let full_hidden_w =
-                approx_cols_width(full_hidden_cols, self.caption_px) + hidden_pad_sum;
-            let sort_w_ideal = approx_text_width(sort_label, self.caption_px) + 10.0;
+                self.theme.cols_width(full_hidden_cols, self.caption_px) + hidden_pad_sum;
+            let sort_w_ideal = self.theme.text_width(sort_label, self.caption_px) + 10.0;
             let pill_gap = 4.0;
 
             let use_full_hidden = full_hidden_w + pill_gap + sort_w_ideal <= avail;
@@ -338,7 +337,7 @@ impl Painter<'_> {
                     3
                 };
                 (
-                    approx_cols_width(compact_cols, self.caption_px) + hidden_pad_sum,
+                    self.theme.cols_width(compact_cols, self.caption_px) + hidden_pad_sum,
                     sort_w_ideal,
                 )
             };
@@ -491,7 +490,7 @@ impl Painter<'_> {
             return;
         }
         let chevron = if folded { "▸" } else { "▾" };
-        let chev_w = approx_cols_width(2, self.caption_px);
+        let chev_w = self.theme.cols_width(2, self.caption_px);
         self.text_in(
             chevron,
             row.left,
@@ -544,8 +543,8 @@ impl Painter<'_> {
             ""
         };
         if !tag.is_empty() {
-            let host_w = approx_text_width(&host_label, self.caption_px);
-            let tag_w = approx_text_width(tag, self.caption_px);
+            let host_w = self.theme.text_width(&host_label, self.caption_px);
+            let tag_w = self.theme.text_width(tag, self.caption_px);
             let tag_style = self.tag_style(t.text_muted.with_alpha(0.62));
             if host_w + 6.0 + tag_w <= name_avail {
                 self.text_in(&host_label, row.left, row.rect, host_w + 2.0, host_style);
@@ -690,7 +689,7 @@ impl Painter<'_> {
                 text: t.text_muted,
             }
         };
-        let label_w = approx_text_width(label, self.caption_px);
+        let label_w = self.theme.text_width(label, self.caption_px);
         let w = (label_w + 8.0).clamp(24.0, 44.0);
         if let Some(r) = self.tag_box(row, row.left, w, ink) {
             let x = r[0] + ((r[2] - label_w).max(0.0) * 0.5).min(4.0);
@@ -916,7 +915,7 @@ impl Painter<'_> {
         let subtitle = entry.subtitle.trim();
         if let Some(folded) = entry.group {
             let chevron = if folded { "▸" } else { "▾" };
-            let chev_w = approx_text_width("▾ ", self.caption_px);
+            let chev_w = self.theme.text_width("▾ ", self.caption_px);
             let chev_style = self.tag_style(t.text_muted.with_alpha(0.75));
             self.text_in(chevron, row.left, row.rect, chev_w, chev_style);
 
@@ -939,8 +938,8 @@ impl Painter<'_> {
                 .then(|| join_u64_suffix(entry.hidden_count as u64, " hidden"));
             let effective_sub = fallback_hidden.as_deref().unwrap_or(subtitle);
             if !effective_sub.is_empty() {
-                let sub_w = approx_text_width(effective_sub, self.caption_px);
-                let name_w = approx_text_width(&entry.title, self.small_px);
+                let sub_w = self.theme.text_width(effective_sub, self.caption_px);
+                let name_w = self.theme.text_width(&entry.title, self.small_px);
                 let sub_style = self.tag_style(t.text_muted.with_alpha(0.68));
                 if name_w + 8.0 + sub_w <= name_avail {
                     self.text_in(&entry.title, name_x, row.rect, name_w + 2.0, name_style);
@@ -979,15 +978,15 @@ impl Painter<'_> {
             Some(w) if w.inactive_tab => join_prefix_str("[T] ", raw_title),
             _ => raw_title.to_owned(),
         };
-        let room = w - approx_text_width(&title, self.small_px) - 10.0;
-        let char_w = approx_cols_width(1, self.caption_px);
+        let room = w - self.theme.text_width(&title, self.small_px) - 10.0;
+        let char_w = self.theme.cols_width(1, self.caption_px);
         let max_cols = if room > 0.0 && char_w > 0.0 {
             (room / char_w) as usize
         } else {
             0
         };
         if let Some((path, cols)) = shorten_path(subtitle, max_cols) {
-            let path_w = approx_cols_width(cols, self.caption_px);
+            let path_w = self.theme.cols_width(cols, self.caption_px);
             let style = self.tag_style(t.text_muted.with_alpha(0.68));
             let x = row.left + w - path_w;
             self.text_in(path, x, row.rect, path_w + 2.0, style);
@@ -1058,7 +1057,7 @@ impl Painter<'_> {
         };
         if let Some(r) = r {
             let px = button.max_px.min(r[3] * 0.72).max(8.0);
-            let spare = (r[2] - approx_text_width(button.label, px)).max(0.0);
+            let spare = (r[2] - self.theme.text_width(button.label, px)).max(0.0);
             let style = TextStyle {
                 px,
                 color: button.ink.text,
@@ -1082,7 +1081,7 @@ impl Painter<'_> {
 
     /// A tag at the right of `row`, when that leaves the title more than `room`.
     fn tag(&mut self, row: &mut Row, label: &str, limits: (f32, f32), room: f32, ink: Ink) {
-        let w = (approx_text_width(label, self.caption_px) + 8.0).clamp(limits.0, limits.1);
+        let w = (self.theme.text_width(label, self.caption_px) + 8.0).clamp(limits.0, limits.1);
         if row.right - w <= row.left + room {
             return;
         }

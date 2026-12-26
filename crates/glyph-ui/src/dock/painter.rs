@@ -2,7 +2,7 @@
 //! a cursor that moves down it.
 
 use super::{DockSide, DockSidebarModel, DockTab, DOCK_RESIZE_EDGE_PX};
-use crate::draw::{approx_text_width, text_y_centered, UiCanvas};
+use crate::draw::{text_y_centered, UiCanvas};
 use crate::layout::clean_non_neg;
 use crate::theme::{Color, ThemeTokens};
 
@@ -193,7 +193,7 @@ impl<'a> Painter<'a> {
     /// A section heading at the cursor, with `meta` (a count or a page) at the right.
     pub fn heading(&mut self, label: &str, meta: &str) {
         let style = self.caption_style();
-        let meta_w = approx_text_width(meta, style.px);
+        let meta_w = self.theme.text_width(meta, style.px);
         let label_w = (self.w - meta_w - 6.0).max(0.0);
         self.text(label, [self.x, self.y], label_w, style);
         if self.w > meta_w + 8.0 {
@@ -256,7 +256,7 @@ impl<'a> Painter<'a> {
         let (label, px) = label;
         if r[2] > 6.0 && !label.is_empty() {
             let inner_w = (r[2] - pad.0 - pad.1).max(0.0);
-            let spare = (inner_w - approx_text_width(label, px)).max(0.0);
+            let spare = (inner_w - self.theme.text_width(label, px)).max(0.0);
             let style = TextStyle {
                 px,
                 color: ink.text,

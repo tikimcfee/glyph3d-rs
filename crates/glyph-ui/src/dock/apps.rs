@@ -3,7 +3,7 @@
 
 use super::painter::{BoxStyle, Ink, Painter, TextStyle, SECTION_GAP};
 use super::{DockListScrollBounds, DockLiveAppEntry, DockViewportBounds};
-use crate::draw::{approx_text_width, clip_to_bounds, join_prefix_str};
+use crate::draw::{clip_to_bounds, join_prefix_str};
 use crate::scroll::SCROLLBAR_GUTTER_PX;
 use crate::theme::Color;
 
@@ -323,7 +323,7 @@ impl Painter<'_> {
         } else {
             "Keep"
         };
-        let keep_w = (approx_text_width(keep_label, self.caption_px) + 10.0).max(20.0);
+        let keep_w = (self.theme.text_width(keep_label, self.caption_px) + 10.0).max(20.0);
         if right - keep_w > left + 28.0 {
             let x = right - keep_w;
             let ink = if entry.kept && entry.kept_current {
@@ -364,7 +364,7 @@ impl Painter<'_> {
         } else {
             "Off"
         };
-        let toggle_w = (approx_text_width(toggle_label, self.caption_px) + 10.0).max(22.0);
+        let toggle_w = (self.theme.text_width(toggle_label, self.caption_px) + 10.0).max(22.0);
         if right - toggle_w > left + 28.0 {
             let x = right - toggle_w;
             let chip_rect = [x, btn_y, toggle_w, btn_h];
@@ -373,7 +373,8 @@ impl Painter<'_> {
                 BoxStyle::flat(status_color.with_alpha(0.20), t.radius_sm, 0.14),
             ) {
                 let inner_w = (cr[2] - 4.0).max(0.0);
-                let spare = (inner_w - approx_text_width(toggle_label, self.caption_px)).max(0.0);
+                let spare =
+                    (inner_w - self.theme.text_width(toggle_label, self.caption_px)).max(0.0);
                 self.text_in(
                     toggle_label,
                     cr[0] + 2.0 + spare * 0.5,
@@ -413,7 +414,7 @@ impl Painter<'_> {
         // Bottom line: status label + owner/hooks/fuel (or fault error snippet).
         let bot_w = (r[0] + r[2] - 6.0 - left).max(0.0);
         if bot_w > 12.0 {
-            let status_w = approx_text_width(status_label, self.caption_px);
+            let status_w = self.theme.text_width(status_label, self.caption_px);
             self.text_in(
                 status_label,
                 left,

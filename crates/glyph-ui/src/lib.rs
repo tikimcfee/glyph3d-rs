@@ -109,4 +109,7 @@ pub use template::{
     TemplateAnchor, TemplateNode, UiTemplate,
 };
 pub use text_input::TextInputState;
-pub use theme::{theme_preset_by_name, Color, ThemePresetSpec, ThemeTokens, THEME_PRESETS};
+pub use theme::{
+    theme_preset_by_name, Color, ThemePresetSpec, ThemeTokens, DEFAULT_UI_CHAR_ASPECT,
+    THEME_PRESETS,
+};

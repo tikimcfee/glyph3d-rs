@@ -13,8 +13,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::draw::{
-    approx_text_width, clean_color, clip_to_bounds, join_prefix_u64, safe_border, safe_radius,
-    text_y_centered, UiClipRegion, UiDrawList, UiHitBox, UiRect, UiText,
+    clean_color, clip_to_bounds, join_prefix_u64, safe_border, safe_radius, text_y_centered,
+    UiClipRegion, UiDrawList, UiHitBox, UiRect, UiText,
 };
 use crate::layout::clean_non_neg;
 use crate::theme::{Color, ThemeTokens};
@@ -495,7 +495,7 @@ fn render_query_row(
     bounds: (f32, f32),
 ) {
     let prompt = ">";
-    let prompt_w = approx_text_width(prompt, typo.query_px) + 8.0;
+    let prompt_w = theme.text_width(prompt, typo.query_px) + 8.0;
     let prompt_x = qrect[0] + 4.0;
     if qrect[2] > prompt_w + 8.0 {
         dl.texts.push(UiText {
@@ -516,7 +516,7 @@ fn render_query_row(
         } else {
             model.filtered_count.to_string()
         };
-        let count_w = approx_text_width(&count_text, typo.tiny_px) + 4.0;
+        let count_w = theme.text_width(&count_text, typo.tiny_px) + 4.0;
         if right_x - count_w > prompt_x + prompt_w + 48.0 {
             let cx = right_x - count_w;
             dl.texts.push(UiText {
@@ -574,9 +574,9 @@ fn render_query_row(
                     .map_or(model.query.as_str(), |(byte_idx, _)| {
                         &model.query[..byte_idx]
                     });
-                approx_text_width(prefix, typo.query_px)
+                theme.text_width(prefix, typo.query_px)
             }
-            None => approx_text_width(&model.query, typo.query_px),
+            None => theme.text_width(&model.query, typo.query_px),
         };
         let caret_x = (text_x + prefix_w).min((right_x - 2.0).max(text_x));
         let caret_h = (typo.query_px + 4.0).min((qrect[3] - 8.0).max(8.0));
@@ -632,7 +632,7 @@ fn render_scroll_list(
 
     if model.entries.is_empty() && !model.rename_mode && vp[2] > 40.0 && vp[3] >= typo.font_px {
         let msg = "No matching commands";
-        let tw = approx_text_width(msg, typo.font_px).min(vp[2] - 16.0);
+        let tw = theme.text_width(msg, typo.font_px).min(vp[2] - 16.0);
         let tx = vp[0] + ((vp[2] - tw) * 0.5).max(8.0);
         let ty = vp[1] + (vp[3] * 0.35).min((vp[3] - typo.font_px).max(4.0));
         clip.texts.push(UiText {
@@ -723,7 +723,7 @@ fn render_scroll_list(
                 // Right-aligned shortcut keycap badge.
                 let shortcut_trim = shortcut.trim();
                 if !shortcut_trim.is_empty() && right_x - left_x > 64.0 {
-                    let shortcut_text_w = approx_text_width(shortcut_trim, typo.tiny_px);
+                    let shortcut_text_w = theme.text_width(shortcut_trim, typo.tiny_px);
                     let badge_w = (shortcut_text_w + 12.0).min((row_w * 0.34).max(24.0));
                     if right_x - badge_w > left_x + 36.0 {
                         let bx = right_x - badge_w;
@@ -759,7 +759,7 @@ fn render_scroll_list(
                 // Quiet category pill during flat search (`show_category_tags == true`).
                 let cat_trim = category.trim();
                 if model.show_category_tags && !cat_trim.is_empty() && right_x - left_x > 72.0 {
-                    let cat_text_w = approx_text_width(cat_trim, typo.tiny_px);
+                    let cat_text_w = theme.text_width(cat_trim, typo.tiny_px);
                     let cat_w = (cat_text_w + 12.0).min((row_w * 0.32).max(24.0));
                     if right_x - cat_w > left_x + 48.0 {
                         let cx = right_x - cat_w;

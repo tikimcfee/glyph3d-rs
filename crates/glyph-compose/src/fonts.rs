@@ -154,6 +154,23 @@ pub fn load_stage_font_with_family_weight_and_emoji(
 mod tests {
     use super::*;
 
+    /// `glyph-ui` cannot load a font, so its default advance is a number: this holds it to
+    /// the default family's real one, the one the compositor draws chrome text with.
+    #[test]
+    fn glyph_ui_measures_text_with_the_default_familys_advance() {
+        let dir = find_bundled_fonts_dir().expect("repo assets/fonts");
+        let font = load_stage_font(Some(&dir)).expect("bundled fonts load");
+        assert!(
+            (font.aspect - glyph_ui::DEFAULT_UI_CHAR_ASPECT).abs() < 1e-4,
+            "Monaspace Neon advances {} em, glyph-ui assumes {}",
+            font.aspect,
+            glyph_ui::DEFAULT_UI_CHAR_ASPECT
+        );
+        assert_eq!(font.advance(20.0), 20.0 * font.aspect);
+        let theme = glyph_ui::ThemeTokens::dark();
+        assert!((theme.text_width("abcd", 20.0) - 4.0 * font.advance(20.0)).abs() < 1e-2);
+    }
+
     #[test]
     fn repo_fonts_are_found_and_load() {
         let dir = find_bundled_fonts_dir().expect("repo assets/fonts");

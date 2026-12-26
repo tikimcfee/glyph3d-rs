@@ -144,19 +144,17 @@ pub(crate) fn intersect_rects(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
 
 // Geometry helpers shared by the builders (chrome, dock, settings, templates).
 
-/// Average glyph advance as a fraction of the font size, for text width estimates.
-const TEXT_ADVANCE: f32 = 0.6;
-
-/// Estimated width of `cols` display columns at `font_px`.
+/// Width of `cols` display columns at `font_px` in a font that advances `char_aspect` em a
+/// column.
 #[inline]
-pub(crate) fn approx_cols_width(cols: usize, font_px: f32) -> f32 {
-    cols as f32 * clean_non_neg(font_px) * TEXT_ADVANCE
+pub(crate) fn cols_width(cols: usize, font_px: f32, char_aspect: f32) -> f32 {
+    cols as f32 * clean_non_neg(font_px) * char_aspect
 }
 
-/// Estimated width of `text` at `font_px`, measured in Unicode display columns.
+/// Width of `text` at `font_px`, measured in Unicode display columns of `char_aspect` em.
 #[inline]
-pub(crate) fn approx_text_width(text: &str, font_px: f32) -> f32 {
-    approx_cols_width(display_width(text), font_px)
+pub(crate) fn text_width(text: &str, font_px: f32, char_aspect: f32) -> f32 {
+    cols_width(display_width(text), font_px, char_aspect)
 }
 
 /// Format an unsigned integer into a stack ASCII decimal buffer and return the valid slice.
@@ -489,15 +487,22 @@ mod tests {
     #[test]
     fn approx_text_width_uses_display_columns() {
         let px = 14.0;
-        let col = approx_text_width("a", px);
-        assert!((approx_text_width("漢", px) - 2.0 * col).abs() < 1e-5);
-        assert!((approx_text_width("🔥", px) - 2.0 * col).abs() < 1e-5);
-        assert!((approx_text_width("👨‍👩‍👧", px) - 2.0 * col).abs() < 1e-5);
-        assert!((approx_text_width("👍🏽", px) - 2.0 * col).abs() < 1e-5);
-        assert!((approx_text_width("❤️", px) - 2.0 * col).abs() < 1e-5);
-        assert!((approx_text_width("❤︎", px) - col).abs() < 1e-5);
-        assert!((approx_text_width("🇺🇸", px) - 2.0 * col).abs() < 1e-5);
-        assert!((approx_text_width("e\u{0301}", px) - col).abs() < 1e-5);
+        let theme = ThemeTokens::dark();
+        let col = theme.text_width("a", px);
+        assert!((col - px * crate::theme::DEFAULT_UI_CHAR_ASPECT).abs() < 1e-5);
+        // A font with a wider advance measures wider, by exactly that much.
+        let wide = ThemeTokens::dark().with_char_aspect(0.6);
+        assert!((wide.text_width("abc", px) - 3.0 * px * 0.6).abs() < 1e-5);
+        assert_eq!(wide.cols_in(wide.cols_width(7, px), px), 7);
+        assert_eq!(theme.cols_in(theme.cols_width(7, px) - 0.5, px), 6);
+        assert!((theme.text_width("漢", px) - 2.0 * col).abs() < 1e-5);
+        assert!((theme.text_width("🔥", px) - 2.0 * col).abs() < 1e-5);
+        assert!((theme.text_width("👨‍👩‍👧", px) - 2.0 * col).abs() < 1e-5);
+        assert!((theme.text_width("👍🏽", px) - 2.0 * col).abs() < 1e-5);
+        assert!((theme.text_width("❤️", px) - 2.0 * col).abs() < 1e-5);
+        assert!((theme.text_width("❤︎", px) - col).abs() < 1e-5);
+        assert!((theme.text_width("🇺🇸", px) - 2.0 * col).abs() < 1e-5);
+        assert!((theme.text_width("e\u{0301}", px) - col).abs() < 1e-5);
     }
 
     #[test]

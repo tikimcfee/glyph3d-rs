@@ -3,8 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::draw::{
-    approx_text_width, clip_to_bounds, safe_border, safe_radius, text_y_centered, UiDrawList,
-    UiHitBox, UiRect, UiText,
+    clip_to_bounds, safe_border, safe_radius, text_y_centered, UiDrawList, UiHitBox, UiRect, UiText,
 };
 use crate::layout::clean_non_neg;
 use crate::theme::ThemeTokens;
@@ -265,7 +264,7 @@ impl CuePillPainter<'_> {
                     corners: 0,
                     z: 0.15,
                 });
-                let tw = approx_text_width(pill.label, self.btn_font);
+                let tw = self.theme.text_width(pill.label, self.btn_font);
                 let tx = btn_rect[0] + ((btn_rect[2] - tw).max(0.0) * 0.5);
                 dl.texts.push(UiText {
                     pos: [tx, text_y_centered(btn_rect, self.btn_font)],
@@ -355,8 +354,8 @@ pub fn build_empty_viewport_cue(
     } else {
         (hint_font + 8.0).min(24.0)
     };
-    let btn_w = (approx_text_width(btn_text, btn_font) + 34.0).clamp(108.0, avail_w);
-    let agent_w = (approx_text_width(agent_text, btn_font) + 30.0).clamp(92.0, avail_w);
+    let btn_w = (theme.text_width(btn_text, btn_font) + 34.0).clamp(108.0, avail_w);
+    let agent_w = (theme.text_width(agent_text, btn_font) + 30.0).clamp(92.0, avail_w);
     let btn_h = (btn_font + 18.0).clamp(30.0, 38.0);
     let btn_gap = 10.0;
     let gap_hint_btn = 14.0;
@@ -381,7 +380,7 @@ pub fn build_empty_viewport_cue(
         if visible {
             let hx = frame.x0 + ((frame.cw - avail_w) * 0.5).max(0.0);
             if let Some(hrect) = clip_to_bounds([hx, y, avail_w, hint_h], frame.bounds) {
-                let tw = approx_text_width(&hint_text, hint_font);
+                let tw = theme.text_width(&hint_text, hint_font);
                 let tx = hrect[0] + ((hrect[2] - tw).max(0.0) * 0.5);
                 dl.texts.push(UiText {
                     pos: [tx, text_y_centered(hrect, hint_font)],

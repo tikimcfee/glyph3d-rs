@@ -13,8 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use self::painter::Painter;
 use crate::draw::{
-    approx_text_width, clip_to_bounds, safe_border, safe_radius, text_y_centered, UiDrawList,
-    UiHitBox, UiRect, UiText,
+    clip_to_bounds, safe_border, safe_radius, text_y_centered, UiDrawList, UiHitBox, UiRect, UiText,
 };
 use crate::layout::clean_non_neg;
 use crate::theme::ThemeTokens;
@@ -393,7 +392,7 @@ pub fn build_dock_collapsed_tab(
         DockSide::Right => "<",
     };
     if rect[2] > 6.0 && rect[3] > font_px {
-        let est_w = approx_text_width(glyph, font_px);
+        let est_w = theme.text_width(glyph, font_px);
         let tx = rect[0] + ((rect[2] - est_w).max(0.0) * 0.5);
         dl.texts.push(UiText {
             pos: [tx, text_y_centered(rect, font_px)],

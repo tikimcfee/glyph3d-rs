@@ -98,16 +98,8 @@ fn every_scene_passes_the_default_audit_for_every_preset_at_three_sizes() {
 /// layer and text; `width` is the viewport width a finding is limited to (`0.0`: every size).
 /// The dock is 240 px wide at all three sizes, so its findings do not depend on the size.
 const PINNED_OVERFLOW: &[(&str, &str, f32, &str)] = &[
-    ("*", "dock", 0.0, "[F] mpv - demo-reel.mkv"),
-    ("*", "dock", 0.0, "stage (3D repo)"),
     ("*", "dock", 0.0, "cargo watch -x 'nextest run -p glyph-ui'"),
     ("*", "dock", 0.0, "cedar: IDLE"),
-    (
-        "dock-apps",
-        "dock",
-        0.0,
-        "Arrange: tiler · World: orbit-world",
-    ),
     (
         "dock-apps",
         "dock",
@@ -121,12 +113,6 @@ const PINNED_OVERFLOW: &[(&str, &str, f32, &str)] = &[
         "dock",
         0.0,
         "· fuel exhausted in on_event after 2000000 steps",
-    ),
-    (
-        "palette-rename",
-        "palette",
-        0.0,
-        "Esc cancels · an empty name shows the program's own title",
     ),
     ("titlebars", "titlebar:11", 1024.0, "zsh: glyph-ui"),
     ("titlebars", "titlebar:11", 1024.0, "nvim src/dock/lists.rs"),
@@ -204,9 +190,9 @@ fn the_strict_audit_finds_only_the_pinned_text_overflows() {
             }
         }
     }
-    // Per preset: 7 scenes with the Workspace dock (4 each) at 3 sizes, the Apps tab's 5, the
-    // rename prompt's 1, and the title bars' 4 + 3 + 1.
-    assert_eq!(compared, 12 * (3 * (7 * 4 + 5 + 1) + 8));
+    // Per preset: 7 scenes with the Workspace dock (2 each) at 3 sizes, the Apps tab's 4, and
+    // the title bars' 4 + 3 + 1.
+    assert_eq!(compared, 12 * (3 * (7 * 2 + 4) + 8));
 }
 
 #[test]
@@ -476,7 +462,7 @@ fn a_report_places_every_element_in_the_viewport_and_serializes() {
     let clip = row.clip.expect("a list row's clip");
     assert!(contains(frame.layers[0].rect, clip));
     assert!(row.pos[1] >= clip[1] && row.pos[1] <= clip[1] + clip[3]);
-    let counted = dock.rects;
+    let counted = dock.boxes.len();
     let dl = &frame.layers[0].draw_list;
     assert_eq!(
         counted,
@@ -638,4 +624,232 @@ fn no_scene_shows_a_home_directory_or_an_address() {
         }
     }
     assert!(seen > 300, "only {seen} texts checked");
+}
+
+/// Monaspace Neon's advance in em, as `glyph-compose` reads it off the font
+/// (`fonts::tests::glyph_ui_measures_text_with_the_default_familys_advance` holds the two
+/// together): what a text of `cols` columns is as wide as when drawn.
+const NEON_ADVANCE_EM: f32 = 0.541_484_7;
+
+/// The drawn width of a text element.
+fn drawn_width(t: &TextElement) -> f32 {
+    crate::display_width::display_width(&t.text) as f32 * t.font_px * NEON_ADVANCE_EM
+}
+
+fn layer<'a>(rep: &'a SceneReport, name: &str) -> &'a LayerReport {
+    rep.layers
+        .iter()
+        .find(|l| l.name == name)
+        .unwrap_or_else(|| panic!("no layer {name}"))
+}
+
+fn text<'a>(layer: &'a LayerReport, text: &str) -> &'a TextElement {
+    layer
+        .texts
+        .iter()
+        .find(|t| t.text == text)
+        .unwrap_or_else(|| panic!("{}: no text {text:?}", layer.name))
+}
+
+fn scene_report(scene: GalleryScene) -> SceneReport {
+    report(
+        &build_scene(scene, SIZES[1], &dark()),
+        &AuditConfig::default(),
+    )
+}
+
+#[test]
+fn a_caret_sits_on_the_text_it_follows() {
+    // (scene, layer, the text before the caret): the caret is the layer's one 1.5 px box.
+    for (scene, name, before) in [
+        (GalleryScene::PaletteSearch, "palette", "tog"),
+        (GalleryScene::PaletteRename, "palette", "api gateway logs"),
+        (GalleryScene::SpawnAgent, "spawn-modal", "api-refactor"),
+    ] {
+        let rep = scene_report(scene);
+        let layer = layer(&rep, name);
+        let carets: Vec<_> = layer.boxes.iter().filter(|b| b.rect[2] == 1.5).collect();
+        assert_eq!(carets.len(), 1, "{}: {carets:?}", scene.name());
+        let t = text(layer, before);
+        let end = t.pos[0] + drawn_width(t);
+        let off = carets[0].rect[0] - end;
+        assert!(
+            off.abs() <= 0.5,
+            "{}: the caret is {off} px from the end of {before:?}",
+            scene.name()
+        );
+    }
+}
+
+#[test]
+fn a_label_is_centred_in_its_pill() {
+    // (scene, layer, labels that sit alone in a pill, a keycap or a button).
+    let pills: [(GalleryScene, &str, &[&str]); 6] = [
+        (
+            GalleryScene::DockWorkspace,
+            "dock",
+            &[
+                "Workspace",
+                "Apps",
+                "main",
+                "build",
+                "review",
+                "scratch",
+                "+ New",
+                "Cmd",
+                "Settings",
+                "Host",
+                "Hidden 7",
+                "APP",
+                "REPO",
+                "@build",
+                "RUN",
+                "WAIT",
+                "ERROR",
+                "DESK",
+                "VIRT",
+                "stop",
+                "+",
+                "×",
+                "->",
+                "<<",
+            ],
+        ),
+        (
+            GalleryScene::DockApps,
+            "dock",
+            &["On", "Off", "Err", "Kept", "Kept*", "Keep", "×"],
+        ),
+        (
+            GalleryScene::PaletteBrowse,
+            "palette",
+            &["Super+T", "Shift+Super+D", "Super+Enter"],
+        ),
+        (
+            GalleryScene::PaletteSearch,
+            "palette",
+            &[
+                "Super+O",
+                "Shift+Super+F",
+                "View & Workspaces",
+                "Apps & Stage",
+            ],
+        ),
+        (
+            GalleryScene::SpawnAgent,
+            "spawn-modal",
+            &[
+                "Agent",
+                "Shell",
+                "×",
+                "buildbox · 2",
+                "Codex · 4",
+                "+ custom",
+                "Refresh",
+                "medium",
+                "large-preview",
+                "high",
+                "xhigh",
+                "~/dev/stage",
+            ],
+        ),
+        (
+            GalleryScene::TitleBars,
+            "titlebar:22",
+            &["glyph.terminal", "WAIT", "×"],
+        ),
+    ];
+    let mut checked = 0;
+    for (scene, name, labels) in pills {
+        let rep = scene_report(scene);
+        let layer = layer(&rep, name);
+        for label in labels {
+            for t in layer.texts.iter().filter(|t| t.text == *label) {
+                let w = drawn_width(t);
+                let middle = [t.pos[0] + w * 0.5, t.pos[1] + t.font_px * 0.5];
+                // What it sits in: the smallest box or hit box under it (a quiet button is
+                // drawn without a box).
+                let holds = |r: &[f32; 4]| {
+                    middle[0] >= r[0]
+                        && middle[0] <= r[0] + r[2]
+                        && middle[1] >= r[1]
+                        && middle[1] <= r[1] + r[3]
+                };
+                let pill = layer
+                    .boxes
+                    .iter()
+                    .map(|b| b.rect)
+                    .chain(layer.hit_boxes.iter().map(|h| h.rect))
+                    .filter(holds)
+                    .min_by(|a, b| (a[2] * a[3]).total_cmp(&(b[2] * b[3])))
+                    .expect("something under the label");
+                let left = t.pos[0] - pill[0];
+                let right = pill[0] + pill[2] - (t.pos[0] + w);
+                assert!(
+                    left > 0.0 && (left - right).abs() <= 1.0,
+                    "{} {label:?}: {left} px left of it, {right} px right, in {pill:?}",
+                    scene.name()
+                );
+                checked += 1;
+            }
+            assert!(
+                layer.texts.iter().any(|t| t.text == *label),
+                "{}: no {label:?}",
+                scene.name()
+            );
+        }
+    }
+    assert!(checked >= 80, "only {checked} labels checked");
+}
+
+#[test]
+fn right_aligned_text_reaches_its_edge() {
+    let ends = |t: &TextElement| t.pos[0] + drawn_width(t);
+
+    // The palette's count ends where the keycaps under it end.
+    let rep = scene_report(GalleryScene::PaletteSearch);
+    let palette = layer(&rep, "palette");
+    let keycap = text(palette, "Super+O");
+    let keycap_box = palette
+        .box_at([keycap.pos[0] + 1.0, keycap.pos[1] + 1.0])
+        .expect("the keycap")
+        .rect;
+    let count_end = ends(text(palette, "8 / 41"));
+    assert!(
+        (count_end - (keycap_box[0] + keycap_box[2])).abs() <= 1.0,
+        "{count_end}"
+    );
+
+    // The dock's section counts end at its column's right edge, where the header ends.
+    let rep = scene_report(GalleryScene::DockWorkspace);
+    let dock = layer(&rep, "dock");
+    let header = rep.hit_rect("dock", "dock:drag_move").expect("the header");
+    let column_end = header[0] + header[2];
+    for meta in ["10 win", "2"] {
+        let end = ends(text(dock, meta));
+        assert!(
+            (end - column_end).abs() <= 1.0,
+            "{meta:?} ends at {end}, the column at {column_end}"
+        );
+    }
+    // A cwd ends 4 px before what follows it at the row's end.
+    let cwd_end = ends(text(dock, "…/release"));
+    let close = rep
+        .hit_rect("dock", "dock:close:31")
+        .expect("its close button");
+    assert!(
+        (close[0] - cwd_end - 4.0).abs() <= 1.0,
+        "{cwd_end} then {close:?}"
+    );
+
+    // The context menu's hint ends at the same inset its labels start at.
+    let rep = scene_report(GalleryScene::ContextMenu);
+    let menu = layer(&rep, "context-menu");
+    let label = text(menu, "Kill Terminal");
+    let hint_end = ends(text(menu, "click 2×"));
+    let inset = label.pos[0] - menu.rect[0];
+    assert!(
+        (menu.rect[0] + menu.rect[2] - hint_end - inset).abs() <= 1.0,
+        "{hint_end}"
+    );
 }

@@ -3,7 +3,7 @@
 use super::layout::SettingsFrame;
 use super::model::{SettingsModel, SettingsSearchModel, SettingsStatusTone, SettingsTabItem};
 use super::painter::{Look, Painter};
-use crate::draw::{approx_text_width, text_y_centered, UiDrawList};
+use crate::draw::{text_y_centered, UiDrawList};
 use crate::layout::clean_non_neg;
 use crate::theme::ThemeTokens;
 
@@ -70,8 +70,8 @@ impl Painter<'_> {
         self.text(title_pos, title, t.text_primary, title_px, title_max, 0.12);
 
         if dirty && bar[2] > 280.0 {
-            let x = title_x + approx_text_width(title, title_px) + 12.0;
-            let w = approx_text_width("Unsaved", tiny_px) + 14.0;
+            let x = title_x + self.theme.text_width(title, title_px) + 12.0;
+            let w = self.theme.text_width("Unsaved", tiny_px) + 14.0;
             let h = (bar[3] - 14.0).max(16.0);
             if let Some(pill) = self.clip([x, bar[1] + (bar[3] - h) * 0.5, w, h]) {
                 self.outlined(
@@ -97,7 +97,7 @@ impl Painter<'_> {
         let close_x = bar[0] + bar[2] - size - 8.0;
         if bar[2] >= 460.0 {
             let hint = "drag bar to move";
-            let w = approx_text_width(hint, tiny_px);
+            let w = self.theme.text_width(hint, tiny_px);
             let pos = [close_x - w - 12.0, text_y_centered(bar, tiny_px)];
             self.text(pos, hint, t.text_muted, tiny_px, w + 4.0, 0.12);
         }
@@ -174,7 +174,7 @@ impl Painter<'_> {
         }
 
         let count = tab.count.to_string();
-        let count_w = approx_text_width(&count, self.tiny_px) + 10.0;
+        let count_w = self.theme.text_width(&count, self.tiny_px) + 10.0;
         let pos = [rect[0] + 10.0, text_y_centered(rect, small_px)];
         let label_max = (rect[2] - count_w - 18.0).max(16.0);
         self.text(pos, &tab.label, label_color, small_px, label_max, 0.16);
@@ -202,7 +202,7 @@ impl Painter<'_> {
         });
         let count_reserve = count_text
             .as_deref()
-            .map_or(0.0, |c| approx_text_width(c, tiny_px) + 14.0);
+            .map_or(0.0, |c| self.theme.text_width(c, tiny_px) + 14.0);
         let title_max = (w - count_reserve).max(40.0);
         let title = &model.active_title;
         self.text(
@@ -225,7 +225,7 @@ impl Painter<'_> {
             );
         }
         if let Some(count) = count_text {
-            let cw = approx_text_width(&count, tiny_px);
+            let cw = self.theme.text_width(&count, tiny_px);
             let cx = (x + w - cw).max(x);
             self.text(
                 [cx, text_y_centered(rect, tiny_px)],
@@ -336,7 +336,7 @@ impl Painter<'_> {
             let count = format!("{} items", search.total_count);
             (count, t.text_muted.with_alpha(0.75), 180.0)
         };
-        let count_w = approx_text_width(&count, tiny_px);
+        let count_w = self.theme.text_width(&count, tiny_px);
         if (filtering || search.total_count > 0) && right - count_w > bar[0] + reserve {
             let pos = [right - count_w, text_y_centered(bar, tiny_px)];
             self.text(pos, count, color, tiny_px, count_w + 4.0, 0.16);
@@ -395,7 +395,7 @@ impl Painter<'_> {
             (advice, 38.0, t.text_muted, self.tiny_px, 56.0),
         ] {
             if card[3] >= min_h {
-                let inset = (card[2] - approx_text_width(line, px)).max(0.0) * 0.5;
+                let inset = (card[2] - self.theme.text_width(line, px)).max(0.0) * 0.5;
                 let pos = [card[0] + inset.max(8.0), card[1] + dy];
                 self.text(pos, line, color, px, (card[2] - 16.0).max(0.0), 0.16);
             }

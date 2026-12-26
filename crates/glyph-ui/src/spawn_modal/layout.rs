@@ -53,7 +53,7 @@ impl CardLayout {
             .iter()
             .map(|h_choice| {
                 let lbl = host_pill_label(h_choice, model.mode);
-                pill_width(&lbl, p.small_px, 16.0, 34.0, inner_w)
+                pill_width(p.theme, &lbl, p.small_px, 16.0, 34.0, inner_w)
             })
             .collect();
         let host_rows_h = if host_widths.is_empty() {
@@ -67,7 +67,7 @@ impl CardLayout {
             .iter()
             .map(|c| c.trim())
             .filter(|c| !c.is_empty())
-            .map(|c| pill_width(c, p.tiny_px, 16.0, 34.0, inner_w))
+            .map(|c| pill_width(p.theme, c, p.tiny_px, 16.0, 34.0, inner_w))
             .collect();
         let cwd_chips_h =
             measure_wrapped_height(&cwd_chip_widths, inner_w, CHIP_H, CHIP_GAP, ROW_GAP, 2);
@@ -137,10 +137,19 @@ fn measure_agent_body_height(
     let mut harness_widths: Vec<f32> = Vec::with_capacity(model.harnesses.len() + 2);
     for h_choice in &model.harnesses {
         let lbl = h_choice.pill_label();
-        harness_widths.push(pill_width(&lbl, p.small_px, 16.0, 34.0, inner_w));
+        harness_widths.push(pill_width(p.theme, &lbl, p.small_px, 16.0, 34.0, inner_w));
     }
-    harness_widths.push(pill_width("+ custom", p.small_px, 16.0, 34.0, inner_w));
-    harness_widths.push(pill_width("Auto (--pick)", p.small_px, 16.0, 34.0, inner_w));
+    harness_widths.push(pill_width(
+        p.theme, "+ custom", p.small_px, 16.0, 34.0, inner_w,
+    ));
+    harness_widths.push(pill_width(
+        p.theme,
+        "Auto (--pick)",
+        p.small_px,
+        16.0,
+        34.0,
+        inner_w,
+    ));
     let harness_rows_h =
         measure_wrapped_height(&harness_widths, inner_w, PILL_H, CHIP_GAP, ROW_GAP, 2);
     let custom_harness_h = if model.custom_harness_active && !model.auto_pick_active {
@@ -153,7 +162,7 @@ fn measure_agent_body_height(
     let picker_sec_h = if model.auto_pick_active {
         let pick_widths: Vec<f32> = pick_kinds
             .iter()
-            .map(|k| pill_width(k, p.tiny_px, 16.0, 34.0, inner_w))
+            .map(|k| pill_width(p.theme, k, p.tiny_px, 16.0, 34.0, inner_w))
             .collect();
         let pick_rows_h =
             measure_wrapped_height(&pick_widths, inner_w, CHIP_H, CHIP_GAP, ROW_GAP, 2);
@@ -162,7 +171,7 @@ fn measure_agent_body_height(
         let model_widths: Vec<f32> = model
             .models
             .iter()
-            .map(|m| pill_width(&m.chip_label(), p.tiny_px, 16.0, 34.0, inner_w))
+            .map(|m| pill_width(p.theme, &m.chip_label(), p.tiny_px, 16.0, 34.0, inner_w))
             .collect();
         let has_status_bar = model.models.is_empty()
             && (model.roster_loading
@@ -184,7 +193,7 @@ fn measure_agent_body_height(
         } else {
             let ew: Vec<f32> = DEFAULT_EFFORT_LEVELS
                 .iter()
-                .map(|lvl| pill_width(lvl, p.tiny_px, 14.0, 34.0, inner_w))
+                .map(|lvl| pill_width(p.theme, lvl, p.tiny_px, 14.0, 34.0, inner_w))
                 .collect();
             measure_wrapped_height(&ew, inner_w, CHIP_H, CHIP_GAP, ROW_GAP, 2)
         };
@@ -205,8 +214,8 @@ fn measure_agent_body_height(
     let options_sec_h = if model.selected_host_is_local() {
         let trust_lbl = checkbox_label(model.trust_workspace, "Trust workspace");
         let skip_lbl = checkbox_label(model.skip_permissions, "Skip permissions");
-        let tw = pill_width(&trust_lbl, p.small_px, 20.0, 110.0, inner_w);
-        let sw = pill_width(&skip_lbl, p.small_px, 20.0, 110.0, inner_w);
+        let tw = pill_width(p.theme, &trust_lbl, p.small_px, 20.0, 110.0, inner_w);
+        let sw = pill_width(p.theme, &skip_lbl, p.small_px, 20.0, 110.0, inner_w);
         if tw + 8.0 + sw <= inner_w + 0.5 {
             OPTIONS_H + SECTION_GAP
         } else {
@@ -229,7 +238,7 @@ fn measure_shell_body_height(
         .iter()
         .map(|c| c.trim())
         .filter(|c| !c.is_empty())
-        .map(|c| pill_width(c, p.tiny_px, 16.0, 34.0, inner_w))
+        .map(|c| pill_width(p.theme, c, p.tiny_px, 16.0, 34.0, inner_w))
         .collect();
     let ns_chips_h = measure_wrapped_height(&ns_chip_widths, inner_w, CHIP_H, CHIP_GAP, ROW_GAP, 2);
 

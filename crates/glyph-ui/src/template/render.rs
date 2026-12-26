@@ -3,7 +3,7 @@
 use super::expr_eval::ProbeExpr;
 use super::probe::interpolate_template_str;
 use super::schema::{eval_guard, ColorSpec, NodeBudget, TemplateAnchor, TemplateNode, UiTemplate};
-use crate::draw::{approx_text_width, UiDrawList, UiHitBox, UiRect, UiText};
+use crate::draw::{UiDrawList, UiHitBox, UiRect, UiText};
 use crate::layout::{
     clean_non_neg, find_rect, solve_layout, Edges, Flow, LayoutNode, Size, SolvedRect, Walk,
 };
@@ -151,7 +151,7 @@ impl Lowering<'_> {
                     theme_px.clamp(MIN_PLUGIN_FONT_PX, MAX_PLUGIN_FONT_PX)
                 };
                 let max_width = max_width.map(clean_non_neg);
-                let text_w = approx_text_width(&text, font_px);
+                let text_w = self.theme.text_width(&text, font_px);
                 let mut walk = Walk::fit();
                 walk.max_width = max_width;
                 if *align_right {
@@ -213,7 +213,7 @@ impl Lowering<'_> {
                     .transpose()?;
                 let (mut w, mut h) = bar_size;
                 if let Some(l) = &label {
-                    w += BAR_LABEL_GAP + approx_text_width(l, theme_px);
+                    w += BAR_LABEL_GAP + self.theme.text_width(l, theme_px);
                     h = h.max(clean_non_neg(theme_px) * TEXT_LINE_HEIGHT);
                 }
                 let id = self.push(
@@ -281,14 +281,16 @@ struct TextPaint {
 
 /// Owns the output [`UiDrawList`] while emitting clipped rectangles, text runs, and hit boxes
 /// for a solved [`UiTemplate`] card.
-struct TemplatePainter {
+struct TemplatePainter<'a> {
     dl: UiDrawList,
+    theme: &'a ThemeTokens,
 }
 
-impl TemplatePainter {
-    fn new(w: f32, h: f32) -> Self {
+impl<'a> TemplatePainter<'a> {
+    fn new(w: f32, h: f32, theme: &'a ThemeTokens) -> Self {
         Self {
             dl: UiDrawList::new(w, h),
+            theme,
         }
     }
 
@@ -412,7 +414,7 @@ impl TemplatePainter {
                 align_right,
                 max_width,
             } => {
-                let text_w = approx_text_width(text, *font_px);
+                let text_w = self.theme.text_width(text, *font_px);
                 let x = if *align_right {
                     rect[0] + (rect[2] - text_w).max(0.0)
                 } else {
@@ -555,7 +557,7 @@ impl UiTemplate {
                             ..Walk::fit()
                         })
                         .with_intrinsic(
-                            approx_text_width(t, theme.font_px),
+                            theme.text_width(t, theme.font_px),
                             clean_non_neg(theme.font_px) * TEXT_LINE_HEIGHT,
                         ),
                 )
@@ -577,7 +579,7 @@ impl UiTemplate {
             return Ok(None);
         }
 
-        let mut painter = TemplatePainter::new(w, h);
+        let mut painter = TemplatePainter::new(w, h, theme);
         if let Some(t) = title {
             painter.paint_title(t, &solved, spacing, theme);
         }

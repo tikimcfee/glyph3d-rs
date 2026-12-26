@@ -152,6 +152,8 @@ struct Font<'a> {
     family: &'a str,
     weight: f32,
     px: f32,
+    /// The font's advance in em: what the scene's text was measured with.
+    char_aspect: f32,
 }
 
 #[derive(Serialize)]
@@ -295,6 +297,17 @@ fn own_vram_mib() -> Option<u64> {
         let (line_pid, mib) = line.split_once(',')?;
         (line_pid.trim() == pid).then(|| mib.trim().parse().ok())?
     })
+}
+
+/// The advance in em of `family` at `weight`, read off the bundled fonts without a device:
+/// what Stage's compositor reports as its font's aspect, and what the scenes measure text with.
+fn font_aspect(family: &str, weight: f32) -> Result<f32, String> {
+    let mut font = glyph_compose::fonts::load_stage_font_with_weight(None, weight)
+        .map_err(|e| format!("the bundled fonts did not load: {e}"))?;
+    if !font.set_family_by_name(family) {
+        return Err(format!("the font chain has no family {family:?}"));
+    }
+    Ok(font.aspect)
 }
 
 /// The device and the compositor, set up as Stage sets its own up.
@@ -583,6 +596,15 @@ fn run(args: &Args) -> Result<(), Stopped> {
         println!("ui_gallery: adapter {adapter}");
     }
 
+    let char_aspect = font_aspect(&args.font_family, args.font_weight).map_err(failed)?;
+    if let Some(drawn) = renderer.as_ref().and_then(|r| r.compositor.font()) {
+        if (drawn.aspect - char_aspect).abs() > 1e-4 {
+            return Err(failed(format!(
+                "the compositor's font advances {} em, the scenes measure with {char_aspect}",
+                drawn.aspect
+            )));
+        }
+    }
     let viewport = (plan.size.0 as f32, plan.size.1 as f32);
     let variant = Variant {
         size: plan.size,
@@ -597,7 +619,7 @@ fn run(args: &Args) -> Result<(), Stopped> {
     // The first picture that fails ends the drawing; the manifest is written all the same.
     let mut failure: Option<String> = None;
     'all: for preset in &plan.themes {
-        let mut look = GalleryLook::from_preset(preset);
+        let mut look = GalleryLook::from_preset(preset).with_char_aspect(char_aspect);
         if let Some(px) = args.font_px {
             look.theme.font_px = px;
         }
@@ -651,6 +673,7 @@ fn run(args: &Args) -> Result<(), Stopped> {
                         family: &args.font_family,
                         weight: args.font_weight,
                         px: look.theme.font_px,
+                        char_aspect,
                     },
                     git_rev: &rev,
                     git_dirty: dirty,

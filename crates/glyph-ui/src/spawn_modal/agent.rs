@@ -70,6 +70,7 @@ fn render_harness_section(
             "Refresh"
         };
         let refresh_w = pill_width(
+            p.theme,
             refresh_label,
             p.tiny_px,
             14.0,
@@ -486,8 +487,8 @@ fn render_agent_options_row(
         };
         let trust_label = checkbox_label(model.trust_workspace, "Trust workspace");
         let skip_label = checkbox_label(model.skip_permissions, "Skip permissions");
-        let trust_w = pill_width(&trust_label, p.small_px, 20.0, 110.0, cursor.width);
-        let skip_w = pill_width(&skip_label, p.small_px, 20.0, 110.0, cursor.width);
+        let trust_w = pill_width(p.theme, &trust_label, p.small_px, 20.0, 110.0, cursor.width);
+        let skip_w = pill_width(p.theme, &skip_label, p.small_px, 20.0, 110.0, cursor.width);
         let gap = 8.0;
 
         if trust_w + gap + skip_w <= cursor.width + 0.5 {

@@ -17,7 +17,7 @@ use crate::audit::{audit_draw_list, AuditConfig, AuditWarning};
 use crate::chrome::build_title_bar;
 use crate::context_menu::{build_context_menu, context_menu_rect};
 use crate::dock::{build_dock_sidebar, DockSidebarModel};
-use crate::draw::{UiDrawList, UiText};
+use crate::draw::{UiDrawList, UiRect, UiText};
 use crate::fixtures;
 use crate::palette::{build_palette, PaletteModel};
 use crate::spawn_modal::build_spawn_modal;
@@ -121,6 +121,14 @@ impl GalleryLook {
             terminal_fg: preset.terminal_fg,
         }
     }
+
+    /// This look measuring text with `char_aspect`, the advance in em of the font it will be
+    /// drawn with (the tokens' own is the default family's).
+    #[must_use]
+    pub fn with_char_aspect(mut self, char_aspect: f32) -> Self {
+        self.theme = self.theme.with_char_aspect(char_aspect);
+        self
+    }
 }
 
 /// The window a title-bar layer belongs to.
@@ -157,6 +165,8 @@ pub struct GalleryFrame {
     pub clear_color: [f32; 4],
     pub terminal_bg: [f32; 4],
     pub terminal_fg: [f32; 4],
+    /// The advance in em its text was measured with (`ThemeTokens::char_aspect`).
+    pub char_aspect: f32,
     pub layers: Vec<GalleryLayer>,
     /// A tight rect around what the scene is about (a modal's card, not its scrim).
     pub crop: [f32; 4],
@@ -386,6 +396,7 @@ pub fn build_scene(scene: GalleryScene, viewport: (f32, f32), look: &GalleryLook
         clear_color: look.clear_color,
         terminal_bg: look.terminal_bg,
         terminal_fg: look.terminal_fg,
+        char_aspect: theme.effective_char_aspect(),
         layers,
         crop,
     }
@@ -412,16 +423,41 @@ pub struct TextElement {
     pub clip: Option<[f32; 4]>,
 }
 
+/// A drawn rect (a card, a pill, a rail, a caret) in viewport coordinates.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct BoxElement {
+    pub rect: [f32; 4],
+    /// `#rrggbb`, or `#rrggbbaa` when not opaque.
+    pub fill: String,
+    /// The scroll viewport the rect is clipped to, when it is in one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip: Option<[f32; 4]>,
+}
+
 /// One layer's elements.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LayerReport {
     pub name: String,
     pub rect: [f32; 4],
     pub main: bool,
-    /// How many rects the layer draws, its clipped ones included.
-    pub rects: usize,
+    /// Every rect the layer draws, in paint order, its clipped ones last.
+    pub boxes: Vec<BoxElement>,
     pub hit_boxes: Vec<HitElement>,
     pub texts: Vec<TextElement>,
+}
+
+impl LayerReport {
+    /// The smallest drawn rect that holds the point `at`.
+    #[must_use]
+    pub fn box_at(&self, at: [f32; 2]) -> Option<&BoxElement> {
+        self.boxes
+            .iter()
+            .filter(|b| {
+                let [x, y, w, h] = b.rect;
+                at[0] >= x && at[0] <= x + w && at[1] >= y && at[1] <= y + h
+            })
+            .min_by(|a, b| (a.rect[2] * a.rect[3]).total_cmp(&(b.rect[2] * b.rect[3])))
+    }
 }
 
 /// One audit finding, with the layer it is in.
@@ -491,9 +527,34 @@ fn text_element(t: &UiText, origin: [f32; 2], clip: Option<[f32; 4]>) -> TextEle
     }
 }
 
+fn box_element(r: &UiRect, origin: [f32; 2], clip: Option<[f32; 4]>) -> BoxElement {
+    BoxElement {
+        rect: [
+            origin[0] + r.rect[0],
+            origin[1] + r.rect[1],
+            r.rect[2],
+            r.rect[3],
+        ],
+        fill: Color(r.fill).to_hex(),
+        clip: clip.map(|c| [origin[0] + c[0], origin[1] + c[1], c[2], c[3]]),
+    }
+}
+
 fn layer_report(layer: &GalleryLayer) -> LayerReport {
     let dl = &layer.draw_list;
     let origin = [layer.rect[0], layer.rect[1]];
+    let mut boxes: Vec<BoxElement> = dl
+        .rects
+        .iter()
+        .map(|r| box_element(r, origin, None))
+        .collect();
+    for clip in &dl.clips {
+        boxes.extend(
+            clip.rects
+                .iter()
+                .map(|r| box_element(r, origin, Some(clip.rect))),
+        );
+    }
     let mut texts: Vec<TextElement> = dl
         .texts
         .iter()
@@ -510,7 +571,7 @@ fn layer_report(layer: &GalleryLayer) -> LayerReport {
         name: layer.name.clone(),
         rect: layer.rect,
         main: layer.main,
-        rects: dl.rects.len() + dl.clips.iter().map(|c| c.rects.len()).sum::<usize>(),
+        boxes,
         hit_boxes: dl
             .hit_boxes
             .iter()
@@ -528,9 +589,13 @@ fn layer_report(layer: &GalleryLayer) -> LayerReport {
     }
 }
 
-/// Audit every layer of `frame` with `cfg`.
+/// Audit every layer of `frame` with `cfg`, measuring text as the frame was built to.
 #[must_use]
 pub fn audit(frame: &GalleryFrame, cfg: &AuditConfig) -> AuditSummary {
+    let cfg = &AuditConfig {
+        char_aspect: frame.char_aspect,
+        ..*cfg
+    };
     let mut summary = AuditSummary::default();
     let mut warnings: Vec<AuditWarning> = Vec::new();
     for layer in &frame.layers {

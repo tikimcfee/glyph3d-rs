@@ -8,8 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::draw::{
-    approx_text_width, clip_to_bounds, safe_border, safe_radius, text_y_centered, UiDrawList,
-    UiHitBox, UiRect, UiText,
+    clip_to_bounds, safe_border, safe_radius, text_y_centered, UiDrawList, UiHitBox, UiRect, UiText,
 };
 use crate::layout::clean_non_neg;
 use crate::theme::ThemeTokens;
@@ -79,11 +78,11 @@ pub fn context_menu_size(model: &ContextMenuModel, theme: &ThemeTokens) -> (f32,
             let hint_w = if it.hint.is_empty() {
                 0.0
             } else {
-                HINT_GAP + approx_text_width(&it.hint, hint)
+                HINT_GAP + theme.text_width(&it.hint, hint)
             };
-            approx_text_width(&it.label, font) + hint_w
+            theme.text_width(&it.label, font) + hint_w
         })
-        .chain(std::iter::once(approx_text_width(&model.title, hint)))
+        .chain(std::iter::once(theme.text_width(&model.title, hint)))
         .fold(0.0_f32, f32::max);
     let w =
         (widest + 2.0 * (PAD + ROW_PAD_X)).clamp(CONTEXT_MENU_MIN_WIDTH, CONTEXT_MENU_MAX_WIDTH);
@@ -221,7 +220,7 @@ pub fn build_context_menu(
         let hint_w = if item.hint.is_empty() {
             0.0
         } else {
-            approx_text_width(&item.hint, hint)
+            theme.text_width(&item.hint, hint)
         };
         let inner_left = r[0] + ROW_PAD_X;
         let inner_right = (r[0] + r[2] - ROW_PAD_X).max(inner_left);

@@ -162,6 +162,7 @@ impl StageApp {
         &mut self,
         output_id: OutputId,
     ) -> (Vec<PreparedWindow>, bool, Vec<BuiltHudLayer>) {
+        self.sync_ui_char_aspect();
         let mut prepared = self.prepare_base_windows(output_id);
         let has_render_live = self.has_live_render_work();
         let frame_snap = if has_render_live {
@@ -206,6 +207,23 @@ impl StageApp {
         let _ = self.flush_live_fault_events();
         self.flush_plugin_runtime_events();
         (prepared, world_active, built_huds)
+    }
+
+    /// Stamps the advance of the font the compositor draws with onto the theme the chrome is
+    /// built with (`ThemeTokens::char_aspect`), so every `glyph-ui` builder measures text as
+    /// it will be drawn. The same source the Guide and the File Viewer take theirs from. Draw
+    /// lists cached under another advance are dropped.
+    pub(in crate::app) fn sync_ui_char_aspect(&mut self) {
+        let aspect = self.compositor_font_aspect();
+        if (self.live_config.theme.char_aspect - aspect).abs() <= 1e-6 {
+            return;
+        }
+        self.live_config.theme.char_aspect = aspect;
+        self.titlebar_cache.clear();
+        for out in self.outputs.values_mut() {
+            out.cached_dock = None;
+            out.cached_minimap = None;
+        }
     }
 
     pub(in crate::app) fn prepare_base_windows(

@@ -1,6 +1,6 @@
 //! Shared low-level painting primitives and button/badge styles for the Settings window.
 
-use crate::draw::{approx_text_width, clean_color, text_y_centered, UiCanvas, UiDrawList};
+use crate::draw::{clean_color, text_y_centered, UiCanvas, UiDrawList};
 use crate::layout::clean_non_neg;
 use crate::theme::{Color, ThemeTokens};
 
@@ -104,7 +104,7 @@ impl<'a> Painter<'a> {
         z: f32,
     ) {
         let px = self.tiny_px;
-        let x = rect[0] + (rect[2] - approx_text_width(text, px)).max(0.0) * 0.5;
+        let x = rect[0] + (rect[2] - self.theme.text_width(text, px)).max(0.0) * 0.5;
         let max_width = (rect[2] - margin).max(0.0);
         self.text(
             [x, text_y_centered(rect, px)],
@@ -136,7 +136,7 @@ impl<'a> Painter<'a> {
         let outline = (clean(look.border), look.border_width);
         self.outlined(rect, clean(look.fill), outline, self.theme.radius_sm, z);
         if rect[2] > 6.0 && !label.is_empty() {
-            let pad = ((rect[2] - approx_text_width(label, font_px)).max(0.0) * 0.5)
+            let pad = ((rect[2] - self.theme.text_width(label, font_px)).max(0.0) * 0.5)
                 .max(4.0)
                 .min(rect[2] * 0.5);
             let pos = [rect[0] + pad, text_y_centered(rect, font_px)];
@@ -156,7 +156,7 @@ impl<'a> Painter<'a> {
     /// A small category tag at `pos`; returns its width.
     pub(super) fn badge(&mut self, [x, y]: [f32; 2], label: &str) -> f32 {
         let (t, px) = (self.theme, self.tiny_px);
-        let w = approx_text_width(label, px) + 10.0;
+        let w = self.theme.text_width(label, px) + 10.0;
         if let Some(tag) = self.clip([x, y, w, 16.0]) {
             self.outlined(
                 tag,

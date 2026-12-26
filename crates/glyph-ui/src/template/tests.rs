@@ -4,7 +4,7 @@
 use serde_json::json;
 
 use super::*;
-use crate::draw::{approx_text_width, UiDrawList};
+use crate::draw::UiDrawList;
 use crate::layout::Size;
 use crate::plugin_wire::validate_draw_list;
 use crate::theme::ThemeTokens;
@@ -564,7 +564,7 @@ fn right_aligned_text_hugs_the_row_end() {
         .unwrap();
     assert_eq!(rect[2], 300.0);
     let v = dl.texts.iter().find(|t| t.text == "24").unwrap();
-    let w = approx_text_width("24", theme.font_px);
+    let w = theme.text_width("24", theme.font_px);
     assert!((v.pos[0] + w - 300.0).abs() < 1e-3, "{:?}", v.pos);
     assert_eq!(dl.texts[0].pos[0], 0.0);
 }

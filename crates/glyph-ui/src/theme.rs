@@ -289,6 +289,14 @@ impl Color {
     }
 }
 
+/// Advance of one column of Monaspace Neon in em (`advance / font_px`): the family Stage draws
+/// its chrome with unless `compose.font_family` says otherwise.
+pub const DEFAULT_UI_CHAR_ASPECT: f32 = 0.541_484_7;
+
+fn default_char_aspect() -> f32 {
+    DEFAULT_UI_CHAR_ASPECT
+}
+
 /// Complete theme token set used by all native `glyph-ui` surfaces.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ThemeTokens {
@@ -309,6 +317,13 @@ pub struct ThemeTokens {
     pub titlebar_height: f32,
     pub border_width: f32,
     pub font_px: f32,
+    /// Advance of one column of the font the chrome is drawn with, in em (`advance / font_px`,
+    /// `StageFont::aspect`): what every builder estimates a text's width with. A fact of the
+    /// renderer's font, not a setting, so it is never serialized: a host stamps it from its
+    /// compositor ([`ThemeTokens::with_char_aspect`]), and a theme read from a file or a plugin
+    /// request has [`DEFAULT_UI_CHAR_ASPECT`].
+    #[serde(skip, default = "default_char_aspect")]
+    pub char_aspect: f32,
 }
 
 impl Default for ThemeTokens {
@@ -318,6 +333,53 @@ impl Default for ThemeTokens {
 }
 
 impl ThemeTokens {
+    /// This theme measuring text with `char_aspect` (kept when it is not a usable number).
+    #[must_use]
+    pub fn with_char_aspect(mut self, char_aspect: f32) -> Self {
+        if char_aspect.is_finite() && char_aspect > 0.1 && char_aspect <= 2.0 {
+            self.char_aspect = char_aspect;
+        }
+        self
+    }
+
+    /// [`Self::char_aspect`], or the default family's when it is not a usable number.
+    #[inline]
+    #[must_use]
+    pub fn effective_char_aspect(&self) -> f32 {
+        if self.char_aspect.is_finite() && self.char_aspect > 0.1 && self.char_aspect <= 2.0 {
+            self.char_aspect
+        } else {
+            DEFAULT_UI_CHAR_ASPECT
+        }
+    }
+
+    /// Width of `cols` display columns at `font_px`, as the compositor draws them.
+    #[inline]
+    #[must_use]
+    pub fn cols_width(&self, cols: usize, font_px: f32) -> f32 {
+        crate::draw::cols_width(cols, font_px, self.effective_char_aspect())
+    }
+
+    /// Width of `text` at `font_px`, measured in Unicode display columns.
+    #[inline]
+    #[must_use]
+    pub fn text_width(&self, text: &str, font_px: f32) -> f32 {
+        crate::draw::text_width(text, font_px, self.effective_char_aspect())
+    }
+
+    /// How many whole display columns fit in `width` at `font_px`.
+    #[inline]
+    #[must_use]
+    pub fn cols_in(&self, width: f32, font_px: f32) -> usize {
+        let advance = self.cols_width(1, font_px);
+        if advance > 0.0 && width.is_finite() && width > 0.0 {
+            // A hair of slack, so a width computed from N columns holds N columns.
+            ((width + 0.01) / advance) as usize
+        } else {
+            0
+        }
+    }
+
     /// Curated dark slate default theme.
     #[must_use]
     pub fn dark() -> Self {
@@ -339,6 +401,7 @@ impl ThemeTokens {
             titlebar_height: 24.0,
             border_width: 1.0,
             font_px: 13.0,
+            char_aspect: DEFAULT_UI_CHAR_ASPECT,
         }
     }
 
@@ -363,6 +426,7 @@ impl ThemeTokens {
             titlebar_height: 26.0,
             border_width: 2.0,
             font_px: 13.5,
+            char_aspect: DEFAULT_UI_CHAR_ASPECT,
         }
     }
 
@@ -387,6 +451,7 @@ impl ThemeTokens {
             titlebar_height: 24.0,
             border_width: 1.0,
             font_px: 13.0,
+            char_aspect: DEFAULT_UI_CHAR_ASPECT,
         }
     }
 

@@ -6,7 +6,7 @@ use super::painter::{
     host_pill_label, pill_width, ModalPainter, PillStyle, SectionCursor, CAPTION_H, CHIP_H,
     ERROR_H, FOOTER_H, HEADER_H, INPUT_H, PILL_H, SECTION_GAP,
 };
-use crate::draw::{approx_text_width, join_prefix_u64, text_y_centered};
+use crate::draw::{join_prefix_u64, text_y_centered};
 use crate::theme::Color;
 
 pub(super) fn render_header(
@@ -42,7 +42,7 @@ pub(super) fn render_header(
         SpawnMode::Agent => "Spawn Agent",
         SpawnMode::Shell => "Open Shell",
     };
-    let title_w = approx_text_width(title, p.font_px) + 12.0;
+    let title_w = p.theme.text_width(title, p.font_px) + 12.0;
     let show_title = w >= seg_w + close_size + title_w + 18.0;
     let seg_x = if show_title {
         p.text(
@@ -408,7 +408,7 @@ pub(super) fn render_footer(
         (SpawnMode::Shell, false) => "Open Shell",
         (SpawnMode::Shell, true) => "Opening...",
     };
-    let submit_w = pill_width(submit_label, p.small_px, 28.0, 108.0, w);
+    let submit_w = pill_width(p.theme, submit_label, p.small_px, 28.0, 108.0, w);
     let submit_x = (x + w - submit_w).max(x);
     let submit_style = PillStyle {
         fill: if model.submitting {
@@ -434,7 +434,7 @@ pub(super) fn render_footer(
     let hint_w = (submit_x - x - 12.0).max(0.0);
     if hint_w > 48.0 {
         let full_hint = "Tab field · Enter spawn · Esc close";
-        let hint = if approx_text_width(full_hint, p.tiny_px) <= hint_w {
+        let hint = if p.theme.text_width(full_hint, p.tiny_px) <= hint_w {
             full_hint
         } else {
             "Tab · Enter · Esc"

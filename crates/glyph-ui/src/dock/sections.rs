@@ -2,10 +2,7 @@
 
 use super::painter::{BoxStyle, Ink, Painter, TextStyle, BAR_H, SECTION_GAP};
 use super::{DockSide, DockTab};
-use crate::draw::{
-    approx_text_width, clean_color, clip_to_bounds, join_prefix_str, join_prefix_u64,
-    join_u64_suffix,
-};
+use crate::draw::{clean_color, clip_to_bounds, join_prefix_str, join_prefix_u64, join_u64_suffix};
 use crate::layout::clean_non_neg;
 use crate::theme::Color;
 
@@ -239,7 +236,7 @@ impl Painter<'_> {
         let mut x = self.x;
         let mut row_started = false;
         for (id, name, active, urgent) in &self.model.workspaces {
-            let w = (approx_text_width(name, self.small_px) + 14.0)
+            let w = (self.theme.text_width(name, self.small_px) + 14.0)
                 .clamp(28.0, self.w.max(28.0))
                 .min(self.w);
             if row_started && x + w > self.x + self.w + 0.5 {

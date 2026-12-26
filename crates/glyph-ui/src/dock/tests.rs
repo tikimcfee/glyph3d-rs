@@ -325,7 +325,7 @@ fn single_char_workspace_pill_centers_text_and_reports_exact_surface_capacity() 
     let pill = dl.hit_boxes.iter().find(|h| h.id == "ws:1").unwrap();
     let txt = dl.texts.iter().find(|t| t.text == "1").unwrap();
     let pill_center = pill.rect[0] + pill.rect[2] * 0.5;
-    let est_w = approx_text_width("1", txt.font_px);
+    let est_w = theme.text_width("1", txt.font_px);
     let text_center = txt.pos[0] + est_w * 0.5;
     assert!(
         (pill_center - text_center).abs() < 1.0,
@@ -530,7 +530,7 @@ fn a_terminals_name_comes_before_its_path() {
         let name = all_texts(&dl).find(|t| t.text == "outside1").unwrap();
         let path = all_texts(&dl).find(|t| t.text.ends_with("/rmuxai"));
         let allowed = name.max_width.unwrap();
-        assert!(allowed > approx_text_width("outside1", name.font_px) + 1.0);
+        assert!(allowed > ThemeTokens::dark().text_width("outside1", name.font_px) + 1.0);
         assert!(path.is_none_or(|p| name.pos[0] + allowed < p.pos[0]));
         path.map(|p| p.text.clone())
     };

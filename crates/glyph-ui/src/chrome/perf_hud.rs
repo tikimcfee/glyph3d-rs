@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use crate::draw::{
-    approx_text_width, clean_color, clip_to_bounds, intersect_rects, safe_border, safe_radius,
-    text_y_centered, UiDrawList, UiHitBox, UiRect, UiText,
+    clean_color, clip_to_bounds, intersect_rects, safe_border, safe_radius, text_y_centered,
+    UiDrawList, UiHitBox, UiRect, UiText,
 };
 use crate::layout::clean_non_neg;
 use crate::theme::ThemeTokens;
@@ -173,10 +173,10 @@ struct PerfRowColumns {
 }
 
 impl PerfRowColumns {
-    fn new(card_w: f32, pad: f32, row_h: f32, small_px: f32) -> Self {
+    fn new(card_w: f32, pad: f32, row_h: f32, small_px: f32, theme: &ThemeTokens) -> Self {
         let inner_w = (card_w - pad * 2.0).max(0.0);
         let label_w = (card_w * 0.38).max(0.0);
-        let value_w = approx_text_width("000.00", small_px) + 4.0;
+        let value_w = theme.text_width("000.00", small_px) + 4.0;
         let bar_h = (row_h * 0.45).max(2.0);
         let bar_y_off = (row_h - bar_h).max(0.0) * 0.5;
         let bar_w = (inner_w - 12.0 - label_w - value_w).max(0.0);
@@ -246,7 +246,7 @@ impl PerfHudPainter<'_> {
     }
 
     fn draw_header(&mut self, pad: f32, inner_w: f32, card_w: f32, header_h: f32) {
-        let close_w = (approx_text_width("[x]", self.font_px) + 10.0).min(card_w * 0.25);
+        let close_w = (self.theme.text_width("[x]", self.font_px) + 10.0).min(card_w * 0.25);
         // Header row: `[title (Fill) | gap 6.0 | close (Fixed(close_w))]` inside `[pad, pad, inner_w, header_h]`.
         let title_w = (inner_w - 6.0 - close_w).max(0.0);
         if let Some(r) = self.place([pad, pad, title_w, header_h]) {
@@ -349,7 +349,7 @@ impl PerfHudPainter<'_> {
             }
             PerfRow::Notice { text: s, color } => {
                 if let Some(row_r) = self.place(row_local) {
-                    let pill_w = (approx_text_width(&s, self.small_px) + 12.0).min(row_r[2]);
+                    let pill_w = (self.theme.text_width(&s, self.small_px) + 12.0).min(row_r[2]);
                     let r = [row_r[0], row_r[1], pill_w, row_r[3]];
                     let color = clean_color(color);
                     self.dl.rects.push(UiRect {
@@ -429,7 +429,7 @@ pub fn build_perf_hud(model: &PerfHudModel, bounds: (f32, f32), theme: &ThemeTok
         1,
     );
 
-    let cols = PerfRowColumns::new(card_w, pad, row_h, small_px);
+    let cols = PerfRowColumns::new(card_w, pad, row_h, small_px, theme);
     let mut painter = PerfHudPainter {
         dl,
         origin,

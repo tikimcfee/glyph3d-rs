@@ -5,7 +5,7 @@ use super::model::{
     default_pick_kinds, SpawnHostChoice, SpawnModalModel, SpawnMode, DEFAULT_EFFORT_LEVELS,
     DEFAULT_PICK_KINDS,
 };
-use crate::draw::{approx_text_width, join_prefix_str, text_y_centered, UiCanvas, UiDrawList};
+use crate::draw::{join_prefix_str, text_y_centered, UiCanvas, UiDrawList};
 use crate::layout::clean_non_neg;
 use crate::theme::{Color, ThemeTokens};
 
@@ -194,7 +194,7 @@ impl<'a> ModalPainter<'a> {
         if max_w <= 2.0 || label.is_empty() {
             return;
         }
-        let tw = approx_text_width(label, font_px).min(max_w);
+        let tw = self.theme.text_width(label, font_px).min(max_w);
         let x = rect[0] + ((rect[2] - tw) * 0.5).max(pad_x);
         self.text(
             [x, text_y_centered(rect, font_px)],
@@ -300,9 +300,9 @@ impl<'a> ModalPainter<'a> {
                         .char_indices()
                         .nth(caret_chars)
                         .map_or(value, |(byte_idx, _)| &value[..byte_idx]);
-                    approx_text_width(prefix, self.small_px)
+                    self.theme.text_width(prefix, self.small_px)
                 }
-                None => approx_text_width(value, self.small_px),
+                None => self.theme.text_width(value, self.small_px),
             };
             let caret_x = (tx + prefix_w).min(r[0] + r[2] - pad_x - 1.5);
             let caret_h = (r[3] - 10.0).max(10.0);
@@ -330,7 +330,7 @@ impl<'a> ModalPainter<'a> {
         let mut row_started = false;
 
         for (hit_id, label, style) in items {
-            let w = pill_width(label, flow.font_px, 16.0, 34.0, flow.max_w);
+            let w = pill_width(self.theme, label, flow.font_px, 16.0, 34.0, flow.max_w);
             if row_started && cx + w > flow.x + flow.max_w + 0.5 {
                 row_idx += 1;
                 if row_idx >= flow.max_rows {
@@ -367,8 +367,15 @@ impl<'a> ModalPainter<'a> {
     }
 }
 
-pub(super) fn pill_width(label: &str, font_px: f32, pad_x: f32, min_w: f32, max_w: f32) -> f32 {
-    (approx_text_width(label, font_px) + pad_x)
+pub(super) fn pill_width(
+    theme: &ThemeTokens,
+    label: &str,
+    font_px: f32,
+    pad_x: f32,
+    min_w: f32,
+    max_w: f32,
+) -> f32 {
+    (theme.text_width(label, font_px) + pad_x)
         .clamp(min_w.min(max_w), max_w.max(min_w.min(max_w)))
         .min(max_w)
 }

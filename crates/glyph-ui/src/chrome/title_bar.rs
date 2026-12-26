@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::draw::{
-    approx_text_width, clean_finite, clip_to_bounds, join_prefix_u64, safe_border, safe_radius,
-    text_y_centered, UiDrawList, UiHitBox, UiRect, UiText,
+    clean_finite, clip_to_bounds, join_prefix_u64, safe_border, safe_radius, text_y_centered,
+    UiDrawList, UiHitBox, UiRect, UiText,
 };
 use crate::layout::clean_non_neg;
 use crate::theme::ThemeTokens;
@@ -81,13 +81,13 @@ impl TitleBarMetrics {
 
         // Direct 1D horizontal row layout matching `Flow::Row`, `Align::Center`, `Edges::xy(pad_x, pad_y)`.
         let (app_est_w, app_badge_w) = if show_app_badge {
-            let est = approx_text_width(&model.app_id, badge_font_px);
+            let est = theme.text_width(&model.app_id, badge_font_px);
             (est, (est + 12.0).clamp(24.0, (w * 0.28).max(24.0)))
         } else {
             (0.0, 0.0)
         };
         let (status_est_w, status_badge_w) = if let Some((badge_label, _)) = status_badge {
-            let est = approx_text_width(badge_label, badge_font_px);
+            let est = theme.text_width(badge_label, badge_font_px);
             (est, (est + 12.0).clamp(24.0, (w * 0.25).max(24.0)))
         } else {
             (0.0, 0.0)
@@ -410,7 +410,7 @@ impl TitleBarPainter<'_> {
             });
             if rect[2] >= 6.0 && rect[3] >= 6.0 {
                 let glyph_px = (rect[3] * 0.72).min(self.m.font_px).max(6.0);
-                let gx = rect[0] + ((rect[2] - glyph_px * 0.6).max(0.0) * 0.5);
+                let gx = rect[0] + ((rect[2] - theme.text_width("×", glyph_px)).max(0.0) * 0.5);
                 self.dl.texts.push(UiText {
                     pos: [gx, text_y_centered(rect, glyph_px)],
                     text: "×".to_owned(),

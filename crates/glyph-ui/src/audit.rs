@@ -9,7 +9,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::draw::{approx_text_width, intersect_rects, UiDrawList, UiRect, UiText};
+use crate::draw::{intersect_rects, text_width, UiDrawList, UiRect, UiText};
+use crate::theme::{ThemeTokens, DEFAULT_UI_CHAR_ASPECT};
 
 /// Minimum alpha for a fill or border channel to be considered visually drawn.
 const VISIBLE_ALPHA_EPS: f32 = 0.004;
@@ -70,6 +71,14 @@ pub struct AuditConfig {
     /// When `true`, report overlapping pairs of non-nested hit boxes whose intersection exceeds
     /// `overlap_area_tol`.
     pub check_hit_overlap: bool,
+    /// Advance of one column of the font the list is drawn with, in em: what a text's width is
+    /// estimated with ([`crate::ThemeTokens::char_aspect`] of the theme it was built with).
+    #[serde(default = "default_char_aspect")]
+    pub char_aspect: f32,
+}
+
+fn default_char_aspect() -> f32 {
+    DEFAULT_UI_CHAR_ASPECT
 }
 
 impl Default for AuditConfig {
@@ -80,6 +89,7 @@ impl Default for AuditConfig {
             overlap_area_tol: 1.0,
             check_text_overflow: false,
             check_hit_overlap: false,
+            char_aspect: DEFAULT_UI_CHAR_ASPECT,
         }
     }
 }
@@ -95,7 +105,15 @@ impl AuditConfig {
             overlap_area_tol: 1.0,
             check_text_overflow: true,
             check_hit_overlap: true,
+            char_aspect: DEFAULT_UI_CHAR_ASPECT,
         }
+    }
+
+    /// This configuration for a list built with `theme`: text is measured as `theme` measures.
+    #[must_use]
+    pub fn for_theme(mut self, theme: &ThemeTokens) -> Self {
+        self.char_aspect = theme.effective_char_aspect();
+        self
     }
 }
 
@@ -298,7 +316,7 @@ fn check_ui_text(
         return;
     }
 
-    let adv = approx_text_width(&t.text, t.font_px);
+    let adv = text_width(&t.text, t.font_px, cfg.char_aspect);
     let box_w = match t.max_width {
         Some(max_w) if max_w > 0.0 => adv.min(max_w),
         _ => adv,

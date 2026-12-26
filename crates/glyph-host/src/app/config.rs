@@ -210,6 +210,9 @@ impl StageApp {
             }
         }
         self.live_config = next.clone();
+        // A theme read from a file measures text with the default family's advance: keep the
+        // advance of the font the compositor draws with (`sync_ui_char_aspect`).
+        self.live_config.theme.char_aspect = font_aspect;
         // Sync WM titlebar height BEFORE constraints & relayout so floating terminals snap
         // content height (`outer_h - titlebar_height`) to exact multiples of `step_y`.
         let wm_tb_changed = (self.wm.titlebar_height() - next.theme.titlebar_height).abs() > 1e-4;
