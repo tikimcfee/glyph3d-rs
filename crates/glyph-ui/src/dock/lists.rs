@@ -14,9 +14,10 @@ use crate::theme::Color;
 
 const LIST_PAD_Y: f32 = 2.0;
 const ROW_GAP: f32 = 3.0;
-const GROUP_INDENT: f32 = 8.0;
-const CHILD_INDENT: f32 = 8.0;
-const CHILD_INDENT_NESTED: f32 = 14.0;
+/// How far a row is indented for each level it is under: a group under its machine, a
+/// terminal under its group. One step is a fold chevron's column, so a row starts where the
+/// name of the row above it starts.
+const DEPTH_STEP: f32 = 12.0;
 const WINDOW_ROW_H: f32 = 28.0;
 const GROUP_ROW_H: f32 = 24.0;
 const GROUPS_HEADER_H: f32 = 20.0;
@@ -510,7 +511,7 @@ impl Painter<'_> {
             return;
         }
         let chevron = if folded { "▸" } else { "▾" };
-        let chev_w = self.theme.cols_width(2, self.caption_px);
+        let chev_w = DEPTH_STEP;
         self.text_in(
             chevron,
             row.left,
@@ -520,22 +521,8 @@ impl Painter<'_> {
         );
         row.left += chev_w;
 
-        // Tiny online/offline status dot.
-        let dot_size = 6.0_f32.min(row.rect[3] - 6.0).max(2.0);
-        if row.right - row.left > dot_size + 6.0 {
-            let dot_y = row.rect[1] + (row.rect[3] - dot_size) * 0.5;
-            let dot_color = if online {
-                ONLINE_DOT
-            } else {
-                t.text_muted.with_alpha(0.45)
-            };
-            self.boxed(
-                [row.left, dot_y, dot_size, dot_size],
-                BoxStyle::flat(dot_color, dot_size * 0.5, 0.18),
-            );
-            row.left += dot_size + 5.0;
-        }
-
+        // The name in the size of the rows under it, then its state: a dot (green online,
+        // grey offline) and `local` or `offline`.
         let name_avail = (row.right - row.left).max(0.0);
         if name_avail <= 4.0 {
             return;
@@ -551,7 +538,7 @@ impl Painter<'_> {
         } else {
             t.text_muted.with_alpha(0.65)
         };
-        let host_style = self.tag_style(host_color);
+        let host_style = self.title_style(host_color, 0.22);
 
         let tag = if !entry.subtitle.trim().is_empty() {
             entry.subtitle.trim()
@@ -562,34 +549,35 @@ impl Painter<'_> {
         } else {
             ""
         };
+        let dot_size = 6.0_f32.min(row.rect[3] - 6.0).max(2.0);
+        let tag_w = self.theme.text_width(tag, self.caption_px);
+        let state_w = dot_size + if tag.is_empty() { 0.0 } else { 5.0 + tag_w };
+        let host_w = self.theme.text_width(&host_label, self.small_px);
+        // The state follows the name when both fit, and gives way to the name when not.
+        let name_w = if host_w + 8.0 + state_w <= name_avail {
+            host_w
+        } else if name_avail > state_w + 8.0 + 24.0 {
+            name_avail - state_w - 8.0
+        } else {
+            self.text_in(&host_label, row.left, row.rect, name_avail, host_style);
+            return;
+        };
+        self.text_in(&host_label, row.left, row.rect, name_w, host_style);
+        let dot_x = row.left + name_w.min(host_w) + 8.0;
+        let dot_y = row.rect[1] + (row.rect[3] - dot_size) * 0.5;
+        let dot_color = if online {
+            ONLINE_DOT
+        } else {
+            t.text_muted.with_alpha(0.45)
+        };
+        self.boxed(
+            [dot_x, dot_y, dot_size, dot_size],
+            BoxStyle::flat(dot_color, dot_size * 0.5, 0.18),
+        );
         if !tag.is_empty() {
-            let host_w = self.theme.text_width(&host_label, self.caption_px);
-            let tag_w = self.theme.text_width(tag, self.caption_px);
             let tag_style = self.tag_style(t.text_muted.with_alpha(0.62));
-            if host_w + 6.0 + tag_w <= name_avail {
-                self.text_in(&host_label, row.left, row.rect, host_w + 2.0, host_style);
-                self.text_in(
-                    tag,
-                    row.left + host_w + 6.0,
-                    row.rect,
-                    tag_w + 2.0,
-                    tag_style,
-                );
-                return;
-            } else if name_avail > tag_w + 24.0 {
-                let clip_w = (name_avail - tag_w - 6.0).max(0.0);
-                self.text_in(&host_label, row.left, row.rect, clip_w, host_style);
-                self.text_in(
-                    tag,
-                    row.left + name_avail - tag_w,
-                    row.rect,
-                    tag_w + 2.0,
-                    tag_style,
-                );
-                return;
-            }
+            self.text_in(tag, dot_x + dot_size + 5.0, row.rect, tag_w, tag_style);
         }
-        self.text_in(&host_label, row.left, row.rect, name_avail, host_style);
     }
 
     /// Open, borderless scroll region on the dock canvas (registers the wheel-scroll hit box).
@@ -757,17 +745,12 @@ impl Painter<'_> {
         let armed = armed_progress(entry.kill_armed_progress);
         let header = entry.group.is_some();
         let window = entry.window.as_ref();
-        let indent = if header {
-            if entry.indented {
-                GROUP_INDENT.min((rect[2] * 0.12).max(0.0))
-            } else {
-                0.0
-            }
-        } else if entry.indented {
-            CHILD_INDENT_NESTED.min((rect[2] * 0.18).max(0.0))
-        } else {
-            CHILD_INDENT.min((rect[2] * 0.15).max(0.0))
-        };
+        // `indented`: under a machine's header. A terminal is one level under its group.
+        // A header's chevron is 6 px into its row and a terminal's title 8 px (past its rail):
+        // a terminal's row starts 2 px early, so its title is under its group's name.
+        let depth = usize::from(entry.indented) + usize::from(!header);
+        let inset = if header || depth == 0 { 0.0 } else { 2.0 };
+        let indent = (DEPTH_STEP * depth as f32 - inset).min((rect[2] * 0.2).max(0.0));
         let row_rect = if indent > 0.0 {
             [
                 rect[0] + indent,
@@ -934,7 +917,7 @@ impl Painter<'_> {
         let subtitle = entry.subtitle.trim();
         if let Some(folded) = entry.group {
             let chevron = if folded { "▸" } else { "▾" };
-            let chev_w = self.theme.text_width("▾ ", self.caption_px);
+            let chev_w = DEPTH_STEP;
             let chev_style = self.tag_style(t.text_muted.with_alpha(0.75));
             self.text_in(chevron, row.left, row.rect, chev_w, chev_style);
 

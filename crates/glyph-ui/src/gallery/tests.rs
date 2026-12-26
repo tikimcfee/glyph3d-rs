@@ -1006,3 +1006,56 @@ fn a_title_bars_status_pill_drops_the_name_before_the_status() {
         assert!(width <= room, "at {narrow}: {width} in {room}");
     }
 }
+
+#[test]
+fn the_groups_tree_indents_with_depth_and_each_depth_has_one_left_edge() {
+    let rep = scene_report(GalleryScene::DockWorkspace);
+    let dock = layer(&rep, "dock");
+    // Where a row's own text starts: the leftmost text on the row that is not a chevron.
+    let starts = |prefix: &str| -> Vec<(f32, f32, f32)> {
+        dock.hit_boxes
+            .iter()
+            .filter(|h| h.id.starts_with(prefix))
+            .map(|h| {
+                let on_row = dock
+                    .texts
+                    .iter()
+                    .filter(|t| t.pos[1] >= h.rect[1] && t.pos[1] <= h.rect[1] + h.rect[3]);
+                let chevron = on_row
+                    .clone()
+                    .filter(|t| t.text == "▾" || t.text == "▸")
+                    .map(|t| t.pos[0])
+                    .fold(f32::NAN, f32::min);
+                let label = on_row
+                    .filter(|t| t.text != "▾" && t.text != "▸")
+                    .min_by(|a, b| a.pos[0].total_cmp(&b.pos[0]))
+                    .expect("a label on the row");
+                (chevron, label.pos[0], label.font_px)
+            })
+            .collect()
+    };
+    let machines = starts("dock:machine:");
+    let groups = starts("dock:group:");
+    let terminals = starts("dock:attach:");
+    assert_eq!((machines.len(), groups.len(), terminals.len()), (3, 5, 8));
+    // One edge per depth.
+    for rows in [&machines, &groups, &terminals] {
+        for row in rows.iter() {
+            assert_eq!(row.1, rows[0].1, "{rows:?}");
+            assert!(row.0.is_nan() || row.0 == rows[0].0, "{rows:?}");
+        }
+    }
+    let (machine, group, terminal) = (machines[0], groups[0], terminals[0]);
+    // Each level is a step further in: a group's chevron is under its machine's name, and a
+    // terminal's title under its group's name.
+    assert!(machine.0 < machine.1, "{machine:?}");
+    assert_eq!(group.0, machine.1);
+    assert!(group.0 < group.1);
+    assert_eq!(terminal.1, group.1);
+    assert!(terminal.0.is_nan(), "a terminal has no chevron");
+    // The machine's name is not the smallest line of the tree.
+    assert!(
+        machine.2 >= group.2 && machine.2 >= terminal.2,
+        "{machine:?} {group:?}"
+    );
+}
