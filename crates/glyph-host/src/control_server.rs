@@ -959,6 +959,8 @@ pub fn handle_wm_control(wm: &mut WmState, req: &ControlRequest) -> Option<Contr
         | ControlCommand::SetSpawnModal { .. }
         | ControlCommand::ZoomContent { .. }
         | ControlCommand::Live { .. }
+        | ControlCommand::Input { .. }
+        | ControlCommand::ListElements { .. }
         | ControlCommand::SubscribeEvents => None,
     }
 }

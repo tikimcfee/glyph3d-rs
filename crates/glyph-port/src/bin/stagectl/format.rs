@@ -549,8 +549,84 @@ pub(crate) fn format_response_human(cmd: &ControlCommand, resp: &ControlResponse
             }
         }
         ControlCommand::ZoomContent { .. } => format_zoom_response(result).unwrap_or_else(pretty),
+        ControlCommand::Input { .. } => format_input_response(result).unwrap_or_else(pretty),
+        ControlCommand::ListElements { .. } => format_elements(result).unwrap_or_else(pretty),
         _ => pretty(),
     }
+}
+
+fn rect_text(val: &serde_json::Value) -> Option<String> {
+    let nums: Vec<f64> = val
+        .as_array()?
+        .iter()
+        .filter_map(serde_json::Value::as_f64)
+        .collect();
+    let [x, y, w, h] = nums[..] else {
+        return None;
+    };
+    Some(format!("{x:.0},{y:.0} {w:.0}x{h:.0}"))
+}
+
+/// One element as a line: its layer, id, rect and label.
+fn element_text(el: &serde_json::Value) -> Option<String> {
+    let layer = str_field(el, "layer")?;
+    let mut out = layer;
+    if let Some(id) = str_field(el, "id") {
+        out.push(' ');
+        out.push_str(&one_line(&id));
+    }
+    if let Some(rect) = el.get("rect").and_then(rect_text) {
+        out.push_str(&format!(" [{rect}]"));
+    }
+    if let Some(label) = str_field(el, "label") {
+        out.push_str(&format!(" \"{}\"", one_line(&label)));
+    }
+    Some(out)
+}
+
+/// `input`: what was delivered, where, and what was under the pointer.
+fn format_input_response(result: &serde_json::Value) -> Option<String> {
+    let kind = str_field(result, "kind")?;
+    let delivered = result.get("delivered")?.as_array()?.len();
+    let mut out = format!("{kind}: {delivered} event(s)");
+    if let Some(output) = result.get("output").and_then(serde_json::Value::as_u64) {
+        out.push_str(&format!(" to output {output}"));
+    }
+    if let Some([x, y]) = result
+        .get("at")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+    {
+        if let (Some(x), Some(y)) = (x.as_f64(), y.as_f64()) {
+            out.push_str(&format!(" at {x:.0},{y:.0}"));
+        }
+    }
+    match result.get("hit") {
+        Some(hit) if !hit.is_null() => {
+            out.push_str(&format!(" on {}", element_text(hit)?));
+        }
+        Some(_) => out.push_str(" on nothing"),
+        None => {}
+    }
+    Some(out)
+}
+
+/// `elements`: one line per element, topmost first.
+fn format_elements(result: &serde_json::Value) -> Option<String> {
+    let elements = list_items(result, "elements")?;
+    if elements.is_empty() {
+        return Some("no elements".to_owned());
+    }
+    let many_outputs = list_items(result, "outputs").is_some_and(|o| o.len() > 1);
+    let mut lines = Vec::with_capacity(elements.len());
+    for el in elements {
+        let line = element_text(el)?;
+        match el.get("output").and_then(serde_json::Value::as_u64) {
+            Some(output) if many_outputs => lines.push(format!("output {output}: {line}")),
+            _ => lines.push(line),
+        }
+    }
+    Some(lines.join("\n"))
 }
 
 fn format_removed(noun: &str, id: &str, result: &serde_json::Value) -> String {

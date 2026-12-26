@@ -9,6 +9,7 @@ pub mod client;
 pub mod control;
 pub mod frame_ring;
 pub mod gpu_handle;
+pub mod input;
 pub mod live;
 pub mod remote;
 pub mod surface;
@@ -26,6 +27,10 @@ pub use frame_ring::{
 pub use gpu_handle::{
     drm_format_is_opaque, GpuSurfaceHandle, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888,
     DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
+};
+pub use input::{
+    InputAt, InputButton, InputEvent, KeyAction, ScrollUnit, INPUT_INJECTION_FLAG, INPUT_MOD_ALT,
+    INPUT_MOD_CTRL, INPUT_MOD_SHIFT, INPUT_MOD_SUPER, MAX_INPUT_CLICK_COUNT, MAX_INPUT_TEXT_BYTES,
 };
 pub use live::{
     validate_live_hook, validate_live_name, validate_live_path, validate_live_topic, LiveCommand,

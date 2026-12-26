@@ -446,6 +446,8 @@ Usage: `stagectl [--socket PATH | --group NAME] [--json] <command> [args...]` (`
 | `stagectl guide <open [SECTION] \| close>` | Open or close the floating in-app Stage User Guide |
 | `stagectl viewer <open <PATH> [--line N] \| close>` | Open a local Markdown or text file in the floating viewer modal, or close it |
 | `stagectl zoom <in\|out\|reset\|get\|set <PX>> [--window ID \| --target GROUP/ID \| --viewer \| --guide]` | Query or adjust per-pane content font size (terminal, viewer, or guide) |
+| `stagectl elements [--output ID]` | Flat table of the UI elements on screen, topmost first: layer, id, rect, label |
+| `stagectl input <move <X Y \| --id ID> \| down\|up [X Y \| --id ID] [--button left\|right\|middle] \| click [X Y \| --id ID] [--button B] [--count N] \| scroll <DX> <DY> [--at X Y \| --id ID] [--pixels] \| key <CHORD> [--press \| --release] \| text <STRING>> [--output ID]` | Synthetic pointer, wheel, key and text input, by point or element id (Stage must run with --stage-allow-input-injection) |
 | `stagectl tour [--step N]` | Run the interactive live HUD walkthrough (steps 1-6) |
 | `stagectl watch` | Stream WmEvent NDJSON lines until EOF |
 <!-- END:stagectl-verbs -->

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use glyph_port::{default_control_socket, ControlCommand};
 
+use crate::parse_input::{parse_elements_subcommand, parse_input_subcommand};
 use crate::parse_ops::{
     parse_adapter_subcommand, parse_apps_subcommand, parse_config_subcommand,
     parse_debug_subcommand, parse_dock_tab_subcommand, parse_frames_subcommand,
@@ -398,6 +399,8 @@ fn parse_subcommand(
         "template" => parse_registry_subcommand(PayloadKind::Template, args, literal_from),
         "probe" => parse_registry_subcommand(PayloadKind::Probe, args, literal_from),
         "settings" => parse_settings_subcommand(args),
+        "elements" => parse_elements_subcommand(args, literal_from),
+        "input" => parse_input_subcommand(args, literal_from),
         "live" => stagectl_live::parse_with_literal(args, literal_from).map(ParsedAction::Live),
         other => Err(format!("unknown command '{other}' (try --help)")),
     }

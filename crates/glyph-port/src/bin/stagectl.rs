@@ -15,6 +15,8 @@ mod exec;
 mod format;
 #[path = "stagectl/materialize.rs"]
 mod materialize;
+#[path = "stagectl/parse_input.rs"]
+mod parse_input;
 #[path = "stagectl/parse_ops.rs"]
 mod parse_ops;
 #[path = "stagectl/parse_wm.rs"]
@@ -31,6 +33,9 @@ mod tests_parse_core;
 #[cfg(test)]
 #[path = "stagectl/tests_parse_driving.rs"]
 mod tests_parse_driving;
+#[cfg(test)]
+#[path = "stagectl/tests_parse_input.rs"]
+mod tests_parse_input;
 #[cfg(test)]
 #[path = "stagectl/tests_roundtrip.rs"]
 mod tests_roundtrip;

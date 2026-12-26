@@ -3,6 +3,7 @@
 use glyph_wm::{CameraProjection, OutputId, WindowId, WmAction, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
+use crate::input::InputEvent;
 use crate::live::LiveCommand;
 
 /// ControlPort protocol version.
@@ -421,6 +422,21 @@ pub enum ControlCommand {
     Live {
         command: LiveCommand,
     },
+    /// Deliver one synthetic input event ([`crate::input`]) to `output_id` (the active output
+    /// when absent) through the entry real window events take. Refused unless Stage was started
+    /// with `--stage-allow-input-injection`. The reply names what was delivered and, for a
+    /// pointer event, the point and the element under it.
+    Input {
+        event: InputEvent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_id: Option<OutputId>,
+    },
+    /// The elements on `output_id` (every output when absent) as a flat table, topmost first:
+    /// layer, id, rect in the output's logical pixels, and the text drawn inside the rect.
+    ListElements {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_id: Option<OutputId>,
+    },
     SubscribeEvents,
 }
 
@@ -742,6 +758,16 @@ pub const STAGECTL_VERBS: &[StagectlVerbSpec] = &[
         verb: "zoom",
         syntax: "zoom <in|out|reset|get|set <PX>> [--window ID | --target GROUP/ID | --viewer | --guide]",
         summary: "Query or adjust per-pane content font size (terminal, viewer, or guide)",
+    },
+    StagectlVerbSpec {
+        verb: "elements",
+        syntax: "elements [--output ID]",
+        summary: "Flat table of the UI elements on screen, topmost first: layer, id, rect, label",
+    },
+    StagectlVerbSpec {
+        verb: "input",
+        syntax: "input <move <X Y | --id ID> | down|up [X Y | --id ID] [--button left|right|middle] | click [X Y | --id ID] [--button B] [--count N] | scroll <DX> <DY> [--at X Y | --id ID] [--pixels] | key <CHORD> [--press | --release] | text <STRING>> [--output ID]",
+        summary: "Synthetic pointer, wheel, key and text input, by point or element id (Stage must run with --stage-allow-input-injection)",
     },
     StagectlVerbSpec {
         verb: "tour",
@@ -1212,6 +1238,30 @@ mod tests {
                     target: ContentZoomTarget::Guide,
                 },
             },
+            ControlRequest {
+                id: 53,
+                command: ControlCommand::Input {
+                    event: InputEvent::click_id("dock:tab:apps"),
+                    output_id: None,
+                },
+            },
+            ControlRequest {
+                id: 54,
+                command: ControlCommand::Input {
+                    event: InputEvent::key("Mod+K"),
+                    output_id: Some(OutputId(2)),
+                },
+            },
+            ControlRequest {
+                id: 55,
+                command: ControlCommand::ListElements { output_id: None },
+            },
+            ControlRequest {
+                id: 56,
+                command: ControlCommand::ListElements {
+                    output_id: Some(OutputId(1)),
+                },
+            },
         ];
 
         for req in cases {
@@ -1225,6 +1275,49 @@ mod tests {
             let decoded = decode_request(&line).expect("decode ControlRequest");
             assert_eq!(decoded, req);
         }
+    }
+
+    /// The wire shape of the input commands, as the guide documents it.
+    #[test]
+    fn input_and_elements_commands_have_the_documented_wire_shape() {
+        let cases = [
+            (
+                ControlCommand::Input {
+                    event: InputEvent::click_id("dock:tab:apps"),
+                    output_id: None,
+                },
+                r#"{"id":1,"command":{"type":"input","event":{"kind":"click","id":"dock:tab:apps"}}}"#,
+            ),
+            (
+                ControlCommand::Input {
+                    event: InputEvent::move_to(120.0, 48.0),
+                    output_id: Some(OutputId(2)),
+                },
+                r#"{"id":1,"command":{"type":"input","event":{"kind":"pointer_move","x":120.0,"y":48.0},"output_id":2}}"#,
+            ),
+            (
+                ControlCommand::Input {
+                    event: InputEvent::text("spawn"),
+                    output_id: None,
+                },
+                r#"{"id":1,"command":{"type":"input","event":{"kind":"text","text":"spawn"}}}"#,
+            ),
+            (
+                ControlCommand::ListElements { output_id: None },
+                r#"{"id":1,"command":{"type":"list_elements"}}"#,
+            ),
+        ];
+        for (command, want) in cases {
+            let req = ControlRequest { id: 1, command };
+            assert_eq!(encode_line(&req).expect("encode").trim_end(), want);
+            assert_eq!(decode_request(want).expect("decode"), req);
+        }
+        // An event Stage does not know is a decode error, not a silent no-op.
+        assert!(decode_request(
+            r#"{"id":1,"command":{"type":"input","event":{"kind":"swipe","x":1.0,"y":2.0}}}"#
+        )
+        .is_err());
+        assert!(decode_request(r#"{"id":1,"command":{"type":"input"}}"#).is_err());
     }
 
     #[test]
