@@ -40,7 +40,9 @@ impl Unit {
     /// The dep-info rustc wrote for this unit: every source file it read.
     /// Beside the unit in `deps/` (`<crate>-<hash>.d`, the `lib` prefix and
     /// extension dropped), or cargo's own beside an uplifted binary
-    /// (`target/release/<name>.d`).
+    /// (`target/release/<name>.d`). On a fresh `cargo test --no-run`, cargo
+    /// hardlinks uplifted bins from `deps/<crate>-<hash>` without uplifting a
+    /// top-level `<name>.d`, so fall back to the matching inode in `deps/`.
     pub(crate) fn dep_info(&self) -> Option<PathBuf> {
         self.filenames.iter().chain(&self.executable).find_map(|f| {
             let dir = f.parent()?;
@@ -54,11 +56,47 @@ impl Unit {
                 };
                 dir.join(format!("{stem}.d"))
             } else {
-                f.with_extension("d")
+                let direct = f.with_extension("d");
+                if direct.exists() {
+                    return Some(direct);
+                }
+                return uplifted_bin_dep_info(f, dir);
             };
             d.exists().then_some(d)
         })
     }
+}
+
+/// Find the `deps/<crate>-<hash>.d` sibling of an uplifted binary `f` by
+/// matching its `(dev, ino)` against entries in `dir/deps/` (cargo hardlinks
+/// uplifted bins from `deps/` during `cargo test --no-run`).
+fn uplifted_bin_dep_info(bin: &Path, dir: &Path) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let target_meta = std::fs::metadata(bin).ok()?;
+        let deps_dir = dir.join("deps");
+        let prefix = format!("{}-", bin.file_name()?.to_string_lossy().replace('-', "_"));
+        for entry in std::fs::read_dir(&deps_dir).ok()?.flatten() {
+            let name = entry.file_name();
+            let Some(name_s) = name.to_str() else {
+                continue;
+            };
+            if !name_s.starts_with(&prefix) || name_s.ends_with(".d") {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if meta.dev() == target_meta.dev() && meta.ino() == target_meta.ino() {
+                    let d = deps_dir.join(format!("{name_s}.d"));
+                    if d.exists() {
+                        return Some(d);
+                    }
+                }
+            }
+        }
+    }
+    let _ = (bin, dir);
+    None
 }
 
 /// Build (or find fresh) everything `cargo test --release` would run. Err
@@ -113,5 +151,37 @@ pub(crate) fn test_build() -> Result<Vec<Unit>, String> {
     } else {
         rendered.push_str(&String::from_utf8_lossy(&out.stderr));
         Err(rendered)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uplifted_bin_dep_info_finds_hardlinked_deps_d_file() {
+        let dir = std::env::temp_dir().join(format!("glyph-dep-info-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let deps = dir.join("deps");
+        std::fs::create_dir_all(&deps).unwrap();
+
+        let dep_bin = deps.join("g3d_stage-deadbeef");
+        let dep_d = deps.join("g3d_stage-deadbeef.d");
+        let uplifted = dir.join("g3d-stage");
+        std::fs::write(&dep_bin, b"elf").unwrap();
+        std::fs::write(&dep_d, b"g3d_stage: src/main.rs\n").unwrap();
+        std::fs::hard_link(&dep_bin, &uplifted).unwrap();
+
+        let unit = Unit {
+            package_dir: dir.clone(),
+            kind: "bin".into(),
+            name: "g3d-stage".into(),
+            harness: false,
+            executable: Some(uplifted.clone()),
+            filenames: vec![uplifted],
+        };
+        assert_eq!(unit.dep_info(), Some(dep_d));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
