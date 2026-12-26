@@ -1186,3 +1186,23 @@ fn the_palettes_placeholder_starts_after_its_caret() {
         "the placeholder starts {gap} px after the caret"
     );
 }
+
+#[test]
+fn window_rows_share_a_title_edge_whatever_their_kind() {
+    let rep = scene_report(GalleryScene::DockWorkspace);
+    let dock = layer(&rep, "dock");
+    let (app, repo) = (text(dock, "APP"), text(dock, "REPO"));
+    let pill = |t: &TextElement| {
+        dock.box_at([t.pos[0] + 1.0, t.pos[1] + 1.0])
+            .expect("a badge")
+            .rect
+    };
+    // The badges are one column, and the titles after them start together.
+    assert_eq!((pill(app)[0], pill(app)[2]), (pill(repo)[0], pill(repo)[2]));
+    let titles = [
+        text(dock, "[F] mpv - demo-reel.mkv"),
+        text(dock, "stage (3D repo)"),
+    ];
+    assert_eq!(titles[0].pos[0], titles[1].pos[0]);
+    assert!((titles[0].pos[0] - (pill(app)[0] + pill(app)[2]) - 5.0).abs() <= 0.01);
+}

@@ -261,7 +261,9 @@ impl Painter<'_> {
     fn app_row(&mut self, rect: [f32; 4], entry: &DockLiveAppEntry) {
         let t = self.theme;
         let (status_label, status_color, row_fill) = if entry.faulted {
-            ("FAULTED", COLOR_FAULTED, Color([0.96, 0.36, 0.32, 0.11]))
+            // A tint, as an urgent row's: the HUD blends in linear light, where 4% of a bright
+            // colour already reads, and more drowns the row's own `Err` chip.
+            ("FAULTED", COLOR_FAULTED, COLOR_FAULTED.with_alpha(0.04))
         } else if entry.enabled {
             ("RUNNING", COLOR_RUNNING, t.bg_panel.with_alpha(0.56))
         } else {
@@ -466,7 +468,7 @@ impl Painter<'_> {
             }
             if let Some(r) = self.boxed(
                 [self.x, self.y, self.w, BOOT_ERR_ROW_H],
-                BoxStyle::flat(Color([0.96, 0.36, 0.32, 0.12]), self.theme.radius_sm, 0.10),
+                BoxStyle::flat(COLOR_FAULTED.with_alpha(0.04), self.theme.radius_sm, 0.10),
             ) {
                 self.side_bar(r, (2.0, 3.0), COLOR_FAULTED);
                 let first = err.lines().next().unwrap_or("").trim();

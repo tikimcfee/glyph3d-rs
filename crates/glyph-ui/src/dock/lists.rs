@@ -31,6 +31,9 @@ const ONLINE_DOT: Color = Color([0.30, 0.80, 0.56, 0.92]);
 /// plain tint (9% reads as a fill).
 const URGENT_TINT: f32 = 0.04;
 
+/// How many columns a window's kind badge holds.
+const KIND_BADGE_COLS: usize = 4;
+
 /// The widest a status pill gets when it names its agent (`cedar: IDLE`).
 const NAMED_PILL_MAX_W: f32 = 96.0;
 
@@ -694,12 +697,15 @@ impl Painter<'_> {
                 text: t.text_muted,
             }
         };
-        let label_w = self.theme.text_width(label, self.caption_px);
-        let w = (label_w + 8.0).clamp(24.0, 44.0);
+        // One column for every kind (`APP`, `REPO`, `TERM`: four letters at most), so the
+        // titles after it start at one edge; a longer kind is fitted to it.
+        let w = self.theme.cols_width(KIND_BADGE_COLS, self.caption_px) + 8.0;
+        let label = self.theme.fit(label, w - 8.0, self.caption_px);
+        let label_w = self.theme.text_width(&label, self.caption_px);
         if let Some(r) = self.tag_box(row, row.left, w, ink) {
-            let x = r[0] + ((r[2] - label_w).max(0.0) * 0.5).min(4.0);
+            let x = r[0] + (r[2] - label_w).max(0.0) * 0.5;
             let style = self.tag_style(ink.text);
-            self.text_in(label.as_str(), x, r, (r[2] - 4.0).max(0.0), style);
+            self.text_in(label, x, r, (r[2] - 8.0).max(0.0), style);
         }
         row.left += w + 5.0;
     }
