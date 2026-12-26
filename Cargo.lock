@@ -36,7 +36,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 [[package]]
 name = "agent-base"
 version = "0.2.0"
-source = "git+https://github.com/tikimcfee/rmuxai?rev=79fa846b0412358f84f3159a2ed4edb4754c1328#79fa846b0412358f84f3159a2ed4edb4754c1328"
+source = "git+https://github.com/tikimcfee/rmuxai?branch=main#856e346730466a62630ea09f9f6072916302961d"
 dependencies = [
  "agent-wire",
  "anyhow",
@@ -50,7 +50,7 @@ dependencies = [
 [[package]]
 name = "agent-dp-wire"
 version = "0.2.0"
-source = "git+https://github.com/tikimcfee/rmuxai?rev=79fa846b0412358f84f3159a2ed4edb4754c1328#79fa846b0412358f84f3159a2ed4edb4754c1328"
+source = "git+https://github.com/tikimcfee/rmuxai?branch=main#856e346730466a62630ea09f9f6072916302961d"
 dependencies = [
  "libc",
  "rmux-ipc",
@@ -62,7 +62,7 @@ dependencies = [
 [[package]]
 name = "agent-manage"
 version = "0.2.0"
-source = "git+https://github.com/tikimcfee/rmuxai?rev=79fa846b0412358f84f3159a2ed4edb4754c1328#79fa846b0412358f84f3159a2ed4edb4754c1328"
+source = "git+https://github.com/tikimcfee/rmuxai?branch=main#856e346730466a62630ea09f9f6072916302961d"
 dependencies = [
  "agent-base",
  "agent-wire",
@@ -72,7 +72,7 @@ dependencies = [
 [[package]]
 name = "agent-manager-core"
 version = "0.2.0"
-source = "git+https://github.com/tikimcfee/rmuxai?rev=79fa846b0412358f84f3159a2ed4edb4754c1328#79fa846b0412358f84f3159a2ed4edb4754c1328"
+source = "git+https://github.com/tikimcfee/rmuxai?branch=main#856e346730466a62630ea09f9f6072916302961d"
 dependencies = [
  "agent-manage",
  "agent-wire",
@@ -99,7 +99,7 @@ dependencies = [
 [[package]]
 name = "agent-wire"
 version = "0.2.0"
-source = "git+https://github.com/tikimcfee/rmuxai?rev=79fa846b0412358f84f3159a2ed4edb4754c1328#79fa846b0412358f84f3159a2ed4edb4754c1328"
+source = "git+https://github.com/tikimcfee/rmuxai?branch=main#856e346730466a62630ea09f9f6072916302961d"
 dependencies = [
  "jiff",
  "serde",
@@ -1933,7 +1933,7 @@ dependencies = [
 [[package]]
 name = "g3d-vt"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/g3d-termd?rev=519eba8031fb6a2c53446db5fa4e8200ea1007e0#519eba8031fb6a2c53446db5fa4e8200ea1007e0"
+source = "git+https://github.com/tikimcfee/g3d-termd?branch=main#73cba71cb68fd82072c9fa5ec9ce5e5eac2a1a25"
 dependencies = [
  "glyph-unicode",
 ]
@@ -1941,7 +1941,7 @@ dependencies = [
 [[package]]
 name = "g3d-wire"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/g3d-termd?rev=519eba8031fb6a2c53446db5fa4e8200ea1007e0#519eba8031fb6a2c53446db5fa4e8200ea1007e0"
+source = "git+https://github.com/tikimcfee/g3d-termd?branch=main#73cba71cb68fd82072c9fa5ec9ce5e5eac2a1a25"
 dependencies = [
  "serde",
  "serde_json",
@@ -2405,7 +2405,7 @@ dependencies = [
 [[package]]
 name = "glyph-unicode"
 version = "0.1.0"
-source = "git+https://github.com/tikimcfee/g3d-termd?rev=519eba8031fb6a2c53446db5fa4e8200ea1007e0#519eba8031fb6a2c53446db5fa4e8200ea1007e0"
+source = "git+https://github.com/tikimcfee/g3d-termd?branch=main#73cba71cb68fd82072c9fa5ec9ce5e5eac2a1a25"
 
 [[package]]
 name = "glyph-verify"
@@ -4114,7 +4114,7 @@ checksum = "1d8f70e07b9c3962945a74e59ca1c511bba65b6419468acc217c457d93f3c740"
 [[package]]
 name = "push-scan"
 version = "0.2.0"
-source = "git+https://github.com/tikimcfee/rmuxai?rev=79fa846b0412358f84f3159a2ed4edb4754c1328#79fa846b0412358f84f3159a2ed4edb4754c1328"
+source = "git+https://github.com/tikimcfee/rmuxai?branch=main#856e346730466a62630ea09f9f6072916302961d"
 dependencies = [
  "regex",
 ]
@@ -4438,7 +4438,7 @@ checksum = "47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4"
 [[package]]
 name = "rmux-ipc"
 version = "0.2.0"
-source = "git+https://github.com/tikimcfee/rmuxai?rev=79fa846b0412358f84f3159a2ed4edb4754c1328#79fa846b0412358f84f3159a2ed4edb4754c1328"
+source = "git+https://github.com/tikimcfee/rmuxai?branch=main#856e346730466a62630ea09f9f6072916302961d"
 dependencies = [
  "libc",
 ]

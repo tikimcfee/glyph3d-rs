@@ -196,13 +196,10 @@ pub(crate) fn check_doc_refs(repo_root: &Path) -> Result<DocRefsSummary, Vec<Str
         }
     }
 
-    // 4. `Cargo.toml` cross-repo SHA comment consistency.
+    // 4. `Cargo.toml` cross-repo SHA comment consistency (when explicit `rev =` pins are used).
     let cargo_toml = repo_root.join("Cargo.toml");
     if cargo_toml.is_file() {
-        let had_git_pins = check_cargo_sha_comments(&cargo_toml, &mut cargo_pins, &mut errors);
-        if had_git_pins && cargo_pins == 0 {
-            // Only require non-zero when a comment actually cites a SHA (tested separately below).
-        }
+        check_cargo_sha_comments(&cargo_toml, &mut cargo_pins, &mut errors);
     }
 
     if errors.is_empty() {
@@ -387,13 +384,9 @@ fn is_mid_block_start(line: &str) -> bool {
 
 /// Validates `# ... <repo> [main|@] <hex7+>` comments in `Cargo.toml` against the actual
 /// `git = ".../<repo>", rev = "<hex>"` pins (`D5`: accepts `main`, `@`, or direct `<repo> <hex>`).
-fn check_cargo_sha_comments(
-    cargo_toml: &Path,
-    checked: &mut usize,
-    errors: &mut Vec<String>,
-) -> bool {
+fn check_cargo_sha_comments(cargo_toml: &Path, checked: &mut usize, errors: &mut Vec<String>) {
     let Ok(text) = fs::read_to_string(cargo_toml) else {
-        return false;
+        return;
     };
     let rev_re = Regex::new(
         r#"git\s*=\s*"[^"]*/([A-Za-z0-9_-]+)(?:\.git)?"[^}]*rev\s*=\s*"([0-9a-f]{7,40})""#,
@@ -407,7 +400,7 @@ fn check_cargo_sha_comments(
         revs.entry(repo).or_default().push(rev);
     }
     if revs.is_empty() {
-        return false;
+        return;
     }
 
     let comment_re = Regex::new(r"\b([A-Za-z0-9_-]+)(?:\s+main\s+|\s*@\s*|\s+)([0-9a-f]{7,40})\b")
@@ -431,7 +424,6 @@ fn check_cargo_sha_comments(
             }
         }
     }
-    true
 }
 
 /// Gate runner invoked by `cargo glyph gate doc-refs` and `cargo glyph check`.
@@ -477,7 +469,6 @@ mod tests {
         });
         assert!(summary.doc_paths >= 20, "{summary:?}");
         assert!(summary.explainer_mounts >= 6, "{summary:?}");
-        assert!(summary.cargo_pins >= 1, "{summary:?}");
     }
 
     #[test]
