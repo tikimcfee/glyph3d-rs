@@ -22,7 +22,10 @@ use super::draw_state::{log_acquire_event, OutputDrawState};
 use super::{OutputSyncMode, SyncEffect, DEFAULT_REFRESH_INTERVAL};
 use crate::app::HostUserEvent;
 use crate::live_config::MacosOptionAsAlt;
-use crate::macos_traffic_lights::{apply_macos_traffic_lights, TrafficLightLayout};
+use crate::macos_traffic_lights::{
+    apply_macos_traffic_lights, is_macos_native_fullscreen, TrafficLightLayout,
+    TrafficLightWindowState,
+};
 
 /// Minimum allowed swapchain `desired_maximum_frame_latency`.
 pub const MIN_FRAME_LATENCY: u32 = 1;
@@ -75,9 +78,8 @@ pub struct OutputScreen {
     pub camera: StageCamera,
     pub target_camera: StageCamera,
     pub camera_lerp_rate: f32,
-    /// Measured macOS native traffic-light horizontal clearance (logical px from window left edge),
-    /// or `None` when not measured on this host (falls back to `ScreenSet::traffic_light_layout`).
-    pub traffic_light_inset: Option<f32>,
+    /// Measured macOS native traffic-light clearance and native-fullscreen transition tracking.
+    pub traffic_lights: TrafficLightWindowState,
     #[cfg(target_os = "macos")]
     pub display_link: Option<crate::macos_display_link::MacosDisplayLink>,
 }
@@ -351,7 +353,11 @@ impl ScreenSet {
         window.set_ime_allowed(true);
         #[cfg(target_os = "macos")]
         apply_macos_option_as_alt(&window, self.macos_option_as_alt);
-        let traffic_light_inset = apply_macos_traffic_lights(&window, self.traffic_light_layout);
+        let mut traffic_lights = TrafficLightWindowState::default();
+        let _ = traffic_lights.record(apply_macos_traffic_lights(
+            &window,
+            self.traffic_light_layout,
+        ));
 
         let surface = gpu
             .instance
@@ -409,7 +415,7 @@ impl ScreenSet {
             camera: initial_camera,
             target_camera: initial_camera,
             camera_lerp_rate: self.camera_lerp_rate,
-            traffic_light_inset,
+            traffic_lights,
             #[cfg(target_os = "macos")]
             display_link,
         };
@@ -458,8 +464,10 @@ impl ScreenSet {
         }
         let screen = self.screens.get_mut(&output_id)?;
         screen.reconfigure(gpu, new_size.width, new_size.height);
-        screen.traffic_light_inset =
-            apply_macos_traffic_lights(&screen.window, self.traffic_light_layout);
+        let _ = screen.traffic_lights.record(apply_macos_traffic_lights(
+            &screen.window,
+            self.traffic_light_layout,
+        ));
         let logical = screen.logical_size;
         let scale = screen.scale_factor;
         // `screen.reconfigure` just reconfigured the swapchain at `(width, height)`, so avoid a
@@ -637,17 +645,38 @@ impl ScreenSet {
     pub fn set_traffic_light_layout(&mut self, layout: TrafficLightLayout) {
         self.traffic_light_layout = layout;
         for screen in self.screens.values_mut() {
-            screen.traffic_light_inset = apply_macos_traffic_lights(&screen.window, layout);
+            let _ = screen
+                .traffic_lights
+                .record(apply_macos_traffic_lights(&screen.window, layout));
         }
     }
 
-    /// Re-apply macOS traffic-light placement on `output_id` (e.g. after focus / fullscreen Space
-    /// transitions where AppKit may reset standard window button frames).
-    pub fn reapply_traffic_lights_for_output(&mut self, output_id: OutputId) {
-        if let Some(screen) = self.screens.get_mut(&output_id) {
-            screen.traffic_light_inset =
-                apply_macos_traffic_lights(&screen.window, self.traffic_light_layout);
-        }
+    /// Re-apply macOS traffic-light placement on `output_id` (e.g. after `Moved` / `Focused`
+    /// transitions where AppKit may reset standard window button frames). Returns `true` when the
+    /// measured `leading_inset` changed.
+    pub fn reapply_traffic_lights_for_output(&mut self, output_id: OutputId) -> bool {
+        let Some(screen) = self.screens.get_mut(&output_id) else {
+            return false;
+        };
+        screen.traffic_lights.record(apply_macos_traffic_lights(
+            &screen.window,
+            self.traffic_light_layout,
+        ))
+    }
+
+    /// Zero-cost check on `RedrawRequested`: if `output_id` was previously in macOS native
+    /// fullscreen and `NSWindowStyleMask::FullScreen` has since cleared (after the final resize
+    /// event), immediately re-apply `standardWindowButton:` placement and update `leading_inset`.
+    pub fn reconcile_native_fullscreen_exit(&mut self, output_id: OutputId) -> bool {
+        let layout = self.traffic_light_layout;
+        let Some(screen) = self.screens.get_mut(&output_id) else {
+            return false;
+        };
+        let window = &screen.window;
+        screen.traffic_lights.reconcile_native_fullscreen_exit_with(
+            || is_macos_native_fullscreen(window),
+            || apply_macos_traffic_lights(window, layout),
+        )
     }
 
     /// Effective horizontal clearance (logical px from window left edge) for macOS native window
@@ -657,7 +686,7 @@ impl ScreenSet {
     pub fn traffic_light_inset_for(&self, output_id: OutputId) -> f32 {
         self.screens
             .get(&output_id)
-            .and_then(|s| s.traffic_light_inset)
+            .and_then(|s| s.traffic_lights.leading_inset)
             .unwrap_or(self.traffic_light_layout.leading_inset)
     }
 

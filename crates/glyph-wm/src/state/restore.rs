@@ -234,8 +234,7 @@ impl<'a> Restore<'a> {
         ws.fullscreen_restore = fullscreen.map(|_| FullscreenRestore {
             saved_view_offset: view_offset,
             was_floating: false,
-            saved_content_width: 0.0,
-            switched_from_presented: false,
+            keep_active_visible: true,
         });
         ws.floating = floating.iter().map(|&(_, live)| live).collect();
         self.wm.workspaces.insert(id, ws);
@@ -378,14 +377,10 @@ impl<'a> Restore<'a> {
         let workspaces: Vec<WorkspaceId> = self.wm.workspaces.keys().copied().collect();
         for id in workspaces {
             self.wm.update_view_target(id);
-            let input = self.wm.output_of(id).map(|o| self.wm.layout_input(o));
             if let Some(ws) = self.wm.workspaces.get_mut(&id) {
                 ws.view_offset = ws.target_view_offset;
                 if let Some(restore) = ws.fullscreen_restore.as_mut() {
                     restore.saved_view_offset = ws.view_offset;
-                    if let Some(inp) = input {
-                        restore.saved_content_width = ws.layout.content_width(inp);
-                    }
                 }
             }
         }

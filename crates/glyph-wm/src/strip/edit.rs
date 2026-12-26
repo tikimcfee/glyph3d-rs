@@ -414,47 +414,6 @@ impl StripLayout {
         true
     }
 
-    /// `id` alone in its own column: a pane of a stacked multi-pane column leaves as a new column
-    /// right of it, at its width, and becomes active (a tabbed column keeps it, as one tab is
-    /// shown whole anyway). Whether anything moved.
-    pub fn isolate(&mut self, id: WindowId) -> bool {
-        let Some((c, p)) = self.find(id) else {
-            return false;
-        };
-        if self.columns[c].panes.len() < 2 || self.columns[c].display == Display::Tabbed {
-            return false;
-        }
-        self.dissolve_column_split_group(c);
-        let col_w = self.columns[c].width;
-        let split = self.split_expelled_column_width(c);
-        let new_width = split
-            .map(|(p, _)| ColumnWidth::Proportion(p))
-            .unwrap_or(col_w);
-        let new_preset = split.and_then(|(_, preset)| preset);
-        let col = &mut self.columns[c];
-        col.split_group = None;
-        if let Some((sp, _)) = split {
-            col.width = ColumnWidth::Proportion(sp);
-            col.full_width = false;
-            col.preset = new_preset;
-        }
-        let pane = col.panes.remove(p);
-        if p < col.active || col.active >= col.panes.len() {
-            col.active = col.active.saturating_sub(1);
-        }
-        if col.panes.len() == 1 {
-            col.panes[0].height = PaneHeight::Auto(1.0);
-        }
-        let mut added = Column::of(pane.id, new_width);
-        added.preset = new_preset;
-        self.columns.insert(c + 1, added);
-        if self.active > c {
-            self.active += 1;
-        }
-        self.set_active(c + 1);
-        true
-    }
-
     /// The active column one place to `side`; at the end, nothing (no wrap). Whether it moved.
     pub fn move_column(&mut self, side: Side) -> bool {
         let c = self.active;

@@ -357,11 +357,6 @@ pub trait LayoutEngine: std::fmt::Debug + Send + Sync {
     fn is_empty(&self) -> bool {
         self.windows().is_empty()
     }
-    /// Give `id` a slot of its own (e.g. before fullscreen): a stacked multi-window column
-    /// expels it. Whether the structure changed. Layouts without shared slots keep the default.
-    fn isolate_window(&mut self, _id: WindowId) -> bool {
-        false
-    }
     /// The engine's structure as JSON for the v1 store (`None`: nothing beyond
     /// [`Self::windows`] to keep).
     fn save_state(&self) -> Option<serde_json::Value> {

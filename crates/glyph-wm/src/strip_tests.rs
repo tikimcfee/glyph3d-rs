@@ -370,20 +370,6 @@ fn expel_from_column_pushes_the_last_pane_out_right() {
 }
 
 #[test]
-fn isolate_gives_a_stacked_pane_its_own_column_and_keeps_it_active() {
-    let mut s = strip(2);
-    s.add_pane(0, None, w(3), true);
-    assert!(s.isolate_window(w(3)));
-    assert_eq!(ids(&s), [[1], [3], [2]]);
-    assert_eq!(active(&s), Some(3));
-    assert!(!s.isolate_window(w(3)), "already alone");
-    let mut tabbed = strip(1);
-    tabbed.add_pane(0, None, w(2), true);
-    tabbed.toggle_tabbed();
-    assert!(!tabbed.isolate_window(w(2)), "a tab is already shown whole");
-}
-
-#[test]
 fn moving_a_column_stops_at_the_ends() {
     let mut s = strip(3);
     assert!(!s.move_dir(Direction::Left));
@@ -1226,6 +1212,75 @@ fn un_maximizing_after_peer_removal_reflows_remaining_columns_to_100_percent() {
     close(rect_of(&s, 1).width, 485.0);
     close(rect_of(&s, 2).width, 485.0);
     close(s.strip_width(VIEW.0, GAP, PAD), VIEW.0);
+}
+
+#[test]
+fn removing_split_peer_preserves_full_width_on_sole_and_restored_survivors_with_drag_preview_parity(
+) {
+    let inp = input(Centering::OnOverflow);
+
+    // 1. Sole survivor of a split group (with an unrelated off-screen peer X so strip stays
+    //    multi-column): [A(Fixed 980), X(50%)] -> split A with B -> [A(50%, group), B(50%, group),
+    //    X(50%, no group)] -> zoom A -> remove B. Both live removal AND non-cloning drag preview
+    //    must preserve A's full_width = true!
+    let mut s_sole = strip(2); // [A=1 50%, X=2 50%]
+    s_sole.columns[0].width = ColumnWidth::Fixed(980.0); // pushes X off-screen
+    s_sole.focus(w(1));
+    s_sole.insert_split_window(w(3), Some(w(1)), SplitPlacement::Vertical, inp, 0.0, true);
+    assert_eq!(ids(&s_sole), vec![vec![1], vec![3], vec![2]]);
+    assert!(s_sole.columns[0].split_group.is_some());
+    assert!(s_sole.columns[1].split_group.is_some());
+    assert_eq!(s_sole.columns[2].split_group, None);
+    // Give A a non-full-width pre_split so preserving `was_full` is the sole reason full_width stays true.
+    s_sole.columns[0].split_group.as_mut().unwrap().pre_split = Some(SavedColumnWidth {
+        width: ColumnWidth::Proportion(0.5),
+        preset: Some(1),
+        full_width: false,
+    });
+    s_sole.focus(w(1));
+    assert!(s_sole.toggle_full_width());
+    assert!(s_sole.columns[0].full_width);
+
+    // Drag preview for dragging B (w(3)) onto A's top edge must match clone+remove bit-for-bit!
+    let probe_pt = Vec2::new(500.0, 20.0);
+    let preview_rect = s_sole
+        .drag_hint_rect_for(w(3), probe_pt, inp)
+        .expect("sole survivor preview");
+    let mut oracle = s_sole.clone();
+    assert!(oracle.remove(w(3)));
+    assert!(
+        oracle.columns[0].full_width,
+        "sole split-group survivor A must stay full_width when peer B is removed"
+    );
+    assert_eq!(oracle.columns[0].split_group, None);
+    let oracle_rect = oracle.drag_hint(probe_pt, inp).unwrap().local_rect;
+    assert_eq!(preview_rect, oracle_rect);
+    // Un-zooming A afterwards returns it to its restored 50% width.
+    oracle.focus(w(1));
+    assert!(oracle.toggle_full_width());
+    assert!(!oracle.columns[0].full_width);
+    close(rect_of(&oracle, 1).width, 485.0);
+
+    // 2. `!any_split_born` branch: pre-existing [A(50%), B(50%), X(50%)] -> split B with C ->
+    //    zoom A -> remove split-born C -> A stays full_width while B restores 50%, matching drag preview!
+    let mut s_pair = strip(3); // [A=1, B=2, X=3] at 50%
+    s_pair.focus(w(2));
+    s_pair.insert_split_window(w(4), Some(w(2)), SplitPlacement::Vertical, inp, 0.0, true);
+    s_pair.focus(w(1));
+    assert!(s_pair.toggle_full_width());
+    let pair_preview = s_pair
+        .drag_hint_rect_for(w(4), probe_pt, inp)
+        .expect("pair survivor preview");
+    let mut pair_oracle = s_pair.clone();
+    assert!(pair_oracle.remove(w(4)));
+    assert!(
+        pair_oracle.columns[0].full_width,
+        "pre-existing peer A must keep full_width when split-born C is removed"
+    );
+    assert!(!pair_oracle.columns[1].full_width);
+    assert_eq!(pair_oracle.columns[1].width, ColumnWidth::Proportion(0.5));
+    let pair_oracle_rect = pair_oracle.drag_hint(probe_pt, inp).unwrap().local_rect;
+    assert_eq!(pair_preview, pair_oracle_rect);
 }
 
 #[test]

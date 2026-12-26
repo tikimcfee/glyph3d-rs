@@ -16,13 +16,11 @@ pub struct FullscreenRestore {
     /// Whether the window was floating before entering fullscreen so leaving fullscreen restores
     /// it to the floating layer at its preserved rectangle instead of permanently tiling it.
     pub was_floating: bool,
-    /// Strip content width before entering fullscreen (used to detect layout changes while
-    /// fullscreen so exiting never strands the active column off-screen).
-    pub saved_content_width: f32,
-    /// Whether fullscreen was transferred directly from another presented fullscreen window,
-    /// requiring a visibility refit on exit if the newly active column lies outside
-    /// `saved_view_offset`.
-    pub switched_from_presented: bool,
+    /// Whether exiting presented fullscreen must ensure the active column still fits on screen
+    /// (true whenever the window started in view, floated, or replaced another presented
+    /// fullscreen window; false only when an off-screen client requested fullscreen while the
+    /// user was viewing another part of the strip).
+    pub keep_active_visible: bool,
 }
 
 /// Pre-full-width strip view offset saved when toggling a column to full width (`Cmd+F`),

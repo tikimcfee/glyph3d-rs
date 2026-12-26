@@ -435,10 +435,6 @@ impl LayoutEngine for StripLayout {
         self.columns.is_empty()
     }
 
-    fn isolate_window(&mut self, id: WindowId) -> bool {
-        self.isolate(id)
-    }
-
     fn save_state(&self) -> Option<serde_json::Value> {
         serde_json::to_value(self).ok()
     }

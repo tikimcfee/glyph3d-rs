@@ -412,25 +412,78 @@ impl WmState {
 
     // --- fullscreen ---
 
+    /// Restore `saved_view_offset` on `ws_id`, clamping to `[0.0, max_view_offset]` (or zeroing on
+    /// an empty strip). When `require_active_visible` is `true`, returns `true` if the active
+    /// column no longer fits at the clamped offset (so the caller refits it via `after_change`);
+    /// otherwise returns `false`.
+    fn restore_saved_view_offset(
+        &mut self,
+        ws_id: WorkspaceId,
+        saved_view_offset: f32,
+        require_active_visible: bool,
+    ) -> bool {
+        let Some(output) = self.output_of(ws_id) else {
+            return require_active_visible;
+        };
+        let input = self.layout_input(output);
+        let Some(ws) = self.workspaces.get_mut(&ws_id) else {
+            return require_active_visible;
+        };
+        if ws.layout.is_empty() {
+            ws.target_view_offset = 0.0;
+            ws.view_offset = 0.0;
+            return false;
+        }
+        let max_offset = ws.layout.max_view_offset(input);
+        let clamped = if saved_view_offset.is_finite() {
+            saved_view_offset.clamp(0.0, max_offset)
+        } else {
+            0.0
+        };
+        if !require_active_visible {
+            ws.target_view_offset = clamped;
+            if self.centering != Centering::Always {
+                ws.view_offset = ws.view_offset.clamp(0.0, max_offset);
+            }
+            return false;
+        }
+        let fit_input = LayoutInput {
+            centering: Centering::Never,
+            ..input
+        };
+        let fitted = ws.layout.view_target(fit_input, clamped);
+        if (fitted - clamped).abs() <= 1e-2 {
+            ws.target_view_offset = clamped;
+            if self.centering != Centering::Always {
+                ws.view_offset = ws.view_offset.clamp(0.0, max_offset);
+            }
+            false
+        } else {
+            ws.target_view_offset = clamped;
+            true
+        }
+    }
+
     /// Leave fullscreen on `ws_id`, restoring the pre-fullscreen view offset (clamped to the
     /// current strip bounds) and restoring floating state if the window floated before entering
     /// fullscreen. Returns `true` when the caller should refit the active column into view
-    /// because the strip layout changed while fullscreen or fullscreen transferred directly from
-    /// another presented fullscreen window.
+    /// because the presented window no longer fits at the restored offset (e.g. after reordering,
+    /// closing/opening peers, or switching fullscreen targets).
     pub(super) fn exit_fullscreen(&mut self, ws_id: WorkspaceId) -> bool {
         self.exit_fullscreen_inner(ws_id, true)
     }
 
     fn exit_fullscreen_inner(&mut self, ws_id: WorkspaceId, restore_floating: bool) -> bool {
-        let (id, restore) = {
+        let (id, was_presented, restore) = {
             let Some(ws) = self.workspaces.get_mut(&ws_id) else {
                 return false;
             };
+            let presented = ws.presented();
             let Some(id) = ws.fullscreen_window.take() else {
                 ws.fullscreen_restore = None;
                 return false;
             };
-            (id, ws.fullscreen_restore.take())
+            (id, presented == Some(id), ws.fullscreen_restore.take())
         };
         if let Some(win) = self.windows.get_mut(&id) {
             win.flags.fullscreen = false;
@@ -441,34 +494,12 @@ impl WmState {
         {
             self.set_floating(id, true);
         }
-        let input = self.output_of(ws_id).map(|o| self.layout_input(o));
         let Some(restore) = restore else {
             return false;
         };
-        let mut need_follow = false;
-        if let Some(ws) = self.workspaces.get_mut(&ws_id) {
-            if ws.layout.is_empty() {
-                ws.target_view_offset = 0.0;
-                ws.view_offset = 0.0;
-            } else if let Some(inp) = input {
-                let max_offset = ws.layout.max_view_offset(inp);
-                let saved = if restore.saved_view_offset.is_finite() {
-                    restore.saved_view_offset.clamp(0.0, max_offset)
-                } else {
-                    0.0
-                };
-                ws.target_view_offset = saved;
-                if self.centering != Centering::Always {
-                    ws.view_offset = ws.view_offset.clamp(0.0, max_offset);
-                }
-                let cur_width = ws.layout.content_width(inp);
-                let layout_changed = (cur_width - restore.saved_content_width).abs() > 0.5;
-                need_follow = layout_changed || restore.switched_from_presented;
-            } else if restore.saved_view_offset.is_finite() {
-                ws.target_view_offset = restore.saved_view_offset.max(0.0);
-            }
-        }
-        need_follow
+        let require_active_visible =
+            was_presented && restore.keep_active_visible && !restore.was_floating;
+        self.restore_saved_view_offset(ws_id, restore.saved_view_offset, require_active_visible)
     }
 
     /// Clear an existing fullscreen slot on `ws_id` right before transferring fullscreen to
@@ -541,27 +572,33 @@ impl WmState {
         };
         self.resize_drag
             .clear_if_any(|w| self.window_workspace.get(w).copied() == Some(ws_id));
-        let input = self.output_of(ws_id).map(|o| self.layout_input(o));
-        let saved_content_width = input
-            .and_then(|inp| {
-                self.workspaces
-                    .get(&ws_id)
-                    .map(|ws| ws.layout.content_width(inp))
-            })
-            .unwrap_or(0.0);
         let was_floating = self.is_floating_window(id);
         if was_floating {
             self.set_floating(id, false);
         }
+        let input = self.output_of(ws_id).map(|o| self.layout_input(o));
         let Some(ws) = self.workspaces.get_mut(&ws_id) else {
             return;
         };
         ws.layout.focus_window(id);
+        let id_fits_at_saved = input.is_some_and(|inp| {
+            let max_off = ws.layout.max_view_offset(inp);
+            let clamped = if saved_view_offset.is_finite() {
+                saved_view_offset.clamp(0.0, max_off)
+            } else {
+                0.0
+            };
+            let fit_inp = LayoutInput {
+                centering: Centering::Never,
+                ..inp
+            };
+            (ws.layout.view_target(fit_inp, clamped) - clamped).abs() <= 1e-2
+        });
+        let keep_active_visible = switched_from_presented || was_floating || id_fits_at_saved;
         ws.fullscreen_restore = Some(FullscreenRestore {
             saved_view_offset,
             was_floating,
-            saved_content_width,
-            switched_from_presented,
+            keep_active_visible,
         });
         ws.fullscreen_window = Some(id);
         let focus_fx = if self.is_active_workspace(ws_id) {
@@ -585,34 +622,7 @@ impl WmState {
         let Some(restore) = restore else {
             return true;
         };
-        let Some(output) = self.output_of(ws_id) else {
-            return true;
-        };
-        let input = self.layout_input(output);
-        let Some(ws) = self.workspaces.get_mut(&ws_id) else {
-            return true;
-        };
-        let max_offset = ws.layout.max_view_offset(input);
-        let clamped = if restore.saved_view_offset.is_finite() {
-            restore.saved_view_offset.clamp(0.0, max_offset)
-        } else {
-            0.0
-        };
-        let fit_input = LayoutInput {
-            centering: Centering::Never,
-            ..input
-        };
-        let fitted = ws.layout.view_target(fit_input, clamped);
-        if (fitted - clamped).abs() <= 1e-2 {
-            ws.target_view_offset = clamped;
-            if self.centering != Centering::Always {
-                ws.view_offset = ws.view_offset.clamp(0.0, max_offset);
-            }
-            false
-        } else {
-            ws.target_view_offset = clamped;
-            true
-        }
+        self.restore_saved_view_offset(ws_id, restore.saved_view_offset, true)
     }
 
     /// Toggle full-width (`Cmd+F`) on the focused column while saving/restoring the pre-zoom strip

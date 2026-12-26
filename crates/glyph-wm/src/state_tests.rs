@@ -3911,3 +3911,164 @@ fn toggle_full_width_invalidates_saved_offset_when_user_navigates_away() {
     assert_eq!(s.focused_window(), Some(c));
     assert_eq!(s.workspaces[&w1].full_width_restore, None);
 }
+
+#[test]
+fn exit_fullscreen_refits_after_reordering_columns_while_fullscreen() {
+    let (mut s, _, w1) = wm();
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    let c = open(&mut s, 12);
+    let d = open(&mut s, 13);
+    for w in [a, b, c, d] {
+        s.dispatch(WmAction::FocusWindow(w));
+        s.dispatch(WmAction::ToggleFullWidth);
+    }
+    // Focus A at offset 0, enter fullscreen, then reorder A all the way to the right (content
+    // width stays identical, only column order changes).
+    s.dispatch(WmAction::FocusWindow(a));
+    s.snap_views();
+    close(s.workspaces[&w1].target_view_offset, 0.0);
+    s.dispatch(WmAction::ToggleFullscreen);
+    for _ in 0..3 {
+        s.dispatch(WmAction::MoveDir(Direction::Right));
+    }
+    assert_eq!(s.workspaces[&w1].layout.windows(), vec![b, c, d, a]);
+    assert_eq!(s.focused_window(), Some(a));
+
+    // Exiting fullscreen must refit A onto screen instead of stranding A at x ~ 2980 with offset 0!
+    s.dispatch(WmAction::ToggleFullscreen);
+    s.snap_views();
+    assert_eq!(s.focused_window(), Some(a));
+    let left = s.windows[&a].local_rect.x - s.workspaces[&w1].view_offset;
+    let right = left + s.windows[&a].local_rect.width;
+    assert!(
+        left >= 0.0 && right <= OUT.0,
+        "reordered fullscreen window A must remain visible on screen after exit ({left}..{right})"
+    );
+}
+
+#[test]
+fn exit_fullscreen_clamps_saved_offset_without_follow_when_strip_shrinks() {
+    let (mut s, _, w1) = wm();
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    let c = open(&mut s, 12);
+    for w in [a, b, c] {
+        s.dispatch(WmAction::FocusWindow(w));
+        s.dispatch(WmAction::ToggleFullWidth);
+    }
+    // View C at the far right (saved_far ~ 1980), then trigger client-style unfocused fullscreen
+    // on off-screen A (`keep_active_visible == false`), so exiting fullscreen restores the saved
+    // offset without running the follow-active path.
+    s.dispatch(WmAction::FocusWindow(c));
+    s.snap_views();
+    let saved_far = s.workspaces[&w1].target_view_offset;
+    assert!(saved_far > 1500.0);
+    s.set_window_fullscreen(a, true);
+    assert!(
+        !s.workspaces[&w1]
+            .fullscreen_restore
+            .expect("fullscreen restore")
+            .keep_active_visible
+    );
+
+    // Close C while A is fullscreen so `max_view_offset` shrinks well below `saved_far`.
+    s.dispatch(WmAction::CloseWindow(c));
+    let max_after_shrink = s.workspaces[&w1]
+        .layout
+        .max_view_offset(s.layout_input(s.workspaces[&w1].output));
+    assert!(max_after_shrink < saved_far - 500.0);
+
+    // Exiting fullscreen must clamp `target_view_offset` to `max_after_shrink` (not leave stale
+    // `saved_far` overhanging past the strip!).
+    s.set_window_fullscreen(a, false);
+    close(s.workspaces[&w1].target_view_offset, max_after_shrink);
+}
+
+#[test]
+fn full_width_collapse_refits_when_saved_offset_no_longer_frames_active_column() {
+    let (mut s, _, w1) = wm();
+    // Build 5 equal 50% columns [A, B, C, D, E] so closing A & B while C is full-width shifts C
+    // to col 0 (x = 10..495) while the clamped saved offset (495) only frames [D | E] (495..1495).
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    let c = open(&mut s, 12);
+    let d = open(&mut s, 13);
+    let e = open(&mut s, 14);
+    for w in [a, b, c, d, e] {
+        s.dispatch(WmAction::FocusWindow(w));
+        // Cycle from 0.2 -> 1/3 -> 0.5.
+        s.dispatch(WmAction::CycleWidthPreset { forward: true });
+        s.dispatch(WmAction::CycleWidthPreset { forward: true });
+        close(s.windows[&w].bounds.width, 485.0);
+    }
+    // View [C | D] at offset = 990, focused on C, then expand C full-width (saves offset = 990).
+    s.dispatch(WmAction::FocusWindow(d));
+    s.dispatch(WmAction::FocusWindow(c));
+    s.snap_views();
+    let saved_c = s.workspaces[&w1].target_view_offset;
+    assert!(
+        saved_c > 900.0,
+        "expected C framed around offset 990, got {saved_c}"
+    );
+    s.dispatch(WmAction::ToggleFullWidth);
+    assert_eq!(
+        s.workspaces[&w1].full_width_restore,
+        Some(FullWidthRestore {
+            window: c,
+            saved_view_offset: saved_c,
+        })
+    );
+
+    // Close A & B while C is full-width: strip becomes [C, D, E] (max_offset = 495) with C at
+    // x = 10..495, completely off-screen left at clamped saved offset 495!
+    s.dispatch(WmAction::CloseWindow(a));
+    s.dispatch(WmAction::CloseWindow(b));
+    assert!(s.workspaces[&w1].full_width_restore.is_some());
+
+    // Collapse C: fit check must reject clamped saved offset 495 and refit C to offset 0!
+    s.dispatch(WmAction::ToggleFullWidth);
+    s.snap_views();
+    close(s.workspaces[&w1].target_view_offset, 0.0);
+    let left = s.windows[&c].local_rect.x - s.workspaces[&w1].view_offset;
+    let right = left + s.windows[&c].local_rect.width;
+    assert!(
+        left >= 0.0 && right <= OUT.0,
+        "C must remain visible on screen after peers closed while full-width ({left}..{right})"
+    );
+}
+
+#[test]
+fn focus_window_anywhere_and_resize_focused_coupled_clear_full_width_restore() {
+    let (mut s, _, w1) = wm();
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    let c = open(&mut s, 12);
+    for w in [a, b, c] {
+        s.dispatch(WmAction::FocusWindow(w));
+        s.dispatch(WmAction::CycleWidthPreset { forward: true });
+    }
+
+    // 1. `FocusWindow` (`focus_window_anywhere`) to another window clears `full_width_restore`.
+    s.dispatch(WmAction::FocusWindow(a));
+    s.dispatch(WmAction::FocusWindow(b));
+    s.snap_views();
+    s.dispatch(WmAction::ToggleFullWidth);
+    assert!(s.workspaces[&w1].full_width_restore.is_some());
+    s.dispatch(WmAction::FocusWindow(c));
+    assert_eq!(s.workspaces[&w1].full_width_restore, None);
+
+    // 2. `ResizeFocusedCoupled` with horizontal `dx_px != 0` clears `full_width_restore`.
+    s.dispatch(WmAction::FocusWindow(b));
+    s.dispatch(WmAction::ToggleFullWidth); // collapse previous full-width
+    s.dispatch(WmAction::FocusWindow(a));
+    s.dispatch(WmAction::FocusWindow(b));
+    s.snap_views();
+    s.dispatch(WmAction::ToggleFullWidth); // expand B again (sets full_width_restore)
+    assert!(s.workspaces[&w1].full_width_restore.is_some());
+    s.dispatch(WmAction::ResizeFocusedCoupled {
+        dx_px: -40.0,
+        dy_px: 0.0,
+    });
+    assert_eq!(s.workspaces[&w1].full_width_restore, None);
+}

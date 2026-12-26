@@ -214,6 +214,7 @@ impl StageApp {
         render_now: Instant,
     ) -> Option<PreparedOutputFrame> {
         let preflight = self.render_output_preflight(output_id)?;
+        let _ = self.screens.reconcile_native_fullscreen_exit(output_id);
         // Step animated poses right before drawing `output_id` (real VSync-to-VSync `dt`, never
         // `AboutToWait` `dt ≈ 1 ms` right after the previous present).
         self.step_animations_for_output(output_id, render_now);

@@ -212,12 +212,106 @@ pub(crate) fn compute_expanded_container_frame(
     Some((cx, new_y, cw, clamped_need))
 }
 
+/// Result of applying or inspecting native macOS traffic-light button placement on one window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrafficLightApplyResult {
+    /// Measured horizontal clearance (logical px from window left edge), or `0.0` while in
+    /// macOS native fullscreen.
+    pub leading_inset: f32,
+    /// Whether the OS window currently carries `NSWindowStyleMask::FullScreen`.
+    pub native_fullscreen: bool,
+}
+
+/// Per-output tracked macOS traffic-light clearance and native-fullscreen transition flag.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TrafficLightWindowState {
+    /// Last measured horizontal clearance (logical px from window left edge), or `None` when not
+    /// measured on this host (falls back to [`TrafficLightLayout::leading_inset`]).
+    pub leading_inset: Option<f32>,
+    /// True while the OS window was last observed with `NSWindowStyleMask::FullScreen`, so the
+    /// next `Moved` / `Focused` / `RedrawRequested` after exiting native fullscreen detects the
+    /// mask drop and re-applies `standardWindowButton:` placement cleanly.
+    pub was_native_fullscreen: bool,
+}
+
+impl TrafficLightWindowState {
+    /// Record an [`apply_macos_traffic_lights`] outcome, returning `true` when `leading_inset`
+    /// changed (meaning titlebars and the left dock should redraw).
+    pub fn record(&mut self, result: Option<TrafficLightApplyResult>) -> bool {
+        let Some(res) = result else {
+            return false;
+        };
+        let changed = self.leading_inset.map(f32::to_bits) != Some(res.leading_inset.to_bits());
+        self.leading_inset = Some(res.leading_inset);
+        self.was_native_fullscreen = res.native_fullscreen;
+        changed
+    }
+
+    /// Zero-cost when `was_native_fullscreen == false`. When `was_native_fullscreen == true`,
+    /// checks whether the window has left native fullscreen and, if so, re-applies placement and
+    /// returns `true` when `leading_inset` changed.
+    pub fn reconcile_native_fullscreen_exit_with(
+        &mut self,
+        is_still_fullscreen: impl FnOnce() -> Option<bool>,
+        reapply: impl FnOnce() -> Option<TrafficLightApplyResult>,
+    ) -> bool {
+        if !self.was_native_fullscreen {
+            return false;
+        }
+        match is_still_fullscreen() {
+            Some(true) => false,
+            Some(false) => {
+                self.was_native_fullscreen = false;
+                self.record(reapply())
+            }
+            None => false,
+        }
+    }
+}
+
+/// Query whether `window`'s underlying macOS `NSWindow` currently has
+/// `NSWindowStyleMask::FullScreen` set (`None` on non-macOS hosts or off main thread).
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn is_macos_native_fullscreen(window: &Window) -> Option<bool> {
+    use objc2::rc::Retained;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSView, NSWindow, NSWindowStyleMask};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let _mtm = MainThreadMarker::new()?;
+    let RawWindowHandle::AppKit(handle) = window.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    // SAFETY:
+    // - Main-thread execution is verified via `MainThreadMarker::new()`.
+    // - `winit` guarantees `AppKitWindowHandle::ns_view` points to a live `NSView` for the
+    //   duration of `&Window`.
+    let ns_view: &NSView = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let ns_window: Retained<NSWindow> = ns_view.window()?;
+    Some(
+        ns_window
+            .styleMask()
+            .contains(NSWindowStyleMask::FullScreen),
+    )
+}
+
+/// Non-macOS no-op stub returning `None`.
+#[cfg(not(target_os = "macos"))]
+#[must_use]
+pub fn is_macos_native_fullscreen(_window: &Window) -> Option<bool> {
+    None
+}
+
 /// Position the three standard macOS window traffic-light buttons on `window` according to
-/// `layout`, returning the live measured `leading_inset` (right edge of Zoom button + trailing
-/// cushion, or `Some(0.0)` while in macOS native fullscreen). Returns `None` on non-macOS hosts
+/// `layout`, returning the live measured [`TrafficLightApplyResult`] (`leading_inset: 0.0`,
+/// `native_fullscreen: true` while in macOS native fullscreen). Returns `None` on non-macOS hosts
 /// or if the AppKit buttons cannot be inspected.
 #[cfg(target_os = "macos")]
-pub fn apply_macos_traffic_lights(window: &Window, layout: TrafficLightLayout) -> Option<f32> {
+pub fn apply_macos_traffic_lights(
+    window: &Window,
+    layout: TrafficLightLayout,
+) -> Option<TrafficLightApplyResult> {
     use objc2::rc::Retained;
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSButton, NSView, NSWindow, NSWindowButton, NSWindowStyleMask};
@@ -241,7 +335,10 @@ pub fn apply_macos_traffic_lights(window: &Window, layout: TrafficLightLayout) -
         .styleMask()
         .contains(NSWindowStyleMask::FullScreen)
     {
-        return Some(0.0);
+        return Some(TrafficLightApplyResult {
+            leading_inset: 0.0,
+            native_fullscreen: true,
+        });
     }
 
     let window_height = ns_window.frame().size.height;
@@ -327,14 +424,18 @@ pub fn apply_macos_traffic_lights(window: &Window, layout: TrafficLightLayout) -
         sv.setNeedsDisplay(true);
     }
 
-    Some(TrafficLightLayout::leading_inset_from_right_edge(
-        max_right_x as f32,
-    ))
+    Some(TrafficLightApplyResult {
+        leading_inset: TrafficLightLayout::leading_inset_from_right_edge(max_right_x as f32),
+        native_fullscreen: false,
+    })
 }
 
 /// Non-macOS no-op stub returning `None` so callers fall back to [`TrafficLightLayout`].
 #[cfg(not(target_os = "macos"))]
-pub fn apply_macos_traffic_lights(_window: &Window, _layout: TrafficLightLayout) -> Option<f32> {
+pub fn apply_macos_traffic_lights(
+    _window: &Window,
+    _layout: TrafficLightLayout,
+) -> Option<TrafficLightApplyResult> {
     None
 }
 
@@ -492,5 +593,60 @@ mod tests {
             compute_expanded_container_frame((0.0, 0.0, 1280.0, 800.0), 800.0, false, 38.0),
             None
         );
+    }
+
+    #[test]
+    fn native_fullscreen_exit_reconciler_reapplies_buttons_and_stays_zero_cost_when_windowed() {
+        let mut st = TrafficLightWindowState::default();
+        // Windowed boot sets measured inset and leaves `was_native_fullscreen == false`.
+        assert!(st.record(Some(TrafficLightApplyResult {
+            leading_inset: 82.0,
+            native_fullscreen: false,
+        })));
+        assert!(!st.was_native_fullscreen);
+        assert_eq!(st.leading_inset, Some(82.0));
+
+        // While windowed, reconcile takes the zero-cost fast path without touching AppKit.
+        let mut probed = false;
+        assert!(!st.reconcile_native_fullscreen_exit_with(
+            || {
+                probed = true;
+                Some(false)
+            },
+            || unreachable!("must not re-apply while not exiting native fullscreen")
+        ));
+        assert!(!probed);
+
+        // Entering native macOS fullscreen zeroes inset and arms `was_native_fullscreen`.
+        assert!(st.record(Some(TrafficLightApplyResult {
+            leading_inset: 0.0,
+            native_fullscreen: true,
+        })));
+        assert!(st.was_native_fullscreen);
+        assert_eq!(st.leading_inset, Some(0.0));
+
+        // While still in native fullscreen, reconcile stays armed and does not re-apply.
+        assert!(!st.reconcile_native_fullscreen_exit_with(
+            || Some(true),
+            || unreachable!("must not re-apply while FullScreen style mask is still set")
+        ));
+        assert!(st.was_native_fullscreen);
+
+        // Once the style mask drops FullScreen, reconcile re-applies buttons, clears the flag,
+        // restores the measured inset, and reports changed = true for immediate redraw.
+        let mut reapplied = false;
+        assert!(st.reconcile_native_fullscreen_exit_with(
+            || Some(false),
+            || {
+                reapplied = true;
+                Some(TrafficLightApplyResult {
+                    leading_inset: 82.0,
+                    native_fullscreen: false,
+                })
+            }
+        ));
+        assert!(reapplied);
+        assert!(!st.was_native_fullscreen);
+        assert_eq!(st.leading_inset, Some(82.0));
     }
 }
