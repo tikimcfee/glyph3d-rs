@@ -57,6 +57,7 @@ mod schedule;
 mod stage_icon;
 mod test_build;
 mod thirdparty;
+mod tools_port;
 mod worktree;
 
 use clap::{Parser, Subcommand};
