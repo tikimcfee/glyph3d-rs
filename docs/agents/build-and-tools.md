@@ -336,19 +336,19 @@ several GPU suites at once on a GPU shared with other work fail with out-of-memo
 
 ## Tools, and how to read and edit code with them
 
-**`pixi.toml` is the one declaration of the tools this repo uses** (since
-2026-10-11, when `mise.toml` and the `justfile` were retired into it; both were
-earlier agents' picks that no gate used). `pixi install` brings up what
-conda-forge carries: fontTools (the emoji-sheet gate runs in this env),
-ast-grep, difftastic, nextest, samply. `pixi run setup` builds the cargo-only
-tools into `.pixi/cargo-tools`: cargo-about and cargo-deny, which `cargo glyph notices` and
-`cargo glyph audit` look for there before PATH, and naga-cli pinned to `Cargo.lock`'s naga
-(cargo-modules, the orphans gate's tool until 2026-10-26, went when the gate
-began reading rustc's dep-info). Under `pixi run` both sets are on PATH. **Rust and
-rust-analyzer stay per host**, so rust-analyzer matches the host's rustc
+**`pixi.toml` is the one declaration of optional host dev tools** (since
+2026-10-11, when `mise.toml` and the `justfile` were retired into it; no gate
+in `build.toml` depends on `pixi` or Python — committed artifact and atlas/vendor
+gates run directly via `build.toml`'s `{glyph}` self-exec placeholder). `pixi install`
+brings up what conda-forge carries: ast-grep, difftastic, nextest, samply. `pixi run setup`
+builds the cargo-only tools into `.pixi/cargo-tools`: cargo-about and cargo-deny, which
+`cargo glyph notices` and `cargo glyph audit` look for there before PATH, and naga-cli
+pinned to `Cargo.lock`'s naga (cargo-modules, the orphans gate's tool until 2026-10-26,
+went when the gate began reading rustc's dep-info). Under `pixi run` both sets are on PATH.
+**Rust and rust-analyzer stay per host**, so rust-analyzer matches the host's rustc
 (`rustup component add rust-analyzer`, or `brew install rust-analyzer` where
 Rust came from Homebrew). `pixi task list` shows the doors: `check [scope]`,
-`test` (nextest), `outline`, `profile`, the generators.
+`test` (nextest), `profile`, and the `cargo glyph` generators.
 
 Reading and editing, in order of preference (measured 2026-10-11,
 `out/AGENT-TOOLING-2026-10-11.md`):

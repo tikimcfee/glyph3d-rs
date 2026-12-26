@@ -386,7 +386,7 @@ pub(crate) fn run_cluster_table_in(repo_root: &Path, args: &ClusterTableArgs) ->
         if committed != data {
             println!(
                 "FAIL  cluster-classes.bin differs from a fresh bake — regenerate it \
-                 (python3 tools/gen_cluster_table.py)"
+                 (cargo glyph cluster-table)"
             );
             return ExitCode::from(1);
         }

@@ -221,10 +221,31 @@ pub(crate) fn self_exe() -> &'static Path {
 /// path of this already-compiled `glyph` binary, avoiding recursive `cargo`
 /// invocations and target-dir lock contention during parallel gate runs.
 pub(crate) fn expand_glyph_placeholder(cmd: &str) -> String {
+    expand_glyph_placeholder_with(cmd, self_exe())
+}
+
+fn expand_glyph_placeholder_with(cmd: &str, exe: &Path) -> String {
     if !cmd.contains("{glyph}") {
         return cmd.to_string();
     }
-    let exe = self_exe().to_string_lossy();
+    let exe = exe.to_string_lossy();
     let quoted = format!("'{}'", exe.replace('\'', "'\\''"));
     cmd.replace("{glyph}", &quoted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_glyph_placeholder_quotes_spaces_and_single_quotes() {
+        assert_eq!(
+            expand_glyph_placeholder_with("echo plain", Path::new("/a/glyph")),
+            "echo plain"
+        );
+        assert_eq!(
+            expand_glyph_placeholder_with("{glyph} atlas-tables", Path::new("/tmp/my 'bin'/glyph")),
+            "'/tmp/my '\\''bin'\\''/glyph' atlas-tables"
+        );
+    }
 }

@@ -65,7 +65,7 @@ file. Blind to whether the declared inputs are the RIGHT ones: it proves a
 pattern matches something, never that it matches everything that matters.
 
 **committed-artifacts.** One mechanism per generator, all driven from
-build.toml: generator-native check modes for the schema (`gen_schema.py
+build.toml: generator-native check modes for the schema (`cargo glyph gen-schema
 --check`, which also runs the schema's own invariant validation), the emoji
 sheet (`cargo glyph emoji-sheet --check`), the cluster class table
 (`cargo glyph cluster-table --check`) and the emoji demo corpus
@@ -124,7 +124,7 @@ sees a glyph), to which curves the glyph map assigns to which glyph, and, like
 atlas-tables, to every codepoint outside its lookups.
 
 **vendor-hashes.** The hashes of the vendored + derived files
-(`vendor-manifest.py --check`; the two `hb.*` files are additionally re-derived
+(`cargo glyph vendor-manifest --check`; the two `hb.*` files are additionally re-derived
 from their ref sources and byte-compared — a semantic pin, not just a hash;
 third-party files are also held to their recorded fetch hash). Blind to
 upstream drift **by design** (a difference there is information, not a

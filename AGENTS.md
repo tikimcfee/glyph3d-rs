@@ -173,9 +173,9 @@ The full map, with each crate's history and contracts, is
   and `tooling-ab/baseline/` (the pixel oracle). `out/history/`: dated reports,
   records, not current state.
 - `research/`: surveys. `experiments/`: its own workspace, outside every gate.
-- `pixi.toml`: the one tool declaration (fontTools, ast-grep, difftastic,
-  nextest, samply; `pixi run setup` for the cargo-only tools). Rust and
-  rust-analyzer are per host.
+- `pixi.toml`: optional host dev tools (ast-grep, difftastic, nextest, samply;
+  `pixi run setup` for the cargo-only tools; no gate requires pixi or Python).
+  Rust and rust-analyzer are per host.
 
 ## Rules that hold everywhere
 

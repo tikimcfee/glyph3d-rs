@@ -181,19 +181,27 @@ pub(crate) fn make_glyph_name(cp: u32) -> String {
 }
 
 /// Collect `(codepoint, glyph_id)` pairs from one `cmap` subtable (handling Format 0/4/6/10/12/13
-/// and treating Format 14 UVS subtables as empty, matching `fontTools`).
+/// and treating Format 14 UVS subtables as empty, matching `fontTools`). Drops `.notdef` (gid 0)
+/// like `fontTools` and fails loud if a subtable references a glyph id `>= num_glyphs`.
 fn collect_cmap_subtable(
     subtable: &CmapSubtable<'_>,
     num_glyphs: u32,
+    font_name: &str,
     mut sink: impl FnMut(u32, u32),
-) {
+) -> Result<(), String> {
     match subtable {
         CmapSubtable::Format0(st) => {
             for (cp, &gid) in st.glyph_id_array().iter().enumerate() {
                 let g = u32::from(gid);
-                if g < num_glyphs {
-                    sink(cp as u32, g);
+                if g == 0 {
+                    continue;
                 }
+                if g >= num_glyphs {
+                    return Err(format!(
+                        "{font_name}: cmap maps U+{cp:04X} to out-of-range glyph id {g} (num_glyphs={num_glyphs})"
+                    ));
+                }
+                sink(cp as u32, g);
             }
         }
         CmapSubtable::Format14(_) => {
@@ -203,12 +211,19 @@ fn collect_cmap_subtable(
         other => {
             for (cp, gid) in other.iter() {
                 let g = gid.to_u32();
-                if g < num_glyphs {
-                    sink(cp, g);
+                if g == 0 {
+                    continue;
                 }
+                if g >= num_glyphs {
+                    return Err(format!(
+                        "{font_name}: cmap maps U+{cp:04X} to out-of-range glyph id {g} (num_glyphs={num_glyphs})"
+                    ));
+                }
+                sink(cp, g);
             }
         }
     }
+    Ok(())
 }
 
 /// Check whether a `cmap` encoding record is a Unicode subtable (`CmapSubtable.isUnicode()` in
@@ -220,11 +235,16 @@ fn is_unicode_cmap_record(platform_id: u16, encoding_id: u16) -> bool {
 /// Mirror `fontTools`'s `TTFont.getGlyphOrder()` + `_getGlyphNamesFromCmap()`:
 /// use explicit `post` v1.0/v2.0 names when complete, otherwise synthesize names
 /// for `post` v3.0 (or missing/short `post`) from Unicode `cmap` subtables + AGL.
-fn build_glyph_order(font: &FontRef<'_>, cmap: &Cmap<'_>, num_glyphs: u32) -> Vec<String> {
+fn build_glyph_order(
+    font: &FontRef<'_>,
+    cmap: &Cmap<'_>,
+    num_glyphs: u32,
+    font_name: &str,
+) -> Result<Vec<String>, String> {
     let n = num_glyphs as usize;
     if let Ok(post) = font.post() {
         if post.num_names() >= n {
-            return (0..n)
+            return Ok((0..n)
                 .map(|i| {
                     u16::try_from(i)
                         .ok()
@@ -232,7 +252,7 @@ fn build_glyph_order(font: &FontRef<'_>, cmap: &Cmap<'_>, num_glyphs: u32) -> Ve
                         .map(str::to_string)
                         .unwrap_or_else(|| format!("glyph{i:05}"))
                 })
-                .collect();
+                .collect());
         }
     }
 
@@ -245,16 +265,19 @@ fn build_glyph_order(font: &FontRef<'_>, cmap: &Cmap<'_>, num_glyphs: u32) -> Ve
             continue;
         }
         if let Ok(subtable) = rec.subtable(cmap_data) {
-            collect_cmap_subtable(&subtable, num_glyphs, |cp, gid| {
+            collect_cmap_subtable(&subtable, num_glyphs, font_name, |cp, gid| {
                 reverse_cmap
                     .entry(gid)
                     .and_modify(|prev| *prev = (*prev).min(cp))
                     .or_insert(cp);
-            });
+            })?;
         }
     }
 
-    synthesize_glyph_order_from_reverse_cmap(num_glyphs, &reverse_cmap)
+    Ok(synthesize_glyph_order_from_reverse_cmap(
+        num_glyphs,
+        &reverse_cmap,
+    ))
 }
 
 /// Pure helper for `post` v3.0 glyph-name synthesis from a `glyph_id -> lowest_codepoint` map.
@@ -308,9 +331,9 @@ fn read_best_cmap(
                     continue;
                 }
                 let mut out = BTreeMap::new();
-                collect_cmap_subtable(&subtable, num_glyphs, |cp, gid| {
+                collect_cmap_subtable(&subtable, num_glyphs, font_name, |cp, gid| {
                     out.insert(cp, gid);
-                });
+                })?;
                 return Ok(out);
             }
         }
@@ -538,10 +561,12 @@ fn read_cbdt_cells(
         }
 
         for (gid, loc) in locations {
-            let name = glyph_order
-                .get(gid as usize)
-                .cloned()
-                .unwrap_or_else(|| format!("glyph{gid:05}"));
+            let name = glyph_order.get(gid as usize).cloned().ok_or_else(|| {
+                format!(
+                    "{font_name}: CBLC references out-of-range glyph id {gid} (num_glyphs={})",
+                    glyph_order.len()
+                )
+            })?;
             if loc.format != 17 {
                 return Err(format!(
                     "{font_name}: glyph {name} is CBDT format {}; only 17 \
@@ -688,7 +713,7 @@ pub(crate) fn load_from_bytes(path: PathBuf, data: &[u8]) -> Result<EmojiFont, S
         .map_err(|e| format!("{font_name}: missing or unreadable cmap table: {e}"))?;
 
     let num_glyphs = u32::from(maxp.num_glyphs());
-    let glyph_order = build_glyph_order(&font, &cmap_table, num_glyphs);
+    let glyph_order = build_glyph_order(&font, &cmap_table, num_glyphs, &font_name)?;
     let cmap = read_best_cmap(&cmap_table, num_glyphs, &font_name)?;
     let (ppem, strike_ascender, strike_descender, cells) =
         read_cbdt_cells(&font, &glyph_order, &font_name)?;

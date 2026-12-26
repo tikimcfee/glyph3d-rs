@@ -1,8 +1,7 @@
 //! Pure-Rust emoji tooling (replaces `tools/emoji_font.py`, `tools/gen_emoji_sheet.py`,
 //! `tools/emoji_inventory.py`, and `tools/gen_emoji_corpus.py`).
 //!
-//! Exposes clean `pub(crate)` CLI `Args` structs and `run_*` entrypoints (plus an
-//! optional grouped [`EmojiCmd`] dispatcher) ready for `glyph/src/main.rs` wiring.
+//! Exposes `pub(crate)` CLI `Args` structs and `run_*` entrypoints wired into `glyph/src/main.rs`.
 
 pub(crate) mod corpus;
 pub(crate) mod font;
@@ -458,10 +457,71 @@ mod tests {
         bad_trie[4..8].copy_from_slice(&1u32.to_le_bytes()); // v1 instead of v2
         assert!(corpus::Trie::from_bytes(&bad_trie).is_err());
 
-        // Missing font path fails CLI inventory cleanly.
+        // Missing font path fails CLI inventory and sheet cleanly.
         let rc = run_emoji_inventory(&EmojiInventoryArgs {
             font: Some(PathBuf::from("/nonexistent/NotoColorEmoji.ttf")),
         });
         assert_ne!(rc, ExitCode::SUCCESS);
+        let rc = run_emoji_sheet(&EmojiSheetArgs {
+            check: true,
+            font: Some(PathBuf::from("/nonexistent/NotoColorEmoji.ttf")),
+            output: None,
+        });
+        assert_ne!(rc, ExitCode::SUCCESS);
+    }
+
+    /// V3: shrinking `maxp.numGlyphs` below real cmap/CBLC glyph ids must fail loud
+    /// instead of silently dropping cmap entries or synthesizing glyph names.
+    #[test]
+    fn font_loader_rejects_out_of_range_glyph_ids_when_num_glyphs_is_shrunk() {
+        let mut bytes = fs::read(font::default_font_path()).expect("read vendored font");
+        // Locate `maxp` table record in the SFNT table directory (header 12 B, 16 B per record).
+        let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+        let mut maxp_off = None;
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            if &bytes[rec..rec + 4] == b"maxp" {
+                let off = u32::from_be_bytes(bytes[rec + 8..rec + 12].try_into().unwrap()) as usize;
+                maxp_off = Some(off);
+                break;
+            }
+        }
+        let maxp_off = maxp_off.expect("NotoColorEmoji.ttf has a maxp table");
+        // `maxp.numGlyphs` sits at offset +4 (u16 BE): shrink 4027 -> 4000.
+        bytes[maxp_off + 4..maxp_off + 6].copy_from_slice(&4000u16.to_be_bytes());
+        let err = font::load_from_bytes(PathBuf::from("shrunk.ttf"), &bytes)
+            .expect_err("shrunk maxp.numGlyphs must fail loud");
+        assert!(
+            err.contains("out-of-range glyph id"),
+            "expected out-of-range glyph id error, got: {err}"
+        );
+    }
+
+    /// Stub-renderer test for `--check-render` compare logic: mismatching renderer counts
+    /// must return `Err` (never print MISMATCH and exit 0).
+    #[cfg(unix)]
+    #[test]
+    fn check_render_fails_loud_when_stub_renderer_disagrees_with_simulator() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDir::new("check-render-stub");
+        let stub = tmp.0.join("stub-renderer.sh");
+        fs::write(
+            &stub,
+            "#!/bin/sh\necho 'info: loaded stub: 1 views over one buffer, 1 records → 1 glyph instances'\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = corpus::check_render_with_paths(
+            &stub,
+            &crate::paths::native(),
+            &corpus::default_codepoints_path(),
+            &corpus::default_calibration_path(),
+            &corpus::default_small_path(),
+            &corpus::default_large_path(),
+        )
+        .expect_err("mismatching stub renderer must fail --check-render");
+        assert!(err.contains("check-render failed"), "{err}");
     }
 }

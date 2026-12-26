@@ -665,7 +665,15 @@ pub(crate) fn verify_atlas(atlas_dir: &Path) -> AtlasVerifyReport {
             .iter()
             .position(|&b| b == 0)
             .unwrap_or(raw_name.len());
-        let name = String::from_utf8_lossy(&raw_name[..nul]).into_owned();
+        let name = match std::str::from_utf8(&raw_name[..nul]) {
+            Ok(s) => s.to_string(),
+            Err(e) => {
+                v.fail(format!(
+                    "glyphs.bin: font[{i}] name is not valid UTF-8: {e}"
+                ));
+                return v.into_report();
+            }
+        };
         let rec = FontRec {
             upem: r[0],
             asc: r[1] as i32,
@@ -889,10 +897,11 @@ pub(crate) fn verify_atlas(atlas_dir: &Path) -> AtlasVerifyReport {
         "sequence section spans exactly to the class section",
     );
 
-    let mut seq_rows: Vec<(u32, usize, Vec<u32>)> = Vec::with_capacity(seq_count);
+    let mut seq_rows: Vec<(u32, usize, Vec<u32>)> = Vec::new();
     let mut bad_seq_lens = 0usize;
     if let Some(total) = seq_total_words {
         if let Ok(seq_slice) = slice_range(&cp_w, seq_off, total, "codepoints.bin sequences") {
+            seq_rows.reserve(seq_count);
             for i in 0..seq_count {
                 let ro = i * seq_stride;
                 let slot = seq_slice[ro];

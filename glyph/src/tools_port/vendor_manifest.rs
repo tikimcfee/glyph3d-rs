@@ -1041,9 +1041,19 @@ mod tests {
             rendered.sha256sums, committed_sums,
             "generated SHA256SUMS must be 100% byte-identical to committed tools/vendor/SHA256SUMS"
         );
+        // If PROVENANCE.md was regenerated with GLYPH_WEB present, its upstream commit line
+        // omits the `(recorded; web repo not present at regeneration on ...)` suffix; strip
+        // only that optional suffix when comparing so a live GLYPH_WEB regen does not redden
+        // the offline test while still asserting byte-identity on every other character (V2).
+        let suffix_re = Regex::new(
+            r"  \(recorded; web repo not present at regeneration on \d{4}-\d{2}-\d{2}\)",
+        )
+        .unwrap();
+        let norm_rendered = suffix_re.replace(&rendered.provenance, "");
+        let norm_committed = suffix_re.replace(&committed_prov, "");
         assert_eq!(
-            rendered.provenance, committed_prov,
-            "generated PROVENANCE.md must be 100% byte-identical to committed tools/vendor/PROVENANCE.md"
+            norm_rendered, norm_committed,
+            "generated PROVENANCE.md must match committed tools/vendor/PROVENANCE.md"
         );
     }
 

@@ -6,8 +6,7 @@ self-describing header. Regenerate with:
 
 ```
 node tools/export-atlas.mjs           # writes assets/atlas/*.bin
-python3 tools/verify_atlas.py         # structural + semantic assertions
-python3 tools/preview_glyphs.py       # visual proof → assets/atlas/preview.png
+cargo glyph atlas-verify              # structural + semantic assertions
 ```
 
 ## Provenance (what these bytes ARE)

@@ -133,10 +133,10 @@ pub(crate) fn validate_schema(s: &Value) -> Result<(), Vec<String>> {
         };
         let mut seen: HashSet<i64> = HashSet::new();
         for lane in lanes {
-            let lane_name = lane
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("<unnamed>");
+            let Some(lane_name) = lane.get("name").and_then(Value::as_str) else {
+                errs.push(format!("{name}: lane is missing a string 'name'"));
+                continue;
+            };
             let idx = lane.get("index").and_then(Value::as_i64);
             match idx {
                 None => errs.push(format!("{name}.{lane_name}: no index")),
@@ -166,10 +166,10 @@ pub(crate) fn validate_schema(s: &Value) -> Result<(), Vec<String>> {
             continue;
         };
         for lane in lanes {
-            let lane_name = lane
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("<unnamed>");
+            let Some(lane_name) = lane.get("name").and_then(Value::as_str) else {
+                errs.push(format!("{name}: lane is missing a string 'name'"));
+                continue;
+            };
             let kind = lane.get("kind").and_then(Value::as_str);
             if kind.is_none_or(|k| !KINDS.contains(&k)) {
                 errs.push(format!(
@@ -186,10 +186,10 @@ pub(crate) fn validate_schema(s: &Value) -> Result<(), Vec<String>> {
         .and_then(Value::as_array)
     {
         for lane in lanes {
-            let lane_name = lane
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("<unnamed>");
+            let Some(lane_name) = lane.get("name").and_then(Value::as_str) else {
+                errs.push("itemBounds: lane is missing a string 'name'".into());
+                continue;
+            };
             let kind = lane.get("kind").and_then(Value::as_str);
             if kind.is_none_or(|k| !KINDS.contains(&k)) {
                 errs.push(format!("itemBounds.{lane_name}: missing or invalid kind"));
@@ -204,10 +204,10 @@ pub(crate) fn validate_schema(s: &Value) -> Result<(), Vec<String>> {
             continue;
         };
         for lane in lanes {
-            let lane_name = lane
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("<unnamed>");
+            let Some(lane_name) = lane.get("name").and_then(Value::as_str) else {
+                errs.push(format!("{name}: lane is missing a string 'name'"));
+                continue;
+            };
             let kind = lane.get("kind").and_then(Value::as_str);
             let misplaced = is_truthy(lane.get("misplaced"));
             if carrier.is_some_and(|c| FLOAT_CARRIERS.contains(&c))
@@ -236,10 +236,10 @@ pub(crate) fn validate_schema(s: &Value) -> Result<(), Vec<String>> {
             continue;
         };
         for lane in lanes {
-            let lane_name = lane
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("<unnamed>");
+            let Some(lane_name) = lane.get("name").and_then(Value::as_str) else {
+                errs.push(format!("{name}: lane is missing a string 'name'"));
+                continue;
+            };
             if is_truthy(lane.get("bitfield")) && !is_truthy(lane.get("misplaced")) {
                 errs.push(format!(
                     "{name}.{lane_name}: a bitfield in a {} buffer with no 'misplaced' justification",
@@ -277,10 +277,10 @@ pub(crate) fn validate_schema(s: &Value) -> Result<(), Vec<String>> {
         sorted.sort_by_key(|l| l.get("index").and_then(Value::as_i64).unwrap_or(i64::MAX));
         let mut seen_unread: Option<&str> = None;
         for lane in sorted {
-            let lane_name = lane
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("<unnamed>");
+            let Some(lane_name) = lane.get("name").and_then(Value::as_str) else {
+                errs.push(format!("{name}: lane is missing a string 'name'"));
+                continue;
+            };
             if !is_truthy(lane.get("read_by_vertex")) {
                 if seen_unread.is_none() {
                     seen_unread = Some(lane_name);
@@ -300,10 +300,10 @@ pub(crate) fn validate_schema(s: &Value) -> Result<(), Vec<String>> {
             continue;
         };
         for lane in lanes {
-            let lane_name = lane
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("<unnamed>");
+            let Some(lane_name) = lane.get("name").and_then(Value::as_str) else {
+                errs.push(format!("{name}: lane is missing a string 'name'"));
+                continue;
+            };
             let kind = lane.get("kind").and_then(Value::as_str);
             if kind.and_then(kind_is_exact).is_none() {
                 errs.push(format!(
@@ -336,10 +336,15 @@ pub(crate) fn validate_schema(s: &Value) -> Result<(), Vec<String>> {
     {
         None => errs.push("schema missing 'itemParams.params' array".to_string()),
         Some(params) => {
-            for p in params {
-                if let Some(name) = p.get("name").and_then(Value::as_str) {
-                    let kind = p.get("kind").and_then(Value::as_str).map(str::to_string);
-                    semantic.insert(name.to_string(), kind);
+            for (idx, p) in params.iter().enumerate() {
+                match p.get("name").and_then(Value::as_str) {
+                    Some(name) => {
+                        let kind = p.get("kind").and_then(Value::as_str).map(str::to_string);
+                        semantic.insert(name.to_string(), kind);
+                    }
+                    None => errs.push(format!(
+                        "itemParams.params[{idx}] is missing a string 'name'"
+                    )),
                 }
             }
         }

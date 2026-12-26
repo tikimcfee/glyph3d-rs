@@ -296,7 +296,12 @@ pub(crate) fn build(ef: &EmojiFont) -> Result<Vec<u8>, String> {
     ]);
     hdr.resize(HEADER_WORDS - 8, 0);
     hdr.extend_from_slice(&sha_words);
-    debug_assert_eq!(hdr.len(), HEADER_WORDS);
+    if hdr.len() != HEADER_WORDS {
+        return Err(format!(
+            "internal header word count {} != {HEADER_WORDS}",
+            hdr.len()
+        ));
+    }
 
     let mut out = Vec::with_capacity(png_start + blob.len());
     for words in [&hdr, &cell_words, &cp_words, &seq_words, &name_words] {
@@ -305,7 +310,12 @@ pub(crate) fn build(ef: &EmojiFont) -> Result<Vec<u8>, String> {
         }
     }
     out.extend_from_slice(&name_blob);
-    debug_assert_eq!(out.len(), png_start);
+    if out.len() != png_start {
+        return Err(format!(
+            "internal PNG offset {} != expected {png_start}",
+            out.len()
+        ));
+    }
     out.extend_from_slice(&blob);
     Ok(out)
 }

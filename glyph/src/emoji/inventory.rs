@@ -282,7 +282,9 @@ pub(crate) fn run_emoji_inventory(args: &EmojiInventoryArgs) -> ExitCode {
             if !buf.is_empty() {
                 print!("{}", String::from_utf8_lossy(&buf));
             }
-            if !e.starts_with("FAIL  ") {
+            if e.starts_with("FAIL  ") {
+                eprintln!("{e}");
+            } else {
                 eprintln!("FAIL  {e}");
             }
             ExitCode::from(1)
