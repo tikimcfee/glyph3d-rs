@@ -1,0 +1,638 @@
+use std::collections::BTreeSet;
+
+use super::*;
+use crate::draw::UiHitBox;
+use crate::palette::palette_list_metrics;
+use crate::plugin_wire::validate_draw_list;
+use crate::theme::{theme_preset_by_name, THEME_PRESETS};
+
+/// A small laptop, the gallery's default and a large desktop, in logical pixels.
+const SIZES: [(f32, f32); 3] = [(1024.0, 640.0), (1440.0, 900.0), (2560.0, 1440.0)];
+
+fn dark() -> GalleryLook {
+    GalleryLook::from_preset(theme_preset_by_name("dark").expect("the dark preset"))
+}
+
+/// Every text a frame draws, clipped ones included.
+fn frame_texts(frame: &GalleryFrame) -> Vec<String> {
+    report(frame, &AuditConfig::default())
+        .layers
+        .into_iter()
+        .flat_map(|l| l.texts)
+        .map(|t| t.text)
+        .collect()
+}
+
+fn contains(outer: [f32; 4], inner: [f32; 4]) -> bool {
+    inner[0] >= outer[0] - 0.01
+        && inner[1] >= outer[1] - 0.01
+        && inner[0] + inner[2] <= outer[0] + outer[2] + 0.01
+        && inner[1] + inner[3] <= outer[1] + outer[3] + 0.01
+}
+
+#[test]
+fn scene_names_are_unique_and_parse_back() {
+    let names: BTreeSet<&str> = GalleryScene::ALL.iter().map(|s| s.name()).collect();
+    assert_eq!(names.len(), GalleryScene::ALL.len());
+    for scene in GalleryScene::ALL {
+        assert_eq!(GalleryScene::parse(scene.name()), Some(scene));
+        assert!(!scene.description().is_empty());
+    }
+    assert_eq!(GalleryScene::parse("dock"), None);
+}
+
+#[test]
+fn every_scene_passes_the_default_audit_for_every_preset_at_three_sizes() {
+    let mut frames = 0;
+    let mut layers = 0;
+    for preset in &THEME_PRESETS {
+        let look = GalleryLook::from_preset(preset);
+        for viewport in SIZES {
+            for scene in GalleryScene::ALL {
+                let at = format!("{} {} {viewport:?}", scene.name(), preset.name);
+                let frame = build_scene(scene, viewport, &look);
+                assert!(frame.layers.iter().any(|l| l.main), "{at}: no main layer");
+                for layer in &frame.layers {
+                    let dl = &layer.draw_list;
+                    validate_draw_list(dl).unwrap_or_else(|e| panic!("{at} {}: {e}", layer.name));
+                    assert!(!dl.rects.is_empty(), "{at} {}: no rects", layer.name);
+                    let texts =
+                        dl.texts.len() + dl.clips.iter().map(|c| c.texts.len()).sum::<usize>();
+                    assert!(texts > 0, "{at} {}: no text", layer.name);
+                    assert!(
+                        !dl.hit_boxes.is_empty(),
+                        "{at} {}: no hit boxes",
+                        layer.name
+                    );
+                    assert!(
+                        contains([0.0, 0.0, viewport.0, viewport.1], layer.rect),
+                        "{at} {}: outside the viewport at {:?}",
+                        layer.name,
+                        layer.rect
+                    );
+                    layers += 1;
+                }
+                let found = audit(&frame, &AuditConfig::default());
+                assert_eq!(found.total, 0, "{at}: {:#?}", found.findings);
+                assert!(
+                    frame.crop[2] > 0.0 && frame.crop[3] > 0.0,
+                    "{at}: empty crop"
+                );
+                assert!(
+                    contains([0.0, 0.0, viewport.0, viewport.1], frame.crop),
+                    "{at}: crop {:?} outside the viewport",
+                    frame.crop
+                );
+                frames += 1;
+            }
+        }
+    }
+    // 12 presets, 3 sizes, 8 scenes; 16 layers a (preset, size): 2 dock scenes of one layer,
+    // 5 of a dock under one more, and the title bars' dock and three bars.
+    assert_eq!(frames, 12 * 3 * 8);
+    assert_eq!(layers, 12 * 3 * (2 + 5 * 2 + 4));
+}
+
+/// What the strict audit finds in the chrome as it is (2026-12): nothing but text runs wider
+/// than the room they are given, which the compositor cuts off at `max_width`. Named by scene,
+/// layer and text; `width` is the viewport width a finding is limited to (`0.0`: every size).
+/// The dock is 240 px wide at all three sizes, so its findings do not depend on the size.
+const PINNED_OVERFLOW: &[(&str, &str, f32, &str)] = &[
+    ("*", "dock", 0.0, "[F] mpv - demo-reel.mkv"),
+    ("*", "dock", 0.0, "stage (3D repo)"),
+    ("*", "dock", 0.0, "cargo watch -x 'nextest run -p glyph-ui'"),
+    ("*", "dock", 0.0, "cedar: IDLE"),
+    (
+        "dock-apps",
+        "dock",
+        0.0,
+        "Arrange: tiler · World: orbit-world",
+    ),
+    (
+        "dock-apps",
+        "dock",
+        0.0,
+        "sketchbook: line 12: unknown function `stage::pin_window`",
+    ),
+    ("dock-apps", "dock", 0.0, "· [ARR] · arrange, command · 18k"),
+    ("dock-apps", "dock", 0.0, "· [WLD] · world, ~tick · 1.3M"),
+    (
+        "dock-apps",
+        "dock",
+        0.0,
+        "· fuel exhausted in on_event after 2000000 steps",
+    ),
+    (
+        "palette-rename",
+        "palette",
+        0.0,
+        "Esc cancels · an empty name shows the program's own title",
+    ),
+    ("titlebars", "titlebar:11", 1024.0, "zsh: glyph-ui"),
+    ("titlebars", "titlebar:11", 1024.0, "nvim src/dock/lists.rs"),
+    ("titlebars", "titlebar:11", 1440.0, "nvim src/dock/lists.rs"),
+    (
+        "titlebars",
+        "titlebar:11",
+        0.0,
+        "cargo watch -x 'nextest run -p glyph-ui'",
+    ),
+    (
+        "titlebars",
+        "titlebar:21",
+        1024.0,
+        "atlas: refactor the api-gateway retry middleware and its tests",
+    ),
+    (
+        "titlebars",
+        "titlebar:21",
+        1440.0,
+        "atlas: refactor the api-gateway retry middleware and its tests",
+    ),
+];
+
+/// The pinned `(layer, text)` findings of `scene` on a viewport `width` wide. `*` pins the
+/// Workspace dock, which is every scene's backdrop but the Apps tab's.
+fn pinned_for(scene: GalleryScene, width: f32) -> BTreeSet<(String, String)> {
+    PINNED_OVERFLOW
+        .iter()
+        .filter(|(s, _, w, _)| {
+            let here = if *s == "*" {
+                scene != GalleryScene::DockApps
+            } else {
+                *s == scene.name()
+            };
+            here && (*w == 0.0 || *w == width)
+        })
+        .map(|(_, layer, _, text)| ((*layer).to_owned(), (*text).to_owned()))
+        .collect()
+}
+
+#[test]
+fn the_strict_audit_finds_only_the_pinned_text_overflows() {
+    let mut compared = 0;
+    for preset in &THEME_PRESETS {
+        let look = GalleryLook::from_preset(preset);
+        for viewport in SIZES {
+            for scene in GalleryScene::ALL {
+                let at = format!("{} {} {viewport:?}", scene.name(), preset.name);
+                let found = audit(&build_scene(scene, viewport, &look), &AuditConfig::strict());
+                let other: Vec<_> = found
+                    .findings
+                    .iter()
+                    .filter(|f| f.kind != "text_overflow")
+                    .collect();
+                assert!(other.is_empty(), "{at}: {other:#?}");
+                let got: BTreeSet<(String, String)> = found
+                    .findings
+                    .iter()
+                    .map(|f| {
+                        (
+                            f.layer.clone(),
+                            f.text.clone().expect("a text finding's text"),
+                        )
+                    })
+                    .collect();
+                assert_eq!(got.len(), found.total, "{at}: a text overflows twice");
+                assert_eq!(
+                    got,
+                    pinned_for(scene, viewport.0),
+                    "{at}: the strict audit's findings moved; if the chrome changed on purpose, \
+                     update PINNED_OVERFLOW"
+                );
+                compared += found.total;
+            }
+        }
+    }
+    // Per preset: 7 scenes with the Workspace dock (4 each) at 3 sizes, the Apps tab's 5, the
+    // rename prompt's 1, and the title bars' 4 + 3 + 1.
+    assert_eq!(compared, 12 * (3 * (7 * 4 + 5 + 1) + 8));
+}
+
+#[test]
+fn an_audit_finding_names_its_layer_and_its_text() {
+    let mut frame = build_scene(GalleryScene::PaletteSearch, SIZES[1], &dark());
+    assert_eq!(audit(&frame, &AuditConfig::default()).total, 0);
+
+    // A second hit box under an id the palette already uses, and a text run pushed off it.
+    let palette = &mut frame.layers[1];
+    assert_eq!(palette.name, "palette");
+    let taken = palette.draw_list.hit_boxes[0].clone();
+    palette.draw_list.hit_boxes.push(UiHitBox {
+        id: taken.id.clone(),
+        rect: taken.rect,
+    });
+    palette.draw_list.texts[0].pos = [-40.0, 10.0];
+    let moved = palette.draw_list.texts[0].text.clone();
+
+    let found = audit(&frame, &AuditConfig::default());
+    assert_eq!(found.total, 2, "{:#?}", found.findings);
+    assert_eq!(found.by_kind.get("duplicate_hit_id"), Some(&1));
+    assert_eq!(found.by_kind.get("clip_violation"), Some(&1));
+    assert!(found.findings.iter().all(|f| f.layer == "palette"));
+    let clip = found
+        .findings
+        .iter()
+        .find(|f| f.kind == "clip_violation")
+        .expect("the clip finding");
+    assert_eq!(clip.target, "text:0");
+    assert_eq!(clip.text.as_deref(), Some(moved.as_str()));
+}
+
+#[test]
+fn scenes_are_deterministic() {
+    for scene in GalleryScene::ALL {
+        let a = build_scene(scene, SIZES[1], &dark());
+        let b = build_scene(scene, SIZES[1], &dark());
+        assert_eq!(a, b, "{}", scene.name());
+    }
+}
+
+#[test]
+fn the_dock_is_a_full_height_rail_of_its_default_width_at_the_left_edge() {
+    for viewport in SIZES {
+        for scene in GalleryScene::ALL {
+            let frame = build_scene(scene, viewport, &dark());
+            let dock = &frame.layers[0];
+            assert_eq!(dock.name, "dock");
+            assert_eq!(dock.rect, [0.0, 0.0, DOCK_DEFAULT_WIDTH, viewport.1]);
+            let is_dock_scene =
+                matches!(scene, GalleryScene::DockWorkspace | GalleryScene::DockApps);
+            assert_eq!(dock.main, is_dock_scene, "{}", scene.name());
+            if is_dock_scene {
+                assert_eq!(frame.layers.len(), 1);
+                assert_eq!(frame.crop, dock.rect);
+            }
+        }
+    }
+    // On a narrow viewport the dock takes 45% at most, and never less than its minimum.
+    assert_eq!(dock_width_for(480.0), 216.0);
+    assert_eq!(dock_width_for(300.0), DOCK_MIN_WIDTH);
+    assert_eq!(dock_width_for(1024.0), DOCK_DEFAULT_WIDTH);
+}
+
+#[test]
+fn a_modal_covers_the_viewport_and_its_crop_is_its_card() {
+    let look = dark();
+    for viewport in SIZES {
+        for (scene, model) in [
+            (
+                GalleryScene::PaletteBrowse,
+                fixtures::palette_browse_model(),
+            ),
+            (
+                GalleryScene::PaletteSearch,
+                fixtures::palette_search_model(),
+            ),
+            (
+                GalleryScene::PaletteRename,
+                fixtures::palette_rename_model(),
+            ),
+        ] {
+            let frame = build_scene(scene, viewport, &look);
+            let palette = &frame.layers[1];
+            assert_eq!(palette.rect, [0.0, 0.0, viewport.0, viewport.1]);
+            // The card, by the palette's own metrics, with the crop's 12 px around it.
+            let card = palette_list_metrics(&model, viewport, &look.theme).card_rect;
+            assert_eq!(
+                frame.crop,
+                [
+                    card[0] - 12.0,
+                    card[1] - 12.0,
+                    card[2] + 24.0,
+                    card[3] + 24.0
+                ],
+                "{} {viewport:?}",
+                scene.name()
+            );
+            // Centered across, and whole.
+            assert!((card[0] + card[2] * 0.5 - viewport.0 * 0.5).abs() <= 1.0);
+            assert!(contains([0.0, 0.0, viewport.0, viewport.1], card));
+        }
+
+        let frame = build_scene(GalleryScene::SpawnAgent, viewport, &look);
+        let modal = &frame.layers[1];
+        assert_eq!(modal.name, "spawn-modal");
+        assert_eq!(modal.rect, [0.0, 0.0, viewport.0, viewport.1]);
+        // The spawn card is centered both ways, and every control is on it.
+        let crop = frame.crop;
+        assert!((crop[0] + crop[2] * 0.5 - viewport.0 * 0.5).abs() <= 1.0);
+        assert!((crop[1] + crop[3] * 0.5 - viewport.1 * 0.5).abs() <= 1.0);
+        assert!(crop[2] < viewport.0 && crop[3] < viewport.1);
+        let rep = report(&frame, &AuditConfig::default());
+        let submit = rep
+            .hit_rect("spawn-modal", "spawn:submit")
+            .expect("the submit button");
+        assert!(contains(crop, submit), "{submit:?} outside {crop:?}");
+    }
+}
+
+#[test]
+fn the_context_menu_opens_at_the_row_it_is_for() {
+    for viewport in SIZES {
+        let frame = build_scene(GalleryScene::ContextMenu, viewport, &dark());
+        let rep = report(&frame, &AuditConfig::default());
+        let row = rep
+            .hit_rect(
+                "dock",
+                &format!("dock:attach:{}", fixtures::CONTEXT_MENU_TERMINAL),
+            )
+            .expect("the agent's dock row is visible at every gallery size");
+        let menu = frame.layers[1].rect;
+        // The pointer is on the row and the menu hangs from it: down where there is room below
+        // (the two larger sizes), up where there is not.
+        let corner_y = if viewport.1 > 640.0 {
+            menu[1]
+        } else {
+            menu[1] + menu[3]
+        };
+        assert!(
+            contains(row, [menu[0], corner_y, 0.0, 0.0]),
+            "{menu:?} not on {row:?}"
+        );
+        assert!(contains([0.0, 0.0, viewport.0, viewport.1], menu));
+        // The selected row and the kill row are addressable, the disabled Copy row is not.
+        assert!(rep.hit_rect("context-menu", "ctx:2").is_some());
+        assert!(rep.hit_rect("context-menu", "ctx:7").is_some());
+        assert!(rep.hit_rect("context-menu", "ctx:0").is_none());
+    }
+}
+
+#[test]
+fn title_bars_sit_on_three_windows_right_of_the_dock() {
+    for viewport in SIZES {
+        let frame = build_scene(GalleryScene::TitleBars, viewport, &dark());
+        let rep = report(&frame, &AuditConfig::default());
+        let bars: Vec<&GalleryLayer> = frame.layers.iter().filter(|l| l.window.is_some()).collect();
+        assert_eq!(bars.len(), 3);
+        let work = [
+            DOCK_DEFAULT_WIDTH + WM_GAP,
+            WM_GAP,
+            viewport.0 - DOCK_DEFAULT_WIDTH - WM_GAP * 2.0,
+            viewport.1 - WM_GAP * 2.0,
+        ];
+        for bar in &bars {
+            let window = bar.window.as_ref().expect("a window");
+            assert!(
+                contains(work, window.rect),
+                "{:?} outside {work:?}",
+                window.rect
+            );
+            // The bar spans the window's top edge.
+            assert_eq!(bar.rect[..3], window.rect[..3]);
+            assert_eq!(bar.rect[3], dark().theme.titlebar_height);
+            // Its close button is addressable, in viewport coordinates, on the bar.
+            let close = rep
+                .hit_rect(&bar.name, &format!("close:{}", window.id))
+                .expect("a close button");
+            assert!(
+                contains(bar.rect, close),
+                "{close:?} outside {:?}",
+                bar.rect
+            );
+        }
+        // No two windows overlap: they are a gap apart.
+        for (i, a) in bars.iter().enumerate() {
+            for b in &bars[i + 1..] {
+                let (a, b) = (
+                    a.window.as_ref().unwrap().rect,
+                    b.window.as_ref().unwrap().rect,
+                );
+                let apart_x =
+                    a[0] + a[2] + WM_GAP <= b[0] + 0.01 || b[0] + b[2] + WM_GAP <= a[0] + 0.01;
+                let apart_y =
+                    a[1] + a[3] + WM_GAP <= b[1] + 0.01 || b[1] + b[3] + WM_GAP <= a[1] + 0.01;
+                assert!(apart_x || apart_y, "{a:?} and {b:?}");
+            }
+        }
+        assert_eq!(
+            bars.iter()
+                .filter(|b| b.window.as_ref().unwrap().focused)
+                .count(),
+            1
+        );
+        assert_eq!(
+            bars.iter()
+                .filter(|b| b.window.as_ref().unwrap().urgent)
+                .count(),
+            1
+        );
+        // Two of them are tabbed columns.
+        assert!(rep.hit_rect("titlebar:11", "tab:12").is_some());
+        assert!(rep.hit_rect("titlebar:22", "tab:24").is_some());
+        assert!(rep.hit_rect("titlebar:21", "tab:21").is_none());
+    }
+}
+
+#[test]
+fn a_report_places_every_element_in_the_viewport_and_serializes() {
+    let viewport = SIZES[1];
+    let frame = build_scene(GalleryScene::ContextMenu, viewport, &dark());
+    let rep = report(&frame, &AuditConfig::strict());
+    assert_eq!(rep.scene, "context-menu");
+    assert_eq!(rep.viewport, [viewport.0, viewport.1]);
+    assert_eq!(rep.layers.len(), 2);
+
+    // An element's place is its layer's origin plus its place in the draw list.
+    let menu = &frame.layers[1];
+    let local = menu
+        .draw_list
+        .hit_boxes
+        .iter()
+        .find(|hb| hb.id == "ctx:2")
+        .expect("the Rename row")
+        .rect;
+    assert!(menu.rect[0] > 0.0 && menu.rect[1] > 0.0);
+    assert_eq!(
+        rep.hit_rect("context-menu", "ctx:2"),
+        Some([
+            menu.rect[0] + local[0],
+            menu.rect[1] + local[1],
+            local[2],
+            local[3]
+        ])
+    );
+    let title = &rep.layers[1].texts[0];
+    assert_eq!(title.text, "atlas · agents/4");
+    assert_eq!(
+        title.pos,
+        [
+            menu.rect[0] + menu.draw_list.texts[0].pos[0],
+            menu.rect[1] + menu.draw_list.texts[0].pos[1]
+        ]
+    );
+    assert!(title.color.starts_with('#') && title.clip.is_none());
+
+    // The dock's list rows are clipped to their scroll viewport, and say so.
+    let dock = &rep.layers[0];
+    let row = dock
+        .texts
+        .iter()
+        .find(|t| t.text == "atlas")
+        .expect("the agent's row");
+    let clip = row.clip.expect("a list row's clip");
+    assert!(contains(frame.layers[0].rect, clip));
+    assert!(row.pos[1] >= clip[1] && row.pos[1] <= clip[1] + clip[3]);
+    let counted = dock.rects;
+    let dl = &frame.layers[0].draw_list;
+    assert_eq!(
+        counted,
+        dl.rects.len() + dl.clips.iter().map(|c| c.rects.len()).sum::<usize>()
+    );
+    assert!(dl.clips.iter().any(|c| !c.rects.is_empty()));
+
+    let json = serde_json::to_value(&rep).expect("a report serializes");
+    assert_eq!(json["layers"][1]["name"], "context-menu");
+    let overflows = rep.audit.by_kind["text_overflow"];
+    assert!(overflows > 0 && overflows == rep.audit.total);
+    assert_eq!(json["audit"]["by_kind"]["text_overflow"], overflows);
+    assert_eq!(
+        json["audit"]["findings"].as_array().map(Vec::len),
+        Some(overflows)
+    );
+    assert_eq!(
+        json["layers"][1]["hit_boxes"].as_array().map(Vec::len),
+        Some(7)
+    );
+    // Unclipped text has no `clip` key at all.
+    assert!(json["layers"][1]["texts"][0].get("clip").is_none());
+}
+
+#[test]
+fn the_busy_day_is_what_the_fixtures_say_it_is() {
+    let dock = fixtures::dock_workspace_model();
+    assert_eq!(dock.workspaces.len(), 4);
+    assert_eq!(dock.workspaces.iter().filter(|w| w.2).count(), 1);
+
+    let windows: Vec<_> = dock
+        .surfaces
+        .iter()
+        .chain(
+            dock.hidden_terminals
+                .iter()
+                .filter_map(|e| e.window.as_ref()),
+        )
+        .collect();
+    assert_eq!(windows.len(), dock.window_count);
+    let ids: BTreeSet<u64> = windows.iter().map(|w| w.window_id).collect();
+    assert_eq!(ids.len(), windows.len(), "window ids repeat");
+    assert_eq!(windows.iter().filter(|w| w.focused).count(), 1);
+    assert_eq!(windows.iter().filter(|w| w.urgent).count(), 1);
+    assert_eq!(windows.iter().filter(|w| w.floating).count(), 1);
+    assert!(windows.iter().any(|w| !w.on_active_workspace));
+    // The urgent window's workspace is the one drawn urgent.
+    let urgent = windows.iter().find(|w| w.urgent).expect("an urgent window");
+    assert!(dock
+        .workspaces
+        .iter()
+        .any(|w| w.0 == urgent.workspace_id && w.3));
+    let focused = windows
+        .iter()
+        .find(|w| w.focused)
+        .expect("a focused window");
+    assert_eq!(dock.focused_title, focused.title);
+
+    let machines: Vec<_> = dock
+        .hidden_terminals
+        .iter()
+        .filter(|e| e.machine.is_some())
+        .collect();
+    assert_eq!(
+        machines
+            .iter()
+            .map(|m| (m.is_local, m.open))
+            .collect::<Vec<_>>(),
+        [(true, true), (false, true), (false, false)]
+    );
+    let pills: BTreeSet<&str> = dock
+        .hidden_terminals
+        .iter()
+        .filter_map(|e| e.status_badge.as_ref())
+        .map(|(label, _)| label.rsplit(' ').next().unwrap_or(label))
+        .collect();
+    assert_eq!(pills, BTreeSet::from(["ERROR", "IDLE", "RUN", "WAIT"]));
+    let tucked: usize = dock.hidden_terminals.iter().map(|e| e.hidden_count).sum();
+    assert_eq!(tucked, dock.hidden_terminal_count);
+    assert_eq!(tucked, 7);
+    // Dock keys are unique: they become hit ids.
+    let keys: BTreeSet<&str> = dock
+        .hidden_terminals
+        .iter()
+        .map(|e| e.termd_id.as_str())
+        .collect();
+    assert_eq!(keys.len(), dock.hidden_terminals.len());
+
+    let apps = fixtures::dock_apps_model();
+    let state = |a: &crate::dock::DockLiveAppEntry| (a.enabled, a.faulted);
+    let states: Vec<_> = apps.live_apps.iter().map(state).collect();
+    assert_eq!(
+        states,
+        [(true, false), (true, false), (false, false), (true, true)]
+    );
+    assert_eq!(apps.live_summary.total_count, apps.live_apps.len());
+    assert_eq!(
+        apps.live_summary.running_count,
+        apps.live_apps
+            .iter()
+            .filter(|a| a.enabled && !a.faulted)
+            .count()
+    );
+
+    let items = |m: &PaletteModel| {
+        m.entries
+            .iter()
+            .filter(|e| matches!(e, crate::palette::PaletteEntry::Item { .. }))
+            .count()
+    };
+    let browse = fixtures::palette_browse_model();
+    assert!(browse.query.is_empty() && !browse.show_category_tags);
+    assert_eq!(
+        browse.entries.len() - items(&browse),
+        4,
+        "four section headers"
+    );
+    let search = fixtures::palette_search_model();
+    assert_eq!((items(&search), search.filtered_count), (8, 8));
+    assert!(search.show_category_tags && !search.query.is_empty());
+    assert!(search.entries.iter().all(|e| matches!(
+        e,
+        crate::palette::PaletteEntry::Item { category, shortcut, .. }
+            if !category.is_empty() && !shortcut.is_empty()
+    )));
+    assert!(fixtures::palette_rename_model().rename_mode);
+
+    let spawn = fixtures::spawn_agent_model();
+    assert_eq!(spawn.mode, crate::spawn_modal::SpawnMode::Agent);
+    assert_eq!(spawn.hosts.len(), 3);
+    assert!(spawn.selected_host_is_local());
+    assert!(!spawn.harnesses.is_empty() && !spawn.models.is_empty());
+    assert!(!spawn.roster_loading && spawn.roster_error.is_none());
+
+    let bars = fixtures::window_fixtures();
+    assert_eq!(bars.len(), 3);
+    assert_eq!(
+        bars.iter().filter(|b| b.title_bar.tabs.len() > 1).count(),
+        2
+    );
+}
+
+#[test]
+fn no_scene_shows_a_home_directory_or_an_address() {
+    // The home prefixes are put together here, so this file holds no such path itself.
+    let homes = ["home", "Users"].map(|dir| format!("/{dir}/"));
+    let mut seen = 0;
+    for scene in GalleryScene::ALL {
+        for text in frame_texts(&build_scene(scene, SIZES[1], &dark())) {
+            for home in &homes {
+                assert!(!text.contains(home.as_str()), "{}: {text:?}", scene.name());
+            }
+            assert!(
+                !text.contains('@') || text.starts_with('@'),
+                "{}: {text:?}",
+                scene.name()
+            );
+            seen += 1;
+        }
+    }
+    assert!(seen > 300, "only {seen} texts checked");
+}

@@ -6,6 +6,11 @@ publish = false
 license.workspace = true
 description = "Native zero-egui GPU UI toolkit: box/flex layout, deep-merge theme tokens, SDF shapes, Slug text draw IR, and compositor chrome surfaces."
 
+[features]
+# `fixtures` (deterministic busy-day view models) and `gallery` (the UI gallery's scenes, their
+# audit and element table), for other crates' tests and `glyph-host`'s `ui_gallery` example.
+test-support = []
+
 [dependencies]
 glyph-unicode.workspace = true
 serde = { version = "1", features = ["derive"] }

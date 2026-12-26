@@ -10,6 +10,10 @@ pub mod context_menu;
 pub mod display_width;
 pub mod dock;
 pub mod draw;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixtures;
+#[cfg(any(test, feature = "test-support"))]
+pub mod gallery;
 pub mod guide;
 pub mod inspect;
 pub mod layout;
