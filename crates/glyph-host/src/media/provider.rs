@@ -238,6 +238,7 @@ pub struct RemoteMediaProvider {
     pending_nv12: Option<PendingNv12Frame>,
     pending_gpu: Option<(GpuSurfaceHandle, SurfaceLease)>,
     cursor_shape: Option<RemoteCursorShape>,
+    cursor_shape_dirty: bool,
     in_flight_gpu_lease: Option<SurfaceLease>,
     active_gpu_lease: Option<SurfaceLease>,
     retired_gpu_leases: Vec<SurfaceLease>,
@@ -820,6 +821,7 @@ impl RemoteMediaProvider {
             pending_nv12: None,
             pending_gpu: None,
             cursor_shape: None,
+            cursor_shape_dirty: false,
             in_flight_gpu_lease: None,
             active_gpu_lease: None,
             retired_gpu_leases: Vec::new(),
@@ -887,6 +889,11 @@ impl RemoteMediaProvider {
     #[must_use]
     pub fn cursor_shape(&self) -> Option<&RemoteCursorShape> {
         self.cursor_shape.as_ref()
+    }
+
+    /// Consume and return whether a distinct remote cursor shape arrived during [`Self::drain_mailbox`].
+    pub fn take_cursor_shape_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.cursor_shape_dirty, false)
     }
 
     /// Why the stream ended, once, when it ended without Stage closing the pane.
@@ -1076,6 +1083,7 @@ impl RemoteMediaProvider {
         {
             if self.cursor_shape.as_ref().map(|s| s.hash) != Some(shape.hash) {
                 self.cursor_shape = Some(shape);
+                self.cursor_shape_dirty = true;
                 changed = true;
             }
         }
@@ -1241,6 +1249,18 @@ impl RemoteMediaProvider {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         *slot = Some(app_id);
+    }
+
+    /// Directly queue a [`RemoteCursorShape`] into this provider's mailbox (for deterministic
+    /// zero-socket tests of immediate cursor-shape refresh on the hovered output).
+    #[cfg(test)]
+    pub fn inject_cursor_shape_for_test(&self, shape: RemoteCursorShape) {
+        let mut slot = self
+            .mailbox
+            .latest_cursor_shape
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = Some(shape);
     }
 }
 
@@ -1576,6 +1596,8 @@ mod tests {
         assert_eq!((shape.width, shape.height), (4, 4));
         assert_eq!((shape.hotspot_x, shape.hotspot_y), (2, 3));
         assert_eq!(shape.rgba.len(), 64);
+        assert!(provider.take_cursor_shape_dirty());
+        assert!(!provider.take_cursor_shape_dirty());
     }
 
     #[test]

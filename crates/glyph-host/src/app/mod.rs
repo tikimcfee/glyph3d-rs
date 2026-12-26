@@ -236,8 +236,8 @@ pub struct StageApp {
     desk_audio: HashMap<String, crate::media::DeskAudioClient>,
     /// Whether active remote desktop audio sessions are muted.
     desk_audio_muted: bool,
-    /// Bounded cache (`<= 32` entries) of compiled OS hardware cursors keyed by `(host, hash)` (`m7`).
-    remote_custom_cursors: HashMap<(String, u64), winit::window::CustomCursor>,
+    /// Bounded LRU cache (`<= 32` entries) of compiled OS hardware cursors keyed by `(host, hash)` (`m7`).
+    remote_custom_cursors: input::BoundedLruCache<(String, u64), winit::window::CustomCursor>,
     /// Event-driven completion channel for off-UI-thread `+Repo` loads (paired with `self.wake`).
     repo_load_tx: mpsc::Sender<crate::providers::repo_scene::RepoLoadCompletion>,
     repo_load_rx: mpsc::Receiver<crate::providers::repo_scene::RepoLoadCompletion>,
@@ -451,7 +451,7 @@ impl StageApp {
             remote_scenes: HashMap::new(),
             desk_audio: HashMap::new(),
             desk_audio_muted: false,
-            remote_custom_cursors: HashMap::new(),
+            remote_custom_cursors: input::BoundedLruCache::new(input::REMOTE_CURSOR_CACHE_CAP),
             repo_load_tx,
             repo_load_rx,
             control_server: None,

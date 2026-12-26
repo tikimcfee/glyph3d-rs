@@ -3,9 +3,17 @@
 
 use glyph_ui::DockTab;
 use glyph_wm::{OutputId, SurfaceId, WindowId, WmAction};
+use winit::event_loop::ActiveEventLoop;
 
 use crate::app::{terminals, CompositorMessage, Duration, StageApp, SurfaceMessage};
 use crate::providers::HostProvider;
+
+/// Outcome of draining all off-thread remote stream/media/scene mailboxes on one tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::app) struct RemoteStreamDrainOutcome {
+    pub(in crate::app) changed: bool,
+    pub(in crate::app) hovered_cursors_refreshed: usize,
+}
 
 /// Per-output visibility, pacing rate, and DPI scale snapshot used during single-pass
 /// [`StageApp::sync_provider_output_state`] reconciliation.
@@ -151,19 +159,32 @@ impl StageApp {
         }
     }
 
-    /// Drain incoming decoded events (`Connected`, `Hello`, `TileBatch`, `Closed`, 1-slot
-    /// latest-wins `RemoteMediaProvider` surfaces, and Profile 3A `RemoteSceneBridge` 3D updates)
-    /// **before** `upload_provider_pixels()` so the final frame before `0 bps` idle uploads and
-    /// renders on the very same tick without stranding.
+    /// Headless-test wrapper around [`Self::drain_remote_stream_events_with_event_loop`].
+    #[cfg(test)]
     pub(in crate::app) fn drain_remote_stream_events(&mut self) -> bool {
+        self.drain_remote_stream_events_with_event_loop(None)
+            .changed
+    }
+
+    /// Variant of [`Self::drain_remote_stream_events`] carrying `event_loop` so newly arrived
+    /// remote cursor shapes apply immediately on the hovered output without waiting for the next
+    /// `CursorMoved` event.
+    pub(in crate::app) fn drain_remote_stream_events_with_event_loop(
+        &mut self,
+        event_loop: Option<&ActiveEventLoop>,
+    ) -> RemoteStreamDrainOutcome {
         let mut any = false;
         let mut sibling_spawns: Vec<(String, crate::media::DeskMonitorSpec)> = Vec::new();
         let mut ended: Vec<(&'static str, String)> = Vec::new();
-        for provider in self.providers.values_mut() {
+        let mut cursor_changed: Vec<SurfaceId> = Vec::new();
+        for (&sid, provider) in &mut self.providers {
             match provider {
                 HostProvider::RemoteStream(remote) => any |= remote.drain_client_events(),
                 HostProvider::RemoteMedia(media) => {
                     any |= media.drain_mailbox();
+                    if media.take_cursor_shape_dirty() {
+                        cursor_changed.push(sid);
+                    }
                     // Only honor `DeskMonitors` sibling-pane announcements from `desk://` streams
                     // (`D15`), never arbitrary non-desk `media://` streams.
                     let is_desk =
@@ -189,6 +210,12 @@ impl StageApp {
                     }
                 }
                 _ => {}
+            }
+        }
+        let mut hovered_cursors_refreshed = 0;
+        for sid in cursor_changed {
+            if self.refresh_hovered_remote_cursor(event_loop, sid) {
+                hovered_cursors_refreshed += 1;
             }
         }
         // The pane goes away with its stream, so the notice and the log are all that say why.
@@ -241,7 +268,10 @@ impl StageApp {
         if any {
             self.sync_desk_audio_sessions();
         }
-        any
+        RemoteStreamDrainOutcome {
+            changed: any,
+            hovered_cursors_refreshed,
+        }
     }
 
     /// Clear pending `key_to_present` / `cells_to_present` latency stamps on every terminal

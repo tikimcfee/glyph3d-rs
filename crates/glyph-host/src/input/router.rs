@@ -54,6 +54,11 @@ impl PointerRouter {
         self.hovered
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_hovered_for_test(&mut self, owner: Option<HoverOwner>) {
+        self.hovered = owner;
+    }
+
     /// Clear hover and capture state (e.g. when the OS cursor exits or the window blurs),
     /// emitting `PointerLeave` if a window surface previously owned hover or capture.
     pub fn clear_hover(&mut self) -> Option<(SurfaceId, SurfaceInput)> {

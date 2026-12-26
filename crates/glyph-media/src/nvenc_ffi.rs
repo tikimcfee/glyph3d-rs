@@ -14,11 +14,12 @@ use std::sync::{Arc, OnceLock};
 
 use super::linux_cuda::{CudaCtxLease, DynLib};
 use super::nvenc_abi::{
-    AlignedBuf, Guid, MASK_H264_REPEAT_SPSPPS, MASK_HEVC_REPEAT_SPSPPS, NVENCAPI_VERSION_12_2,
-    NVENC_INFINITE_GOPLENGTH, NV_ENCODE_API_FUNCTION_LIST_VER, NV_ENC_BUFFER_FORMAT_ARGB,
-    NV_ENC_BUFFER_FORMAT_NV12, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NV_ENC_CONFIG_VER,
-    NV_ENC_CREATE_BITSTREAM_BUFFER_VER, NV_ENC_CREATE_INPUT_BUFFER_VER, NV_ENC_DEVICE_TYPE_CUDA,
-    NV_ENC_INITIALIZE_PARAMS_VER, NV_ENC_LOCK_BITSTREAM_VER, NV_ENC_LOCK_INPUT_BUFFER_VER,
+    AlignedBuf, Guid, MASK_H264_REPEAT_SPSPPS, MASK_HEVC_REPEAT_SPSPPS, MASK_RC_ZERO_REORDER_DELAY,
+    NVENCAPI_VERSION_12_2, NVENC_INFINITE_GOPLENGTH, NV_ENCODE_API_FUNCTION_LIST_VER,
+    NV_ENC_BUFFER_FORMAT_ARGB, NV_ENC_BUFFER_FORMAT_NV12, NV_ENC_CODEC_H264_GUID,
+    NV_ENC_CODEC_HEVC_GUID, NV_ENC_CONFIG_VER, NV_ENC_CREATE_BITSTREAM_BUFFER_VER,
+    NV_ENC_CREATE_INPUT_BUFFER_VER, NV_ENC_DEVICE_TYPE_CUDA, NV_ENC_INITIALIZE_PARAMS_VER,
+    NV_ENC_LOCK_BITSTREAM_VER, NV_ENC_LOCK_INPUT_BUFFER_VER,
     NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER, NV_ENC_PARAMS_RC_CBR, NV_ENC_PIC_FLAG_FORCEIDR,
     NV_ENC_PIC_FLAG_OUTPUT_SPSPPS, NV_ENC_PIC_PARAMS_VER, NV_ENC_PIC_STRUCT_FRAME,
     NV_ENC_PIC_TYPE_I, NV_ENC_PIC_TYPE_IDR, NV_ENC_PRESET_CONFIG_VER, NV_ENC_PRESET_P2_GUID,
@@ -31,18 +32,19 @@ use super::nvenc_abi::{
     OFF_FN_LOCK_BITSTREAM, OFF_FN_LOCK_INPUT_BUFFER, OFF_FN_OPEN_ENCODE_SESSION_EX,
     OFF_FN_RECONFIGURE_ENCODER, OFF_FN_UNLOCK_BITSTREAM, OFF_FN_UNLOCK_INPUT_BUFFER,
     OFF_H264_FLAGS0, OFF_H264_IDR_PERIOD, OFF_H264_SLICE_MODE, OFF_H264_SLICE_MODE_DATA,
-    OFF_HEVC_FLAGS4, OFF_HEVC_IDR_PERIOD, OFF_HEVC_SLICE_MODE, OFF_HEVC_SLICE_MODE_DATA,
-    OFF_INIT_DAR_HEIGHT, OFF_INIT_DAR_WIDTH, OFF_INIT_ENABLE_PTD, OFF_INIT_ENCODE_CONFIG,
-    OFF_INIT_ENCODE_GUID, OFF_INIT_FPS_DEN, OFF_INIT_FPS_NUM, OFF_INIT_HEIGHT, OFF_INIT_MAX_HEIGHT,
-    OFF_INIT_MAX_WIDTH, OFF_INIT_PRESET_GUID, OFF_INIT_TUNING_INFO, OFF_INIT_WIDTH,
-    OFF_LBS_DATA_PTR, OFF_LBS_HANDLE, OFF_LBS_PIC_TYPE, OFF_LBS_SIZE, OFF_LIN_DATA_PTR,
-    OFF_LIN_HANDLE, OFF_LIN_PITCH, OFF_OPEN_API_VERSION, OFF_OPEN_DEVICE, OFF_OPEN_DEVICE_TYPE,
-    OFF_PIC_BUF_FMT, OFF_PIC_DURATION, OFF_PIC_FLAGS, OFF_PIC_FRAME_IDX, OFF_PIC_HEIGHT,
-    OFF_PIC_INPUT_BUF, OFF_PIC_OUTPUT_BS, OFF_PIC_PITCH, OFF_PIC_STRUCT, OFF_PIC_TIMESTAMP,
-    OFF_PIC_WIDTH, OFF_PRESET_CFG, OFF_RC_AVG_BITRATE, OFF_RC_MAX_BITRATE, OFF_RC_MODE,
-    OFF_RC_VBV_BUF_SIZE, OFF_RC_VBV_INIT_DELAY, OFF_RECONF_INIT_PARAMS, SZ_CREATE_BS_BUF,
-    SZ_CREATE_INPUT_BUF, SZ_ENC_CONFIG, SZ_FN_LIST, SZ_INIT_PARAMS, SZ_LOCK_BS, SZ_LOCK_INPUT_BUF,
-    SZ_OPEN_SESSION_EX, SZ_PIC_PARAMS, SZ_PRESET_CONFIG, SZ_RECONF_PARAMS,
+    OFF_H264_VUI_BS_RESTRICTION, OFF_HEVC_FLAGS4, OFF_HEVC_IDR_PERIOD, OFF_HEVC_SLICE_MODE,
+    OFF_HEVC_SLICE_MODE_DATA, OFF_HEVC_VUI_BS_RESTRICTION, OFF_INIT_DAR_HEIGHT, OFF_INIT_DAR_WIDTH,
+    OFF_INIT_ENABLE_PTD, OFF_INIT_ENCODE_CONFIG, OFF_INIT_ENCODE_GUID, OFF_INIT_FPS_DEN,
+    OFF_INIT_FPS_NUM, OFF_INIT_HEIGHT, OFF_INIT_MAX_HEIGHT, OFF_INIT_MAX_WIDTH,
+    OFF_INIT_PRESET_GUID, OFF_INIT_TUNING_INFO, OFF_INIT_WIDTH, OFF_LBS_DATA_PTR, OFF_LBS_HANDLE,
+    OFF_LBS_PIC_TYPE, OFF_LBS_SIZE, OFF_LIN_DATA_PTR, OFF_LIN_HANDLE, OFF_LIN_PITCH,
+    OFF_OPEN_API_VERSION, OFF_OPEN_DEVICE, OFF_OPEN_DEVICE_TYPE, OFF_PIC_BUF_FMT, OFF_PIC_DURATION,
+    OFF_PIC_FLAGS, OFF_PIC_FRAME_IDX, OFF_PIC_HEIGHT, OFF_PIC_INPUT_BUF, OFF_PIC_OUTPUT_BS,
+    OFF_PIC_PITCH, OFF_PIC_STRUCT, OFF_PIC_TIMESTAMP, OFF_PIC_WIDTH, OFF_PRESET_CFG,
+    OFF_RC_AVG_BITRATE, OFF_RC_FLAGS, OFF_RC_MAX_BITRATE, OFF_RC_MODE, OFF_RC_VBV_BUF_SIZE,
+    OFF_RC_VBV_INIT_DELAY, OFF_RECONF_INIT_PARAMS, SZ_CREATE_BS_BUF, SZ_CREATE_INPUT_BUF,
+    SZ_ENC_CONFIG, SZ_FN_LIST, SZ_INIT_PARAMS, SZ_LOCK_BS, SZ_LOCK_INPUT_BUF, SZ_OPEN_SESSION_EX,
+    SZ_PIC_PARAMS, SZ_PRESET_CONFIG, SZ_RECONF_PARAMS,
 };
 use super::{CodecId, EncodedUnit, MediaEncoderConfig, MediaFrameInput, UnitFlags};
 
@@ -298,43 +300,7 @@ impl NvencSession {
     }
 
     fn apply_enc_cfg(&mut self, cfg: &MediaEncoderConfig) {
-        let bps = cfg.bitrate_kbps.saturating_mul(1_000).max(250_000);
-        let fps = u32::from(cfg.target_fps.max(1));
-        let vbv = (bps / fps).max(32_000);
-
-        self.enc_cfg_buf.write_u32(0, NV_ENC_CONFIG_VER);
-        self.enc_cfg_buf
-            .write_u32(OFF_CFG_GOP_LENGTH, NVENC_INFINITE_GOPLENGTH);
-        self.enc_cfg_buf.write_u32(OFF_CFG_FRAME_INTERVAL_P, 1);
-
-        let rc = OFF_CFG_RC_PARAMS;
-        self.enc_cfg_buf
-            .write_u32(rc + OFF_RC_MODE, NV_ENC_PARAMS_RC_CBR);
-        self.enc_cfg_buf.write_u32(rc + OFF_RC_AVG_BITRATE, bps);
-        self.enc_cfg_buf.write_u32(rc + OFF_RC_MAX_BITRATE, bps);
-        self.enc_cfg_buf.write_u32(rc + OFF_RC_VBV_BUF_SIZE, vbv);
-        self.enc_cfg_buf.write_u32(rc + OFF_RC_VBV_INIT_DELAY, vbv);
-
-        let cc = OFF_CFG_CODEC_CONFIG;
-        match cfg.codec_id {
-            CodecId::H264AnnexB => {
-                self.enc_cfg_buf
-                    .or_u32(cc + OFF_H264_FLAGS0, MASK_H264_REPEAT_SPSPPS);
-                self.enc_cfg_buf
-                    .write_u32(cc + OFF_H264_IDR_PERIOD, NVENC_INFINITE_GOPLENGTH);
-                self.enc_cfg_buf.write_u32(cc + OFF_H264_SLICE_MODE, 0);
-                self.enc_cfg_buf.write_u32(cc + OFF_H264_SLICE_MODE_DATA, 0);
-            }
-            CodecId::HevcAnnexB => {
-                self.enc_cfg_buf
-                    .or_u32(cc + OFF_HEVC_FLAGS4, MASK_HEVC_REPEAT_SPSPPS);
-                self.enc_cfg_buf
-                    .write_u32(cc + OFF_HEVC_IDR_PERIOD, NVENC_INFINITE_GOPLENGTH);
-                self.enc_cfg_buf.write_u32(cc + OFF_HEVC_SLICE_MODE, 0);
-                self.enc_cfg_buf.write_u32(cc + OFF_HEVC_SLICE_MODE_DATA, 0);
-            }
-            _ => {}
-        }
+        apply_enc_cfg_into_buf(&mut self.enc_cfg_buf, cfg);
     }
 
     fn fill_init_params(&mut self, codec_guid: Guid, cfg: &MediaEncoderConfig) {
@@ -464,27 +430,18 @@ impl NvencSession {
         }
 
         let is_forced_idr = self.force_idr || self.frame_idx == 0;
-        let mut pic = AlignedBuf::<SZ_PIC_PARAMS>::zeroed();
-        pic.write_u32(0, NV_ENC_PIC_PARAMS_VER);
-        pic.write_u32(OFF_PIC_WIDTH, u32::from(fw));
-        pic.write_u32(OFF_PIC_HEIGHT, u32::from(fh));
-        pic.write_u32(OFF_PIC_PITCH, u32::from(fw));
-        if is_forced_idr {
-            pic.write_u32(
-                OFF_PIC_FLAGS,
-                NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS,
-            );
-        }
-        pic.write_u32(OFF_PIC_FRAME_IDX, self.frame_idx);
-        pic.write_u64(OFF_PIC_TIMESTAMP, frame.pts_us());
-        pic.write_u64(
-            OFF_PIC_DURATION,
-            1_000_000u64 / u64::from(self.cfg.target_fps.max(1)),
-        );
-        pic.write_ptr(OFF_PIC_INPUT_BUF, self.input_buf);
-        pic.write_ptr(OFF_PIC_OUTPUT_BS, self.bs_buf);
-        pic.write_u32(OFF_PIC_BUF_FMT, want_fmt);
-        pic.write_u32(OFF_PIC_STRUCT, NV_ENC_PIC_STRUCT_FRAME);
+        let mut pic = build_pic_params(NvencPicSpec {
+            width: fw,
+            height: fh,
+            dst_pitch,
+            is_forced_idr,
+            frame_idx: self.frame_idx,
+            pts_us: frame.pts_us(),
+            target_fps: self.cfg.target_fps,
+            input_buf: self.input_buf,
+            bs_buf: self.bs_buf,
+            buf_fmt: want_fmt,
+        });
 
         // SAFETY: `pic` references our valid input and bitstream buffers.
         let st = unsafe { (self.api.encode_picture)(self.encoder, pic.as_mut_ptr()) };
@@ -579,6 +536,84 @@ impl Drop for NvencSession {
             }
         }
     }
+}
+
+fn apply_enc_cfg_into_buf(enc_cfg_buf: &mut AlignedBuf<SZ_ENC_CONFIG>, cfg: &MediaEncoderConfig) {
+    let bps = cfg.bitrate_kbps.saturating_mul(1_000).max(250_000);
+    let fps = u32::from(cfg.target_fps.max(1));
+    let vbv = (bps / fps).max(32_000);
+
+    enc_cfg_buf.write_u32(0, NV_ENC_CONFIG_VER);
+    enc_cfg_buf.write_u32(OFF_CFG_GOP_LENGTH, NVENC_INFINITE_GOPLENGTH);
+    enc_cfg_buf.write_u32(OFF_CFG_FRAME_INTERVAL_P, 1);
+
+    let rc = OFF_CFG_RC_PARAMS;
+    enc_cfg_buf.write_u32(rc + OFF_RC_MODE, NV_ENC_PARAMS_RC_CBR);
+    enc_cfg_buf.write_u32(rc + OFF_RC_AVG_BITRATE, bps);
+    enc_cfg_buf.write_u32(rc + OFF_RC_MAX_BITRATE, bps);
+    enc_cfg_buf.write_u32(rc + OFF_RC_VBV_BUF_SIZE, vbv);
+    enc_cfg_buf.write_u32(rc + OFF_RC_VBV_INIT_DELAY, vbv);
+    // Signal zero reordering delay (`num_reorder_frames = 0`) so hardware decoders such as
+    // VideoToolbox emit frames immediately with zero DPB buffering delay.
+    enc_cfg_buf.or_u32(rc + OFF_RC_FLAGS, MASK_RC_ZERO_REORDER_DELAY);
+
+    let cc = OFF_CFG_CODEC_CONFIG;
+    match cfg.codec_id {
+        CodecId::H264AnnexB => {
+            enc_cfg_buf.or_u32(cc + OFF_H264_FLAGS0, MASK_H264_REPEAT_SPSPPS);
+            enc_cfg_buf.write_u32(cc + OFF_H264_IDR_PERIOD, NVENC_INFINITE_GOPLENGTH);
+            enc_cfg_buf.write_u32(cc + OFF_H264_SLICE_MODE, 0);
+            enc_cfg_buf.write_u32(cc + OFF_H264_SLICE_MODE_DATA, 0);
+            enc_cfg_buf.write_u32(cc + OFF_H264_VUI_BS_RESTRICTION, 1);
+        }
+        CodecId::HevcAnnexB => {
+            enc_cfg_buf.or_u32(cc + OFF_HEVC_FLAGS4, MASK_HEVC_REPEAT_SPSPPS);
+            enc_cfg_buf.write_u32(cc + OFF_HEVC_IDR_PERIOD, NVENC_INFINITE_GOPLENGTH);
+            enc_cfg_buf.write_u32(cc + OFF_HEVC_SLICE_MODE, 0);
+            enc_cfg_buf.write_u32(cc + OFF_HEVC_SLICE_MODE_DATA, 0);
+            enc_cfg_buf.write_u32(cc + OFF_HEVC_VUI_BS_RESTRICTION, 1);
+        }
+        _ => {}
+    }
+}
+
+struct NvencPicSpec {
+    width: u16,
+    height: u16,
+    dst_pitch: usize,
+    is_forced_idr: bool,
+    frame_idx: u32,
+    pts_us: u64,
+    target_fps: u16,
+    input_buf: *mut c_void,
+    bs_buf: *mut c_void,
+    buf_fmt: u32,
+}
+
+fn build_pic_params(spec: NvencPicSpec) -> AlignedBuf<SZ_PIC_PARAMS> {
+    let mut pic = AlignedBuf::<SZ_PIC_PARAMS>::zeroed();
+    pic.write_u32(0, NV_ENC_PIC_PARAMS_VER);
+    pic.write_u32(OFF_PIC_WIDTH, u32::from(spec.width));
+    pic.write_u32(OFF_PIC_HEIGHT, u32::from(spec.height));
+    // Pass the locked byte pitch returned by `nvEncLockInputBuffer` (never pixel width `width`).
+    pic.write_u32(OFF_PIC_PITCH, spec.dst_pitch as u32);
+    if spec.is_forced_idr {
+        pic.write_u32(
+            OFF_PIC_FLAGS,
+            NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS,
+        );
+    }
+    pic.write_u32(OFF_PIC_FRAME_IDX, spec.frame_idx);
+    pic.write_u64(OFF_PIC_TIMESTAMP, spec.pts_us);
+    pic.write_u64(
+        OFF_PIC_DURATION,
+        1_000_000u64 / u64::from(spec.target_fps.max(1)),
+    );
+    pic.write_ptr(OFF_PIC_INPUT_BUF, spec.input_buf);
+    pic.write_ptr(OFF_PIC_OUTPUT_BS, spec.bs_buf);
+    pic.write_u32(OFF_PIC_BUF_FMT, spec.buf_fmt);
+    pic.write_u32(OFF_PIC_STRUCT, NV_ENC_PIC_STRUCT_FRAME);
+    pic
 }
 
 fn copy_frame_into_nvenc(
@@ -707,5 +742,77 @@ mod tests {
             data: vec![0u8; 8],
         };
         assert!(copy_frame_into_nvenc(&bad, dst.as_mut_ptr(), 16).is_err());
+    }
+
+    #[test]
+    fn nvenc_enc_cfg_sets_zero_reorder_delay_and_vui_bitstream_restriction_for_h264_and_hevc() {
+        let mut h264_buf = AlignedBuf::<SZ_ENC_CONFIG>::zeroed();
+        apply_enc_cfg_into_buf(
+            &mut h264_buf,
+            &MediaEncoderConfig {
+                codec_id: CodecId::H264AnnexB,
+                width: 1920,
+                height: 1080,
+                target_fps: 60,
+                bitrate_kbps: 12_000,
+                ..MediaEncoderConfig::default()
+            },
+        );
+        assert_ne!(
+            h264_buf.read_u32(OFF_CFG_RC_PARAMS + OFF_RC_FLAGS) & MASK_RC_ZERO_REORDER_DELAY,
+            0,
+            "H.264 NV_ENC_RC_PARAMS::zeroReorderDelay must be set"
+        );
+        assert_eq!(
+            h264_buf.read_u32(OFF_CFG_CODEC_CONFIG + OFF_H264_VUI_BS_RESTRICTION),
+            1,
+            "H.264 h264VUIParameters.bitstreamRestrictionFlag must be 1"
+        );
+
+        let mut hevc_buf = AlignedBuf::<SZ_ENC_CONFIG>::zeroed();
+        apply_enc_cfg_into_buf(
+            &mut hevc_buf,
+            &MediaEncoderConfig {
+                codec_id: CodecId::HevcAnnexB,
+                width: 2560,
+                height: 1440,
+                target_fps: 60,
+                bitrate_kbps: 16_000,
+                ..MediaEncoderConfig::default()
+            },
+        );
+        assert_ne!(
+            hevc_buf.read_u32(OFF_CFG_RC_PARAMS + OFF_RC_FLAGS) & MASK_RC_ZERO_REORDER_DELAY,
+            0,
+            "HEVC NV_ENC_RC_PARAMS::zeroReorderDelay must be set"
+        );
+        assert_eq!(
+            hevc_buf.read_u32(OFF_CFG_CODEC_CONFIG + OFF_HEVC_VUI_BS_RESTRICTION),
+            1,
+            "HEVC hevcVUIParameters.bitstreamRestrictionFlag must be 1"
+        );
+    }
+
+    #[test]
+    fn nvenc_pic_params_uses_locked_byte_pitch_not_pixel_width() {
+        let pic = build_pic_params(NvencPicSpec {
+            width: 1920,
+            height: 1080,
+            dst_pitch: 8192,
+            is_forced_idr: true,
+            frame_idx: 7,
+            pts_us: 123_456,
+            target_fps: 60,
+            input_buf: ptr::null_mut(),
+            bs_buf: ptr::null_mut(),
+            buf_fmt: NV_ENC_BUFFER_FORMAT_ARGB,
+        });
+        assert_eq!(pic.read_u32(OFF_PIC_WIDTH), 1920);
+        assert_eq!(pic.read_u32(OFF_PIC_HEIGHT), 1080);
+        assert_eq!(
+            pic.read_u32(OFF_PIC_PITCH),
+            8192,
+            "OFF_PIC_PITCH must carry locked byte pitch (8192), not pixel width (1920)"
+        );
     }
 }

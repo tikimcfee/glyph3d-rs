@@ -132,6 +132,7 @@ extern "C" {
 extern "C" {
     static kCVPixelBufferPixelFormatTypeKey: CFStringRef;
     static kCVPixelBufferIOSurfacePropertiesKey: CFStringRef;
+    static kCVPixelBufferMetalCompatibilityKey: CFStringRef;
 
     fn CVPixelBufferCreate(
         allocator: CFAllocatorRef,
@@ -1082,12 +1083,12 @@ impl VideoToolboxDecoder {
             ));
         }
 
-        // Destination pixel buffer attributes: kCVPixelFormatType_32BGRA + IOSurface-backed!
-        // SAFETY: constructing CoreFoundation dictionaries for IOSurface-backed BGRA output.
+        // Destination pixel buffer attributes: kCVPixelFormatType_32BGRA + IOSurface + Metal!
+        // SAFETY: constructing CoreFoundation dictionaries for Metal-compatible IOSurface BGRA output.
         let dst_attrs = unsafe {
             let dict = CFDictionaryCreateMutable(
                 kCFAllocatorDefault,
-                2,
+                3,
                 &kCFTypeDictionaryKeyCallBacks,
                 &kCFTypeDictionaryValueCallBacks,
             );
@@ -1112,6 +1113,9 @@ impl VideoToolboxDecoder {
                     kCVPixelBufferIOSurfacePropertiesKey,
                     iosurf_dict.cast(),
                 );
+            }
+            if !dict.is_null() {
+                CFDictionarySetValue(dict, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);
             }
             if !pf_num.is_null() {
                 CFRelease(pf_num);

@@ -100,6 +100,54 @@ fn window_event_acquire_retry_input(event: &WindowEvent) -> AcquireRetryInput {
     }
 }
 
+/// Maximum compiled OS hardware cursors retained in [`StageApp::remote_custom_cursors`].
+pub(super) const REMOTE_CURSOR_CACHE_CAP: usize = 32;
+
+/// Bounded LRU cache evicting only the single least-recently-used entry at capacity so hovering
+/// across cursor shapes never flushes the entire 32-entry cache at once.
+#[derive(Debug)]
+pub(super) struct BoundedLruCache<K, V> {
+    cap: usize,
+    entries: Vec<(K, V)>,
+}
+
+impl<K: PartialEq, V: Clone> BoundedLruCache<K, V> {
+    pub(super) fn new(cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            cap,
+            entries: Vec::with_capacity(cap.min(64)),
+        }
+    }
+
+    pub(super) fn get(&mut self, key: &K) -> Option<V> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos);
+        let val = entry.1.clone();
+        self.entries.push(entry);
+        Some(val)
+    }
+
+    pub(super) fn insert(&mut self, key: K, value: V) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= self.cap {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, value));
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains(&self, key: &K) -> bool {
+        self.entries.iter().any(|(k, _)| k == key)
+    }
+}
+
 impl StageApp {
     pub(super) fn set_output_cursor(&mut self, output_id: OutputId, icon: CursorIcon) {
         let Some(out) = self.outputs.get_mut(&output_id) else {
@@ -155,7 +203,7 @@ impl StageApp {
             return;
         }
         let custom = if let Some(cached) = self.remote_custom_cursors.get(&key) {
-            Some(cached.clone())
+            Some(cached)
         } else if let Some(el) = event_loop {
             winit::window::CustomCursor::from_rgba(
                 shape.rgba.clone(),
@@ -167,9 +215,6 @@ impl StageApp {
             .ok()
             .map(|src| {
                 let cc = el.create_custom_cursor(src);
-                if self.remote_custom_cursors.len() >= 32 {
-                    self.remote_custom_cursors.clear();
-                }
                 self.remote_custom_cursors.insert(key.clone(), cc.clone());
                 cc
             })

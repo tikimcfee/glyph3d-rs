@@ -21,6 +21,144 @@ use spa::pod::Pod;
 
 use crate::session::FrameMailbox;
 
+/// Bitmask of `SPA_CHUNK_FLAG_CORRUPTED | SPA_CHUNK_FLAG_EMPTY` from `spa/buffer/buffer.h`.
+///
+/// `libspa` 0.10 exposes `ChunkFlags::CORRUPTED` (`1 << 0`) but omits `EMPTY` (`1 << 1`), while
+/// `Chunk::flags()` calls `from_bits_retain` so bit 1 is preserved in `.bits()`.
+const INVALID_CHUNK_FLAGS_MASK: i32 =
+    (spa::sys::SPA_CHUNK_FLAG_CORRUPTED | spa::sys::SPA_CHUNK_FLAG_EMPTY) as i32;
+
+/// Validate one PipeWire `spa_chunk` before reading pixels from its mapped MemFd.
+#[must_use]
+fn chunk_has_valid_pixels(
+    flags_bits: i32,
+    offset: u32,
+    size: u32,
+    data_len: usize,
+    min_bytes: usize,
+) -> bool {
+    if (flags_bits & INVALID_CHUNK_FLAGS_MASK) != 0 || size == 0 {
+        return false;
+    }
+    let off = offset as usize;
+    let sz = size as usize;
+    sz >= min_bytes && off.checked_add(sz).is_some_and(|end| end <= data_len)
+}
+
+/// Result of draining all queued buffers from one PipeWire `.process()` callback.
+struct DrainSelection<B, C> {
+    newest_pixel_buf: Option<B>,
+    latest_cursor: Option<C>,
+}
+
+/// Inspect EVERY queued buffer in arrival order:
+/// - Extract cursor metadata from every buffer so a trailing pixel buffer never drops an earlier
+///   cursor-shape update.
+/// - Keep strictly the newest buffer carrying valid, non-empty, non-corrupted pixel data so a
+///   trailing cursor-only (`SPA_CHUNK_FLAG_EMPTY`) or corrupted (`SPA_CHUNK_FLAG_CORRUPTED`)
+///   buffer never discards an earlier valid hover pixel frame.
+fn select_newest_pixel_and_cursor<B, C>(
+    mut next_buf: impl FnMut() -> Option<B>,
+    mut extract_cursor: impl FnMut(&B) -> Option<C>,
+    mut has_valid_pixels: impl FnMut(&mut B) -> bool,
+) -> DrainSelection<B, C> {
+    let mut newest_pixel_buf = None;
+    let mut latest_cursor = None;
+    while let Some(mut buf) = next_buf() {
+        if let Some(cursor) = extract_cursor(&buf) {
+            latest_cursor = Some(cursor);
+        }
+        if has_valid_pixels(&mut buf) {
+            newest_pixel_buf = Some(buf);
+        }
+    }
+    DrainSelection {
+        newest_pixel_buf,
+        latest_cursor,
+    }
+}
+
+fn buffer_has_valid_pixels(
+    buffer: &mut pw::buffer::Buffer<'_>,
+    fmt: VideoFormat,
+    w: u32,
+    h: u32,
+) -> bool {
+    if w == 0 || h == 0 || w > u32::from(u16::MAX) || h > u32::from(u16::MAX) {
+        return false;
+    }
+    let datas = buffer.datas_mut();
+    if datas.is_empty() {
+        return false;
+    }
+    if fmt == VideoFormat::NV12 {
+        return nv12_datas_valid(datas, w as u16, h as u16);
+    }
+    if !matches!(
+        fmt,
+        VideoFormat::BGRA | VideoFormat::BGRx | VideoFormat::RGBA | VideoFormat::RGBx
+    ) {
+        return false;
+    }
+    let d0 = &mut datas[0];
+    let chunk = d0.chunk();
+    let flags_bits = chunk.flags().bits();
+    let offset = chunk.offset();
+    let size = chunk.size();
+    let stride = chunk.stride().max(0) as u32;
+    let Some(raw_slice) = d0.data() else {
+        return false;
+    };
+    let row_bytes = w * 4;
+    let eff_stride = stride.max(row_bytes);
+    let needed = (eff_stride as usize)
+        .saturating_mul((h as usize).saturating_sub(1))
+        .saturating_add(row_bytes as usize);
+    chunk_has_valid_pixels(flags_bits, offset, size, raw_slice.len(), needed)
+}
+
+fn nv12_datas_valid(datas: &mut [spa::buffer::Data], w: u16, h: u16) -> bool {
+    let w_usize = usize::from(w);
+    let h_usize = usize::from(h);
+    let uv_row_bytes = w_usize.div_ceil(2) * 2;
+    let uv_rows = (h_usize / 2).max(1);
+    if datas.len() >= 2 {
+        let y_ok = {
+            let d = &mut datas[0];
+            let c = d.chunk();
+            let flags = c.flags().bits();
+            let off = c.offset();
+            let sz = c.size();
+            let st = (c.stride().max(0) as usize).max(w_usize);
+            let min_bytes = st.saturating_mul(h_usize.saturating_sub(1)) + w_usize;
+            d.data()
+                .is_some_and(|s| chunk_has_valid_pixels(flags, off, sz, s.len(), min_bytes))
+        };
+        if !y_ok {
+            return false;
+        }
+        let d = &mut datas[1];
+        let c = d.chunk();
+        let flags = c.flags().bits();
+        let off = c.offset();
+        let sz = c.size();
+        let st = (c.stride().max(0) as usize).max(uv_row_bytes);
+        let min_bytes = st.saturating_mul(uv_rows.saturating_sub(1)) + uv_row_bytes;
+        d.data()
+            .is_some_and(|s| chunk_has_valid_pixels(flags, off, sz, s.len(), min_bytes))
+    } else {
+        let d = &mut datas[0];
+        let c = d.chunk();
+        let flags = c.flags().bits();
+        let off = c.offset();
+        let sz = c.size();
+        let st = (c.stride().max(0) as usize).max(uv_row_bytes);
+        let min_bytes = st.saturating_mul(h_usize) + st.saturating_mul(uv_rows);
+        d.data()
+            .is_some_and(|s| chunk_has_valid_pixels(flags, off, sz, s.len(), min_bytes))
+    }
+}
+
 /// One PipeWire ScreenCast node to capture inside the shared capture loop.
 pub struct PwStreamTarget {
     pub node_id: u32,
@@ -193,25 +331,37 @@ fn run_pw_loop(
                 }
             })
             .process(|stream, st| {
-                // Drain all queued buffers and keep strictly the newest one (1-frame latency).
-                let mut newest = None;
-                while let Some(buf) = stream.dequeue_buffer() {
-                    newest = Some(buf);
-                }
-                let Some(mut buffer) = newest else { return };
-                if !st.has_format || st.mailbox.is_closed() {
-                    return;
-                }
-                if let Some(cursor_msg) = extract_cursor_shape(&buffer, &mut st.last_cursor_hash) {
-                    st.mailbox.push_outbound_ctrl(cursor_msg);
-                }
+                let can_emit = st.has_format && !st.mailbox.is_closed();
                 let w = st.format.size().width;
                 let h = st.format.size().height;
+                let fmt = st.format.format();
+                // Inspect EVERY queued buffer in arrival order: capture cursor-shape metadata
+                // from every buffer and retain strictly the newest valid, non-empty,
+                // non-corrupted pixel buffer (so trailing cursor-only EMPTY buffers never discard
+                // an earlier valid pixel frame or flash stale MemFd contents).
+                let selection = select_newest_pixel_and_cursor(
+                    || stream.dequeue_buffer(),
+                    |buf| {
+                        if !can_emit {
+                            return None;
+                        }
+                        extract_cursor_shape(buf, &mut st.last_cursor_hash)
+                    },
+                    |buf| can_emit && buffer_has_valid_pixels(buf, fmt, w, h),
+                );
+                if !can_emit {
+                    return;
+                }
+                if let Some(cursor_msg) = selection.latest_cursor {
+                    st.mailbox.push_outbound_ctrl(cursor_msg);
+                }
+                let Some(mut buffer) = selection.newest_pixel_buf else {
+                    return;
+                };
                 if w == 0 || h == 0 || w > u32::from(u16::MAX) || h > u32::from(u16::MAX) {
                     return;
                 }
                 let pts_us = st.start.elapsed().as_micros() as u64;
-                let fmt = st.format.format();
                 let datas = buffer.datas_mut();
                 if datas.is_empty() {
                     return;
@@ -226,16 +376,13 @@ fn run_pw_loop(
 
                 let d0 = &mut datas[0];
                 let chunk = d0.chunk();
-                let offset = chunk.offset() as usize;
-                let size = chunk.size() as usize;
+                let flags_bits = chunk.flags().bits();
+                let offset_u32 = chunk.offset();
+                let size_u32 = chunk.size();
                 let stride = chunk.stride().max(0) as u32;
                 let Some(raw_slice) = d0.data() else {
                     return;
                 };
-                if size == 0 || offset.saturating_add(size) > raw_slice.len() {
-                    return;
-                }
-                let bytes = &raw_slice[offset..offset + size];
                 let row_bytes = w * 4;
                 let eff_stride = if stride >= row_bytes {
                     stride
@@ -245,9 +392,18 @@ fn run_pw_loop(
                 let needed = (eff_stride as usize)
                     .saturating_mul((h as usize).saturating_sub(1))
                     .saturating_add(row_bytes as usize);
-                if bytes.len() < needed {
+                if !chunk_has_valid_pixels(
+                    flags_bits,
+                    offset_u32,
+                    size_u32,
+                    raw_slice.len(),
+                    needed,
+                ) {
                     return;
                 }
+                let offset = offset_u32 as usize;
+                let size = size_u32 as usize;
+                let bytes = &raw_slice[offset..offset + size];
 
                 match fmt {
                     VideoFormat::BGRA | VideoFormat::BGRx => {
@@ -342,25 +498,33 @@ fn extract_nv12(
         let (y_stride, y_plane) = {
             let d = &mut datas[0];
             let c = d.chunk();
-            let off = c.offset() as usize;
-            let sz = c.size() as usize;
+            let flags = c.flags().bits();
+            let off_u32 = c.offset();
+            let sz_u32 = c.size();
             let st = (c.stride().max(0) as usize).max(w_usize);
+            let min_bytes = st * h_usize.saturating_sub(1) + w_usize;
             let slice = d.data()?;
-            if off + sz > slice.len() || sz < st * h_usize.saturating_sub(1) + w_usize {
+            if !chunk_has_valid_pixels(flags, off_u32, sz_u32, slice.len(), min_bytes) {
                 return None;
             }
+            let off = off_u32 as usize;
+            let sz = sz_u32 as usize;
             (st as u32, slice[off..off + sz].to_vec())
         };
         let (uv_stride, uv_plane) = {
             let d = &mut datas[1];
             let c = d.chunk();
-            let off = c.offset() as usize;
-            let sz = c.size() as usize;
+            let flags = c.flags().bits();
+            let off_u32 = c.offset();
+            let sz_u32 = c.size();
             let st = (c.stride().max(0) as usize).max(uv_row_bytes);
+            let min_bytes = st * uv_rows.saturating_sub(1) + uv_row_bytes;
             let slice = d.data()?;
-            if off + sz > slice.len() || sz < st * uv_rows.saturating_sub(1) + uv_row_bytes {
+            if !chunk_has_valid_pixels(flags, off_u32, sz_u32, slice.len(), min_bytes) {
                 return None;
             }
+            let off = off_u32 as usize;
+            let sz = sz_u32 as usize;
             (st as u32, slice[off..off + sz].to_vec())
         };
         Some(MediaFrameInput::Nv12Cpu {
@@ -376,15 +540,18 @@ fn extract_nv12(
     } else {
         let d = &mut datas[0];
         let c = d.chunk();
-        let off = c.offset() as usize;
-        let sz = c.size() as usize;
+        let flags = c.flags().bits();
+        let off_u32 = c.offset();
+        let sz_u32 = c.size();
         let st = (c.stride().max(0) as usize).max(uv_row_bytes);
         let slice = d.data()?;
         let y_bytes = st * h_usize;
         let uv_bytes = st * uv_rows;
-        if off + sz > slice.len() || sz < y_bytes + uv_bytes {
+        if !chunk_has_valid_pixels(flags, off_u32, sz_u32, slice.len(), y_bytes + uv_bytes) {
             return None;
         }
+        let off = off_u32 as usize;
+        let sz = sz_u32 as usize;
         let body = &slice[off..off + sz];
         Some(MediaFrameInput::Nv12Cpu {
             width: w,
@@ -600,4 +767,115 @@ fn extract_cursor_shape(
         hotspot_y: out_hy,
         rgba_b64: base64_encode(&out_rgba),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::*;
+
+    #[test]
+    fn chunk_validation_rejects_corrupted_empty_zero_and_truncated_chunks() {
+        let ok_flags = spa::sys::SPA_CHUNK_FLAG_NONE as i32;
+        let corrupted = spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32;
+        let empty = spa::sys::SPA_CHUNK_FLAG_EMPTY as i32;
+
+        assert!(chunk_has_valid_pixels(ok_flags, 0, 1024, 2048, 1024));
+        assert!(!chunk_has_valid_pixels(corrupted, 0, 1024, 2048, 1024));
+        assert!(!chunk_has_valid_pixels(empty, 0, 1024, 2048, 1024));
+        assert!(!chunk_has_valid_pixels(
+            corrupted | empty,
+            0,
+            1024,
+            2048,
+            1024
+        ));
+        assert!(!chunk_has_valid_pixels(ok_flags, 0, 0, 2048, 0));
+        assert!(!chunk_has_valid_pixels(ok_flags, 0, 512, 2048, 1024));
+        assert!(!chunk_has_valid_pixels(ok_flags, 1536, 1024, 2048, 1024));
+        assert!(!chunk_has_valid_pixels(ok_flags, u32::MAX, 16, 2048, 16));
+    }
+
+    #[test]
+    fn multi_buffer_drain_keeps_cursor_updates_and_last_valid_pixel_frame() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct FakeBuf {
+            id: u32,
+            flags: i32,
+            size: u32,
+            cursor: Option<&'static str>,
+        }
+
+        // Case 1: Earlier buffer has cursor A + valid pixels; trailing buffer is cursor-only EMPTY
+        // with cursor B -> MUST keep pixel buffer 1 AND emit cursor B (never discard valid pixels!).
+        let mut q1 = VecDeque::from([
+            FakeBuf {
+                id: 1,
+                flags: spa::sys::SPA_CHUNK_FLAG_NONE as i32,
+                size: 1024,
+                cursor: Some("arrow"),
+            },
+            FakeBuf {
+                id: 2,
+                flags: spa::sys::SPA_CHUNK_FLAG_EMPTY as i32,
+                size: 1024,
+                cursor: Some("ibeam"),
+            },
+        ]);
+        let sel1 = select_newest_pixel_and_cursor(
+            || q1.pop_front(),
+            |b| b.cursor,
+            |b| chunk_has_valid_pixels(b.flags, 0, b.size, 1024, 1024),
+        );
+        assert_eq!(sel1.newest_pixel_buf.map(|b| b.id), Some(1));
+        assert_eq!(sel1.latest_cursor, Some("ibeam"));
+
+        // Case 2: Earlier buffer has cursor update + corrupted pixels; trailing buffer has valid
+        // pixels with NO cursor meta -> MUST keep BOTH the earlier cursor update AND trailing pixels!
+        let mut q2 = VecDeque::from([
+            FakeBuf {
+                id: 10,
+                flags: spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32,
+                size: 1024,
+                cursor: Some("pointer"),
+            },
+            FakeBuf {
+                id: 11,
+                flags: spa::sys::SPA_CHUNK_FLAG_NONE as i32,
+                size: 1024,
+                cursor: None,
+            },
+        ]);
+        let sel2 = select_newest_pixel_and_cursor(
+            || q2.pop_front(),
+            |b| b.cursor,
+            |b| chunk_has_valid_pixels(b.flags, 0, b.size, 1024, 1024),
+        );
+        assert_eq!(sel2.newest_pixel_buf.map(|b| b.id), Some(11));
+        assert_eq!(sel2.latest_cursor, Some("pointer"));
+
+        // Case 3: Only corrupted / empty buffers -> no pixel frame emitted, cursor still extracted.
+        let mut q3 = VecDeque::from([
+            FakeBuf {
+                id: 20,
+                flags: spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32,
+                size: 1024,
+                cursor: Some("wait"),
+            },
+            FakeBuf {
+                id: 21,
+                flags: spa::sys::SPA_CHUNK_FLAG_EMPTY as i32,
+                size: 0,
+                cursor: None,
+            },
+        ]);
+        let sel3 = select_newest_pixel_and_cursor(
+            || q3.pop_front(),
+            |b| b.cursor,
+            |b| chunk_has_valid_pixels(b.flags, 0, b.size, 1024, 1024),
+        );
+        assert!(sel3.newest_pixel_buf.is_none());
+        assert_eq!(sel3.latest_cursor, Some("wait"));
+    }
 }

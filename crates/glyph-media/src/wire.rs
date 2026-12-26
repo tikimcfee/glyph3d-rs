@@ -48,6 +48,11 @@ pub const ERR_STALE_GOP: u32 = 0x0001;
 pub const PLI_MIN_INTERVAL: Duration = Duration::from_millis(250);
 /// Default maximum frames allowed in-flight during an active stall episode (`PLAN.md §4.3`).
 pub const DEFAULT_MAX_INFLIGHT_STALLED_FRAMES: u32 = 2;
+/// Minimum interval between bounded stall-probe frames when `stalled_episode` has reached
+/// `max_inflight_frames`, preventing permanent deadlock under zero-timer piggybacked telemetry.
+pub const STALL_PROBE_MIN_INTERVAL: Duration = Duration::from_millis(250);
+/// Upper bound on the stall-probe interval even under severe SRTT spikes.
+const STALL_PROBE_MAX_INTERVAL: Duration = Duration::from_secs(1);
 
 /// RFC 1982 modular strictly-less comparison for wrapping `u32` GOP IDs.
 #[inline]
@@ -657,6 +662,8 @@ pub struct MediaGopSender {
     stalled_episode: bool,
     inflight_frames: u32,
     max_inflight_frames: u32,
+    last_srtt: Duration,
+    last_stalled_send_at: Option<Instant>,
     frames_encoded: u64,
     gops_shed: u64,
 }
@@ -686,9 +693,17 @@ impl MediaGopSender {
             stalled_episode: false,
             inflight_frames: 0,
             max_inflight_frames: DEFAULT_MAX_INFLIGHT_STALLED_FRAMES,
+            last_srtt: Duration::from_millis(50),
+            last_stalled_send_at: None,
             frames_encoded: 0,
             gops_shed: 0,
         })
+    }
+
+    fn stall_probe_interval(&self) -> Duration {
+        STALL_PROBE_MIN_INTERVAL
+            .max(self.last_srtt.saturating_mul(2))
+            .min(STALL_PROBE_MAX_INTERVAL)
     }
 
     /// Current active GOP ID (`0` before the first IDR has been emitted).
@@ -742,6 +757,7 @@ impl MediaGopSender {
                     self.pending_new_gop = true;
                     self.stalled_episode = false;
                     self.inflight_frames = 0;
+                    self.last_stalled_send_at = None;
                 }
             }
             PairedControlMsg::Configure {
@@ -767,6 +783,7 @@ impl MediaGopSender {
                     self.pending_new_gop = true;
                     self.stalled_episode = false;
                     self.inflight_frames = 0;
+                    self.last_stalled_send_at = None;
                 } else if max_kbps > 0 && max_kbps != self.cfg.bitrate_kbps {
                     self.cfg.bitrate_kbps = max_kbps;
                     self.encoder.reconfigure_bitrate(max_kbps)?;
@@ -776,6 +793,7 @@ impl MediaGopSender {
                 self.encoder.request_idr();
                 self.pending_new_gop = true;
                 self.inflight_frames = 0;
+                self.last_stalled_send_at = None;
             }
             PairedControlMsg::Hello { .. }
             | PairedControlMsg::Input { .. }
@@ -797,9 +815,13 @@ impl MediaGopSender {
     /// onto `gop_id + 1` via `0x02 STREAM_NEW`, and emitting
     /// `0x04 STREAM_RESET(ResetDirection::Outbound, ERR_STALE_GOP)`.
     pub fn handle_telemetry(&mut self, telemetry: PathTelemetry) -> Vec<DataFrame> {
+        if telemetry.srtt_us > 0 {
+            self.last_srtt = Duration::from_micros(u64::from(telemetry.srtt_us));
+        }
         if !telemetry.is_stalled_50ms() {
             self.stalled_episode = false;
             self.inflight_frames = 0;
+            self.last_stalled_send_at = None;
             return Vec::new();
         }
         if self.stalled_episode {
@@ -807,6 +829,7 @@ impl MediaGopSender {
         }
         self.stalled_episode = true;
         self.inflight_frames = 0;
+        self.last_stalled_send_at = None;
         self.encoder.request_idr();
         self.pending_new_gop = true;
         self.gops_shed += 1;
@@ -836,7 +859,8 @@ impl MediaGopSender {
     /// Encode `frame` into `data_fd` [`DataFrame`]s (`0x02 STREAM_NEW` on IDR/new GOP, `0x03
     /// STREAM_APPEND` for P-frames). Returns an empty `Vec` with **0 encoder calls and 0 wire
     /// bytes** when `Visibility(false)`, `target_hz == 0`, or when the in-flight cap during a
-    /// stall episode (`max_inflight_frames = 2`) is already reached.
+    /// stall episode (`max_inflight_frames = 2`) is already reached and the bounded probe window
+    /// (`clamp(max(250 ms, 2 * srtt), ..=1 s)`) has not yet elapsed.
     ///
     /// Mutates `current_gop_id`, `next_frame_seq`, `pending_new_gop`, and `frames_encoded` only
     /// AFTER every unit frames cleanly; on any framing failure (e.g. AU > 2 MiB), re-arms an IDR
@@ -845,11 +869,33 @@ impl MediaGopSender {
     /// # Errors
     /// Propagates encoder or wire framing errors.
     pub fn submit_frame(&mut self, frame: &MediaFrameInput) -> Result<Vec<DataFrame>, String> {
+        self.submit_frame_at(frame, Instant::now())
+    }
+
+    /// Deterministic clock-injectable variant of [`Self::submit_frame`] (allows zero-sleep tests
+    /// of stall-probe deadlock recovery).
+    ///
+    /// # Errors
+    /// Propagates encoder or wire framing errors.
+    pub fn submit_frame_at(
+        &mut self,
+        frame: &MediaFrameInput,
+        now: Instant,
+    ) -> Result<Vec<DataFrame>, String> {
         if !self.visible || self.target_hz == 0 {
             return Ok(Vec::new());
         }
         if self.stalled_episode && self.inflight_frames >= self.max_inflight_frames {
-            return Ok(Vec::new());
+            // `TelemetryTracker` is zero-timer piggybacked on outbound frames: halting outbound
+            // traffic forever deadlocks recovery when both stalled frames finish before healthy
+            // telemetry arrives. Permit one bounded probe frame after `stall_probe_interval()`
+            // when a new frame arrives so piggybacked telemetry can report link recovery.
+            let probe_due = self
+                .last_stalled_send_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= self.stall_probe_interval());
+            if !probe_due {
+                return Ok(Vec::new());
+            }
         }
         let units = self.encoder.encode(frame)?;
         if units.is_empty() {
@@ -907,7 +953,11 @@ impl MediaGopSender {
         self.pending_new_gop = staged_pending_new_gop;
         self.frames_encoded += out.len() as u64;
         if self.stalled_episode {
-            self.inflight_frames = self.inflight_frames.saturating_add(1);
+            self.inflight_frames = self
+                .inflight_frames
+                .saturating_add(1)
+                .min(self.max_inflight_frames);
+            self.last_stalled_send_at = Some(now);
         }
         Ok(out)
     }
@@ -1675,5 +1725,138 @@ mod tests {
         assert!(rx
             .on_reveal_no_decoder(t0 + Duration::from_millis(650))
             .is_some());
+    }
+
+    #[test]
+    fn media_gop_sender_breaks_piggybacked_telemetry_stall_deadlock_with_bounded_probe() {
+        let codec_id = CodecId::CustomFleet(CUSTOM_FLEET_DEMO_CODEC_ID);
+        let mut sender = MediaGopSender::new(
+            42,
+            Box::new(CustomFleetCodec::new(CUSTOM_FLEET_DEMO_CODEC_ID)),
+            MediaEncoderConfig {
+                codec_id,
+                width: 8,
+                height: 8,
+                color_info: MediaColorInfo::Srgb,
+                target_fps: 60,
+                bitrate_kbps: 4_000,
+                max_gop_frames: 60,
+            },
+        )
+        .expect("sender");
+        let mut receiver = MediaGopReceiver::new();
+        let mut decoder = CustomFleetCodec::new(CUSTOM_FLEET_DEMO_CODEC_ID);
+        let t0 = Instant::now();
+
+        // Initial healthy GOP 1.
+        let g1 = sender
+            .submit_frame_at(&test_frame(8, 8, [1, 1, 1, 255], 10), t0)
+            .expect("g1");
+        assert!(receiver
+            .on_data_frame(g1[0].clone(), &mut decoder, t0)
+            .surface
+            .is_some());
+
+        // Enter stall episode (srtt = 20 ms -> probe interval = 250 ms).
+        let stalled = PathTelemetry {
+            srtt_us: 20_000,
+            cwnd_bytes: 16_384,
+            lost_packets: 1,
+            max_datagram_payload: 1_200,
+            tx_queue_age_ms: 55,
+            flags: TELEMETRY_FLAG_STALLED_50MS,
+            pacing_rate_kbps: 2_000,
+        };
+        assert_eq!(sender.handle_telemetry(stalled).len(), 1);
+        assert_eq!(sender.gops_shed(), 1);
+
+        // Emit the 2 allowed in-flight frames on GOP 2 (IDR + P).
+        let g2_idr = sender
+            .submit_frame_at(
+                &test_frame(8, 8, [2, 2, 2, 255], 20),
+                t0 + Duration::from_millis(10),
+            )
+            .expect("g2 idr");
+        let g2_p1 = sender
+            .submit_frame_at(
+                &test_frame(8, 8, [3, 3, 3, 255], 30),
+                t0 + Duration::from_millis(26),
+            )
+            .expect("g2 p1");
+        assert!(matches!(g2_idr[0], DataFrame::StreamNew(_)));
+        assert!(matches!(g2_p1[0], DataFrame::StreamAppend(_)));
+
+        // Both frames finish while STALLED_50MS is still reported; zero-timer piggybacked
+        // telemetry now goes silent until another outbound frame is sent!
+        assert!(sender.handle_telemetry(stalled).is_empty());
+        assert_eq!(sender.gops_shed(), 1);
+
+        // Frames inside the 250 ms probe cooldown still drop cleanly (no link flooding).
+        assert!(sender
+            .submit_frame_at(
+                &test_frame(8, 8, [4, 4, 4, 255], 40),
+                t0 + Duration::from_millis(100),
+            )
+            .expect("drop during cooldown")
+            .is_empty());
+
+        // Once >= 250 ms passes after the last send (t0 + 26 ms), ONE bounded probe frame emits!
+        let probe = sender
+            .submit_frame_at(
+                &test_frame(8, 8, [5, 5, 5, 255], 50),
+                t0 + Duration::from_millis(280),
+            )
+            .expect("bounded probe");
+        assert_eq!(
+            probe.len(),
+            1,
+            "sender must emit a bounded probe frame instead of deadlocking forever"
+        );
+        assert!(matches!(probe[0], DataFrame::StreamAppend(_)));
+        assert_eq!(sender.gops_shed(), 1);
+
+        // Immediately following frame stays capped until healthy telemetry arrives or next window.
+        assert!(sender
+            .submit_frame_at(
+                &test_frame(8, 8, [6, 6, 6, 255], 60),
+                t0 + Duration::from_millis(296),
+            )
+            .expect("capped after probe")
+            .is_empty());
+
+        // Probe triggers piggybacked healthy telemetry -> full-rate streaming resumes immediately!
+        let healthy = PathTelemetry {
+            tx_queue_age_ms: 4,
+            flags: 0,
+            ..stalled
+        };
+        assert!(sender.handle_telemetry(healthy).is_empty());
+        let recovered = sender
+            .submit_frame_at(
+                &test_frame(8, 8, [7, 7, 7, 255], 70),
+                t0 + Duration::from_millis(312),
+            )
+            .expect("recovered");
+        assert_eq!(recovered.len(), 1);
+
+        // Receiver decodes the entire GOP 2 sequence (IDR -> P1 -> probe -> recovered) cleanly
+        // with contiguous frame_seq and zero resets!
+        for (i, df) in [
+            g2_idr[0].clone(),
+            g2_p1[0].clone(),
+            probe[0].clone(),
+            recovered[0].clone(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let outcome = receiver.on_data_frame(
+                df,
+                &mut decoder,
+                t0 + Duration::from_millis(320 + i as u64 * 16),
+            );
+            assert!(outcome.surface.is_some(), "frame {i} must decode cleanly");
+            assert!(outcome.reset_frame.is_none(), "frame {i} must not reset");
+        }
     }
 }

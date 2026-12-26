@@ -140,17 +140,28 @@ pub fn run_linux_desk_worker(
         })
         .collect();
 
-    let eis_hub = eis_fd.and_then(|fd| match eis::EisHub::connect(fd, eis_targets) {
-        Ok(hub) => Some(hub),
-        Err(err) => {
-            log::warn!("g3d-desk: EIS connect failed ({err}); continuing view-only");
-            None
-        }
-    });
-
     let mailboxes: Vec<Arc<FrameMailbox>> = (0..stream_count)
         .map(|_| Arc::new(FrameMailbox::new()))
         .collect();
+    let fatal_mailboxes = mailboxes.clone();
+    let eis_hub = eis_fd.and_then(|fd| {
+        match eis::EisHub::connect(
+            fd,
+            eis_targets,
+            Some(Box::new(move |err: String| {
+                log::error!("g3d-desk: EIS input hub failed ({err}); closing desk session");
+                for mb in &fatal_mailboxes {
+                    mb.close_with_error(err.clone());
+                }
+            })),
+        ) {
+            Ok(hub) => Some(hub),
+            Err(err) => {
+                log::warn!("g3d-desk: EIS connect failed ({err}); continuing view-only");
+                None
+            }
+        }
+    });
     let pw_targets: Vec<pw_capture::PwStreamTarget> = portal
         .streams
         .iter()

@@ -1241,3 +1241,140 @@ fn remote_media_background_dial_and_drop_never_block_ui_thread() {
         "RemoteMediaProvider::drop must never block on a stalled ctrl_fd writer"
     );
 }
+
+#[test]
+fn remote_custom_cursor_lru_cache_evicts_least_recently_used_entry_only() {
+    use super::input::{BoundedLruCache, REMOTE_CURSOR_CACHE_CAP};
+
+    let mut cache = BoundedLruCache::<(String, u64), u32>::new(REMOTE_CURSOR_CACHE_CAP);
+    for i in 1..=(REMOTE_CURSOR_CACHE_CAP as u64) {
+        cache.insert(("workstation".to_owned(), i), i as u32);
+    }
+    assert_eq!(cache.len(), REMOTE_CURSOR_CACHE_CAP);
+
+    // Promote entry #1 to most-recently-used before inserting entry #33.
+    assert_eq!(cache.get(&("workstation".to_owned(), 1)), Some(1));
+    cache.insert(("workstation".to_owned(), 33), 33);
+
+    // True LRU (#2) is evicted; #1 and #3..=#33 remain warm (no 32-entry clear-all flush!).
+    assert_eq!(cache.len(), REMOTE_CURSOR_CACHE_CAP);
+    assert!(
+        !cache.contains(&("workstation".to_owned(), 2)),
+        "least-recently-used entry (#2) must be evicted"
+    );
+    assert!(
+        cache.contains(&("workstation".to_owned(), 1)),
+        "recently accessed entry (#1) must survive eviction"
+    );
+    for i in 3..=33u64 {
+        assert!(
+            cache.contains(&("workstation".to_owned(), i)),
+            "warm entry #{i} must not be cleared on single eviction"
+        );
+    }
+
+    // Re-inserting an existing key updates recency without growing or evicting anything.
+    cache.insert(("workstation".to_owned(), 3), 300);
+    assert_eq!(cache.len(), REMOTE_CURSOR_CACHE_CAP);
+    assert_eq!(cache.get(&("workstation".to_owned(), 3)), Some(300));
+}
+
+#[test]
+fn remote_media_cursor_shape_triggers_immediate_refresh_on_hovered_output_without_cursor_moved() {
+    use glyph_wm::{OutputId, SplitPlacement};
+
+    use crate::app::control::tests::test_app;
+    use crate::input::HoverOwner;
+    use crate::media::RemoteCursorShape;
+
+    let dir = private_dir("cursor-immediate");
+    let mut app = test_app(&dir.0);
+    let out_id = app.wm.outputs.keys().copied().next().expect("output");
+    let ws_id = app.wm.workspaces.keys().copied().next().expect("workspace");
+
+    let (_ctrl_peer, ctrl) = UnixStream::pair().expect("ctrl");
+    let (_data_peer, data) = UnixStream::pair().expect("data");
+    let sid = app.alloc_surface_id();
+    let tex = app.alloc_texture_id();
+    let mut media = RemoteMediaProvider::from_split_streams(
+        sid,
+        tex,
+        ctrl,
+        data,
+        Box::new(RawBgraCodec::new()),
+        "media:peer/stage.desk.screen/v1".to_owned(),
+        None,
+        Arc::new(|| {}),
+    )
+    .expect("media");
+    media.set_remote_host("peer".to_owned());
+    let (win_id, _) = app
+        .register_provider_window_split(
+            HostProvider::RemoteMedia(Box::new(media)),
+            Some(ws_id),
+            SplitPlacement::Default,
+            true,
+        )
+        .expect("register window");
+
+    let shape = |hash: u64| RemoteCursorShape {
+        hash,
+        width: 4,
+        height: 4,
+        hotspot_x: 1,
+        hotspot_y: 1,
+        rgba: vec![0xff; 64],
+    };
+
+    // Hover over the remote-media window on `out_id` — send NO further CursorMoved events.
+    app.pointer_router
+        .set_hovered_for_test(Some(HoverOwner::WindowSurface(win_id, sid)));
+    app.pointer_output = Some(out_id);
+
+    // 1. Distinct cursor shape arriving in mailbox refreshes the hovered output immediately!
+    if let Some(HostProvider::RemoteMedia(m)) = app.providers.get(&sid) {
+        m.inject_cursor_shape_for_test(shape(0x1111));
+    }
+    let out1 = app.drain_remote_stream_events_with_event_loop(None);
+    assert!(out1.changed);
+    assert_eq!(
+        out1.hovered_cursors_refreshed, 1,
+        "new cursor_shape in drain_mailbox must immediately refresh hovered output"
+    );
+
+    // 2. Subsequent drain with no new shape or duplicate hash performs zero redundant refreshes.
+    let out2 = app.drain_remote_stream_events_with_event_loop(None);
+    assert_eq!(out2.hovered_cursors_refreshed, 0);
+    if let Some(HostProvider::RemoteMedia(m)) = app.providers.get(&sid) {
+        m.inject_cursor_shape_for_test(shape(0x1111));
+    }
+    let out3 = app.drain_remote_stream_events_with_event_loop(None);
+    assert_eq!(out3.hovered_cursors_refreshed, 0);
+
+    // 3. Cursor shape arriving while NOT hovering `sid` does not refresh any output.
+    app.pointer_router.set_hovered_for_test(None);
+    if let Some(HostProvider::RemoteMedia(m)) = app.providers.get(&sid) {
+        m.inject_cursor_shape_for_test(shape(0x2222));
+    }
+    let out4 = app.drain_remote_stream_events_with_event_loop(None);
+    assert!(out4.changed);
+    assert_eq!(out4.hovered_cursors_refreshed, 0);
+
+    // 4. Cursor shape while pointer is on a different output does not refresh the wrong output.
+    app.pointer_router
+        .set_hovered_for_test(Some(HoverOwner::WindowSurface(win_id, sid)));
+    app.pointer_output = Some(OutputId(999));
+    if let Some(HostProvider::RemoteMedia(m)) = app.providers.get(&sid) {
+        m.inject_cursor_shape_for_test(shape(0x3333));
+    }
+    let out5 = app.drain_remote_stream_events_with_event_loop(None);
+    assert_eq!(out5.hovered_cursors_refreshed, 0);
+
+    // 5. Restoring pointer_output to `out_id` refreshes immediately on the next distinct shape.
+    app.pointer_output = Some(out_id);
+    if let Some(HostProvider::RemoteMedia(m)) = app.providers.get(&sid) {
+        m.inject_cursor_shape_for_test(shape(0x4444));
+    }
+    let out6 = app.drain_remote_stream_events_with_event_loop(None);
+    assert_eq!(out6.hovered_cursors_refreshed, 1);
+}

@@ -376,6 +376,71 @@ impl StageApp {
         }
     }
 
+    /// Resolve whether `sid` is currently the hovered remote-media surface on an active output
+    /// (not mid-drag, not under a local overlay, and not showing a local resize/grab cursor).
+    pub(in crate::app) fn resolve_hovered_remote_cursor(
+        &self,
+        sid: glyph_wm::SurfaceId,
+    ) -> Option<(OutputId, String, crate::media::RemoteCursorShape)> {
+        if self.drag.is_active()
+            || self.palette.is_open()
+            || self.spawn_modal.is_open()
+            || self.context_menu.is_open()
+        {
+            return None;
+        }
+        if !matches!(
+            self.pointer_router.hovered(),
+            Some(HoverOwner::WindowSurface(_, hsid)) if hsid == sid
+        ) {
+            return None;
+        }
+        let output_id = self.shown_output_of_surface(sid)?;
+        let overlay_open_here = self.active_overlay_output() == Some(output_id)
+            && (self.viewer.is_open() || self.guide.is_open() || self.settings.is_open());
+        if overlay_open_here {
+            return None;
+        }
+        if self.pointer_output.is_some_and(|pout| pout != output_id) {
+            return None;
+        }
+        if let Some(out) = self.outputs.get(&output_id) {
+            if matches!(
+                out.cursor,
+                Some(
+                    CursorIcon::EwResize
+                        | CursorIcon::NsResize
+                        | CursorIcon::NwseResize
+                        | CursorIcon::NeswResize
+                        | CursorIcon::Grab
+                        | CursorIcon::Grabbing
+                )
+            ) {
+                return None;
+            }
+        }
+        let HostProvider::RemoteMedia(m) = self.providers.get(&sid)? else {
+            return None;
+        };
+        let shape = m.cursor_shape()?.clone();
+        let host = m.remote_host().unwrap_or("").to_owned();
+        Some((output_id, host, shape))
+    }
+
+    /// Immediately apply a newly arrived remote cursor shape on the hovered output without
+    /// waiting for the next `CursorMoved` event.
+    pub(in crate::app) fn refresh_hovered_remote_cursor(
+        &mut self,
+        event_loop: Option<&ActiveEventLoop>,
+        sid: glyph_wm::SurfaceId,
+    ) -> bool {
+        let Some((output_id, host, shape)) = self.resolve_hovered_remote_cursor(sid) else {
+            return false;
+        };
+        self.set_output_remote_cursor(event_loop, output_id, &host, &shape);
+        true
+    }
+
     pub(super) fn on_mouse_button(
         &mut self,
         event_loop: &ActiveEventLoop,

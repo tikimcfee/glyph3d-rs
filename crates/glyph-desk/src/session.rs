@@ -45,6 +45,8 @@ pub struct FrameMailbox {
 struct FrameMailboxState {
     latest: Option<MediaFrameInput>,
     closed: bool,
+    /// Optional fatal backend error (e.g. EIS input disconnect) that triggered closure.
+    fatal_error: Option<String>,
     /// Pending control events forwarded from the `ctrl_fd` reader thread.
     ctrl_queue: Vec<PairedControlMsg>,
     /// Pending host -> viewer control messages (e.g. `CursorShape`) to write on `ctrl_fd`.
@@ -121,6 +123,27 @@ impl FrameMailbox {
         s.closed = true;
         s.latest = None;
         self.ready.notify_all();
+    }
+
+    /// Signal fatal backend shutdown (e.g. EIS disconnect) with an error reason and wake the
+    /// encode loop immediately so `ctrl_fd` tears down cleanly instead of silently dropping input.
+    pub fn close_with_error(&self, reason: String) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.fatal_error.is_none() {
+            s.fatal_error = Some(reason);
+        }
+        s.closed = true;
+        s.latest = None;
+        self.ready.notify_all();
+    }
+
+    /// Take any fatal error recorded via [`Self::close_with_error`].
+    pub fn take_fatal_error(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fatal_error
+            .take()
     }
 
     /// Whether shutdown has been signaled.
@@ -306,6 +329,12 @@ pub trait InputSink: Send + 'static {
 
     /// Release every currently pressed key and mouse button (called on `ReleaseKeys` and exit).
     fn release_all(&mut self);
+
+    /// Return an explicit fatal backend error (e.g. EIS disconnect or loss of all input devices)
+    /// so `run_desk_session` closes `ctrl_fd` cleanly instead of silently black-holing input.
+    fn fatal_error(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Optional callback invoked when Stage requests a virtual-monitor resize (`width, height, scale_pct`).
@@ -414,10 +443,18 @@ pub fn run_desk_session(
             loop {
                 match read_ctrl_msg(&mut ctrl_reader) {
                     Ok(PairedControlMsg::Input { event }) => {
-                        cr_input
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .handle_input(event);
+                        let fatal = {
+                            let mut sink = cr_input.lock().unwrap_or_else(|e| e.into_inner());
+                            sink.handle_input(event);
+                            sink.fatal_error()
+                        };
+                        if let Some(err) = fatal {
+                            log::warn!("g3d-desk: input sink fatal error: {err}");
+                            cr_stop.store(true, Ordering::Release);
+                            cr_mailbox.close_with_error(err);
+                            let _ = data_shutdown_ctl.shutdown(Shutdown::Both);
+                            break;
+                        }
                     }
                     Ok(PairedControlMsg::ReleaseKeys) => {
                         cr_input
@@ -504,6 +541,7 @@ pub fn run_desk_session(
     let mut cur_bitrate_kbps = enc_cfg.bitrate_kbps;
     let mut last_bitrate_adjust = Instant::now();
     let mut frames_sent: u64 = 0;
+    let mut last_frame: Option<MediaFrameInput> = None;
     let mut resize_debouncer = VirtualResizeDebouncer::new(
         cfg.initial_width,
         cfg.initial_height,
@@ -516,7 +554,9 @@ pub fn run_desk_session(
             break;
         }
         let now = Instant::now();
+        let mut idr_trigger = batch.idr_requested;
         for msg in batch.controls {
+            let is_pli = matches!(msg, PairedControlMsg::Pli { .. });
             let msg = match msg {
                 PairedControlMsg::Configure {
                     serial,
@@ -557,8 +597,11 @@ pub fn run_desk_session(
                 }
                 other => other,
             };
+            let was_visible = gop_sender.is_visible();
             if let Err(err) = gop_sender.handle_control(msg) {
                 log::warn!("g3d-desk: handle_control failed: {err}");
+            } else if is_pli || (!was_visible && gop_sender.is_visible()) {
+                idr_trigger = true;
             }
         }
         if cfg.virtual_output {
@@ -617,7 +660,29 @@ pub fn run_desk_session(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let Some(frame) = batch.frame else {
+        // Cache the latest valid captured frame so `Visibility(false -> true)` or `Pli` on an
+        // idle KWin screen immediately re-encodes a fresh IDR instead of freezing on a stale frame.
+        let frame_to_encode = if let Some(fresh) = batch.frame {
+            let (fw, fh) = fresh.size();
+            if fw == 0 || fh == 0 {
+                continue;
+            }
+            last_frame = Some(fresh);
+            last_frame.as_ref()
+        } else if idr_trigger && gop_sender.is_visible() {
+            if let Some(ref mut cached) = last_frame {
+                match cached {
+                    MediaFrameInput::BgraCpu { pts_us, .. }
+                    | MediaFrameInput::Nv12Cpu { pts_us, .. } => {
+                        *pts_us = pts_us.saturating_add(1);
+                    }
+                }
+            }
+            last_frame.as_ref()
+        } else {
+            None
+        };
+        let Some(frame) = frame_to_encode else {
             continue;
         };
         let (fw, fh) = frame.size();
@@ -655,7 +720,7 @@ pub fn run_desk_session(
             );
         }
 
-        match gop_sender.submit_frame(&frame) {
+        match gop_sender.submit_frame(frame) {
             Ok(out_frames) => {
                 for df in out_frames {
                     if let Err(err) = write_data_frame(&mut data_writer, &df) {
@@ -673,6 +738,12 @@ pub fn run_desk_session(
     }
 
     // Teardown: guarantee all held remote keys are released and sockets are shut down cleanly.
+    let fatal_err = mailbox.take_fatal_error().or_else(|| {
+        input_sink_shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fatal_error()
+    });
     mailbox.close();
     input_sink_shared
         .lock()
@@ -685,6 +756,10 @@ pub fn run_desk_session(
     let _ = data_writer.shutdown(Shutdown::Both);
     let _ = ctrl_thread.join();
     let _ = data_rx_thread.join();
+    if let Some(err) = fatal_err {
+        log::warn!("g3d-desk: session ended due to fatal error after {frames_sent} frames: {err}");
+        return Err(err);
+    }
     log::info!("g3d-desk: session ended cleanly after {frames_sent} frames");
     Ok(())
 }
@@ -1272,5 +1347,157 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(cancel2.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn desk_session_reencodes_cached_frame_on_reveal_and_pli_when_capture_is_idle() {
+        let (host_ctrl, mut peer_ctrl) = UnixStream::pair().expect("ctrl pair");
+        let (host_data, mut peer_data) = UnixStream::pair().expect("data pair");
+        peer_ctrl
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        peer_data
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let mailbox = Arc::new(FrameMailbox::new());
+        let mb_tx = Arc::clone(&mailbox);
+        let worker = thread::spawn(move || {
+            run_desk_session(
+                host_ctrl,
+                host_data,
+                DeskSessionConfig {
+                    title: "idle reveal test".to_owned(),
+                    codec_id: CodecId::Raw,
+                    initial_width: 32,
+                    initial_height: 32,
+                    target_fps: 60,
+                    initial_bitrate_kbps: 8_000,
+                    max_bitrate_kbps: 20_000,
+                    min_bitrate_kbps: 2_000,
+                    virtual_output: false,
+                    max_virtual_dim: 4096,
+                    sibling_monitors: Vec::new(),
+                },
+                Box::new(RawBgraCodec::new()),
+                mailbox,
+                Box::new(NullInputSink),
+                None,
+            )
+            .expect("run_desk_session");
+        });
+
+        let _hello = read_ctrl_msg(&mut peer_ctrl).expect("Hello");
+
+        // Push exactly ONE captured frame (simulating an idle KWin screen afterwards).
+        mb_tx.push_frame(MediaFrameInput::BgraCpu {
+            width: 32,
+            height: 32,
+            stride: 32 * 4,
+            pts_us: 1000,
+            data: vec![0x5a; 32 * 32 * 4],
+        });
+        let DataFrame::StreamNew(gop1_bytes) = read_data_frame(&mut peer_data).expect("GOP 1")
+        else {
+            panic!("expected initial StreamNew");
+        };
+        let (gop1_hdr, gop1_unit) =
+            glyph_media::parse_gop_stream_new(&gop1_bytes).expect("parse GOP 1");
+        assert_eq!(gop1_hdr.gop_id, 1);
+        assert_eq!(gop1_unit.pts_us, 1000);
+
+        // Hide then reveal WITHOUT pushing any new PipeWire frame -> must immediately emit GOP 2 IDR!
+        write_ctrl_msg(
+            &mut peer_ctrl,
+            &PairedControlMsg::Visibility { visible: false },
+        )
+        .unwrap();
+        write_ctrl_msg(
+            &mut peer_ctrl,
+            &PairedControlMsg::Visibility { visible: true },
+        )
+        .unwrap();
+        let DataFrame::StreamNew(gop2_bytes) =
+            read_data_frame(&mut peer_data).expect("cached frame IDR on reveal")
+        else {
+            panic!("expected StreamNew on Visibility(false -> true)");
+        };
+        let (gop2_hdr, gop2_unit) =
+            glyph_media::parse_gop_stream_new(&gop2_bytes).expect("parse GOP 2");
+        assert_eq!(gop2_hdr.gop_id, 2);
+        assert!(gop2_unit.flags.is_idr());
+        assert!(gop2_unit.pts_us > gop1_unit.pts_us);
+
+        // Send PLI WITHOUT pushing any new PipeWire frame -> must immediately emit GOP 3 IDR!
+        write_ctrl_msg(
+            &mut peer_ctrl,
+            &PairedControlMsg::Pli {
+                last_good_gop: 2,
+                reason: "test_idle_pli".to_owned(),
+            },
+        )
+        .unwrap();
+        let DataFrame::StreamNew(gop3_bytes) =
+            read_data_frame(&mut peer_data).expect("cached frame IDR on PLI")
+        else {
+            panic!("expected StreamNew on Pli");
+        };
+        let (gop3_hdr, gop3_unit) =
+            glyph_media::parse_gop_stream_new(&gop3_bytes).expect("parse GOP 3");
+        assert_eq!(gop3_hdr.gop_id, 3);
+        assert!(gop3_unit.flags.is_idr());
+        assert!(gop3_unit.pts_us > gop2_unit.pts_us);
+
+        write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::Close).unwrap();
+        worker.join().expect("worker joined cleanly");
+    }
+
+    #[test]
+    fn desk_session_closes_ctrl_fd_and_returns_error_on_fatal_input_sink_disconnect() {
+        let (host_ctrl, mut peer_ctrl) = UnixStream::pair().expect("ctrl pair");
+        let (host_data, _peer_data) = UnixStream::pair().expect("data pair");
+        peer_ctrl
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let mailbox = Arc::new(FrameMailbox::new());
+        let mb_fatal = Arc::clone(&mailbox);
+        let worker = thread::spawn(move || {
+            run_desk_session(
+                host_ctrl,
+                host_data,
+                DeskSessionConfig {
+                    title: "fatal input test".to_owned(),
+                    codec_id: CodecId::Raw,
+                    initial_width: 32,
+                    initial_height: 32,
+                    target_fps: 60,
+                    initial_bitrate_kbps: 8_000,
+                    max_bitrate_kbps: 20_000,
+                    min_bitrate_kbps: 2_000,
+                    virtual_output: false,
+                    max_virtual_dim: 4096,
+                    sibling_monitors: Vec::new(),
+                },
+                Box::new(RawBgraCodec::new()),
+                mailbox,
+                Box::new(NullInputSink),
+                None,
+            )
+        });
+
+        let _hello = read_ctrl_msg(&mut peer_ctrl).expect("Hello");
+        // Simulate EisHub's on_fatal callback firing while session is idle.
+        mb_fatal.close_with_error("EIS disconnected (Error): portal gone".to_owned());
+
+        // Stage peer MUST receive Close promptly on ctrl_fd instead of silently dropping input.
+        let close_msg = read_ctrl_msg(&mut peer_ctrl).expect("Close on fatal EIS error");
+        assert!(matches!(close_msg, PairedControlMsg::Close));
+
+        let res = worker.join().expect("worker joined");
+        assert!(
+            res.is_err_and(|e| e.contains("EIS disconnected")),
+            "run_desk_session must propagate fatal EIS error"
+        );
     }
 }

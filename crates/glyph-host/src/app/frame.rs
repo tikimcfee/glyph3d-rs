@@ -96,7 +96,7 @@ impl TickDirtyFlags {
 
 impl StageApp {
     pub(super) fn tick_and_schedule(&mut self, event_loop: &ActiveEventLoop) {
-        let (flow, should_exit) = self.tick_frame(Instant::now());
+        let (flow, should_exit) = self.tick_frame_with_event_loop(Instant::now(), event_loop);
         if should_exit {
             // Leave through the normal exit, which saves the layout; `run_stage` restarts.
             event_loop.exit();
@@ -104,11 +104,23 @@ impl StageApp {
         event_loop.set_control_flow(flow);
     }
 
+    fn tick_frame_with_event_loop(
+        &mut self,
+        now: Instant,
+        event_loop: &ActiveEventLoop,
+    ) -> (ControlFlow, bool) {
+        self.screens.set_tick_now(Some(now));
+        let res = self.tick_frame_inner(now, None, Some(event_loop));
+        self.screens.set_tick_now(None);
+        res
+    }
+
     /// Execute one per-frame tick at `now`, returning `(ControlFlow, should_exit)`.
     /// Separated from `ActiveEventLoop` so headless tests drive the exact production tick path.
+    #[cfg(test)]
     pub(super) fn tick_frame(&mut self, now: Instant) -> (ControlFlow, bool) {
         self.screens.set_tick_now(Some(now));
-        let res = self.tick_frame_inner(now, None);
+        let res = self.tick_frame_inner(now, None, None);
         self.screens.set_tick_now(None);
         res
     }
@@ -120,7 +132,7 @@ impl StageApp {
         gpu: &glyph_gpu::gpu::GpuContext,
     ) -> (ControlFlow, bool) {
         self.screens.set_tick_now(Some(now));
-        let res = self.tick_frame_inner(now, Some(gpu));
+        let res = self.tick_frame_inner(now, Some(gpu), None);
         self.screens.set_tick_now(None);
         res
     }
@@ -129,6 +141,7 @@ impl StageApp {
         &mut self,
         now: Instant,
         override_gpu: Option<&glyph_gpu::gpu::GpuContext>,
+        event_loop: Option<&ActiveEventLoop>,
     ) -> (ControlFlow, bool) {
         if !self.prev_control_flow_poll {
             // Waking from an idle pause: mark non-animating outputs as `after_idle` so the idle
@@ -156,7 +169,7 @@ impl StageApp {
         }
 
         let providers_t0 = Instant::now();
-        let pump = self.pump_tick_providers(dt, override_gpu);
+        let pump = self.pump_tick_providers(dt, override_gpu, event_loop);
         let live_phase_dirty = self.run_tick_live_hooks(dt);
 
         // A glyph atlas that ran out of room is rebuilt at the start of a frame once due and
@@ -315,10 +328,11 @@ impl StageApp {
         &mut self,
         dt: f32,
         override_gpu: Option<&glyph_gpu::gpu::GpuContext>,
+        event_loop: Option<&ActiveEventLoop>,
     ) -> ProviderPumpOutcome {
         let _wayland_events = self.drain_wayland_events();
         let _ring_events = self.drain_frame_ring_events();
-        let _remote_events = self.drain_remote_stream_events();
+        let _remote_events = self.drain_remote_stream_events_with_event_loop(event_loop);
         let mut wayland_frame_surfaces = Vec::new();
         for (&sid, provider) in &mut self.providers {
             if let HostProvider::Wayland(w) = provider {
