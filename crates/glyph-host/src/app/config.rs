@@ -175,8 +175,7 @@ impl StageApp {
                 ConfigSave::Refused(why) => save_refused = Some(why),
             }
         }
-        let prev_default_dock = self.live_config.dock.clone();
-        let dock_changed = next.dock != prev_default_dock;
+        let dock_changed = next.dock != self.live_config.dock;
         let titlebar_height_changed =
             (next.theme.titlebar_height - self.live_config.theme.titlebar_height).abs() > 1e-3;
         let compose_3d_changed = (next.compose.perspective_yaw_deg
@@ -226,15 +225,14 @@ impl StageApp {
             .screens
             .set_frame_latency(self.gpu.as_ref(), next.compose.frame_latency);
         if dock_changed {
-            let sole_output = self.outputs.len() <= 1;
-            let settings_owner = self.settings_owner();
+            let sole_output = self.wm.outputs.len() <= 1;
             let mut updated_outputs = Vec::new();
             for (&out_id, out_state) in &mut self.outputs {
-                if sole_output
-                    || out_state.dock.config() == &prev_default_dock
-                    || settings_owner == Some(out_id)
-                {
+                if sole_output || !out_state.dock_customized {
                     out_state.dock.set_config(next.dock.clone());
+                    if sole_output {
+                        out_state.dock_customized = false;
+                    }
                     updated_outputs.push(out_id);
                 }
             }
@@ -419,19 +417,24 @@ impl StageApp {
     }
 
     /// Apply `output_id`'s [`DockConfig`](crate::dock::DockConfig) live onto `output_id` alone:
-    /// - Primary output (`wm.outputs.len() <= 1 || primary_output_id() == Some(output_id)`):
-    ///   updates `live_config.dock` and patches only `"dock"` in `stage.json` (never dirtying
-    ///   `state.json`).
-    /// - Secondary output: never mutates `live_config.dock` or writes `stage.json`; marks state
-    ///   dirty so its per-output [`SavedOutputState`](crate::state_store::SavedOutputState)
-    ///   persists in `state-<ns>.json`.
+    /// - Primary output (`is_primary_output(output_id)`): updates `live_config.dock`, clears any
+    ///   promoted `dock_customized` flag on itself, and patches only `"dock"` in `stage.json`
+    ///   (never dirtying `state.json` and never marking untouched secondary outputs customized).
+    /// - Secondary output: marks `dock_customized = true`, never mutates `live_config.dock` or
+    ///   writes `stage.json`, and marks state dirty so its per-output
+    ///   [`SavedOutputState`](crate::state_store::SavedOutputState) persists in `state-<ns>.json`.
     pub(super) fn commit_dock_config_for(&mut self, output_id: OutputId) {
         self.sync_dock_layer_for_output(output_id);
         let cfg = self.dock_config_for(output_id).clone();
-        let is_primary = self.wm.outputs.len() <= 1 || self.primary_output_id() == Some(output_id);
-        if !is_primary {
+        if !self.is_primary_output(output_id) {
+            if let Some(out) = self.outputs.get_mut(&output_id) {
+                out.dock_customized = true;
+            }
             self.mark_state_dirty();
             return;
+        }
+        if let Some(out) = self.outputs.get_mut(&output_id) {
+            out.dock_customized = false;
         }
         self.live_config.dock = cfg.clone();
         let Some(target) = self.config_path.clone() else {

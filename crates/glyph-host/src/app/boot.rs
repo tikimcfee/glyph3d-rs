@@ -6,12 +6,37 @@ use term_session::Target;
 use crate::app::terminals::group_key;
 use crate::dock::DockController;
 use crate::state_store::{
-    dedup_and_cap_saved_outputs, validate_restored_window_position, MonitorRect, SavedOutputState,
+    dedup_and_cap_saved_outputs, physical_monitor_to_logical, validate_restored_window_position,
+    MonitorRect, SavedOutputState,
 };
 use crate::terminal_plan::BootPending;
 
+/// Upper bound on `"output-N"` indices parsed from persisted state so crafted huge values
+/// (e.g. `usize::MAX`) never advance `next_output_index` into a saturating loop.
+const MAX_PARSED_OUTPUT_INDEX: usize = 1_000_000;
+/// Maximum length (Unicode scalar values) of a restored output name shown in OS window titles.
+const MAX_OUTPUT_NAME_CHARS: usize = 64;
+
 fn parse_output_index(name: &str) -> Option<usize> {
-    name.strip_prefix("output-")?.parse::<usize>().ok()
+    name.strip_prefix("output-")?
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n < MAX_PARSED_OUTPUT_INDEX)
+}
+
+/// Sanitize a restored output name for OS window titles and WM output identity: strips control
+/// characters, trims whitespace, and caps length at [`MAX_OUTPUT_NAME_CHARS`] scalar values.
+pub(super) fn sanitize_output_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(MAX_OUTPUT_NAME_CHARS)
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn available_monitor_rects(event_loop: &ActiveEventLoop) -> Vec<MonitorRect> {
@@ -20,12 +45,7 @@ fn available_monitor_rects(event_loop: &ActiveEventLoop) -> Vec<MonitorRect> {
         .map(|m| {
             let pos = m.position();
             let size = m.size();
-            MonitorRect {
-                x: pos.x,
-                y: pos.y,
-                width: size.width,
-                height: size.height,
-            }
+            physical_monitor_to_logical((pos.x, pos.y), (size.width, size.height), m.scale_factor())
         })
         .collect()
 }
@@ -108,25 +128,11 @@ impl StageApp {
         self.sync_text_render_config();
         self.sync_macos_option_as_alt();
 
-        // After `start_watchers` has loaded `stage.json` defaults, apply primary's saved dock
-        // overrides and open persisted secondary outputs with their saved geometry and dock state.
-        if let Some(saved) = preloaded_state.as_ref() {
-            self.seed_default_dock_folds_from_saved(saved);
-            if let Some(primary_saved) = saved_outputs.first() {
-                self.apply_saved_output_dock(
-                    primary_out,
-                    primary_saved,
-                    true,
-                    &saved.dock_folds,
-                    &saved.dock_machine_folds,
-                );
-            } else {
-                self.apply_legacy_primary_dock_folds(
-                    primary_out,
-                    &saved.dock_folds,
-                    &saved.dock_machine_folds,
-                );
-            }
+        // After `start_watchers` has loaded `stage.json` defaults, open persisted secondary OS
+        // windows with their saved names, sizes, and monitor-validated logical positions. Saved
+        // per-output dock overrides, tabs, and folds are applied once inside
+        // `apply_persisted_state` after `wm.restore_snapshot` so boot never double-applies them.
+        if preloaded_state.is_some() {
             for sec_saved in saved_outputs.iter().skip(1) {
                 let sec_size = (
                     sec_saved.logical_size.0.max(320),
@@ -135,23 +141,14 @@ impl StageApp {
                 let sec_pos = sec_saved
                     .outer_position
                     .and_then(|pos| validate_restored_window_position(pos, sec_size, &monitors));
-                let sec_name = (!sec_saved.name.trim().is_empty()).then(|| sec_saved.name.clone());
-                match self.add_output_window_with_spec(event_loop, sec_name, sec_size, sec_pos) {
-                    Ok(sec_out) => {
-                        self.apply_saved_output_dock(
-                            sec_out,
-                            sec_saved,
-                            false,
-                            &saved.dock_folds,
-                            &saved.dock_machine_folds,
-                        );
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "glyph-host: failed restoring secondary output '{}': {err}",
-                            sec_saved.name
-                        );
-                    }
+                let sec_name = sanitize_output_name(&sec_saved.name);
+                if let Err(err) =
+                    self.add_output_window_with_spec(event_loop, sec_name, sec_size, sec_pos)
+                {
+                    log::warn!(
+                        "glyph-host: failed restoring secondary output '{}': {err}",
+                        sec_saved.name
+                    );
                 }
             }
             self.advance_next_output_index();
@@ -193,7 +190,7 @@ impl StageApp {
                 let pos = saved
                     .outer_position
                     .and_then(|p| validate_restored_window_position(p, size, monitors));
-                let name = (!saved.name.trim().is_empty()).then(|| saved.name.clone());
+                let name = sanitize_output_name(&saved.name);
                 (size, name, pos)
             }
             None => (
@@ -700,11 +697,16 @@ impl StageApp {
         top_folds: &BTreeMap<String, bool>,
         top_machine_folds: &BTreeSet<String>,
     ) {
-        if let Some(dock) = self.dock_for_mut(output_id) {
+        if let Some(out_state) = self.outputs.get_mut(&output_id) {
             if let Some(cfg) = &saved_out.dock {
-                dock.set_config(sanitize_saved_dock_config(cfg.clone()));
+                out_state
+                    .dock
+                    .set_config(sanitize_saved_dock_config(cfg.clone()));
+                out_state.dock_customized = !is_primary;
+            } else {
+                out_state.dock_customized = false;
             }
-            dock.set_active_tab(saved_out.dock_tab);
+            out_state.dock.set_active_tab(saved_out.dock_tab);
             let folds = if is_primary && saved_out.dock_folds.is_empty() {
                 top_folds.clone()
             } else {
@@ -715,8 +717,8 @@ impl StageApp {
             } else {
                 saved_out.dock_machine_folds.clone()
             };
-            dock.set_group_folds(folds);
-            dock.set_collapsed_machines(machine_folds);
+            out_state.dock.set_group_folds(folds);
+            out_state.dock.set_collapsed_machines(machine_folds);
         }
         self.sync_dock_layer_for_output(output_id);
     }
@@ -771,13 +773,31 @@ impl StageApp {
         }
     }
 
-    /// Ensure `self.next_output_index` stays strictly greater than any live `"output-N"` name.
+    /// Ensure `self.next_output_index` stays strictly greater than any live `"output-N"` name
+    /// (ignoring crafted values `>= MAX_PARSED_OUTPUT_INDEX`).
     pub(super) fn advance_next_output_index(&mut self) {
         for out in self.wm.outputs.values() {
             if let Some(n) = parse_output_index(&out.name) {
-                self.next_output_index = self.next_output_index.max(n.saturating_add(1));
+                self.next_output_index = self
+                    .next_output_index
+                    .max(n.saturating_add(1))
+                    .min(MAX_PARSED_OUTPUT_INDEX);
             }
         }
+    }
+
+    /// Allocate the next non-colliding `"output-N"` name with bounded arithmetic (never looping
+    /// infinitely even if a saved state contained crafted large output indices).
+    pub(super) fn next_output_name(&mut self) -> String {
+        let start = self.next_output_index.clamp(1, MAX_PARSED_OUTPUT_INDEX);
+        for idx in start.. {
+            let candidate = format!("output-{idx}");
+            if !self.wm.outputs.values().any(|o| o.name == candidate) {
+                self.next_output_index = idx.saturating_add(1).min(MAX_PARSED_OUTPUT_INDEX);
+                return candidate;
+            }
+        }
+        unreachable!("finite live outputs cannot exhaust usize output indices")
     }
 
     pub(super) fn apply_persisted_state(&mut self, primary_out: OutputId, saved: StageStateFile) {
@@ -908,7 +928,7 @@ impl StageApp {
             .outputs
             .values()
             .map(|out| {
-                let is_primary = primary_id == Some(out.id);
+                let is_primary = self.is_primary_output(out.id);
                 let logical_size = (
                     out.logical_size.0.round().max(320.0) as u32,
                     out.logical_size.1.round().max(240.0) as u32,
@@ -916,12 +936,22 @@ impl StageApp {
                 let outer_position = self
                     .screens
                     .get(out.id)
-                    .and_then(|s| s.window.outer_position().ok())
-                    .map(|p| (p.x, p.y))
+                    .and_then(|s| {
+                        let scale = s.window.scale_factor();
+                        s.window
+                            .outer_position()
+                            .ok()
+                            .map(|p| p.to_logical::<i32>(scale))
+                            .map(|lp| (lp.x, lp.y))
+                    })
                     .or_else(|| self.outputs.get(&out.id).and_then(|o| o.outer_position));
                 let dock_ctrl = self.dock_for(out.id);
                 let dock_cfg = self.dock_config_for(out.id);
-                let dock = (dock_cfg != &self.live_config.dock).then(|| dock_cfg.clone());
+                let dock = self
+                    .outputs
+                    .get(&out.id)
+                    .is_some_and(|o| o.dock_customized && !is_primary)
+                    .then(|| dock_cfg.clone());
                 let dock_tab =
                     dock_ctrl.map_or(glyph_ui::DockTab::Workspace, DockController::active_tab);
                 // Primary's folds mirror into top-level `dock_folds`/`dock_machine_folds` for v1
@@ -1018,21 +1048,17 @@ impl StageApp {
         outer_position: Option<(i32, i32)>,
     ) -> Result<OutputId, String> {
         let logical_size = (logical_size.0.max(320), logical_size.1.max(240));
-        let out_name = match name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        let out_name = match name.as_deref().and_then(sanitize_output_name) {
             Some(explicit) => {
                 if let Some(n) = parse_output_index(&explicit) {
-                    self.next_output_index = self.next_output_index.max(n.saturating_add(1));
+                    self.next_output_index = self
+                        .next_output_index
+                        .max(n.saturating_add(1))
+                        .min(MAX_PARSED_OUTPUT_INDEX);
                 }
                 explicit
             }
-            None => loop {
-                let idx = self.next_output_index;
-                self.next_output_index = self.next_output_index.saturating_add(1);
-                let candidate = format!("output-{idx}");
-                if !self.wm.outputs.values().any(|o| o.name == candidate) {
-                    break candidate;
-                }
-            },
+            None => self.next_output_name(),
         };
         let title = format!("glyph-host stage — {out_name}");
 
@@ -1087,8 +1113,14 @@ impl StageApp {
         let initial_pos = self
             .screens
             .get(out_id)
-            .and_then(|s| s.window.outer_position().ok())
-            .map(|p| (p.x, p.y))
+            .and_then(|s| {
+                let scale = s.window.scale_factor();
+                s.window
+                    .outer_position()
+                    .ok()
+                    .map(|p| p.to_logical::<i32>(scale))
+                    .map(|lp| (lp.x, lp.y))
+            })
             .or(outer_position);
         if let Some(out_state) = self.outputs.get_mut(&out_id) {
             out_state.outer_position = initial_pos;

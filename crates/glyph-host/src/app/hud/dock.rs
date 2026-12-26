@@ -276,7 +276,7 @@ impl StageApp {
                 }
                 DockAction::FoldGroup(key) => self.toggle_group_fold(output_id, &key),
                 DockAction::ToggleMachine(_) => {
-                    if self.wm.outputs.len() <= 1 || self.primary_output_id() == Some(output_id) {
+                    if self.is_primary_output(output_id) {
                         if let Some(dock) = self.dock_for(output_id) {
                             self.default_dock_machine_folds = dock.collapsed_machines().clone();
                         }

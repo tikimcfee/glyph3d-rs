@@ -630,7 +630,7 @@ impl StageApp {
             let show_hidden = self.dock_config_for(output_id).show_hidden_terminals;
             let folded = self.is_group_folded_for(Some(output_id), &target, show_hidden, has_open);
             let next = !folded;
-            let is_primary = self.outputs.len() <= 1 || self.primary_output_id() == Some(output_id);
+            let is_primary = self.is_primary_output(output_id);
             if let Some(dock) = self.dock_for_mut(output_id) {
                 dock.set_group_fold(key.to_owned(), next);
                 if is_primary {

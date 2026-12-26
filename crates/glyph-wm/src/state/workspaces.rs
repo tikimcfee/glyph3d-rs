@@ -496,6 +496,26 @@ impl WmState {
     /// floating rects to `target_output`), updating both outputs' `output_focus` and view targets,
     /// normalizing both workspaces, and focusing the moved window on `target_output`.
     pub fn move_window_to_output(&mut self, id: WindowId, target_output: OutputId) -> bool {
+        self.move_window_to_output_with_follow(id, target_output, true)
+    }
+
+    /// Move `id` onto `target_output`'s active workspace, preserving tiled vs floating (including
+    /// floating windows currently presented fullscreen), clearing stale target resize drags and
+    /// `full_width_restore`, updating both outputs' `output_focus` and view targets, and
+    /// normalizing both outputs.
+    ///
+    /// When `follow_focus` is `true` (or `target_output` is already `seat.active_output`), seat
+    /// focus follows `id` onto `target_output`. When `follow_focus` is `false` (e.g. Wayland
+    /// hosts where programmatic OS window raising is a no-op), `seat.output_focus[target_output]`
+    /// records `id` while `seat.active_output` stays on the OS-focused window and keyboard focus
+    /// falls back to the remaining window on the active output so typing never splits across OS
+    /// windows.
+    pub fn move_window_to_output_with_follow(
+        &mut self,
+        id: WindowId,
+        target_output: OutputId,
+        follow_focus: bool,
+    ) -> bool {
         if !self.windows.contains_key(&id) {
             return false;
         }
@@ -512,16 +532,31 @@ impl WmState {
             return false;
         }
         self.snapshot_outgoing_output_focus();
-        let was_floating = self.is_floating_window(id);
+        let was_fullscreen_floating = self.workspaces.get(&from_ws).is_some_and(|ws| {
+            ws.fullscreen_window == Some(id)
+                && ws
+                    .fullscreen_restore
+                    .as_ref()
+                    .is_some_and(|r| r.was_floating)
+        });
+        let was_floating = self.is_floating_window(id) || was_fullscreen_floating;
         let saved_float_rect = if was_floating {
             self.windows.get(&id).and_then(|w| w.floating_rect)
         } else {
             None
         };
-        self.resize_drag
-            .clear_if_any(|w| self.window_workspace.get(w) == Some(&from_ws));
+        self.resize_drag.clear_if_any(|w| {
+            matches!(
+                self.window_workspace.get(w),
+                Some(ws) if *ws == from_ws || *ws == target_ws
+            )
+        });
 
         self.detach_from_workspace(id, from_ws);
+
+        if let Some(ws) = self.workspaces.get_mut(&target_ws) {
+            ws.full_width_restore = None;
+        }
 
         if was_floating {
             let target_wa = self.working_area(target_output);
@@ -586,8 +621,9 @@ impl WmState {
         if self.seat.output_focus.get(&from_out) == Some(&id) {
             self.seat.output_focus.remove(&from_out);
         }
-        if let Some(next_from) = self.focused_window_for_output(from_out) {
-            self.seat.output_focus.insert(from_out, next_from);
+        let next_from = self.focused_window_for_output(from_out);
+        if let Some(next_win) = next_from {
+            self.seat.output_focus.insert(from_out, next_win);
         } else {
             self.seat.output_focus.remove(&from_out);
         }
@@ -595,15 +631,44 @@ impl WmState {
 
         self.normalize_workspaces(from_out);
         self.normalize_workspaces(target_output);
-        self.seat.active_output = Some(target_output);
-        let focus_fx = self.update_focus_state(Some(id));
+
+        let effective_follow = follow_focus || self.seat.active_output == Some(target_output);
+        let focus_fx = if effective_follow {
+            self.seat.active_output = Some(target_output);
+            self.update_focus_state(Some(id))
+        } else if self.seat.keyboard_focus == Some(id) {
+            let active_out = self.seat.active_output.unwrap_or(from_out);
+            let stay_focus = if active_out == from_out {
+                next_from
+            } else {
+                self.focused_window_for_output(active_out)
+            };
+            self.update_focus_state(stay_focus)
+        } else {
+            None
+        };
         self.relayout_all();
+        self.effects.push(WmEffect::Damage { output: from_out });
+        self.effects.push(WmEffect::Damage {
+            output: target_output,
+        });
         self.push_effect_opt(focus_fx);
         true
     }
 
-    /// Move the currently keyboard-focused window to the next (or previous) live output.
+    /// Move the currently keyboard-focused window to the next (or previous) live output,
+    /// following focus onto the destination output.
     pub fn move_focused_to_output(&mut self, forward: bool) -> bool {
+        self.move_focused_to_output_with_follow(forward, true)
+    }
+
+    /// Move the currently keyboard-focused window to the next (or previous) live output,
+    /// optionally keeping seat focus on the source output (`follow_focus = false`).
+    pub fn move_focused_to_output_with_follow(
+        &mut self,
+        forward: bool,
+        follow_focus: bool,
+    ) -> bool {
         let Some(win_id) = self.seat.keyboard_focus else {
             return false;
         };
@@ -625,7 +690,7 @@ impl WmState {
         } else {
             ids[(idx + ids.len() - 1) % ids.len()]
         };
-        self.move_window_to_output(win_id, next)
+        self.move_window_to_output_with_follow(win_id, next, follow_focus)
     }
 
     /// Make `ws` its output's active workspace, leaving the focus alone. Whether it was not.

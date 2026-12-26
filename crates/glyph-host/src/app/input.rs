@@ -269,7 +269,20 @@ impl StageApp {
                 if self.screens.reapply_traffic_lights_for_output(output_id) {
                     self.screens.mark_redraw(output_id);
                 }
-                let next_pos = (pos.x, pos.y);
+                let scale = self
+                    .screens
+                    .get(output_id)
+                    .map(|s| f64::from(s.scale_factor))
+                    .or_else(|| {
+                        self.wm
+                            .outputs
+                            .get(&output_id)
+                            .map(|o| f64::from(o.scale_factor))
+                    })
+                    .unwrap_or(1.0)
+                    .max(0.25);
+                let logical_pos = pos.to_logical::<i32>(scale);
+                let next_pos = (logical_pos.x, logical_pos.y);
                 let moved = self
                     .outputs
                     .get_mut(&output_id)
@@ -359,7 +372,9 @@ impl StageApp {
                         .active_output
                         .or_else(|| self.screens.output_ids().first().copied())
                     {
-                        self.screens.focus_output_window(surviving);
+                        if !self.screens.focus_output_window(surviving) {
+                            let _ = self.screens.request_attention_for_output(surviving);
+                        }
                     }
                 }
             }

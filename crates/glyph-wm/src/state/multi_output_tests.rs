@@ -275,3 +275,102 @@ fn restore_snapshot_seeds_per_output_focus_for_every_live_output() {
     dst.dispatch(WmAction::FocusOutput(d_out2));
     assert_eq!(dst.seat.keyboard_focus, Some(dw2));
 }
+
+#[test]
+fn move_fullscreen_floating_window_arrives_floating_and_clears_target_state() {
+    let mut wm = WmState::new();
+    let (out1, ws1) = wm.add_output("output-1", (1600.0, 900.0), 1.0);
+    let (out2, ws2) = wm.add_output("output-2", (1280.0, 800.0), 1.0);
+
+    let f1 = open_on(&mut wm, ws1, 1, "float-fs");
+    let t2a = open_on(&mut wm, ws2, 2, "t2a");
+    let _t2b = open_on(&mut wm, ws2, 3, "t2b");
+
+    // Put `out2` into a full-width restored state AND start a resize drag on `out2` so we verify
+    // both are cleanly cleared on cross-output arrival (J6).
+    wm.dispatch(WmAction::FocusWindow(t2a));
+    wm.dispatch(WmAction::ToggleFullWidth);
+    assert!(wm.workspaces[&ws2].full_width_restore.is_some());
+    wm.dispatch(WmAction::BeginResizeColumnSeam { left_col: 0 });
+    assert!(wm.has_active_resize_drag());
+
+    // Float `f1` on `out1`, then fullscreen it (so `is_floating_window(f1)` becomes false while
+    // `fullscreen_restore.was_floating == true`).
+    wm.dispatch(WmAction::FocusWindow(f1));
+    wm.dispatch(WmAction::ToggleFloating);
+    wm.dispatch(WmAction::ResizeFloating {
+        window: f1,
+        x: 120.0,
+        y: 80.0,
+        width: 640.0,
+        height: 420.0,
+    });
+    assert!(wm.is_floating_window(f1));
+    wm.dispatch(WmAction::ToggleFullscreen);
+    assert_eq!(wm.workspaces[&ws1].fullscreen_window, Some(f1));
+    assert!(wm.workspaces[&ws1]
+        .fullscreen_restore
+        .as_ref()
+        .is_some_and(|r| r.was_floating));
+
+    // Move fullscreened floating `f1` from `out1` to `out2` (D5).
+    wm.dispatch(WmAction::MoveWindowToOutput {
+        window: f1,
+        output: out2,
+    });
+    assert_eq!(wm.window_workspace.get(&f1), Some(&ws2));
+    assert!(
+        wm.is_floating_window(f1),
+        "fullscreen floating window must arrive floating on target output"
+    );
+    assert!(!wm.windows[&f1].flags.fullscreen);
+    assert_eq!(wm.workspaces[&ws1].fullscreen_window, None);
+    assert_eq!(wm.workspaces[&ws1].fullscreen_restore, None);
+    assert_eq!(wm.workspaces[&ws2].fullscreen_window, None);
+    assert_eq!(
+        wm.workspaces[&ws2].full_width_restore, None,
+        "target workspace full_width_restore must clear on cross-output move"
+    );
+    assert!(
+        !wm.has_active_resize_drag(),
+        "target workspace resize drag must clear on cross-output move"
+    );
+    let rect = wm.floating_rect(f1).expect("preserved floating rect");
+    assert!((rect.width - 640.0).abs() < 1.0 && (rect.height - 420.0).abs() < 1.0);
+    let _ = out1;
+}
+
+#[test]
+fn move_window_to_output_without_follow_preserves_source_seat_focus() {
+    let mut wm = WmState::new();
+    let (out1, ws1) = wm.add_output("output-1", (1280.0, 800.0), 1.0);
+    let (out2, ws2) = wm.add_output("output-2", (1280.0, 800.0), 1.0);
+
+    let w1 = open_on(&mut wm, ws1, 1, "w1");
+    let w2 = open_on(&mut wm, ws1, 2, "w2");
+    let w3 = open_on(&mut wm, ws2, 3, "w3");
+    wm.dispatch(WmAction::FocusWindow(w1));
+    assert_eq!(wm.seat.active_output, Some(out1));
+    assert_eq!(wm.seat.keyboard_focus, Some(w1));
+
+    // Non-following move (Wayland mode): `w1` moves to `out2` and is remembered in
+    // `seat.output_focus[out2]`, while seat stays on `out1` focused on remaining `w2`.
+    assert!(wm.move_window_to_output_with_follow(w1, out2, false));
+    assert_eq!(wm.window_workspace.get(&w1), Some(&ws2));
+    assert_eq!(wm.seat.active_output, Some(out1));
+    assert_eq!(wm.seat.keyboard_focus, Some(w2));
+    assert_eq!(wm.seat.output_focus.get(&out1), Some(&w2));
+    assert_eq!(wm.seat.output_focus.get(&out2), Some(&w1));
+
+    // When OS later focuses `out2`, `w1` (not old `w3`) receives focus.
+    wm.dispatch(WmAction::FocusOutput(out2));
+    assert_eq!(wm.seat.active_output, Some(out2));
+    assert_eq!(wm.seat.keyboard_focus, Some(w1));
+    assert_ne!(w3, w1);
+
+    // "Move Here" while already active on `out2`: moving `w2` from `out1` onto active `out2`
+    // focuses `w2` immediately even with `follow_focus = false`.
+    assert!(wm.move_window_to_output_with_follow(w2, out2, false));
+    assert_eq!(wm.seat.active_output, Some(out2));
+    assert_eq!(wm.seat.keyboard_focus, Some(w2));
+}

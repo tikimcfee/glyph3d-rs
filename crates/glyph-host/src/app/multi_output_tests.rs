@@ -16,6 +16,7 @@ use term_session::{NsState, Snapshot, TermInfo};
 use winit::dpi::PhysicalPosition;
 use winit::event::WindowEvent;
 
+use super::boot::sanitize_output_name;
 use super::control::tests::{private_dir, test_app};
 use super::input::{ZoomAction, ZoomTargetKind};
 use super::terminals::group_key;
@@ -24,8 +25,9 @@ use crate::context_menu::{MenuAction, MenuTarget};
 use crate::dock::DockConfig;
 use crate::providers::{ExternalRingProvider, HostProvider};
 use crate::state_store::{
-    dedup_and_cap_saved_outputs, validate_restored_window_position, MonitorRect, SavedOutputState,
-    MAX_RESTORED_OUTPUTS, STAGE_STATE_VERSION,
+    dedup_and_cap_saved_outputs, physical_monitor_to_logical, physical_pos_to_logical,
+    validate_restored_window_position, MonitorRect, SavedOutputState, MAX_RESTORED_OUTPUTS,
+    STAGE_STATE_VERSION,
 };
 
 fn read_json(path: &Path) -> serde_json::Value {
@@ -184,25 +186,42 @@ fn primary_vs_secondary_dock_persistence_and_live_config_reload_semantics() {
     app.apply_watched_config_text(initial_cfg, true);
     app.autosave.mark_saved();
 
-    // 1. Primary dock commit patches `stage.json`, updates `live_config.dock`, and does NOT dirty
-    //    `state.json` (preserving single-output persistence contract).
-    let mut primary_cfg = app.dock_config_for(out1).clone();
-    primary_cfg.width = 280.0;
-    app.dock_for_mut(out1)
-        .unwrap()
-        .set_config(primary_cfg.clone());
+    // 1. Opus probe D2: two windows, secondary never touched; toggling minimap on primary updates
+    //    `stage.json` without dirtying `state.json`, does NOT mark secondary customized, saves
+    //    `dock: None` for both outputs, and lets untouched secondary follow a later Settings /
+    //    `stage.json` dock reload.
+    app.dock_for_mut(out1).unwrap().toggle_minimap();
     app.commit_dock_config_for(out1);
     assert!(
         !app.autosave.is_dirty(),
         "primary dock commit must not dirty state.json"
     );
-    assert_eq!(app.live_config.dock.width, 280.0);
-    assert_eq!(read_json(&config_path)["dock"]["width"], 280.0);
-    // Un-customized secondary still retains its own controller until live config changes.
-    assert_eq!(app.dock_config_for(out2).width, DockConfig::default().width);
+    assert!(!app.live_config.dock.minimap_visible);
+    assert_eq!(read_json(&config_path)["dock"]["minimap_visible"], false);
+    assert!(
+        !app.outputs[&out2].dock_customized,
+        "primary dock commit must not mark untouched secondary customized"
+    );
+    let saved_before_sec = app.build_stage_state();
+    assert!(saved_before_sec.outputs[0].dock.is_none());
+    assert!(
+        saved_before_sec.outputs[1].dock.is_none(),
+        "untouched secondary must save dock: None instead of a spurious override"
+    );
 
-    // 2. Secondary dock commit does NOT mutate `live_config.dock` or write `stage.json`, and DOES
-    //    dirty `state.json` so `SavedOutputState` persists.
+    let mut next_default = app.live_config.clone();
+    next_default.dock.width = 280.0;
+    app.apply_live_config_inner(next_default, false, false)
+        .expect("apply live default width 280");
+    assert_eq!(app.dock_config_for(out1).width, 280.0);
+    assert_eq!(
+        app.dock_config_for(out2).width,
+        280.0,
+        "untouched secondary must continue following stage.json / Settings dock changes"
+    );
+
+    // 2. Secondary dock commit sets `dock_customized = true`, does NOT mutate `live_config.dock`
+    //    or write `stage.json`, and DOES dirty `state.json` so `SavedOutputState` persists.
     let stage_json_before = std::fs::read(&config_path).expect("read stage.json");
     let mut secondary_cfg = app.dock_config_for(out2).clone();
     secondary_cfg.side = DockSide::Right;
@@ -212,6 +231,7 @@ fn primary_vs_secondary_dock_persistence_and_live_config_reload_semantics() {
         .unwrap()
         .set_config(secondary_cfg.clone());
     app.commit_dock_config_for(out2);
+    assert!(app.outputs[&out2].dock_customized);
     assert!(
         app.autosave.is_dirty(),
         "secondary dock commit must dirty state.json"
@@ -226,36 +246,31 @@ fn primary_vs_secondary_dock_persistence_and_live_config_reload_semantics() {
         "secondary dock commit must not write stage.json"
     );
 
-    // 3. `apply_live_config_inner` with a changed default dock updates un-customized outputs
-    //    (out1 matches `prev_default`) while leaving customized secondary `out2` untouched.
-    let mut next_cfg = app.live_config.clone();
-    next_cfg.dock.width = 300.0;
-    app.apply_live_config_inner(next_cfg, false, false)
-        .expect("apply live config");
-    assert_eq!(
-        app.dock_config_for(out1).width,
-        300.0,
-        "un-customized primary updates to new default dock"
-    );
-    assert_eq!(
-        app.dock_config_for(out2),
-        &secondary_cfg,
-        "customized secondary stays untouched on default dock reload"
-    );
-
-    // 4. When Settings is anchored on customized `out2`, applying a dock edit DOES update `out2`.
+    // 3. Opus probe D1: Settings anchored on customized secondary `out2` (`side=Right`,
+    //    `collapsed=true`), applying a global `dock.width += 30` edit updates un-customized
+    //    `out1` while leaving customized `out2`'s `side`, `collapsed`, and `width` intact!
     app.settings.open();
     app.modal_outputs.settings = Some(out2);
     let mut next_from_settings = app.live_config.clone();
-    next_from_settings.dock.width = 310.0;
+    next_from_settings.dock.width += 30.0;
     app.apply_live_config_inner(next_from_settings, false, false)
-        .expect("apply from settings on out2");
+        .expect("apply dock width edit while Settings is on out2");
     assert_eq!(app.dock_config_for(out1).width, 310.0);
     assert_eq!(
-        app.dock_config_for(out2).width,
-        310.0,
-        "settings owner output receives explicit Settings dock edits even when customized"
+        app.dock_config_for(out2),
+        &secondary_cfg,
+        "Settings dock edit must never overwrite customized secondary side/collapsed/width"
     );
+
+    // 4. J3: closing original primary `out1` promotes `out2` to sole primary; a subsequent
+    //    global config reload updates the sole surviving output cleanly and clears `dock_customized`.
+    app.forget_output(out1);
+    let mut promoted_cfg = app.live_config.clone();
+    promoted_cfg.dock.width = 295.0;
+    app.apply_live_config_inner(promoted_cfg, false, false)
+        .expect("apply on promoted sole output");
+    assert_eq!(app.dock_config_for(out2).width, 295.0);
+    assert!(!app.outputs[&out2].dock_customized);
 }
 
 #[test]
@@ -664,6 +679,7 @@ fn multi_output_state_round_trip_position_validation_and_index_advancement() {
         d2.set_group_fold("agents".to_owned(), true);
         d2.toggle_machine_collapsed("peer-a");
     }
+    app.commit_dock_config_for(out2);
     app.dock_for_mut(out1)
         .unwrap()
         .set_group_fold("default".to_owned(), true);
@@ -733,4 +749,158 @@ fn multi_output_state_round_trip_position_validation_and_index_advancement() {
         "next_output_index must advance past max restored 'output-4', got {}",
         app2.next_output_index
     );
+}
+
+#[test]
+fn wayland_non_raising_backend_prevents_seat_vs_os_focus_split_brain() {
+    let dir = private_dir("trkc-wayland-focus");
+    let (mut app, out1, out2) = setup_two_outputs(&dir.0);
+    app.screens.set_test_can_raise_os_window(Some(false));
+    assert!(!app.screens.can_raise_os_window());
+
+    let (w1, _s1) = open_ring_window_on(&mut app, out1, "w1-moving");
+    let (w1b, _s1b) = open_ring_window_on(&mut app, out1, "w1-stay");
+    let (w2, _s2) = open_ring_window_on(&mut app, out2, "w2-other");
+    app.drain_wm_effects();
+
+    // OS focuses Window 1 and focuses `w1`.
+    app.on_focus_gained(out1);
+    app.dispatch_wm_action(WmAction::FocusWindow(w1));
+    app.drain_wm_effects();
+    assert_eq!(app.wm.seat.active_output, Some(out1));
+    assert_eq!(app.wm.seat.keyboard_focus, Some(w1));
+
+    // 1. `Mod+Shift+M` (`MoveFocusedToOutput`) on Wayland moves `w1` to `out2`, records
+    //    `seat.output_focus[out2] = Some(w1)`, requests attention on `out2`, and keeps
+    //    `seat.active_output == Some(out1)` + keyboard focus on remaining `w1b` (zero split-brain!).
+    app.dispatch_wm_action(WmAction::MoveFocusedToOutput { forward: true });
+    app.drain_wm_effects();
+    assert_eq!(app.output_of_window(w1), Some(out2));
+    assert_eq!(app.wm.seat.output_focus.get(&out2), Some(&w1));
+    assert_eq!(app.wm.seat.active_output, Some(out1));
+    assert_eq!(app.wm.seat.keyboard_focus, Some(w1b));
+    assert_eq!(app.screens.focus_requests(out2), 0);
+    assert_eq!(app.screens.attention_requests(out2), 1);
+
+    // 2. `FocusNextOutput` on Wayland does NOT split `seat.active_output` away from `out1`;
+    //    instead it requests attention on `out2` and posts a helpful status notice.
+    app.dispatch_wm_action(WmAction::FocusNextOutput { forward: true });
+    app.drain_wm_effects();
+    assert_eq!(app.wm.seat.active_output, Some(out1));
+    assert_eq!(app.wm.seat.keyboard_focus, Some(w1b));
+    assert_eq!(app.screens.attention_requests(out2), 2);
+    let notice = app.diagnostics.notice().expect("Wayland switch notice");
+    assert!(
+        notice.0.contains("output-2"),
+        "expected target output name in notice: {notice:?}"
+    );
+
+    // 3. Clicking a remote-output dock entry (`focus_and_raise(w2)`) keeps seat focus on `out1`,
+    //    remembers `w2` on `out2`, and requests attention on `out2`.
+    app.focus_and_raise(w2);
+    app.drain_wm_effects();
+    assert_eq!(app.wm.seat.active_output, Some(out1));
+    assert_eq!(app.wm.seat.keyboard_focus, Some(w1b));
+    assert_eq!(app.wm.seat.output_focus.get(&out2), Some(&w2));
+    assert_eq!(app.screens.attention_requests(out2), 3);
+
+    // 4. Right-click "Move Here" (`MoveWindowToOutput` onto the ALREADY OS-focused `out1`) moves
+    //    `w2` into `out1` and focuses it immediately in `out1`.
+    app.dispatch_wm_action(WmAction::MoveWindowToOutput {
+        window: w2,
+        output: out1,
+    });
+    app.drain_wm_effects();
+    assert_eq!(app.output_of_window(w2), Some(out1));
+    assert_eq!(app.wm.seat.active_output, Some(out1));
+    assert_eq!(app.wm.seat.keyboard_focus, Some(w2));
+
+    // 5. When the Wayland compositor delivers a genuine `Focused(true)` on `out2`, `on_focus_gained`
+    //    switches seat to `out2` and focuses `w1` cleanly.
+    app.on_focus_gained(out2);
+    assert_eq!(app.wm.seat.active_output, Some(out2));
+    assert_eq!(app.wm.seat.keyboard_focus, Some(w1));
+}
+
+#[test]
+fn mixed_dpi_logical_position_conversion_and_validation_round_trip() {
+    // Built-in 2x Retina (3024x1964 physical = 1512x982 logical) beside 1x external monitor
+    // (2560x1440 physical = 2560x1440 logical starting at logical x = 1512).
+    let retina = physical_monitor_to_logical((0, 0), (3024, 1964), 2.0);
+    assert_eq!(
+        retina,
+        MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1512,
+            height: 982,
+        }
+    );
+    let external = physical_monitor_to_logical((1512, 0), (2560, 1440), 1.0);
+    assert_eq!(
+        external,
+        MonitorRect {
+            x: 1512,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        }
+    );
+    let monitors = vec![retina, external];
+
+    // Window saved on 1x external at logical (2000, 100) stays at (2000, 100) — never halved!
+    let ext_pos = physical_pos_to_logical((2000, 100), 1.0);
+    assert_eq!(ext_pos, (2000, 100));
+    assert_eq!(
+        validate_restored_window_position(ext_pos, (1280, 800), &monitors),
+        Some((2000, 100))
+    );
+
+    // Window saved on 2x Retina at physical (240, 180) converts to logical (120, 90).
+    let retina_pos = physical_pos_to_logical((240, 180), 2.0);
+    assert_eq!(retina_pos, (120, 90));
+    assert_eq!(
+        validate_restored_window_position(retina_pos, (1200, 760), &monitors),
+        Some((120, 90))
+    );
+
+    // `WindowEvent::Moved` on a 2x output converts physical position to logical coordinates.
+    let dir = private_dir("trkc-mixed-dpi-moved");
+    let (mut app, out1, _out2) = setup_two_outputs(&dir.0);
+    app.wm.outputs.get_mut(&out1).unwrap().scale_factor = 2.0;
+    app.autosave.mark_saved();
+    app.handle_window_event_for_output(
+        None,
+        None,
+        out1,
+        WindowEvent::Moved(PhysicalPosition::new(400, 300)),
+    );
+    assert_eq!(app.outputs[&out1].outer_position, Some((200, 150)));
+    assert!(app.autosave.is_dirty());
+}
+
+#[test]
+fn crafted_output_name_and_huge_index_never_hang_or_leak_control_chars() {
+    assert_eq!(
+        sanitize_output_name("  output-2\n\x1b\x00 "),
+        Some("output-2".to_owned())
+    );
+    assert_eq!(sanitize_output_name("\x00\x07\r\n   "), None);
+    let long = "a".repeat(120);
+    assert_eq!(sanitize_output_name(&long).unwrap().chars().count(), 64);
+
+    // A hand-edited state file naming an output `output-18446744073709551615` (`usize::MAX`)
+    // must never hang `next_output_name()`.
+    let dir = private_dir("trkc-crafted-name");
+    let (mut app, _out1, out2) = setup_two_outputs(&dir.0);
+    app.wm.outputs.get_mut(&out2).unwrap().name = format!("output-{}", usize::MAX);
+    app.next_output_index = usize::MAX;
+    app.advance_next_output_index();
+    let allocated = app.next_output_name();
+    assert!(
+        allocated.starts_with("output-"),
+        "expected safe output-N name, got {allocated:?}"
+    );
+    assert_ne!(allocated, format!("output-{}", usize::MAX));
+    assert!(!app.wm.outputs.values().any(|o| o.name == allocated));
 }

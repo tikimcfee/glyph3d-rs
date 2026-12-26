@@ -62,6 +62,7 @@ pub use fleet_client::{record_recent_spawn_model, sanitize_recent_spawn_models, 
 use fleet_client::{MAX_RECENT_SPAWN_HARNESSES, MAX_RECENT_SPAWN_MODELS_PER_HARNESS};
 
 /// Connected display monitor bounds in physical screen coordinates.
+/// Logical monitor bounds (`x`, `y`, `width`, `height`) in logical display points.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MonitorRect {
     pub x: i32,
@@ -70,10 +71,50 @@ pub struct MonitorRect {
     pub height: u32,
 }
 
-/// Validate a persisted OS window `outer_position` against the currently connected monitors.
-/// Returns `Some(pos)` only when at least 64×48 px of the window (with its top edge at or below
-/// the monitor's top edge) intersects at least one live monitor; returns `None` for disconnected
-/// or off-screen coordinates so the OS places the window visibly.
+/// Convert a physical pixel coordinate `(x, y)` to logical display points using `scale_factor`
+/// (matching `winit::dpi::PhysicalPosition::to_logical::<i32>`).
+#[must_use]
+pub fn physical_pos_to_logical(pos: (i32, i32), scale_factor: f64) -> (i32, i32) {
+    let s = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    (
+        (f64::from(pos.0) / s).round() as i32,
+        (f64::from(pos.1) / s).round() as i32,
+    )
+}
+
+/// Convert a physical monitor rect `(pos, size)` to logical display points using that monitor's
+/// `scale_factor` so mixed-DPI multi-monitor setups (e.g. 2x Retina + 1x external on macOS)
+/// validate and restore window positions in one consistent logical coordinate space.
+#[must_use]
+pub fn physical_monitor_to_logical(
+    pos: (i32, i32),
+    size: (u32, u32),
+    scale_factor: f64,
+) -> MonitorRect {
+    let s = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let (x, y) = physical_pos_to_logical(pos, s);
+    let width = (f64::from(size.0) / s).round().max(1.0) as u32;
+    let height = (f64::from(size.1) / s).round().max(1.0) as u32;
+    MonitorRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// Validate a persisted OS window logical `outer_position` against the currently connected
+/// logical monitor rects. Returns `Some(pos)` only when at least 64×48 logical px of the window
+/// (with its top edge at or below the monitor's top edge) intersects at least one live monitor;
+/// returns `None` for disconnected or off-screen coordinates so the OS places the window visibly.
 #[must_use]
 pub fn validate_restored_window_position(
     pos: (i32, i32),

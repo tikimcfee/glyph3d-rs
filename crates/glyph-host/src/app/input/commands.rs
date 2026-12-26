@@ -16,12 +16,98 @@ use crate::providers::repo_scene::resolve_default_repo_dir;
 use crate::providers::HostProvider;
 
 impl StageApp {
+    fn notify_wayland_output_switch(&mut self, target_out: OutputId) {
+        let name = self
+            .wm
+            .outputs
+            .get(&target_out)
+            .map_or_else(|| format!("output-{}", target_out.0), |o| o.name.clone());
+        let _ = self.screens.request_attention_for_output(target_out);
+        let msg = format!("Switch to {name} via OS window switcher (or right-click 'Move Here')");
+        self.record_diagnostic_notice(
+            "info",
+            "wm",
+            format!("SWITCH: {name}"),
+            msg,
+            NOTICE_ACTION_WARN_COLOR,
+        );
+        self.screens.mark_redraw_all();
+    }
+
     /// Dispatch a `WmAction`, intercepting user close requests on live Wayland windows so
     /// clients that refuse close (e.g. a "Save changes?" prompt) remain visible and interactive
     /// until the client actually closes its toplevel.
+    ///
+    /// On backends that cannot programmatically raise OS windows (Wayland, where winit's
+    /// `focus_window()` is a no-op), cross-output moves keep seat focus on the OS-focused source
+    /// window (`follow_focus = false`) and cross-output focus switches request user attention +
+    /// show a notice instead of splitting `seat.active_output` away from the OS-focused window.
     pub(in crate::app) fn dispatch_wm_action(&mut self, action: WmAction) {
         if self.request_graceful_close(&action).is_some() {
             return;
+        }
+        if !self.screens.can_raise_os_window() {
+            match action {
+                WmAction::MoveWindowToOutput { window, output } => {
+                    if self
+                        .wm
+                        .move_window_to_output_with_follow(window, output, false)
+                    {
+                        self.animator.snap_window(&self.wm, window);
+                        if self.wm.seat.active_output != Some(output) {
+                            let _ = self.screens.request_attention_for_output(output);
+                        }
+                        self.mark_state_dirty();
+                    }
+                    return;
+                }
+                WmAction::MoveFocusedToOutput { forward } => {
+                    let moved_win = self.wm.seat.keyboard_focus;
+                    if self.wm.move_focused_to_output_with_follow(forward, false) {
+                        if let Some(w) = moved_win {
+                            self.animator.snap_window(&self.wm, w);
+                            if let Some(dest) = self.output_of_window(w) {
+                                if self.wm.seat.active_output != Some(dest) {
+                                    let _ = self.screens.request_attention_for_output(dest);
+                                }
+                            }
+                        }
+                        self.mark_state_dirty();
+                    }
+                    return;
+                }
+                WmAction::FocusNextOutput { forward } => {
+                    let ids: Vec<OutputId> = self.wm.outputs.keys().copied().collect();
+                    if ids.len() > 1 {
+                        let cur = self.app_os_focused_output.or(self.wm.seat.active_output);
+                        let target_out = match cur.and_then(|c| ids.iter().position(|&id| id == c))
+                        {
+                            Some(idx) if forward => ids[(idx + 1) % ids.len()],
+                            Some(idx) => ids[(idx + ids.len() - 1) % ids.len()],
+                            None => ids[0],
+                        };
+                        if cur != Some(target_out) {
+                            self.notify_wayland_output_switch(target_out);
+                        }
+                    }
+                    return;
+                }
+                WmAction::FocusWindow(win_id) => {
+                    let cur_out = self.app_os_focused_output.or(self.wm.seat.active_output);
+                    if let Some(win_out) = self.output_of_window(win_id) {
+                        if cur_out.is_some_and(|c| c != win_out) {
+                            if self.wm.outputs.get(&win_out).is_some_and(|o| {
+                                self.wm.window_workspace.get(&win_id) == Some(&o.active_workspace)
+                            }) {
+                                self.wm.seat.output_focus.insert(win_out, win_id);
+                            }
+                            self.notify_wayland_output_switch(win_out);
+                            return;
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         let cross_output_moved = match action {
             WmAction::MoveWindowToOutput { window, .. } => Some(window),
@@ -52,7 +138,7 @@ impl StageApp {
                 if self.app_os_focused_output.is_some()
                     && self.app_os_focused_output != Some(target_out)
                 {
-                    self.screens.focus_output_window(target_out);
+                    let _ = self.screens.focus_output_window(target_out);
                 }
             }
         }
@@ -81,6 +167,15 @@ impl StageApp {
 
     /// Focuses window `win_id`, raising it when it floats.
     pub(in crate::app) fn focus_and_raise(&mut self, win_id: WindowId) {
+        if !self.screens.can_raise_os_window() {
+            let cur_out = self.app_os_focused_output.or(self.wm.seat.active_output);
+            if let Some(win_out) = self.output_of_window(win_id) {
+                if cur_out.is_some_and(|c| c != win_out) {
+                    self.dispatch_wm_action(WmAction::FocusWindow(win_id));
+                    return;
+                }
+            }
+        }
         self.dispatch_wm_action(WmAction::FocusWindow(win_id));
         if self.wm.is_floating_window(win_id) {
             self.dispatch_wm_action(WmAction::RaiseFloating(win_id));

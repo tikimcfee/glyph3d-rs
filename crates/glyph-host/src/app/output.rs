@@ -87,7 +87,12 @@ pub(super) struct OutputState {
     pub(super) hud: OutputHudIds,
     /// Per-output dock sidebar controller (config, active tab, smooth scroll, folds, drag).
     pub(super) dock: DockController,
-    /// Last observed physical outer position `(x, y)` of this OS window for persistence.
+    /// Explicit flag recording whether this output has its own secondary dock override (set only
+    /// when a secondary output commits a dock change or restores a saved `dock: Some(...)`
+    /// override). Never inferred from equality against `live_config.dock`, so primary dock edits
+    /// never detach untouched secondaries and Settings reloads never clobber customized ones.
+    pub(super) dock_customized: bool,
+    /// Last observed logical outer position `(x, y)` of this OS window for persistence.
     pub(super) outer_position: Option<(i32, i32)>,
     /// HUD layers drawn last frame, for pointer hit-testing ahead of the 3D scene.
     pub(super) hit_regions: Vec<HudHitRegion>,
@@ -139,6 +144,7 @@ impl OutputState {
         Self {
             hud,
             dock,
+            dock_customized: false,
             outer_position: None,
             hit_regions: Vec::new(),
             perf_hud: None,
@@ -261,6 +267,7 @@ mod tests {
         OutputState {
             hud,
             dock: DockController::default(),
+            dock_customized: false,
             outer_position: Some((120, 80)),
             hit_regions: vec![HudHitRegion {
                 layer_id: hud.dock,

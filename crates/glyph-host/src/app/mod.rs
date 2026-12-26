@@ -581,6 +581,12 @@ impl StageApp {
         self.wm.outputs.keys().next().copied()
     }
 
+    /// Canonical predicate for whether `output_id` acts as the primary output for `stage.json`
+    /// dock sync and top-level v1 fold mirroring.
+    pub(super) fn is_primary_output(&self, output_id: OutputId) -> bool {
+        self.wm.outputs.len() <= 1 || self.primary_output_id() == Some(output_id)
+    }
+
     /// Borrow `output_id`'s per-output [`DockController`].
     pub(super) fn dock_for(&self, output_id: OutputId) -> Option<&DockController> {
         self.outputs.get(&output_id).map(|o| &o.dock)

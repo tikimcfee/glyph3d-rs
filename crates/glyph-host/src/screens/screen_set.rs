@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use glyph_compose::{StageCamera, STAGE_DEPTH_FORMAT};
 use glyph_gpu::gpu::GpuContext;
 use glyph_wm::OutputId;
-use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
-use winit::window::{Window, WindowId as WinitWindowId};
+use winit::window::{UserAttentionType, Window, WindowId as WinitWindowId};
 
 #[cfg(test)]
 use super::camera::TestOutputCamera;
@@ -149,6 +149,10 @@ pub struct ScreenSet {
     pub(super) test_cameras: HashMap<OutputId, TestOutputCamera>,
     #[cfg(test)]
     pub(super) focus_requests: HashMap<OutputId, usize>,
+    #[cfg(test)]
+    pub(super) attention_requests: HashMap<OutputId, usize>,
+    #[cfg(test)]
+    pub(super) can_raise_override: Option<bool>,
     #[cfg(target_os = "macos")]
     macos_option_as_alt: MacosOptionAsAlt,
     #[cfg(target_os = "macos")]
@@ -181,6 +185,10 @@ impl ScreenSet {
             test_cameras: HashMap::new(),
             #[cfg(test)]
             focus_requests: HashMap::new(),
+            #[cfg(test)]
+            attention_requests: HashMap::new(),
+            #[cfg(test)]
+            can_raise_override: None,
             #[cfg(target_os = "macos")]
             macos_option_as_alt: MacosOptionAsAlt::Both,
             #[cfg(target_os = "macos")]
@@ -326,7 +334,7 @@ impl ScreenSet {
     }
 
     /// Create a new OS window + `wgpu::Surface` + `Depth32Float` target bound to `output_id`,
-    /// optionally placing the window at validated physical `outer_position`.
+    /// optionally placing the window at validated logical `outer_position`.
     #[expect(
         clippy::too_many_arguments,
         reason = "winit window creation requires event_loop, gpu, output id, title, size, optional position, and initial camera"
@@ -348,7 +356,7 @@ impl ScreenSet {
                 f64::from(logical_size.1.max(240)),
             ));
         if let Some((x, y)) = outer_position {
-            attrs = attrs.with_position(PhysicalPosition::new(x, y));
+            attrs = attrs.with_position(LogicalPosition::new(x, y));
         }
         #[cfg(target_os = "macos")]
         let attrs = {
@@ -564,8 +572,34 @@ impl ScreenSet {
         self.draw_states.clear();
     }
 
-    /// Ask the OS window manager to focus/raise `output_id`'s window.
+    /// Whether the active windowing backend supports programmatic OS window raising via
+    /// `Window::focus_window()`. Returns `false` on Wayland (where winit's `focus_window()` is a
+    /// no-op without an activation protocol), `true` on macOS, X11, and headless test doubles
+    /// unless overridden in tests.
+    #[must_use]
+    pub fn can_raise_os_window(&self) -> bool {
+        #[cfg(test)]
+        if let Some(can_raise) = self.can_raise_override {
+            return can_raise;
+        }
+        use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+        for screen in self.screens.values() {
+            if let Ok(handle) = screen.window.display_handle() {
+                if matches!(handle.as_raw(), RawDisplayHandle::Wayland(_)) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Ask the OS window manager to focus/raise `output_id`'s window. Returns `false` when the
+    /// platform backend cannot programmatically raise windows (e.g. Wayland) or `output_id` is
+    /// not registered.
     pub fn focus_output_window(&mut self, output_id: OutputId) -> bool {
+        if !self.can_raise_os_window() {
+            return false;
+        }
         if let Some(screen) = self.screens.get(&output_id) {
             screen.window.focus_window();
             #[cfg(test)]
@@ -582,10 +616,45 @@ impl ScreenSet {
         false
     }
 
+    /// Request informational OS user attention for `output_id` (used on Wayland when a pane moves
+    /// or a cross-window switch is requested without programmatic window-raise support).
+    pub fn request_attention_for_output(&mut self, output_id: OutputId) -> bool {
+        if let Some(screen) = self.screens.get(&output_id) {
+            screen
+                .window
+                .request_user_attention(Some(UserAttentionType::Informational));
+            #[cfg(test)]
+            {
+                *self.attention_requests.entry(output_id).or_insert(0) += 1;
+            }
+            return true;
+        }
+        #[cfg(test)]
+        if self.draw_states.contains_key(&output_id) {
+            *self.attention_requests.entry(output_id).or_insert(0) += 1;
+            return true;
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub fn set_test_can_raise_os_window(&mut self, can_raise: Option<bool>) {
+        self.can_raise_override = can_raise;
+    }
+
     #[cfg(test)]
     #[must_use]
     pub fn focus_requests(&self, output_id: OutputId) -> usize {
         self.focus_requests.get(&output_id).copied().unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn attention_requests(&self, output_id: OutputId) -> usize {
+        self.attention_requests
+            .get(&output_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     #[must_use]
