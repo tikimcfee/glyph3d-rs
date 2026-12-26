@@ -378,6 +378,29 @@ cargo test -p glyph-host --test stage_perf -- --ignored --nocapture   # a privat
 - `term-session` decides from data; `terminal_plan.rs`, `app/input/route.rs` and
   `settings/table.rs` are pure and table-tested. Test there first.
 
+**The chrome alone, as pictures.** `glyph_ui::fixtures` (feature `test-support`) holds
+deterministic models of a busy day, and `glyph_ui::gallery` places them in scenes (the dock's
+two tabs, the palette browsing, searching and renaming, the spawn modal, a context menu, title
+bars) where Stage places them, audits them (`audit_draw_list`) and lists every hit box and text
+run in viewport pixels. `crates/glyph-ui/src/gallery/tests.rs` holds every scene, for every
+preset at three sizes, to a clean default audit and to the strict audit's pinned findings. The
+`ui_gallery` example draws the scenes with `glyph-compose` on a headless device: no Stage, no
+window, no `g3d-termd`, no bus.
+
+```sh
+cargo run -p glyph-host --example ui_gallery -- --list
+cargo run -p glyph-host --example ui_gallery -- --no-render --out target/ui-gallery   # no GPU
+cargo glyph gpu-run cargo run -p glyph-host --example ui_gallery -- \
+  --scene all --theme dark,tokyo_night --scale 1,2 --crop --out target/ui-gallery
+```
+
+It writes `<scene>__<theme>__<scale>x[__<label>].png` (with `--crop`, the scene's subject alone
+as `…__crop.png`) and one `manifest.json` with each picture's scene, theme, size, scale, font,
+audits and element table; a later run into the same directory adds to it. `--label` names a
+variant, `--font-family`, `--font-weight` and `--font-px` change the type, so two looks of the
+same scene land side by side. The scenes show fixture data: what a painter draws for it, not
+what a live Stage's state would make of it.
+
 **On a hidden display.** Run Stage inside a virtual KWin session so nothing shows on screen,
 with every path private, then read pixels with `stagectl shot`:
 
