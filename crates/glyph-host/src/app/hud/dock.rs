@@ -18,7 +18,7 @@ use crate::app::{
     collect_dock_surfaces, dock_layer_layout, provider_kind_badge,
     sync_output_dock_and_minimap_layers, ArmedBy, ArmedKillTarget, DockAction, DockLiveAppEntry,
     DockLiveSummary, DockSidebarModel, KeyboardInteractivity, LayerAnchor, LayerZ, Rect2D,
-    StageApp, MACOS_TRAFFIC_LIGHT_INSET_PX,
+    StageApp,
 };
 use crate::dock::DockConfig;
 use crate::input::HostKeyCommand;
@@ -429,6 +429,14 @@ impl StageApp {
         }
     }
 
+    fn dock_traffic_light_inset(&self, output_id: OutputId, dock_cfg: &DockConfig) -> f32 {
+        if cfg!(target_os = "macos") && dock_cfg.side == glyph_ui::DockSide::Left {
+            self.screens.traffic_light_inset_for(output_id)
+        } else {
+            0.0
+        }
+    }
+
     pub(super) fn compute_dock_cache_key(
         &self,
         out: &glyph_wm::Output,
@@ -485,6 +493,7 @@ impl StageApp {
             fleet_enabled: self.fleet.is_enabled(),
             config_gen: self.config_gen,
             plugin_gen: self.ui_plugins.plugin_gen(),
+            traffic_light_inset_bits: self.dock_traffic_light_inset(output_id, dock_cfg).to_bits(),
             notice_sig,
             wm_and_dock_sig: h.finish(),
         }
@@ -605,13 +614,7 @@ impl StageApp {
             show_hidden_terminals: dock_cfg.show_hidden_terminals,
             hidden_terminal_count,
             group_sort_label: dock_cfg.group_sort.label().to_owned(),
-            traffic_light_inset: if cfg!(target_os = "macos")
-                && dock_cfg.side == glyph_ui::DockSide::Left
-            {
-                MACOS_TRAFFIC_LIGHT_INSET_PX
-            } else {
-                0.0
-            },
+            traffic_light_inset: self.dock_traffic_light_inset(output_id, dock_cfg),
             moving: self.dock.is_moving(),
             resizing: self.dock.is_resizing(),
             active_tab,

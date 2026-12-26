@@ -15,10 +15,14 @@ impl WmState {
                     return;
                 };
                 if let Some(ws) = self.workspaces.get_mut(&ws_id) {
-                    if action == WmAction::FocusFirst {
-                        ws.layout.focus_first();
+                    let prev = ws.layout.active_window();
+                    let next = if action == WmAction::FocusFirst {
+                        ws.layout.focus_first()
                     } else {
-                        ws.layout.focus_last();
+                        ws.layout.focus_last()
+                    };
+                    if next != prev {
+                        ws.full_width_restore = None;
                     }
                 }
                 let focus_fx = self.focus_layout_active_deferred(ws_id);
@@ -27,12 +31,22 @@ impl WmState {
             }
             WmAction::MoveDir(dir) => self.move_dir(dir),
             WmAction::ConsumeOrExpel(side) => {
-                self.with_focused_layout(|ws, _| ws.layout.consume_or_expel(side));
+                self.with_focused_layout(|ws, _| {
+                    let changed = ws.layout.consume_or_expel(side);
+                    if changed {
+                        ws.full_width_restore = None;
+                    }
+                    changed
+                });
             }
             WmAction::PivotWindow { dir } => self.pivot_window(dir),
             WmAction::ResizeColumnSeam { left_col, delta_px } => {
                 self.with_active_layout_unpresented(|ws, input| {
-                    ws.layout.resize_column_seam(left_col, delta_px, input)
+                    let changed = ws.layout.resize_column_seam(left_col, delta_px, input);
+                    if changed {
+                        ws.full_width_restore = None;
+                    }
+                    changed
                 });
             }
             WmAction::ResizeStackSeam {
@@ -60,17 +74,27 @@ impl WmState {
                 self.resize_focused_coupled(dx_px, dy_px);
             }
             WmAction::EqualizeSplits => {
-                self.with_active_layout_unpresented(|ws, input| ws.layout.equalize_splits(input));
+                self.with_active_layout_unpresented(|ws, input| {
+                    let changed = ws.layout.equalize_splits(input);
+                    if changed {
+                        ws.full_width_restore = None;
+                    }
+                    changed
+                });
             }
             WmAction::CycleWidthPreset { forward } => {
-                self.with_focused_layout(|ws, input| ws.layout.cycle_width_preset(forward, input));
+                self.with_focused_layout(|ws, input| {
+                    let changed = ws.layout.cycle_width_preset(forward, input);
+                    if changed {
+                        ws.full_width_restore = None;
+                    }
+                    changed
+                });
             }
             WmAction::CycleHeightPreset { forward } => {
                 self.with_focused_layout(|ws, input| ws.layout.cycle_height_preset(forward, input));
             }
-            WmAction::ToggleFullWidth => {
-                self.with_focused_layout(|ws, _| ws.layout.toggle_full_width());
-            }
+            WmAction::ToggleFullWidth => self.toggle_full_width(),
             WmAction::ToggleTabbed => {
                 self.with_focused_layout(|ws, _| ws.layout.toggle_tabbed());
             }
@@ -322,6 +346,9 @@ impl WmState {
         }
         ws.layout.focus_window(id);
         if ws.layout.resize_focused_coupled(dx_px, dy_px, input) {
+            if dx_px.abs() > 0.0 {
+                ws.full_width_restore = None;
+            }
             self.after_change(ws_id, true);
         }
     }
@@ -352,7 +379,11 @@ impl WmState {
                 return;
             };
             ws.layout.focus_window(id);
-            ws.layout.pivot_window(dir, input)
+            let outcome = ws.layout.pivot_window(dir, input);
+            if outcome == PivotOutcome::Pivoted {
+                ws.full_width_restore = None;
+            }
+            outcome
         };
         match outcome {
             PivotOutcome::Pivoted => {
@@ -405,6 +436,20 @@ impl WmState {
         }
         match ws.layout.focus_dir(dir) {
             FocusResult::Moved(id) => {
+                match dir {
+                    Direction::Left | Direction::Right => {
+                        ws.full_width_restore = None;
+                    }
+                    Direction::Up | Direction::Down => {
+                        if let Some(restore) = ws.full_width_restore.as_mut() {
+                            if ws.layout.is_window_full_width(id) {
+                                restore.window = id;
+                            } else {
+                                ws.full_width_restore = None;
+                            }
+                        }
+                    }
+                }
                 let focus_fx = self.update_focus_state(Some(id));
                 self.after_change(ws_id, true);
                 self.push_effect_opt(focus_fx);
@@ -456,6 +501,9 @@ impl WmState {
         };
         ws.layout.focus_window(id);
         if ws.layout.move_dir(dir) {
+            if matches!(dir, Direction::Left | Direction::Right) {
+                ws.full_width_restore = None;
+            }
             self.after_change(ws_id, true);
             return;
         }
@@ -476,6 +524,7 @@ impl WmState {
         }
         let input = self.layout_input(output);
         if let Some(ws) = self.workspaces.get_mut(&to) {
+            ws.full_width_restore = None;
             ws.layout.drop_window(id, pt, input);
         }
         self.window_workspace.insert(id, to);

@@ -11,8 +11,8 @@ use glyph_ui::UiDrawList;
 use glyph_wm::{GutterOrientation, HitTarget, OutputId, WindowId, WmAction, WmState};
 
 use super::geometry::{
-    edge_at_local, edge_for_mod_right_press, hits_hud, is_titlebar_button, ray_on_z_plane,
-    FloatingHit, PointerContext,
+    edge_at_local, edge_for_mod_right_press, hits_hud, is_titlebar_button, is_titlebar_drag_handle,
+    ray_on_z_plane, FloatingHit, PointerContext,
 };
 use super::types::{gutter_cursor, DragCursorHint, DragEvent, DragState, GutterClick, ResizeEdge};
 use super::DragController;
@@ -120,7 +120,7 @@ impl DragController {
             };
             if th > 0.0
                 && hit.local.y < th
-                && !is_titlebar_button(deco.title_bars, hit.window, hit.local)
+                && is_titlebar_drag_handle(deco.title_bars, hit.window, hit.local)
             {
                 return DragCursorHint::Grab;
             }
@@ -145,7 +145,7 @@ impl DragController {
                 if !win.flags.fullscreen
                     && deco.titlebar_height > 0.0
                     && local_pos.y < deco.titlebar_height
-                    && !is_titlebar_button(deco.title_bars, win_id, local_pos)
+                    && is_titlebar_drag_handle(deco.title_bars, win_id, local_pos)
                 {
                     return DragCursorHint::Grab;
                 }
@@ -455,7 +455,7 @@ impl DragController {
         {
             return DragEvent::default();
         }
-        if is_titlebar_button(deco.title_bars, win_id, hit.local_pos) {
+        if !is_titlebar_drag_handle(deco.title_bars, win_id, hit.local_pos) {
             return DragEvent::default();
         }
 

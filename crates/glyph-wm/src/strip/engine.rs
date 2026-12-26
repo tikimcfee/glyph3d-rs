@@ -239,10 +239,8 @@ impl LayoutEngine for StripLayout {
         if self.active >= self.columns.len() {
             return false;
         }
-        self.dissolve_column_split_group(self.active);
         let col = &mut self.columns[self.active];
         col.full_width = !col.full_width;
-        col.split_group = None;
         if !col.full_width {
             self.reflow_proportions_to_fill();
         }
@@ -267,10 +265,7 @@ impl LayoutEngine for StripLayout {
         if self.columns[idx].full_width == full {
             return false;
         }
-        self.dissolve_column_split_group(idx);
-        let col = &mut self.columns[idx];
-        col.full_width = full;
-        col.split_group = None;
+        self.columns[idx].full_width = full;
         if !full {
             self.reflow_proportions_to_fill();
         }

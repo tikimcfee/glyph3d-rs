@@ -8,6 +8,33 @@ use glam::Vec3;
 use crate::ids::{OutputId, WindowId, WorkspaceId};
 use crate::layout::{LayoutEngine, LayoutMode};
 
+/// State saved when a window enters fullscreen on a [`Workspace`], restored when leaving it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FullscreenRestore {
+    /// Target strip view offset saved before entering fullscreen.
+    pub saved_view_offset: f32,
+    /// Whether the window was floating before entering fullscreen so leaving fullscreen restores
+    /// it to the floating layer at its preserved rectangle instead of permanently tiling it.
+    pub was_floating: bool,
+    /// Strip content width before entering fullscreen (used to detect layout changes while
+    /// fullscreen so exiting never strands the active column off-screen).
+    pub saved_content_width: f32,
+    /// Whether fullscreen was transferred directly from another presented fullscreen window,
+    /// requiring a visibility refit on exit if the newly active column lies outside
+    /// `saved_view_offset`.
+    pub switched_from_presented: bool,
+}
+
+/// Pre-full-width strip view offset saved when toggling a column to full width (`Cmd+F`),
+/// restored when collapsing that same column back out of full width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FullWidthRestore {
+    /// Window in the column that was expanded to full width.
+    pub window: WindowId,
+    /// Target strip view offset before expanding to full width.
+    pub saved_view_offset: f32,
+}
+
 /// One workspace hosted on an [`crate::output::Output`].
 pub struct Workspace {
     pub id: WorkspaceId,
@@ -32,8 +59,10 @@ pub struct Workspace {
     /// Optional single window filling the output view (ignores struts) while it is the
     /// workspace's active window.
     pub fullscreen_window: Option<WindowId>,
-    /// The target view offset saved on entering fullscreen, restored on leaving it.
-    pub saved_view_offset: Option<f32>,
+    /// Saved pre-fullscreen view offset and floating state, restored on leaving fullscreen.
+    pub fullscreen_restore: Option<FullscreenRestore>,
+    /// Saved pre-full-width view offset for reversible `Cmd+F` zoom-in / zoom-out.
+    pub full_width_restore: Option<FullWidthRestore>,
     /// Floating windows layered above the tiled strip (front-most last).
     pub floating: Vec<WindowId>,
     /// Generic metadata tags (e.g. set by optional upper plugins without polluting WM core).
@@ -53,6 +82,8 @@ impl std::fmt::Debug for Workspace {
             .field("named", &self.named)
             .field("view_offset", &self.view_offset)
             .field("fullscreen_window", &self.fullscreen_window)
+            .field("fullscreen_restore", &self.fullscreen_restore)
+            .field("full_width_restore", &self.full_width_restore)
             .field("floating", &self.floating)
             .field("tags", &self.tags)
             .finish()
@@ -80,10 +111,17 @@ impl Workspace {
             view_offset: 0.0,
             target_view_offset: 0.0,
             fullscreen_window: None,
-            saved_view_offset: None,
+            fullscreen_restore: None,
+            full_width_restore: None,
             floating: Vec::new(),
             tags: BTreeMap::new(),
         }
+    }
+
+    /// Pre-fullscreen view offset recorded when [`Self::fullscreen_window`] entered fullscreen.
+    #[must_use]
+    pub fn saved_view_offset(&self) -> Option<f32> {
+        self.fullscreen_restore.map(|r| r.saved_view_offset)
     }
 
     #[must_use]

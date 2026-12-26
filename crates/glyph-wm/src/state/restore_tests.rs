@@ -39,7 +39,7 @@ fn assert_consistent(s: &WmState, case: &str) {
         for v in [
             Some(ws.view_offset),
             Some(ws.target_view_offset),
-            ws.saved_view_offset,
+            ws.saved_view_offset(),
         ] {
             assert!(v.is_none_or(f32::is_finite), "{case}: view offset {v:?}");
         }

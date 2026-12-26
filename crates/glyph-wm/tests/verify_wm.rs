@@ -467,6 +467,7 @@ struct SlotState {
     ws: u8, // 0 or 1
     floating: bool,
     fullscreen: bool,
+    was_floating: bool,
     resizing: bool,
 }
 
@@ -476,6 +477,7 @@ impl SlotState {
         ws: 0,
         floating: false,
         fullscreen: false,
+        was_floating: false,
         resizing: false,
     };
 }
@@ -608,6 +610,7 @@ impl Model<WmKernelState, WmKernelAct> for WmKernelModel {
                     ws: next.active_ws,
                     floating: false,
                     fullscreen: false,
+                    was_floating: false,
                     resizing: false,
                 };
                 next.ws_active[next.active_ws as usize] = Some(slot);
@@ -644,6 +647,7 @@ impl Model<WmKernelState, WmKernelAct> for WmKernelModel {
                 next.slots[slot as usize].floating = becoming_float;
                 if becoming_float {
                     next.slots[slot as usize].fullscreen = false;
+                    next.slots[slot as usize].was_floating = false;
                 }
                 // When toggling the only tiled window to floating, `ws_active` tracks the active
                 // window (which remains `slot` if no other tiled window exists, or the remaining
@@ -661,17 +665,28 @@ impl Model<WmKernelState, WmKernelAct> for WmKernelModel {
                 if becoming_fs {
                     for sl in &mut next.slots {
                         if sl.present && sl.ws == next.active_ws {
+                            if sl.fullscreen && sl.was_floating {
+                                sl.floating = true;
+                            }
                             sl.fullscreen = false;
+                            sl.was_floating = false;
                             if sl.resizing {
                                 sl.resizing = false;
                             }
                         }
                     }
+                    next.slots[slot as usize].was_floating = cur.floating;
                     next.slots[slot as usize].floating = false;
                     next.slots[slot as usize].fullscreen = true;
                     next.ws_active[next.active_ws as usize] = Some(slot);
                 } else {
                     next.slots[slot as usize].fullscreen = false;
+                    if cur.was_floating {
+                        next.slots[slot as usize].floating = true;
+                        next.slots[slot as usize].was_floating = false;
+                        next.ws_active[next.active_ws as usize] =
+                            Self::fallback_focus(&next.slots, next.active_ws, Some(slot));
+                    }
                 }
                 Some(next)
             }
@@ -729,11 +744,14 @@ impl Model<WmKernelState, WmKernelAct> for WmKernelModel {
             }
         }
         for sl in &s.slots {
-            if !sl.present && (sl.floating || sl.fullscreen || sl.resizing) {
+            if !sl.present && (sl.floating || sl.fullscreen || sl.was_floating || sl.resizing) {
                 out.push(FailureId::custom("slot", "ghost_flags_on_closed_slot"));
             }
             if sl.present && sl.floating && sl.fullscreen {
                 out.push(FailureId::custom("fullscreen", "fullscreen_floating"));
+            }
+            if sl.present && sl.was_floating && !sl.fullscreen {
+                out.push(FailureId::custom("fullscreen", "dangling_was_floating"));
             }
         }
     }
@@ -835,11 +853,16 @@ impl RealWmSut {
                 let win = &self.wm.windows[&wid];
                 let ws_id = self.wm.window_workspace[&wid];
                 let remembered_fs = self.wm.workspaces[&ws_id].fullscreen_window == Some(wid);
+                let was_floating = remembered_fs
+                    && self.wm.workspaces[&ws_id]
+                        .fullscreen_restore
+                        .is_some_and(|r| r.was_floating);
                 *slot_out = SlotState {
                     present: true,
                     ws: u8::from(ws_id == self.ws_ids[1]),
                     floating: win.flags.floating,
                     fullscreen: remembered_fs,
+                    was_floating,
                     resizing: win.flags.resizing,
                 };
             }
@@ -1304,7 +1327,7 @@ fn exiting_fullscreen_restores_saved_scrolled_view_offset() {
 
     wm.set_window_fullscreen(ids[0], true);
     assert_eq!(wm.workspaces[&ws0].fullscreen_window, Some(ids[0]));
-    assert_eq!(wm.workspaces[&ws0].saved_view_offset, Some(saved_far));
+    assert_eq!(wm.workspaces[&ws0].saved_view_offset(), Some(saved_far));
     assert!(
         (wm.workspaces[&ws0].target_view_offset - saved_far).abs() > 100.0,
         "fullscreening w1 should shift target_view_offset away from saved_far ({} vs {saved_far})",
@@ -1313,7 +1336,7 @@ fn exiting_fullscreen_restores_saved_scrolled_view_offset() {
 
     wm.dispatch(WmAction::ToggleFullscreen);
     assert_eq!(wm.workspaces[&ws0].fullscreen_window, None);
-    assert_eq!(wm.workspaces[&ws0].saved_view_offset, None);
+    assert_eq!(wm.workspaces[&ws0].saved_view_offset(), None);
     assert!(
         (wm.workspaces[&ws0].target_view_offset - saved_far).abs() < 1e-4,
         "ToggleFullscreen exit must restore target_view_offset to {saved_far}, got {}",
@@ -1335,7 +1358,7 @@ fn exiting_fullscreen_restores_saved_scrolled_view_offset() {
 
     wm.dispatch(WmAction::ToggleFullscreen);
     assert_eq!(wm.workspaces[&ws0].fullscreen_window, Some(ids[2]));
-    assert_eq!(wm.workspaces[&ws0].saved_view_offset, Some(saved_mid));
+    assert_eq!(wm.workspaces[&ws0].saved_view_offset(), Some(saved_mid));
 
     wm.dispatch(WmAction::FocusWindow(ids[0]));
     assert!(
@@ -1345,7 +1368,7 @@ fn exiting_fullscreen_restores_saved_scrolled_view_offset() {
 
     wm.set_window_fullscreen(ids[2], false);
     assert_eq!(wm.workspaces[&ws0].fullscreen_window, None);
-    assert_eq!(wm.workspaces[&ws0].saved_view_offset, None);
+    assert_eq!(wm.workspaces[&ws0].saved_view_offset(), None);
     assert!(
         (wm.workspaces[&ws0].target_view_offset - saved_mid).abs() < 1e-4,
         "set_window_fullscreen(false) must restore target_view_offset to {saved_mid}, got {}",

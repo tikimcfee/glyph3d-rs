@@ -43,6 +43,7 @@ pub(super) struct DockCacheKey {
     pub(super) fleet_enabled: bool,
     pub(super) config_gen: u64,
     pub(super) plugin_gen: u64,
+    pub(super) traffic_light_inset_bits: u32,
     pub(super) notice_sig: Option<(String, [u32; 4])>,
     pub(super) wm_and_dock_sig: u64,
 }

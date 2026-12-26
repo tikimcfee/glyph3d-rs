@@ -12,7 +12,7 @@ use term_cells::Screen;
 
 use crate::app::links::rgba_f32_to_u32;
 use crate::app::terminals::local_terminal_badge_with_view;
-use crate::app::{StageApp, MACOS_TRAFFIC_LIGHT_INSET_PX};
+use crate::app::StageApp;
 use crate::providers::HostProvider;
 
 /// One rendered HUD layer ready for composition and hit-region sharing.
@@ -77,6 +77,8 @@ struct TitleBarFrameContext {
     config_gen: u64,
     plugin_gen: u64,
     dock_occludes_traffic_lights: bool,
+    traffic_light_inset: f32,
+    traffic_light_band_height: f32,
     flat_ortho_camera: Option<OrthoCameraView>,
 }
 
@@ -86,12 +88,18 @@ impl TitleBarFrameContext {
         transform: glyph_wm::Transform3D,
         bounds: glyph_wm::Bounds3D,
     ) -> f32 {
-        if !self.dock_occludes_traffic_lights {
+        if !self.dock_occludes_traffic_lights
+            || !self.traffic_light_inset.is_finite()
+            || self.traffic_light_inset <= 0.0
+        {
             return 0.0;
         }
         let Some(cam) = self.flat_ortho_camera else {
             return 0.0;
         };
+        if !cam.zoom.is_finite() || cam.zoom <= 1e-4 {
+            return 0.0;
+        }
         let (vw, vh) = cam.logical_size;
         // `transform.translation` is the window's top-left corner in Stage world space
         // (+X right, +Y up). Project via the output's ortho camera so workspace grid origins,
@@ -99,8 +107,15 @@ impl TitleBarFrameContext {
         let screen_x = vw * 0.5 + (transform.translation.x - cam.target.x) * cam.zoom;
         let screen_y = vh * 0.5 - (transform.translation.y - cam.target.y) * cam.zoom;
         let screen_w = bounds.width * cam.zoom;
-        if screen_y < 36.0 && screen_x < MACOS_TRAFFIC_LIGHT_INSET_PX && screen_x + screen_w > 0.0 {
-            (MACOS_TRAFFIC_LIGHT_INSET_PX - screen_x).clamp(0.0, MACOS_TRAFFIC_LIGHT_INSET_PX)
+        let inset_px = self.traffic_light_inset;
+        let band_h = self.traffic_light_band_height.max(0.0);
+        if screen_y < band_h && screen_x < inset_px && screen_x + screen_w > 0.0 {
+            let screen_overlap = (inset_px - screen_x).max(0.0);
+            if (cam.zoom - 1.0).abs() <= f32::EPSILON {
+                screen_overlap
+            } else {
+                screen_overlap / cam.zoom
+            }
         } else {
             0.0
         }
@@ -225,6 +240,8 @@ impl StageApp {
             plugin_gen: self.ui_plugins.plugin_gen(),
             dock_occludes_traffic_lights: cfg!(target_os = "macos")
                 && (dock_cfg.collapsed || dock_cfg.side != glyph_ui::DockSide::Left),
+            traffic_light_inset: self.screens.traffic_light_inset_for(output_id),
+            traffic_light_band_height: self.screens.traffic_light_band_height(),
             flat_ortho_camera: self
                 .wm
                 .outputs
@@ -622,4 +639,79 @@ pub(in crate::app) fn apply_terminal_color_overrides(
         *rg = rg.wrapping_add(tag);
     }
     Arc::new(cloned)
+}
+
+#[cfg(test)]
+mod macos_inset_tests {
+    use super::*;
+    use crate::macos_traffic_lights::TrafficLightLayout;
+
+    fn ctx_with(layout: TrafficLightLayout, zoom: f32, target_x: f32) -> TitleBarFrameContext {
+        TitleBarFrameContext {
+            fleet_gen: 0,
+            config_gen: 0,
+            plugin_gen: 0,
+            dock_occludes_traffic_lights: true,
+            traffic_light_inset: layout.leading_inset,
+            traffic_light_band_height: layout.band_height,
+            flat_ortho_camera: Some(OrthoCameraView {
+                logical_size: (1280.0, 800.0),
+                target: glam::Vec3::new(target_x, -400.0, 0.0),
+                zoom,
+            }),
+        }
+    }
+
+    fn close(a: f32, b: f32) {
+        assert!((a - b).abs() < 1e-4, "{a} != {b}");
+    }
+
+    #[test]
+    fn titlebar_macos_leading_inset_tracks_scroll_pan_band_and_zoom() {
+        let layout = TrafficLightLayout::for_chrome(8.0, 24.0); // inset = 80, band = 36
+        let bounds = glyph_wm::Bounds3D::flat(600.0, 784.0);
+
+        // 1. Default leading pane at (pad=8, pad=8), zoom = 1.0 -> exact inset = 80 - 8 = 72.
+        let ctx1 = ctx_with(layout, 1.0, 640.0);
+        let at_pad = glyph_wm::Transform3D::from_translation(glam::Vec3::new(8.0, -8.0, 0.0));
+        close(ctx1.macos_leading_inset(at_pad, bounds), 72.0);
+
+        // 2. Smooth translation as pane pans right past the traffic-light clearance.
+        let half_clear = glyph_wm::Transform3D::from_translation(glam::Vec3::new(40.0, -8.0, 0.0));
+        close(ctx1.macos_leading_inset(half_clear, bounds), 40.0);
+        let fully_clear = glyph_wm::Transform3D::from_translation(glam::Vec3::new(80.0, -8.0, 0.0));
+        close(ctx1.macos_leading_inset(fully_clear, bounds), 0.0);
+
+        // 3. Pane scrolled partially past the left edge (screen_x = -20): inset grows cleanly to
+        //    80 - (-20) = 100 pane-local px so inner items stay right of window x = 80.
+        let panned_left = ctx_with(layout, 1.0, 668.0); // screen_x = 640 + (8 - 668) = -20
+        close(panned_left.macos_leading_inset(at_pad, bounds), 100.0);
+
+        // 4. Lower stacked pane below band_height (screen_y = 400 >= 36) -> 0 inset.
+        let lower_pane = glyph_wm::Transform3D::from_translation(glam::Vec3::new(8.0, -400.0, 0.0));
+        close(ctx1.macos_leading_inset(lower_pane, bounds), 0.0);
+
+        // 5. Zoomed camera divides screen overlap by `cam.zoom` so pane-local inset maps back to
+        //    the exact screen clearance (`screen_x + local_inset * zoom == 80`).
+        //    At zoom = 2.0, target = (320, -200): world (8, -8) projects to:
+        //      screen_x = 640 + (8 - 320) * 2 = 16, screen_y = 400 - (-8 + 200) * 2 = 16 (< 36).
+        let ctx_zoom2 = TitleBarFrameContext {
+            flat_ortho_camera: Some(OrthoCameraView {
+                logical_size: (1280.0, 800.0),
+                target: glam::Vec3::new(320.0, -200.0, 0.0),
+                zoom: 2.0,
+            }),
+            ..ctx1
+        };
+        let local_inset = ctx_zoom2.macos_leading_inset(at_pad, bounds);
+        close(local_inset, (80.0 - 16.0) / 2.0);
+        close(16.0 + local_inset * 2.0, 80.0);
+
+        // 6. Native fullscreen (measured inset = 0) produces 0 inset.
+        let ctx_fs = TitleBarFrameContext {
+            traffic_light_inset: 0.0,
+            ..ctx1
+        };
+        close(ctx_fs.macos_leading_inset(at_pad, bounds), 0.0);
+    }
 }

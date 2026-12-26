@@ -287,6 +287,7 @@ impl StripLayout {
         if remaining.len() == 1 {
             let idx = remaining[0];
             let col = &mut self.columns[idx];
+            let was_full = col.full_width;
             let restore = col
                 .split_group
                 .and_then(|g| g.pre_split.or(g.fallback_single))
@@ -294,6 +295,9 @@ impl StripLayout {
                 .or(removed_group.fallback_single);
             if let Some(saved) = restore {
                 col.restore_width(saved);
+                if was_full {
+                    col.full_width = true;
+                }
             } else {
                 col.split_group = None;
             }
@@ -305,8 +309,12 @@ impl StripLayout {
         if !any_split_born {
             for idx in remaining {
                 let col = &mut self.columns[idx];
+                let was_full = col.full_width;
                 if let Some(saved) = col.split_group.and_then(|g| g.pre_split) {
                     col.restore_width(saved);
+                    if was_full {
+                        col.full_width = true;
+                    }
                 } else {
                     col.split_group = None;
                 }
@@ -321,7 +329,6 @@ impl StripLayout {
         let width = ColumnWidth::Proportion(prop);
         for idx in remaining {
             let col = &mut self.columns[idx];
-            col.full_width = false;
             col.width = width;
             col.preset = matched_preset;
         }

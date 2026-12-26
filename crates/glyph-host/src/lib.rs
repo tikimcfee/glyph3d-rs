@@ -26,6 +26,7 @@ mod live_config;
 mod logging;
 #[cfg(target_os = "macos")]
 mod macos_display_link;
+mod macos_traffic_lights;
 pub mod media;
 mod output_sync;
 

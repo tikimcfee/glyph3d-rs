@@ -293,6 +293,23 @@ pub(super) fn is_titlebar_button<D: Borrow<UiDrawList>>(
         .is_some_and(|id| id.starts_with("close:") || id.starts_with("tab:"))
 }
 
+/// Returns `true` when `local_pos` lies on the window's draggable `titlebar:` handle (excluding
+/// close/tab buttons and any leading cutout reserved for native macOS window traffic lights).
+/// Falls back to `true` when no built `UiDrawList` was supplied (headless tests).
+pub(super) fn is_titlebar_drag_handle<D: Borrow<UiDrawList>>(
+    title_bars: &HashMap<WindowId, D>,
+    win_id: WindowId,
+    local_pos: Vec2,
+) -> bool {
+    match title_bars.get(&win_id) {
+        Some(dl) => dl
+            .borrow()
+            .hit_test(local_pos.x, local_pos.y)
+            .is_some_and(|id| id.starts_with("titlebar:")),
+        None => true,
+    }
+}
+
 /// Compute resized floating rect from `start_rect` and `delta` while honoring window constraints,
 /// output bounds, and anchoring the opposite edge/corner when dragging West or North edges.
 pub(super) fn compute_resized_rect(

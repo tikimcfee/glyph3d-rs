@@ -742,6 +742,13 @@ impl StageApp {
             default_camera_for_viewport((logical_size.0 as f32, logical_size.1 as f32));
         initial_cam.projection = self.wm.projection;
 
+        self.screens.set_traffic_light_layout(
+            crate::macos_traffic_lights::TrafficLightLayout::for_chrome(
+                self.live_config.wm.pad,
+                self.live_config.theme.titlebar_height,
+            ),
+        );
+
         let gpu_ref = self.gpu.as_ref().ok_or("GPU context not initialized")?;
         let (_win_id, actual_logical, scale_factor, _format) = match self.screens.open_output(
             event_loop,

@@ -37,4 +37,4 @@ pub use strip::{
     SavedColumnWidth, StripLayout, MIN_SPLIT_COL_PX, MIN_STACK_ROW_PX, SPLIT_GUTTER_MIN_BAND_PX,
 };
 pub use surface::{SizeConstraints, Window, WindowConfigure, WindowStateFlags};
-pub use workspace::Workspace;
+pub use workspace::{FullWidthRestore, FullscreenRestore, Workspace};

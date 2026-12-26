@@ -33,6 +33,7 @@ fn preview_after_remove_col(cols: &mut [PreviewCol], removed_group: Option<Colum
         }
         if count == 1 {
             let col = &mut cols[only_idx];
+            let was_full = col.full_width;
             let restore = col
                 .split_group
                 .and_then(|g| g.pre_split.or(g.fallback_single))
@@ -40,16 +41,17 @@ fn preview_after_remove_col(cols: &mut [PreviewCol], removed_group: Option<Colum
                 .or(rg.fallback_single);
             if let Some(saved) = restore {
                 col.width = saved.width;
-                col.full_width = saved.full_width;
+                col.full_width = saved.full_width || was_full;
             }
             col.split_group = None;
         } else if count > 1 {
             if !any_split_born {
                 for col in cols.iter_mut() {
                     if col.split_group.is_some_and(|g| g.group_id == gid) {
+                        let was_full = col.full_width;
                         if let Some(saved) = col.split_group.and_then(|g| g.pre_split) {
                             col.width = saved.width;
-                            col.full_width = saved.full_width;
+                            col.full_width = saved.full_width || was_full;
                         }
                         col.split_group = None;
                     }
@@ -58,7 +60,6 @@ fn preview_after_remove_col(cols: &mut [PreviewCol], removed_group: Option<Colum
                 let width = ColumnWidth::Proportion(1.0 / count as f32);
                 for col in cols.iter_mut() {
                     if col.split_group.is_some_and(|g| g.group_id == gid) {
-                        col.full_width = false;
                         col.width = width;
                     }
                 }

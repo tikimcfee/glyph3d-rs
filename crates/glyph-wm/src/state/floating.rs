@@ -99,6 +99,9 @@ impl WmState {
             if ws.floating.contains(&id) {
                 return;
             }
+            if ws.full_width_restore.is_some_and(|r| r.window == id) {
+                ws.full_width_restore = None;
+            }
             if ws.layout.remove_window(id) {
                 ws.layout.reflow_to_fill(input);
             }

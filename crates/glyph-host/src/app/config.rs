@@ -253,6 +253,12 @@ impl StageApp {
         self.viewer.set_default_text_scale(next.viewer.text_scale);
         self.guide.set_default_text_scale(next.viewer.text_scale);
         self.sync_macos_option_as_alt();
+        self.screens.set_traffic_light_layout(
+            crate::macos_traffic_lights::TrafficLightLayout::for_chrome(
+                next.wm.pad,
+                next.theme.titlebar_height,
+            ),
+        );
         self.config_gen = self.config_gen.saturating_add(1);
         if !self.live_config.anim.enabled {
             self.wm.snap_views();

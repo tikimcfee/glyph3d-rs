@@ -30,7 +30,7 @@ use crate::store::{
 };
 use crate::strip::StripLayout;
 use crate::surface::{SizeConstraints, Window, WindowConfigure};
-use crate::workspace::Workspace;
+use crate::workspace::{FullWidthRestore, FullscreenRestore, Workspace};
 
 mod dispatch;
 mod floating;

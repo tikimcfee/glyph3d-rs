@@ -150,10 +150,6 @@ pub(super) const VIEWER_ZOOM_KEY: &str = "viewer";
 pub(super) const GUIDE_ZOOM_KEY: &str = "guide";
 
 /// Top-level `glyph-host` multi-output compositor application.
-/// Default horizontal space (logical px) reserved for native macOS window traffic lights,
-/// including a 4px cushion past the content border so controls sit cleanly inside the frame.
-pub(super) const MACOS_TRAFFIC_LIGHT_INSET_PX: f32 = 76.0;
-
 pub struct StageApp {
     opts: StageOptions,
     /// Wakes the event loop from another thread (`HostUserEvent::Wake` in `run_stage_app`).
@@ -379,6 +375,13 @@ impl StageApp {
         });
         let (repo_load_tx, repo_load_rx) = mpsc::channel();
         let live_config = StageLiveConfig::default();
+        let mut screens = ScreenSet::new();
+        screens.set_traffic_light_layout(
+            crate::macos_traffic_lights::TrafficLightLayout::for_chrome(
+                live_config.wm.pad,
+                live_config.theme.titlebar_height,
+            ),
+        );
         let mut wm = WmState::new();
         wm.set_titlebar_height(live_config.theme.titlebar_height);
         Self {
@@ -391,7 +394,7 @@ impl StageApp {
             clipboard: None,
             pending_paste_reqs: HashMap::new(),
             next_clipboard_req_id: 1,
-            screens: ScreenSet::new(),
+            screens,
             wm,
             animator: WindowAnimator::new(),
             drag: DragController::new(),

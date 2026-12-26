@@ -22,6 +22,7 @@ use super::draw_state::{log_acquire_event, OutputDrawState};
 use super::{OutputSyncMode, SyncEffect, DEFAULT_REFRESH_INTERVAL};
 use crate::app::HostUserEvent;
 use crate::live_config::MacosOptionAsAlt;
+use crate::macos_traffic_lights::{apply_macos_traffic_lights, TrafficLightLayout};
 
 /// Minimum allowed swapchain `desired_maximum_frame_latency`.
 pub const MIN_FRAME_LATENCY: u32 = 1;
@@ -74,6 +75,9 @@ pub struct OutputScreen {
     pub camera: StageCamera,
     pub target_camera: StageCamera,
     pub camera_lerp_rate: f32,
+    /// Measured macOS native traffic-light horizontal clearance (logical px from window left edge),
+    /// or `None` when not measured on this host (falls back to `ScreenSet::traffic_light_layout`).
+    pub traffic_light_inset: Option<f32>,
     #[cfg(target_os = "macos")]
     pub display_link: Option<crate::macos_display_link::MacosDisplayLink>,
 }
@@ -132,6 +136,9 @@ pub struct ScreenSet {
     /// Scoped tick timestamp active during `StageApp::tick_frame(now)` so all paced
     /// `mark_redraw` calls inside a tick share `now` deterministically without extra syscalls.
     tick_now: Option<Instant>,
+    /// Target macOS traffic-light placement and fallback inset derived from `wm.pad` and
+    /// `theme.titlebar_height`.
+    traffic_light_layout: TrafficLightLayout,
     #[cfg(not(target_os = "macos"))]
     media_epoch: Instant,
     #[cfg(test)]
@@ -161,6 +168,7 @@ impl ScreenSet {
             camera_lerp_rate: CAMERA_LERP_RATE,
             frame_latency: clamp_frame_latency(glyph_config::settings().gpu.frame_latency()),
             tick_now: None,
+            traffic_light_layout: TrafficLightLayout::default(),
             #[cfg(not(target_os = "macos"))]
             media_epoch: Instant::now(),
             #[cfg(test)]
@@ -343,6 +351,7 @@ impl ScreenSet {
         window.set_ime_allowed(true);
         #[cfg(target_os = "macos")]
         apply_macos_option_as_alt(&window, self.macos_option_as_alt);
+        let traffic_light_inset = apply_macos_traffic_lights(&window, self.traffic_light_layout);
 
         let surface = gpu
             .instance
@@ -400,6 +409,7 @@ impl ScreenSet {
             camera: initial_camera,
             target_camera: initial_camera,
             camera_lerp_rate: self.camera_lerp_rate,
+            traffic_light_inset,
             #[cfg(target_os = "macos")]
             display_link,
         };
@@ -448,6 +458,8 @@ impl ScreenSet {
         }
         let screen = self.screens.get_mut(&output_id)?;
         screen.reconfigure(gpu, new_size.width, new_size.height);
+        screen.traffic_light_inset =
+            apply_macos_traffic_lights(&screen.window, self.traffic_light_layout);
         let logical = screen.logical_size;
         let scale = screen.scale_factor;
         // `screen.reconfigure` just reconfigured the swapchain at `(width, height)`, so avoid a
@@ -618,6 +630,42 @@ impl ScreenSet {
         {
             let _ = mode;
         }
+    }
+
+    /// Update the desired macOS traffic-light layout and re-apply button placement across every
+    /// live OS window (no-op on non-macOS windows).
+    pub fn set_traffic_light_layout(&mut self, layout: TrafficLightLayout) {
+        self.traffic_light_layout = layout;
+        for screen in self.screens.values_mut() {
+            screen.traffic_light_inset = apply_macos_traffic_lights(&screen.window, layout);
+        }
+    }
+
+    /// Re-apply macOS traffic-light placement on `output_id` (e.g. after focus / fullscreen Space
+    /// transitions where AppKit may reset standard window button frames).
+    pub fn reapply_traffic_lights_for_output(&mut self, output_id: OutputId) {
+        if let Some(screen) = self.screens.get_mut(&output_id) {
+            screen.traffic_light_inset =
+                apply_macos_traffic_lights(&screen.window, self.traffic_light_layout);
+        }
+    }
+
+    /// Effective horizontal clearance (logical px from window left edge) for macOS native window
+    /// traffic lights on `output_id`, preferring live measured AppKit button geometry over the
+    /// analytical [`TrafficLightLayout`] fallback.
+    #[must_use]
+    pub fn traffic_light_inset_for(&self, output_id: OutputId) -> f32 {
+        self.screens
+            .get(&output_id)
+            .and_then(|s| s.traffic_light_inset)
+            .unwrap_or(self.traffic_light_layout.leading_inset)
+    }
+
+    /// Vertical top band (logical px from window top) where macOS titlebars translate horizontally
+    /// to clear native window traffic lights.
+    #[must_use]
+    pub const fn traffic_light_band_height(&self) -> f32 {
+        self.traffic_light_layout.band_height
     }
 }
 

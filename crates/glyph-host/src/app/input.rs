@@ -361,6 +361,7 @@ impl StageApp {
 
     fn on_focus_gained(&mut self, output_id: OutputId) {
         self.wm.seat.active_output = Some(output_id);
+        self.screens.reapply_traffic_lights_for_output(output_id);
         if self.booted {
             self.refresh_groups();
         }

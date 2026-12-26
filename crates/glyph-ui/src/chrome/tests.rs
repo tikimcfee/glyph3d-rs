@@ -941,7 +941,7 @@ fn empty_viewport_cue_renders_secondary_agent_pill_when_fleet_enabled() {
 }
 
 #[test]
-fn title_bar_leading_inset_shifts_content_and_keeps_full_drag_bar() {
+fn title_bar_leading_inset_shifts_content_and_excludes_inset_from_drag_bar() {
     let theme = ThemeTokens::dark();
     let base = TitleBarModel {
         window_id: 7,
@@ -977,12 +977,24 @@ fn title_bar_leading_inset_shifts_content_and_keeps_full_drag_bar() {
         shifted_title.pos[0],
         base_title.pos[0]
     );
-    // Drag hit box still spans the full width starting at x = 0.
+    // Drag hit box starts past `leading_inset` so hovering/clicking over native macOS traffic
+    // lights does not trigger Stage's Grab cursor or steal clicks.
     let drag = dl_shifted
         .hit_boxes
         .iter()
         .find(|h| h.id == "titlebar:7")
         .unwrap();
-    assert_eq!(drag.rect[0], 0.0);
-    assert_eq!(drag.rect[2], 520.0);
+    assert_eq!(drag.rect[0], 72.0);
+    assert_eq!(drag.rect[2], 520.0 - 72.0);
+    assert_eq!(dl_shifted.hit_test(24.0, 12.0), None);
+    assert_eq!(dl_shifted.hit_test(71.5, 12.0), None);
+    assert_eq!(dl_shifted.hit_test(120.0, 12.0), Some("titlebar:7"));
+    // Unshifted titlebar still spans [0, 520].
+    let drag_base = dl_base
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "titlebar:7")
+        .unwrap();
+    assert_eq!(drag_base.rect[0], 0.0);
+    assert_eq!(drag_base.rect[2], 520.0);
 }

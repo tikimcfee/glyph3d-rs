@@ -57,6 +57,9 @@ impl WmState {
         self.window_workspace.insert(win_id, ws_id);
         self.surface_window.insert(spec.surface, win_id);
         if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+            if effective_split != SplitPlacement::Horizontal {
+                ws.full_width_restore = None;
+            }
             let near = focused_on_ws
                 .filter(|f| !ws.floating.contains(f))
                 .or_else(|| ws.layout.active_window());
@@ -244,10 +247,13 @@ impl WmState {
             .get(&ws_id)
             .is_some_and(|ws| ws.fullscreen_window == Some(id))
         {
-            self.exit_fullscreen(ws_id);
+            self.exit_fullscreen_inner(ws_id, false);
         }
         let input = self.output_of(ws_id).map(|o| self.layout_input(o));
         if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+            if ws.full_width_restore.is_some_and(|r| r.window == id) {
+                ws.full_width_restore = None;
+            }
             let removed = ws.layout.remove_window(id);
             if removed {
                 if let Some(inp) = input {
@@ -390,6 +396,9 @@ impl WmState {
             return false;
         };
         if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+            if ws.full_width_restore.is_some_and(|r| r.window != id) {
+                ws.full_width_restore = None;
+            }
             if !ws.floating.contains(&id) {
                 ws.layout.focus_window(id);
             }
@@ -403,20 +412,90 @@ impl WmState {
 
     // --- fullscreen ---
 
-    /// Leave fullscreen on `ws`, restoring the view offset saved on entering it.
-    pub(super) fn exit_fullscreen(&mut self, ws_id: WorkspaceId) {
-        let Some(ws) = self.workspaces.get_mut(&ws_id) else {
-            return;
+    /// Leave fullscreen on `ws_id`, restoring the pre-fullscreen view offset (clamped to the
+    /// current strip bounds) and restoring floating state if the window floated before entering
+    /// fullscreen. Returns `true` when the caller should refit the active column into view
+    /// because the strip layout changed while fullscreen or fullscreen transferred directly from
+    /// another presented fullscreen window.
+    pub(super) fn exit_fullscreen(&mut self, ws_id: WorkspaceId) -> bool {
+        self.exit_fullscreen_inner(ws_id, true)
+    }
+
+    fn exit_fullscreen_inner(&mut self, ws_id: WorkspaceId, restore_floating: bool) -> bool {
+        let (id, restore) = {
+            let Some(ws) = self.workspaces.get_mut(&ws_id) else {
+                return false;
+            };
+            let Some(id) = ws.fullscreen_window.take() else {
+                ws.fullscreen_restore = None;
+                return false;
+            };
+            (id, ws.fullscreen_restore.take())
         };
-        let Some(id) = ws.fullscreen_window.take() else {
-            return;
-        };
-        if let Some(saved) = ws.saved_view_offset.take() {
-            ws.target_view_offset = saved;
-        }
         if let Some(win) = self.windows.get_mut(&id) {
             win.flags.fullscreen = false;
         }
+        if restore_floating
+            && restore.is_some_and(|r| r.was_floating)
+            && self.windows.contains_key(&id)
+        {
+            self.set_floating(id, true);
+        }
+        let input = self.output_of(ws_id).map(|o| self.layout_input(o));
+        let Some(restore) = restore else {
+            return false;
+        };
+        let mut need_follow = false;
+        if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+            if ws.layout.is_empty() {
+                ws.target_view_offset = 0.0;
+                ws.view_offset = 0.0;
+            } else if let Some(inp) = input {
+                let max_offset = ws.layout.max_view_offset(inp);
+                let saved = if restore.saved_view_offset.is_finite() {
+                    restore.saved_view_offset.clamp(0.0, max_offset)
+                } else {
+                    0.0
+                };
+                ws.target_view_offset = saved;
+                if self.centering != Centering::Always {
+                    ws.view_offset = ws.view_offset.clamp(0.0, max_offset);
+                }
+                let cur_width = ws.layout.content_width(inp);
+                let layout_changed = (cur_width - restore.saved_content_width).abs() > 0.5;
+                need_follow = layout_changed || restore.switched_from_presented;
+            } else if restore.saved_view_offset.is_finite() {
+                ws.target_view_offset = restore.saved_view_offset.max(0.0);
+            }
+        }
+        need_follow
+    }
+
+    /// Clear an existing fullscreen slot on `ws_id` right before transferring fullscreen to
+    /// another window on the same workspace, without clobbering `ws.target_view_offset` with the
+    /// outgoing window's stale saved offset. Returns `(prev_was_presented, prev_saved_offset)`.
+    fn clear_fullscreen_for_switch(&mut self, ws_id: WorkspaceId) -> (bool, Option<f32>) {
+        let (prev_id, prev_was_presented, prev_restore) = {
+            let Some(ws) = self.workspaces.get_mut(&ws_id) else {
+                return (false, None);
+            };
+            let was_presented = ws.presented().is_some();
+            let Some(prev_id) = ws.fullscreen_window.take() else {
+                ws.fullscreen_restore = None;
+                return (false, None);
+            };
+            (prev_id, was_presented, ws.fullscreen_restore.take())
+        };
+        if let Some(win) = self.windows.get_mut(&prev_id) {
+            win.flags.fullscreen = false;
+        }
+        if prev_restore.is_some_and(|r| r.was_floating) && self.windows.contains_key(&prev_id) {
+            self.set_floating(prev_id, true);
+        }
+        (
+            prev_was_presented,
+            prev_restore.map(|r| r.saved_view_offset),
+        )
     }
 
     pub(super) fn toggle_fullscreen(&mut self) {
@@ -444,24 +523,46 @@ impl WmState {
             return;
         }
         if !fullscreen {
-            self.exit_fullscreen(ws_id);
-            self.after_change(ws_id, false);
+            let need_follow = self.exit_fullscreen(ws_id);
+            self.after_change(ws_id, need_follow);
             return;
         }
-        if ws.fullscreen_window.is_some() {
-            self.exit_fullscreen(ws_id);
-        }
+        let current_offset = ws.target_view_offset;
+        let had_other_fs = ws.fullscreen_window.is_some();
+        let (saved_view_offset, switched_from_presented) = if had_other_fs {
+            let (prev_was_presented, prev_saved) = self.clear_fullscreen_for_switch(ws_id);
+            if prev_was_presented {
+                (prev_saved.unwrap_or(current_offset), true)
+            } else {
+                (current_offset, false)
+            }
+        } else {
+            (current_offset, false)
+        };
         self.resize_drag
             .clear_if_any(|w| self.window_workspace.get(w).copied() == Some(ws_id));
-        if self.is_floating_window(id) {
+        let input = self.output_of(ws_id).map(|o| self.layout_input(o));
+        let saved_content_width = input
+            .and_then(|inp| {
+                self.workspaces
+                    .get(&ws_id)
+                    .map(|ws| ws.layout.content_width(inp))
+            })
+            .unwrap_or(0.0);
+        let was_floating = self.is_floating_window(id);
+        if was_floating {
             self.set_floating(id, false);
         }
         let Some(ws) = self.workspaces.get_mut(&ws_id) else {
             return;
         };
-        ws.layout.isolate_window(id);
         ws.layout.focus_window(id);
-        ws.saved_view_offset = Some(ws.target_view_offset);
+        ws.fullscreen_restore = Some(FullscreenRestore {
+            saved_view_offset,
+            was_floating,
+            saved_content_width,
+            switched_from_presented,
+        });
         ws.fullscreen_window = Some(id);
         let focus_fx = if self.is_active_workspace(ws_id) {
             self.update_focus_state(Some(id))
@@ -470,6 +571,130 @@ impl WmState {
         };
         self.after_change(ws_id, true);
         self.push_effect_opt(focus_fx);
+    }
+
+    /// Apply a saved pre-full-width view offset after collapsing a full-width column. Returns
+    /// `true` when the caller should still run `update_view_target` (because no saved offset
+    /// existed or the strip layout changed so the active column no longer fits at the saved
+    /// offset).
+    fn apply_full_width_collapse_offset(
+        &mut self,
+        ws_id: WorkspaceId,
+        restore: Option<FullWidthRestore>,
+    ) -> bool {
+        let Some(restore) = restore else {
+            return true;
+        };
+        let Some(output) = self.output_of(ws_id) else {
+            return true;
+        };
+        let input = self.layout_input(output);
+        let Some(ws) = self.workspaces.get_mut(&ws_id) else {
+            return true;
+        };
+        let max_offset = ws.layout.max_view_offset(input);
+        let clamped = if restore.saved_view_offset.is_finite() {
+            restore.saved_view_offset.clamp(0.0, max_offset)
+        } else {
+            0.0
+        };
+        let fit_input = LayoutInput {
+            centering: Centering::Never,
+            ..input
+        };
+        let fitted = ws.layout.view_target(fit_input, clamped);
+        if (fitted - clamped).abs() <= 1e-2 {
+            ws.target_view_offset = clamped;
+            if self.centering != Centering::Always {
+                ws.view_offset = ws.view_offset.clamp(0.0, max_offset);
+            }
+            false
+        } else {
+            ws.target_view_offset = clamped;
+            true
+        }
+    }
+
+    /// Toggle full-width (`Cmd+F`) on the focused column while saving/restoring the pre-zoom strip
+    /// view offset and exiting fullscreen first if invoked while a window is fullscreen.
+    pub(super) fn toggle_full_width(&mut self) {
+        let Some(ws_id) = self.focus_workspace() else {
+            return;
+        };
+        let focused = self.seat.keyboard_focus;
+        let exited_fs = if let Some(id) = focused {
+            if self
+                .workspaces
+                .get(&ws_id)
+                .is_some_and(|ws| ws.fullscreen_window == Some(id))
+            {
+                let need_follow = self.exit_fullscreen(ws_id);
+                if need_follow {
+                    self.update_view_target(ws_id);
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if focused.is_some_and(|f| self.is_floating_window(f)) {
+            if exited_fs {
+                self.after_change(ws_id, false);
+            }
+            return;
+        }
+        let target_win = {
+            let Some(ws) = self.workspaces.get_mut(&ws_id) else {
+                return;
+            };
+            if let Some(id) = focused {
+                ws.layout.focus_window(id);
+            }
+            ws.layout.active_window()
+        };
+        let Some(win_id) = target_win else {
+            if exited_fs {
+                self.after_change(ws_id, false);
+            }
+            return;
+        };
+        let (changed, now_full, saved_restore) = {
+            let Some(ws) = self.workspaces.get_mut(&ws_id) else {
+                return;
+            };
+            let was_full = ws.layout.is_window_full_width(win_id);
+            let prev_offset = ws.target_view_offset;
+            let changed = ws.layout.toggle_full_width();
+            if !changed {
+                (false, was_full, None)
+            } else {
+                let now_full = ws.layout.is_window_full_width(win_id);
+                let restore = if now_full {
+                    ws.full_width_restore = Some(FullWidthRestore {
+                        window: win_id,
+                        saved_view_offset: prev_offset,
+                    });
+                    None
+                } else {
+                    ws.full_width_restore.take().filter(|r| r.window == win_id)
+                };
+                (true, now_full, restore)
+            }
+        };
+        if changed {
+            let focus_fx = self.focus_layout_active_deferred(ws_id);
+            let follow_view = if now_full {
+                true
+            } else {
+                self.apply_full_width_collapse_offset(ws_id, saved_restore)
+            };
+            self.after_change(ws_id, follow_view);
+            self.push_effect_opt(focus_fx);
+        } else if exited_fs {
+            self.after_change(ws_id, false);
+        }
     }
 
     /// Maximize (full column width) or un-maximize `id` idempotently.
@@ -483,7 +708,10 @@ impl WmState {
                 .get(&ws_id)
                 .is_some_and(|ws| ws.fullscreen_window == Some(id))
         {
-            self.exit_fullscreen(ws_id);
+            let need_follow = self.exit_fullscreen(ws_id);
+            if need_follow {
+                self.update_view_target(ws_id);
+            }
             true
         } else {
             false
@@ -491,12 +719,34 @@ impl WmState {
         if maximized && self.is_floating_window(id) {
             self.set_floating(id, false);
         }
-        let changed = self
-            .workspaces
-            .get_mut(&ws_id)
-            .is_some_and(|ws| ws.layout.set_window_full_width(id, maximized));
+        let (changed, saved_restore) = {
+            let Some(ws) = self.workspaces.get_mut(&ws_id) else {
+                return;
+            };
+            let prev_offset = ws.target_view_offset;
+            let changed = ws.layout.set_window_full_width(id, maximized);
+            if !changed {
+                (false, None)
+            } else if maximized {
+                ws.full_width_restore = Some(FullWidthRestore {
+                    window: id,
+                    saved_view_offset: prev_offset,
+                });
+                (true, None)
+            } else {
+                (
+                    true,
+                    ws.full_width_restore.take().filter(|r| r.window == id),
+                )
+            }
+        };
         if changed || exited_fs || maximized {
-            self.after_change(ws_id, true);
+            let follow_view = if changed && !maximized {
+                self.apply_full_width_collapse_offset(ws_id, saved_restore)
+            } else {
+                true
+            };
+            self.after_change(ws_id, follow_view);
         }
     }
 }

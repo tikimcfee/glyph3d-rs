@@ -426,10 +426,10 @@ fn fullscreen_fills_the_output_over_struts_and_restores_the_view() {
     s.dispatch(WmAction::FocusWindow(b));
     s.drain_effects();
     s.dispatch(WmAction::ToggleFullscreen);
-    // b left a's column for one of its own, and fills the whole output from y = 0.
+    // b stays in a's column without mutating strip columns, and fills the whole output from y = 0.
     let ws = &s.workspaces[&w1];
     assert_eq!(ws.fullscreen_window, Some(b));
-    assert_eq!(ws.saved_view_offset, Some(saved));
+    assert_eq!(ws.saved_view_offset(), Some(saved));
     assert_eq!(ws.layout.windows(), vec![a, b, c]);
     let win = &s.windows[&b];
     close(win.bounds.width, 1000.0);
@@ -459,7 +459,12 @@ fn fullscreen_fills_the_output_over_struts_and_restores_the_view() {
     assert_eq!(ws.fullscreen_window, None);
     close(ws.target_view_offset, saved);
     assert!(!s.windows[&b].flags.fullscreen);
-    close(s.windows[&b].bounds.height, 600.0 - 30.0 - 20.0);
+    // b remains stacked below a in Col0 (same X, half of the 550px working height minus 10px gap).
+    close(s.windows[&b].local_rect.x, s.windows[&a].local_rect.x);
+    close(
+        s.windows[&b].bounds.height,
+        (600.0 - 30.0 - 20.0 - 10.0) / 2.0,
+    );
 }
 
 #[test]
@@ -470,7 +475,7 @@ fn closing_a_fullscreen_window_clears_the_slot() {
     s.dispatch(WmAction::ToggleFullscreen);
     s.dispatch(WmAction::CloseWindow(b));
     assert_eq!(s.workspaces[&w1].fullscreen_window, None);
-    assert_eq!(s.workspaces[&w1].saved_view_offset, None);
+    assert_eq!(s.workspaces[&w1].saved_view_offset(), None);
 }
 
 // --- floating ---
@@ -1427,7 +1432,7 @@ fn restore_snapshot_refits_offscreen_view_offset_clamps_floating_and_isolates_fu
         ws.view_offset
     );
     assert_eq!(ws.fullscreen_window, Some(lb));
-    assert!(ws.saved_view_offset.is_some());
+    assert!(ws.saved_view_offset().is_some());
 
     // Sub-minimum floating rect must be clamped to >= FLOAT_MIN_* and inside working area.
     let rect = dst.floating_rect(lflt).expect("floating rect");
@@ -3541,4 +3546,368 @@ fn focus_dir_and_consume_or_expel_sync_layout_active_to_seat_focus() {
     // `[a | c | b]`: moving Left from `b` lands on `c`.
     s.dispatch(WmAction::FocusDir(Direction::Left));
     assert_eq!(s.seat.keyboard_focus, Some(c));
+}
+
+// --- Cmd+Enter (ToggleFullscreen) & Cmd+F (ToggleFullWidth) column-jump regression tests ---
+
+fn save_strip_columns(s: &WmState, ws_id: WorkspaceId) -> Vec<crate::strip::Column> {
+    let state = s.workspaces[&ws_id]
+        .layout
+        .save_state()
+        .expect("strip saves state");
+    let strip: StripLayout = serde_json::from_value(state).expect("strip deserializes");
+    strip.columns
+}
+
+#[test]
+fn fullscreen_on_stacked_column_preserves_stack_order_heights_and_split_group() {
+    let (mut s, _, w1) = wm();
+    let a = open(&mut s, 10);
+    let b = s
+        .open_window_split(
+            WindowSpec::new(SurfaceId(11), "b", "test"),
+            SplitPlacement::Horizontal,
+        )
+        .unwrap();
+    // Adjust stack seam so A and B have custom non-equal heights.
+    s.dispatch(WmAction::ResizeStackSeam {
+        col: 0,
+        top_idx: 0,
+        delta_px: 80.0,
+    });
+    // Also add a side-by-side column C via vertical split so Col0 has a ColumnSplitGroup.
+    let c = s
+        .open_window_split(
+            WindowSpec::new(SurfaceId(12), "c", "test"),
+            SplitPlacement::Vertical,
+        )
+        .unwrap();
+    s.dispatch(WmAction::FocusWindow(a));
+    s.snap_views();
+
+    let cols_before = save_strip_columns(&s, w1);
+    assert_eq!(cols_before.len(), 2);
+    assert_eq!(cols_before[0].panes.len(), 2);
+    assert!(
+        cols_before[0].split_group.is_some(),
+        "Col0 must carry ColumnSplitGroup before fullscreen"
+    );
+    let rect_a_before = s.windows[&a].local_rect;
+    let rect_b_before = s.windows[&b].local_rect;
+    let rect_c_before = s.windows[&c].local_rect;
+
+    // Cmd+Enter enter + collapse on stacked top pane A.
+    s.dispatch(WmAction::ToggleFullscreen);
+    assert!(s.windows[&a].flags.fullscreen);
+    close(s.windows[&a].bounds.width, OUT.0);
+    close(s.windows[&a].bounds.height, OUT.1);
+    // Underlying columns must NOT mutate while fullscreen.
+    assert_eq!(save_strip_columns(&s, w1).len(), 2);
+
+    s.dispatch(WmAction::ToggleFullscreen);
+    assert!(!s.windows[&a].flags.fullscreen);
+    let cols_after = save_strip_columns(&s, w1);
+    assert_eq!(cols_after.len(), 2, "must not create a 3rd column");
+    assert_eq!(cols_after[0].panes, cols_before[0].panes);
+    assert_eq!(cols_after[0].split_group, cols_before[0].split_group);
+    assert_eq!(cols_after[1].panes, cols_before[1].panes);
+    assert_eq!(cols_after[1].split_group, cols_before[1].split_group);
+    assert_eq!(s.windows[&a].local_rect, rect_a_before);
+    assert_eq!(s.windows[&b].local_rect, rect_b_before);
+    assert_eq!(s.windows[&c].local_rect, rect_c_before);
+    close(s.workspaces[&w1].target_view_offset, 0.0);
+}
+
+#[test]
+fn fullscreen_on_right_column_stack_keeps_window_visible_on_collapse() {
+    let (mut s, _, w1) = wm();
+    let a = open(&mut s, 10);
+    let b = s
+        .open_window_split(
+            WindowSpec::new(SurfaceId(11), "b", "test"),
+            SplitPlacement::Vertical,
+        )
+        .unwrap();
+    let c = s
+        .open_window_split(
+            WindowSpec::new(SurfaceId(12), "c", "test"),
+            SplitPlacement::Horizontal,
+        )
+        .unwrap();
+    // [Col0: A | Col1: B/C], focus B.
+    s.dispatch(WmAction::FocusWindow(b));
+    s.snap_views();
+    let rect_b_before = s.windows[&b].local_rect;
+    assert_eq!(save_strip_columns(&s, w1).len(), 2);
+    close(s.workspaces[&w1].target_view_offset, 0.0);
+
+    s.dispatch(WmAction::ToggleFullscreen);
+    assert!(s.windows[&b].flags.fullscreen);
+    s.dispatch(WmAction::ToggleFullscreen);
+    s.snap_views();
+
+    assert!(!s.windows[&b].flags.fullscreen);
+    let cols_after = save_strip_columns(&s, w1);
+    assert_eq!(cols_after.len(), 2, "must stay 2 columns [A | B/C]");
+    assert_eq!(
+        cols_after[0].panes.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![a]
+    );
+    assert_eq!(
+        cols_after[1].panes.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![b, c]
+    );
+    assert_eq!(s.windows[&b].local_rect, rect_b_before);
+    let screen_left = s.windows[&b].local_rect.x - s.workspaces[&w1].view_offset;
+    let screen_right = screen_left + s.windows[&b].local_rect.width;
+    assert!(
+        screen_left >= 0.0 && screen_right <= OUT.0,
+        "B must stay fully visible on screen after collapse ({screen_left}..{screen_right})"
+    );
+}
+
+#[test]
+fn fullscreen_on_floating_window_restores_floating_state_and_rect_on_collapse() {
+    let (mut s, _, w1) = wm();
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    let flt = open(&mut s, 12);
+    s.dispatch(WmAction::FocusWindow(flt));
+    s.dispatch(WmAction::ToggleFloating);
+    s.dispatch(WmAction::ResizeFloating {
+        window: flt,
+        x: 180.0,
+        y: 120.0,
+        width: 420.0,
+        height: 280.0,
+    });
+    let rect_before = s.floating_rect(flt).expect("floating rect before");
+    let rect_a_before = s.windows[&a].local_rect;
+    let rect_b_before = s.windows[&b].local_rect;
+
+    s.dispatch(WmAction::ToggleFullscreen);
+    assert!(s.windows[&flt].flags.fullscreen);
+    assert!(!s.is_floating_window(flt));
+    close(s.windows[&flt].bounds.width, OUT.0);
+    close(s.windows[&flt].bounds.height, OUT.1);
+
+    s.dispatch(WmAction::ToggleFullscreen);
+    assert!(!s.windows[&flt].flags.fullscreen);
+    assert!(
+        s.is_floating_window(flt),
+        "floating window must return to floating layer after exiting fullscreen"
+    );
+    assert!(s.windows[&flt].flags.floating);
+    assert_eq!(s.floating_rect(flt), Some(rect_before));
+    assert_eq!(s.focused_window(), Some(flt));
+    assert_eq!(s.workspaces[&w1].layout.windows(), vec![a, b]);
+    assert_eq!(s.windows[&a].local_rect, rect_a_before);
+    assert_eq!(s.windows[&b].local_rect, rect_b_before);
+}
+
+#[test]
+fn fullscreen_switch_between_windows_preserves_valid_view_offset() {
+    let (mut s, _, w1) = wm();
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    let c = open(&mut s, 12);
+    // Widen all 3 columns so switching across the strip scrolls target_view_offset significantly.
+    for w in [a, b, c] {
+        s.dispatch(WmAction::FocusWindow(w));
+        s.dispatch(WmAction::ToggleFullWidth);
+    }
+    // 1. Remembered fullscreen switch: fullscreen A at offset 0, navigate to C at far right,
+    //    then trigger fullscreen on C. Exiting C must NOT jump back to A's stale offset 0!
+    s.dispatch(WmAction::FocusWindow(a));
+    s.snap_views();
+    close(s.workspaces[&w1].target_view_offset, 0.0);
+    s.dispatch(WmAction::ToggleFullscreen);
+    assert_eq!(s.workspaces[&w1].fullscreen_window, Some(a));
+
+    s.dispatch(WmAction::FocusWindow(c));
+    s.snap_views();
+    let c_offset = s.workspaces[&w1].target_view_offset;
+    assert!(
+        c_offset > 1000.0,
+        "C must be scrolled far right, got {c_offset}"
+    );
+    s.dispatch(WmAction::ToggleFullscreen);
+    assert_eq!(s.workspaces[&w1].fullscreen_window, Some(c));
+    assert_eq!(
+        s.workspaces[&w1].saved_view_offset(),
+        Some(c_offset),
+        "switching from remembered fullscreen A to C must keep C's current offset, not A's stale 0.0"
+    );
+    s.dispatch(WmAction::ToggleFullscreen);
+    close(s.workspaces[&w1].target_view_offset, c_offset);
+
+    // 2. Direct presented fullscreen switch A -> B -> exit: B stays visible with a valid offset.
+    s.dispatch(WmAction::FocusWindow(a));
+    s.snap_views();
+    s.set_window_fullscreen(a, true);
+    s.set_window_fullscreen(b, true);
+    assert_eq!(s.workspaces[&w1].fullscreen_window, Some(b));
+    assert!(s.windows[&b].flags.fullscreen);
+    assert!(!s.windows[&a].flags.fullscreen);
+    s.set_window_fullscreen(b, false);
+    s.snap_views();
+    assert_eq!(s.workspaces[&w1].fullscreen_window, None);
+    let max_off = s.workspaces[&w1]
+        .layout
+        .max_view_offset(s.layout_input(s.workspaces[&w1].output));
+    let off = s.workspaces[&w1].target_view_offset;
+    assert!(
+        (0.0..=max_off).contains(&off),
+        "view offset {off} out of [0, {max_off}]"
+    );
+    let b_left = s.windows[&b].local_rect.x - s.workspaces[&w1].view_offset;
+    let b_right = b_left + s.windows[&b].local_rect.width;
+    assert!(
+        b_left >= 0.0 && b_right <= OUT.0,
+        "B must remain visible after direct A -> B -> exit switch ({b_left}..{b_right})"
+    );
+}
+
+#[test]
+fn toggle_full_width_on_right_column_restores_pre_zoom_viewport_without_column_jump() {
+    let (mut s, _, w1) = wm();
+    // Build a 3-column [A(50%), B(50%), C(50%)] strip (overflows 1000px to 1495px).
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    let c = open(&mut s, 12);
+    // Reset all three columns to 50% width via preset cycling (index 1 = 0.5).
+    for w in [a, b, c] {
+        s.dispatch(WmAction::FocusWindow(w));
+        // Cycle from 1/3 -> 0.5.
+        s.dispatch(WmAction::CycleWidthPreset { forward: true });
+        close(s.windows[&w].bounds.width, 485.0);
+    }
+    // View [A | B] at offset = 0, focused on B (right column).
+    s.dispatch(WmAction::FocusWindow(a));
+    s.dispatch(WmAction::FocusWindow(b));
+    s.snap_views();
+    close(s.workspaces[&w1].target_view_offset, 0.0);
+    let b_screen_x_before = s.windows[&b].local_rect.x - s.workspaces[&w1].view_offset;
+    close(b_screen_x_before, 505.0);
+
+    // Cmd+F expand B -> fills viewport width and scrolls to show B.
+    s.dispatch(WmAction::ToggleFullWidth);
+    s.snap_views();
+    close(s.windows[&b].bounds.width, 980.0);
+    assert!(s.workspaces[&w1].target_view_offset > 400.0);
+
+    // Cmd+F collapse B -> viewport MUST return to [A | B] (offset = 0, B stays right column!).
+    s.dispatch(WmAction::ToggleFullWidth);
+    s.snap_views();
+    close(s.windows[&b].bounds.width, 485.0);
+    close(s.workspaces[&w1].target_view_offset, 0.0);
+    close(
+        s.windows[&b].local_rect.x - s.workspaces[&w1].view_offset,
+        505.0,
+    );
+}
+
+#[test]
+fn toggle_full_width_preserves_column_split_group_across_zoom_in_and_out() {
+    let (mut s, _, w1) = wm();
+    let a = open(&mut s, 10);
+    // Start with A at custom 100% width and split vertically into [A(50%), B(50%)].
+    let b = s
+        .open_window_split(
+            WindowSpec::new(SurfaceId(11), "b", "test"),
+            SplitPlacement::Vertical,
+        )
+        .unwrap();
+    let group_before = save_strip_columns(&s, w1)[1].split_group;
+    assert!(group_before.is_some());
+
+    // Zoom B full-width and collapse back.
+    s.dispatch(WmAction::ToggleFullWidth);
+    assert!(s.windows[&b].flags.maximized);
+    assert_eq!(save_strip_columns(&s, w1)[1].split_group, group_before);
+    s.dispatch(WmAction::ToggleFullWidth);
+    assert!(!s.windows[&b].flags.maximized);
+    assert_eq!(save_strip_columns(&s, w1)[1].split_group, group_before);
+
+    // Closing split-born B still restores A cleanly using the preserved ColumnSplitGroup.
+    s.dispatch(WmAction::CloseWindow(b));
+    assert_eq!(s.workspaces[&w1].layout.windows(), vec![a]);
+    close(s.windows[&a].bounds.width, 980.0);
+}
+
+#[test]
+fn toggle_full_width_while_fullscreen_exits_fullscreen_cleanly() {
+    let (mut s, _, w1) = wm();
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    s.dispatch(WmAction::FocusWindow(b));
+    s.dispatch(WmAction::ToggleFullscreen);
+    assert_eq!(s.workspaces[&w1].fullscreen_window, Some(b));
+    assert!(s.windows[&b].flags.fullscreen);
+    assert!(!s.windows[&b].flags.maximized);
+
+    // Cmd+F while fullscreen must exit fullscreen first and expand to full-width cleanly.
+    s.dispatch(WmAction::ToggleFullWidth);
+    assert_eq!(s.workspaces[&w1].fullscreen_window, None);
+    assert!(!s.windows[&b].flags.fullscreen);
+    assert!(s.windows[&b].flags.maximized);
+    close(s.windows[&b].bounds.width, 980.0);
+    assert_eq!(s.workspaces[&w1].layout.windows(), vec![a, b]);
+}
+
+#[test]
+fn exit_fullscreen_clamps_and_refits_when_strip_changes_while_fullscreen() {
+    let (mut s, _, w1) = wm();
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    let c = open(&mut s, 12);
+    for w in [a, b, c] {
+        s.dispatch(WmAction::FocusWindow(w));
+        s.dispatch(WmAction::ToggleFullWidth);
+    }
+    // Focus C on far right (saved_view_offset ~ 1980), enter fullscreen on C.
+    s.dispatch(WmAction::FocusWindow(c));
+    s.snap_views();
+    let saved = s.workspaces[&w1].target_view_offset;
+    assert!(saved > 1500.0);
+    s.dispatch(WmAction::ToggleFullscreen);
+
+    // Close A and B while C is fullscreen so strip shrinks down to a single column (max_offset = 0).
+    s.dispatch(WmAction::CloseWindow(a));
+    s.dispatch(WmAction::CloseWindow(b));
+    assert_eq!(s.workspaces[&w1].fullscreen_window, Some(c));
+
+    // Exiting fullscreen must clamp target_view_offset to 0.0 and keep C on screen.
+    s.dispatch(WmAction::ToggleFullscreen);
+    s.snap_views();
+    close(s.workspaces[&w1].target_view_offset, 0.0);
+    close(s.workspaces[&w1].view_offset, 0.0);
+    let left = s.windows[&c].local_rect.x - s.workspaces[&w1].view_offset;
+    assert!(
+        (0.0..OUT.0).contains(&left),
+        "C must remain visible on screen after strip shrank during fullscreen (left={left})"
+    );
+}
+
+#[test]
+fn toggle_full_width_invalidates_saved_offset_when_user_navigates_away() {
+    let (mut s, _, w1) = wm();
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    let c = open(&mut s, 12);
+    for w in [a, b, c] {
+        s.dispatch(WmAction::FocusWindow(w));
+        s.dispatch(WmAction::CycleWidthPreset { forward: true });
+    }
+    // View [A | B] at offset 0, zoom B full-width (saves offset 0).
+    s.dispatch(WmAction::FocusWindow(a));
+    s.dispatch(WmAction::FocusWindow(b));
+    s.snap_views();
+    s.dispatch(WmAction::ToggleFullWidth);
+    assert!(s.workspaces[&w1].full_width_restore.is_some());
+
+    // Explicitly moving right to C invalidates B's saved full-width offset.
+    s.dispatch(WmAction::FocusDir(Direction::Right));
+    assert_eq!(s.focused_window(), Some(c));
+    assert_eq!(s.workspaces[&w1].full_width_restore, None);
 }

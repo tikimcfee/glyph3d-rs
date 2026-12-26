@@ -1033,3 +1033,96 @@ fn overview_and_perspective_drag_target_adjacent_grid_column_by_2d_distance() {
         "split gutter in 3D with pinned layout_area != working_area must still hit cleanly"
     );
 }
+
+#[test]
+fn titlebar_leading_inset_zone_suppresses_grab_cursor_and_drag_capture() {
+    let (wm, out_id, _, cam, w1, _) = setup_wm();
+    let theme = ThemeTokens::default();
+    let w1_bounds = wm.windows[&w1].bounds;
+    let w1_pose = wm.windows[&w1].pose;
+    let leading_inset = 72.0;
+    let tb = build_title_bar(
+        &TitleBarModel {
+            window_id: w1.0,
+            title: "w1".to_owned(),
+            app_id: "glyph.terminal".to_owned(),
+            focused: true,
+            urgent: false,
+            tabs: vec![],
+            status_badge: None,
+            leading_inset,
+        },
+        w1_bounds.width,
+        &theme,
+    );
+    let mut tbs = HashMap::new();
+    tbs.insert(w1, tb);
+
+    let mut drag = DragController::new();
+    // Point inside [0, leading_inset) over the native macOS traffic lights:
+    // hover must stay Default (no Grab cursor) and press must NOT consume/start drag.
+    let over_lights = Vec2::new(w1_pose.translation.x + 24.0, -w1_pose.translation.y + 12.0);
+    assert_eq!(
+        drag.hover_cursor(
+            out_id,
+            over_lights,
+            VP,
+            &cam,
+            &wm,
+            &[],
+            &tbs,
+            theme.titlebar_height,
+        ),
+        DragCursorHint::Default
+    );
+    let press_lights = drag.on_mouse_press(
+        out_id,
+        over_lights,
+        VP,
+        &cam,
+        &wm,
+        &[],
+        &tbs,
+        theme.titlebar_height,
+        MouseButton::Left,
+        Modifiers::default(),
+        StageModKey::Super,
+    );
+    assert!(!press_lights.consumed);
+    assert!(!drag.is_active());
+
+    // Point past `leading_inset` in the draggable titlebar body:
+    // hover shows Grab and press starts a pending tile drag.
+    let over_drag = Vec2::new(
+        w1_pose.translation.x + leading_inset + 40.0,
+        -w1_pose.translation.y + 12.0,
+    );
+    assert_eq!(
+        drag.hover_cursor(
+            out_id,
+            over_drag,
+            VP,
+            &cam,
+            &wm,
+            &[],
+            &tbs,
+            theme.titlebar_height,
+        ),
+        DragCursorHint::Grab
+    );
+    let press_drag = drag.on_mouse_press(
+        out_id,
+        over_drag,
+        VP,
+        &cam,
+        &wm,
+        &[],
+        &tbs,
+        theme.titlebar_height,
+        MouseButton::Left,
+        Modifiers::default(),
+        StageModKey::Super,
+    );
+    assert!(press_drag.consumed);
+    assert!(drag.is_active());
+}

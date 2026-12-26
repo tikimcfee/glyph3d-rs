@@ -221,12 +221,19 @@ impl TitleBarPainter<'_> {
             }
         }
 
-        // Base drag handle hit box covers the full titlebar; tab chips and close button are pushed
-        // afterwards so reverse-order hit_test gives them priority over dragging.
-        self.dl.hit_boxes.push(UiHitBox {
-            id: join_prefix_u64("titlebar:", model.window_id),
-            rect: bar_rect,
-        });
+        // Base drag handle hit box starts past any leading inset (e.g. macOS native window
+        // traffic lights) so hovering over those controls does not show Stage's Grab cursor or
+        // steal clicks; tab chips and close button are pushed afterwards so reverse-order
+        // hit_test gives them priority over dragging.
+        let drag_w = (self.m.w - self.m.leading).max(0.0);
+        if let Some(drag_rect) =
+            clip_to_bounds([self.m.leading, 0.0, drag_w, self.m.h], self.bounds())
+        {
+            self.dl.hit_boxes.push(UiHitBox {
+                id: join_prefix_u64("titlebar:", model.window_id),
+                rect: drag_rect,
+            });
+        }
     }
 
     fn draw_app_badge(&mut self, x: f32, model: &TitleBarModel) {
