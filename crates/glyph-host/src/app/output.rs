@@ -27,6 +27,8 @@ pub(super) struct DockCacheKey {
     pub(super) minimap_visible: bool,
     pub(super) show_hidden_terminals: bool,
     pub(super) group_sort: DockGroupSort,
+    pub(super) row_style: glyph_ui::DockRowStyle,
+    pub(super) hovered: Option<String>,
     pub(super) active_tab: DockTab,
     pub(super) moving: bool,
     pub(super) resizing: bool,

@@ -69,6 +69,16 @@ impl<'a> DockHitSurface<'a> {
     }
 }
 
+/// The topmost dock hit id at `screen_px`, when it is over the dock's `dock_rect`.
+#[must_use]
+pub fn dock_hit_at(
+    dock_rect: Option<Rect2D>,
+    dock_draw_list: Option<&UiDrawList>,
+    screen_px: Vec2,
+) -> Option<&str> {
+    DockHitSurface::from_screen(dock_rect, dock_draw_list, screen_px)?.top_hit()
+}
+
 impl DockController {
     /// Cursor icon hint when hovering `screen_px` over `dock_rect` (or during an active dock drag).
     /// Returns `None` when idle and outside `dock_rect`.

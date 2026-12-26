@@ -13,6 +13,7 @@ mod tests;
 pub use self::actions::*;
 pub use self::config::*;
 pub use self::controller::*;
+pub use self::pointer::dock_hit_at;
 pub use self::surfaces::*;
 
 #[cfg(test)]

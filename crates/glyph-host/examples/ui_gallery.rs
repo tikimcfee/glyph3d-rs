@@ -7,6 +7,8 @@
 //! cargo run -p glyph-host --example ui_gallery -- --no-render --out target/ui-gallery
 //! cargo glyph gpu-run cargo run -p glyph-host --example ui_gallery -- \
 //!     --scene all --theme dark,tokyo_night --scale 1,2 --crop --out target/ui-gallery
+//! cargo glyph gpu-run cargo run -p glyph-host --example ui_gallery -- \
+//!     --scene dock-workspace,dock-workspace-hover --dock-rows two-line --label two-line
 //! ```
 //!
 //! Each picture is `<out>/<scene>__<theme>__<scale>x[__<label>].png` (`--crop` adds
@@ -55,7 +57,7 @@ use glyph_gpu::gpu::GpuContext;
 use glyph_ui::gallery::{
     audit, build_scene, report, AuditSummary, GalleryFrame, GalleryLook, GalleryScene, LayerReport,
 };
-use glyph_ui::{theme_preset_by_name, AuditConfig, ThemePresetSpec, THEME_PRESETS};
+use glyph_ui::{theme_preset_by_name, AuditConfig, DockRowStyle, ThemePresetSpec, THEME_PRESETS};
 use glyph_wm::{Bounds3D, ClipBox, LayerSurfaceId, OutputId, Rect2D, Transform3D, WindowId};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -104,6 +106,9 @@ struct Args {
     /// The theme's font size in logical pixels (`theme.font_px`); the preset's own when absent.
     #[arg(long)]
     font_px: Option<f32>,
+    /// How the dock draws its rows: classic, compact, two-line or adaptive.
+    #[arg(long, default_value = "classic")]
+    dock_rows: String,
     /// A name for this variant, appended to file names (letters, digits, `.`, `_`, `-`).
     #[arg(long)]
     label: Option<String>,
@@ -138,6 +143,8 @@ struct Entry<'a> {
     size: [u32; 2],
     scale: u32,
     label: Option<&'a str>,
+    /// The dock's row style (`--dock-rows`).
+    dock_rows: &'a str,
     font: Font<'a>,
     git_rev: &'a str,
     git_dirty: Option<bool>,
@@ -175,6 +182,7 @@ struct Plan {
     size: (u32, u32),
     scales: Vec<u32>,
     label: Option<String>,
+    dock_rows: DockRowStyle,
 }
 
 fn parse_list<T>(
@@ -262,7 +270,16 @@ fn plan(args: &Args) -> Result<Plan, String> {
             check_picture_size(size, scale, args.allow_large_pictures)?;
         }
     }
+    let dock_rows = DockRowStyle::parse(&args.dock_rows).ok_or_else(|| {
+        let names: Vec<_> = DockRowStyle::ALL.iter().map(|s| s.as_str()).collect();
+        format!(
+            "no dock row style {:?} (one of {})",
+            args.dock_rows,
+            names.join(", ")
+        )
+    })?;
     Ok(Plan {
+        dock_rows,
         scenes,
         themes,
         size,
@@ -619,7 +636,9 @@ fn run(args: &Args) -> Result<(), Stopped> {
     // The first picture that fails ends the drawing; the manifest is written all the same.
     let mut failure: Option<String> = None;
     'all: for preset in &plan.themes {
-        let mut look = GalleryLook::from_preset(preset).with_char_aspect(char_aspect);
+        let mut look = GalleryLook::from_preset(preset)
+            .with_char_aspect(char_aspect)
+            .with_dock_rows(plan.dock_rows);
         if let Some(px) = args.font_px {
             look.theme.font_px = px;
         }
@@ -669,6 +688,7 @@ fn run(args: &Args) -> Result<(), Stopped> {
                     size: [plan.size.0, plan.size.1],
                     scale,
                     label: plan.label.as_deref(),
+                    dock_rows: plan.dock_rows.as_str(),
                     font: Font {
                         family: &args.font_family,
                         weight: args.font_weight,
@@ -754,6 +774,10 @@ fn main() -> ExitCode {
         println!("theme presets:");
         for preset in &THEME_PRESETS {
             println!("  {}", preset.name);
+        }
+        println!("dock row styles (--dock-rows):");
+        for style in DockRowStyle::ALL {
+            println!("  {}", style.as_str());
         }
         println!("font families:");
         for family in FONT_FAMILIES {

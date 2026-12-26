@@ -105,6 +105,10 @@ pub struct DockController {
     group_folds: BTreeMap<String, bool>,
     collapsed_machines: BTreeSet<String>,
     pub(super) drag: DockDragState,
+    /// How the lists' rows are drawn (`dock_row_style_from_env` for a live Stage).
+    row_style: glyph_ui::DockRowStyle,
+    /// The hit id under the pointer, kept only while the row style draws hover.
+    hovered: Option<String>,
 }
 
 impl Default for DockController {
@@ -124,7 +128,41 @@ impl DockController {
             group_folds: BTreeMap::new(),
             collapsed_machines: BTreeSet::new(),
             drag: DockDragState::Idle,
+            row_style: glyph_ui::DockRowStyle::Classic,
+            hovered: None,
         }
+    }
+
+    /// How the lists' rows are drawn.
+    #[must_use]
+    pub fn row_style(&self) -> glyph_ui::DockRowStyle {
+        self.row_style
+    }
+
+    /// Draw the lists' rows in `style`. A style that draws no hover forgets the pointer.
+    pub fn set_row_style(&mut self, style: glyph_ui::DockRowStyle) {
+        self.row_style = style;
+        if style == glyph_ui::DockRowStyle::Classic {
+            self.hovered = None;
+        }
+    }
+
+    /// The dock hit id under the pointer, for the row styles that draw hover.
+    #[must_use]
+    pub fn hovered(&self) -> Option<&str> {
+        self.hovered.as_deref()
+    }
+
+    /// The pointer is on the dock hit box `id` (`None`: on none). `true` when what the dock
+    /// draws changed: the classic rows draw no hover, so for them nothing is kept and
+    /// nothing changes.
+    pub fn set_hovered(&mut self, id: Option<&str>) -> bool {
+        let id = id.filter(|_| self.row_style != glyph_ui::DockRowStyle::Classic);
+        if self.hovered.as_deref() == id {
+            return false;
+        }
+        self.hovered = id.map(str::to_owned);
+        true
     }
 
     /// Per-output explicit fold override for group `key`, if set on this output's dock.

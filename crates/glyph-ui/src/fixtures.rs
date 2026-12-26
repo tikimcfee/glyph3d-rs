@@ -273,6 +273,19 @@ pub fn dock_workspace_model() -> DockSidebarModel {
     }
 }
 
+/// Dock key of the terminal the pointer is on in the hover fixture: an idle agent's, neither
+/// selected nor urgent, so its row shows nothing but the hover.
+pub const HOVERED_TERMINAL: &str = "agents/6";
+
+/// [`dock_workspace_model`] with the pointer on [`HOVERED_TERMINAL`]'s row.
+#[must_use]
+pub fn dock_workspace_hover_model() -> DockSidebarModel {
+    DockSidebarModel {
+        hovered: Some(format!("dock:attach:{HOVERED_TERMINAL}")),
+        ..dock_workspace_model()
+    }
+}
+
 fn hooks(names: &[&str]) -> Vec<String> {
     names.iter().map(|s| (*s).to_owned()).collect()
 }

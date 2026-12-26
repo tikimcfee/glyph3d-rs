@@ -16,7 +16,7 @@ use serde::Serialize;
 use crate::audit::{audit_draw_list, AuditConfig, AuditWarning};
 use crate::chrome::build_title_bar;
 use crate::context_menu::{build_context_menu, context_menu_rect};
-use crate::dock::{build_dock_sidebar, DockSidebarModel};
+use crate::dock::{build_dock_sidebar, DockRowStyle, DockSidebarModel};
 use crate::draw::{UiDrawList, UiRect, UiText};
 use crate::fixtures;
 use crate::palette::{build_palette, PaletteModel};
@@ -39,6 +39,8 @@ pub const WM_GAP: f32 = 8.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GalleryScene {
     DockWorkspace,
+    /// The Workspace tab with the pointer on an agent's row.
+    DockWorkspaceHover,
     DockApps,
     PaletteBrowse,
     PaletteSearch,
@@ -50,8 +52,9 @@ pub enum GalleryScene {
 
 impl GalleryScene {
     /// Every scene, in the order the gallery lists them.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::DockWorkspace,
+        Self::DockWorkspaceHover,
         Self::DockApps,
         Self::PaletteBrowse,
         Self::PaletteSearch,
@@ -66,6 +69,7 @@ impl GalleryScene {
     pub const fn name(self) -> &'static str {
         match self {
             Self::DockWorkspace => "dock-workspace",
+            Self::DockWorkspaceHover => "dock-workspace-hover",
             Self::DockApps => "dock-apps",
             Self::PaletteBrowse => "palette-browse",
             Self::PaletteSearch => "palette-search",
@@ -82,6 +86,9 @@ impl GalleryScene {
         match self {
             Self::DockWorkspace => {
                 "dock, Workspace tab: 4 workspaces, 10 windows, 3 machines, agents with status pills"
+            }
+            Self::DockWorkspaceHover => {
+                "dock, Workspace tab, the pointer on an idle agent's row (the quiet row styles show it)"
             }
             Self::DockApps => "dock, Apps tab: running, paused and faulted resident apps",
             Self::PaletteBrowse => "command palette, grouped browsing, over the dock",
@@ -108,6 +115,8 @@ pub struct GalleryLook {
     pub clear_color: [f32; 4],
     pub terminal_bg: [f32; 4],
     pub terminal_fg: [f32; 4],
+    /// How the dock's rows are drawn.
+    pub dock_rows: DockRowStyle,
 }
 
 impl GalleryLook {
@@ -119,7 +128,15 @@ impl GalleryLook {
             clear_color: preset.clear_color,
             terminal_bg: preset.terminal_bg,
             terminal_fg: preset.terminal_fg,
+            dock_rows: DockRowStyle::default(),
         }
+    }
+
+    /// This look with the dock's rows drawn in `style`.
+    #[must_use]
+    pub fn with_dock_rows(mut self, style: DockRowStyle) -> Self {
+        self.dock_rows = style;
+        self
     }
 
     /// This look measuring text with `char_aspect`, the advance in em of the font it will be
@@ -197,6 +214,10 @@ fn dock_layer(
     main: bool,
 ) -> GalleryLayer {
     let size = (dock_width_for(viewport.0), viewport.1);
+    let model = &DockSidebarModel {
+        row_style: look.dock_rows,
+        ..model.clone()
+    };
     GalleryLayer {
         name: "dock".to_owned(),
         rect: [0.0, 0.0, size.0, size.1],
@@ -335,6 +356,14 @@ fn grown(rect: [f32; 4], margin: f32, viewport: (f32, f32)) -> [f32; 4] {
     [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
 }
 
+/// Whether `scene` is the dock alone.
+fn frame_is_the_dock(scene: GalleryScene) -> bool {
+    matches!(
+        scene,
+        GalleryScene::DockWorkspace | GalleryScene::DockWorkspaceHover | GalleryScene::DockApps
+    )
+}
+
 /// Build `scene` for a `viewport` of logical pixels, painted with `look`.
 #[must_use]
 pub fn build_scene(scene: GalleryScene, viewport: (f32, f32), look: &GalleryLook) -> GalleryFrame {
@@ -343,6 +372,15 @@ pub fn build_scene(scene: GalleryScene, viewport: (f32, f32), look: &GalleryLook
         GalleryScene::DockWorkspace => (
             vec![dock_layer(
                 &fixtures::dock_workspace_model(),
+                viewport,
+                look,
+                true,
+            )],
+            false,
+        ),
+        GalleryScene::DockWorkspaceHover => (
+            vec![dock_layer(
+                &fixtures::dock_workspace_hover_model(),
                 viewport,
                 look,
                 true,
@@ -384,11 +422,7 @@ pub fn build_scene(scene: GalleryScene, viewport: (f32, f32), look: &GalleryLook
         GalleryScene::TitleBars => (title_bar_layers(viewport, look), false),
     };
     // A dock is flush with the viewport's edges, so only what floats gets a margin.
-    let margin = if matches!(scene, GalleryScene::DockWorkspace | GalleryScene::DockApps) {
-        0.0
-    } else {
-        12.0
-    };
+    let margin = if frame_is_the_dock(scene) { 0.0 } else { 12.0 };
     let crop = grown(main_bounds(&layers, scrimmed), margin, viewport);
     GalleryFrame {
         scene,
@@ -629,5 +663,7 @@ pub fn report(frame: &GalleryFrame, cfg: &AuditConfig) -> SceneReport {
     }
 }
 
+#[cfg(test)]
+mod rows_tests;
 #[cfg(test)]
 mod tests;

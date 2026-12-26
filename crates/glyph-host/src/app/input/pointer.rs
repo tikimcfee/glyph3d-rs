@@ -303,6 +303,19 @@ impl StageApp {
                 .then(|| o.dock.hover_cursor(Some(r.rect), Some(&r.draw_list), pt))
                 .flatten()
         });
+        // The dock row under the pointer, for the row styles that draw hover.
+        let dock_hover_changed = self.outputs.get_mut(&output_id).is_some_and(|o| {
+            let hit = o
+                .hit_regions
+                .iter()
+                .find(|r| r.layer_id == o.hud.dock)
+                .filter(|r| !over_popup && res.owner == Some(HoverOwner::HudLayer(r.layer_id)))
+                .and_then(|r| crate::dock::dock_hit_at(Some(r.rect), Some(&r.draw_list), pt));
+            o.dock.set_hovered(hit)
+        });
+        if dock_hover_changed {
+            self.screens.mark_redraw(output_id);
+        }
         let over_terminal_link = !over_popup
             && matches!(res.owner, Some(HoverOwner::WindowSurface(_, _)))
             && self.update_hovered_terminal_link(output_id, pt);

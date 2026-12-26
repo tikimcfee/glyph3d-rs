@@ -1,15 +1,26 @@
 use std::collections::BTreeSet;
 
 use super::*;
+use crate::dock::DockRowStyle;
 use crate::draw::UiHitBox;
 use crate::palette::palette_list_metrics;
 use crate::plugin_wire::validate_draw_list;
 use crate::theme::{theme_preset_by_name, Color, THEME_PRESETS};
 
 /// A small laptop, the gallery's default and a large desktop, in logical pixels.
-const SIZES: [(f32, f32); 3] = [(1024.0, 640.0), (1440.0, 900.0), (2560.0, 1440.0)];
+pub(super) const SIZES: [(f32, f32); 3] = [(1024.0, 640.0), (1440.0, 900.0), (2560.0, 1440.0)];
 
-fn dark() -> GalleryLook {
+/// Every preset in every dock row style.
+fn presets_and_row_styles(
+) -> impl Iterator<Item = (&'static crate::theme::ThemePresetSpec, DockRowStyle)> {
+    THEME_PRESETS.iter().flat_map(|preset| {
+        DockRowStyle::ALL
+            .into_iter()
+            .map(move |style| (preset, style))
+    })
+}
+
+pub(super) fn dark() -> GalleryLook {
     GalleryLook::from_preset(theme_preset_by_name("dark").expect("the dark preset"))
 }
 
@@ -23,7 +34,7 @@ fn frame_texts(frame: &GalleryFrame) -> Vec<String> {
         .collect()
 }
 
-fn contains(outer: [f32; 4], inner: [f32; 4]) -> bool {
+pub(super) fn contains(outer: [f32; 4], inner: [f32; 4]) -> bool {
     inner[0] >= outer[0] - 0.01
         && inner[1] >= outer[1] - 0.01
         && inner[0] + inner[2] <= outer[0] + outer[2] + 0.01
@@ -45,11 +56,16 @@ fn scene_names_are_unique_and_parse_back() {
 fn every_scene_passes_the_default_audit_for_every_preset_at_three_sizes() {
     let mut frames = 0;
     let mut layers = 0;
-    for preset in &THEME_PRESETS {
-        let look = GalleryLook::from_preset(preset);
+    for (preset, style) in presets_and_row_styles() {
+        let look = GalleryLook::from_preset(preset).with_dock_rows(style);
         for viewport in SIZES {
             for scene in GalleryScene::ALL {
-                let at = format!("{} {} {viewport:?}", scene.name(), preset.name);
+                let at = format!(
+                    "{} {} {} {viewport:?}",
+                    scene.name(),
+                    style.as_str(),
+                    preset.name
+                );
                 let frame = build_scene(scene, viewport, &look);
                 assert!(frame.layers.iter().any(|l| l.main), "{at}: no main layer");
                 for layer in &frame.layers {
@@ -87,10 +103,11 @@ fn every_scene_passes_the_default_audit_for_every_preset_at_three_sizes() {
             }
         }
     }
-    // 12 presets, 3 sizes, 8 scenes; 16 layers a (preset, size): 2 dock scenes of one layer,
-    // 5 of a dock under one more, and the title bars' dock and three bars.
-    assert_eq!(frames, 12 * 3 * 8);
-    assert_eq!(layers, 12 * 3 * (2 + 5 * 2 + 4));
+    // 12 presets in each of the 4 row styles, 3 sizes, 9 scenes; 17 layers a (preset, style,
+    // size): 3 dock scenes of one layer, 5 of a dock under one more, and the title bars' dock
+    // and three bars.
+    assert_eq!(frames, 12 * 4 * 3 * 9);
+    assert_eq!(layers, 12 * 4 * 3 * (3 + 5 * 2 + 4));
 }
 
 /// The strict audit adds two checks to the default one: no text is wider than the room it is
@@ -99,8 +116,8 @@ fn every_scene_passes_the_default_audit_for_every_preset_at_three_sizes() {
 #[test]
 fn every_scene_passes_the_strict_audit_for_every_preset_at_three_sizes() {
     let mut texts = 0;
-    for preset in &THEME_PRESETS {
-        let look = GalleryLook::from_preset(preset);
+    for (preset, style) in presets_and_row_styles() {
+        let look = GalleryLook::from_preset(preset).with_dock_rows(style);
         for viewport in SIZES {
             for scene in GalleryScene::ALL {
                 let frame = build_scene(scene, viewport, &look);
@@ -108,8 +125,9 @@ fn every_scene_passes_the_strict_audit_for_every_preset_at_three_sizes() {
                 assert_eq!(
                     found.total,
                     0,
-                    "{} {} {viewport:?}: {:#?}",
+                    "{} {} {} {viewport:?}: {:#?}",
                     scene.name(),
+                    style.as_str(),
                     preset.name,
                     found.findings
                 );
@@ -117,7 +135,7 @@ fn every_scene_passes_the_strict_audit_for_every_preset_at_three_sizes() {
             }
         }
     }
-    assert!(texts > 12 * 3 * 600, "only {texts} texts audited");
+    assert!(texts > 12 * 4 * 3 * 600, "only {texts} texts audited");
 }
 
 #[test]
@@ -251,8 +269,12 @@ fn the_dock_is_a_full_height_rail_of_its_default_width_at_the_left_edge() {
             let dock = &frame.layers[0];
             assert_eq!(dock.name, "dock");
             assert_eq!(dock.rect, [0.0, 0.0, DOCK_DEFAULT_WIDTH, viewport.1]);
-            let is_dock_scene =
-                matches!(scene, GalleryScene::DockWorkspace | GalleryScene::DockApps);
+            let is_dock_scene = matches!(
+                scene,
+                GalleryScene::DockWorkspace
+                    | GalleryScene::DockWorkspaceHover
+                    | GalleryScene::DockApps
+            );
             assert_eq!(dock.main, is_dock_scene, "{}", scene.name());
             if is_dock_scene {
                 assert_eq!(frame.layers.len(), 1);
@@ -639,11 +661,11 @@ fn no_scene_shows_a_home_directory_or_an_address() {
 const NEON_ADVANCE_EM: f32 = 0.541_484_7;
 
 /// The drawn width of a text element.
-fn drawn_width(t: &TextElement) -> f32 {
+pub(super) fn drawn_width(t: &TextElement) -> f32 {
     crate::display_width::display_width(&t.text) as f32 * t.font_px * NEON_ADVANCE_EM
 }
 
-fn layer<'a>(rep: &'a SceneReport, name: &str) -> &'a LayerReport {
+pub(super) fn layer<'a>(rep: &'a SceneReport, name: &str) -> &'a LayerReport {
     rep.layers
         .iter()
         .find(|l| l.name == name)

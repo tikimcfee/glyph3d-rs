@@ -72,6 +72,51 @@ fn dock_config_validation_and_patch_round_trip() {
 }
 
 #[test]
+fn hover_is_kept_only_for_the_row_styles_that_draw_it() {
+    use glyph_ui::DockRowStyle;
+
+    // Classic rows draw no hover: nothing is kept, nothing changes, nothing is redrawn.
+    let mut dock = DockController::new(DockConfig::default());
+    assert_eq!(dock.row_style(), DockRowStyle::Classic);
+    assert!(!dock.set_hovered(Some("dock:attach:agents/4")));
+    assert_eq!(dock.hovered(), None);
+
+    dock.set_row_style(DockRowStyle::TwoLine);
+    assert!(dock.set_hovered(Some("dock:attach:agents/4")));
+    assert_eq!(dock.hovered(), Some("dock:attach:agents/4"));
+    // The same box again is no change; another one, or none, is.
+    assert!(!dock.set_hovered(Some("dock:attach:agents/4")));
+    assert!(dock.set_hovered(Some("dock:close:21")));
+    assert!(dock.set_hovered(None));
+    assert!(!dock.set_hovered(None));
+    // Back to the classic rows, the pointer is forgotten.
+    assert!(dock.set_hovered(Some("dock:close:21")));
+    dock.set_row_style(DockRowStyle::Classic);
+    assert_eq!(dock.hovered(), None);
+
+    // The pointer's box is the topmost one under it, in the dock's own coordinates.
+    let model = glyph_ui::DockSidebarModel::default();
+    let dl = glyph_ui::build_dock_sidebar(&model, (240.0, 600.0), &glyph_ui::ThemeTokens::dark());
+    let rect = Rect2D::new(100.0, 0.0, 240.0, 600.0);
+    let collapse = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:toggle_collapse")
+        .expect("the collapse button")
+        .rect;
+    let on_it = Vec2::new(100.0 + collapse[0] + 2.0, collapse[1] + 2.0);
+    assert_eq!(
+        dock_hit_at(Some(rect), Some(&dl), on_it),
+        Some("dock:toggle_collapse")
+    );
+    assert_eq!(
+        dock_hit_at(Some(rect), Some(&dl), Vec2::new(50.0, 10.0)),
+        None
+    );
+    assert_eq!(dock_hit_at(None, Some(&dl), on_it), None);
+}
+
+#[test]
 fn layer_sync_updates_working_area_shifts_minimap_and_toggles_visibility() {
     let (mut wm, out, dock_id, minimap_id) = test_wm_with_dock_and_minimap();
 

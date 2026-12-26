@@ -65,6 +65,8 @@ pub(super) struct Painter<'a> {
     /// Top of the footer, on a dock tall enough to have one.
     pub footer_y: Option<f32>,
     pub resize_w: f32,
+    /// The theme's own size: a quiet row's title and a machine's name.
+    pub body_px: f32,
     pub small_px: f32,
     pub caption_px: f32,
     pub caption_h: f32,
@@ -119,6 +121,7 @@ impl<'a> Painter<'a> {
             max_y: (h - pad_y - footer_room).max(pad_y),
             footer_y: has_footer.then(|| (h - pad_y - BAR_H).max(0.0)),
             resize_w,
+            body_px: font_px,
             small_px: (font_px - 1.5).max(8.0),
             caption_px,
             caption_h: caption_px + 4.0,

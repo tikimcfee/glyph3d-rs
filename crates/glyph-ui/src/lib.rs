@@ -48,8 +48,8 @@ pub use display_width::{
 pub use dock::{
     build_dock_collapsed_tab, build_dock_sidebar, build_dock_sidebar_with_bounds, DockAgent,
     DockAgentState, DockHiddenTerminalEntry, DockListScrollBounds, DockLiveAppEntry,
-    DockLiveSummary, DockSide, DockSidebarModel, DockSurfaceEntry, DockTab, DockViewportBounds,
-    DOCK_COLLAPSED_TAB_SIZE, DOCK_RESIZE_EDGE_PX,
+    DockLiveSummary, DockRowStyle, DockSide, DockSidebarModel, DockSurfaceEntry, DockTab,
+    DockViewportBounds, DOCK_COLLAPSED_TAB_SIZE, DOCK_RESIZE_EDGE_PX,
 };
 pub use draw::{UiClipRegion, UiDrawList, UiHitBox, UiRect, UiText};
 pub use guide::{

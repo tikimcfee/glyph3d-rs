@@ -12,12 +12,12 @@ use crate::draw::{
 use crate::scroll::SCROLLBAR_GUTTER_PX;
 use crate::theme::Color;
 
-const LIST_PAD_Y: f32 = 2.0;
+pub(super) const LIST_PAD_Y: f32 = 2.0;
 const ROW_GAP: f32 = 3.0;
 /// How far a row is indented for each level it is under: a group under its machine, a
 /// terminal under its group. One step is a fold chevron's column, so a row starts where the
 /// name of the row above it starts.
-const DEPTH_STEP: f32 = 12.0;
+pub(super) const DEPTH_STEP: f32 = 12.0;
 const WINDOW_ROW_H: f32 = 28.0;
 const GROUP_ROW_H: f32 = 24.0;
 const GROUPS_HEADER_H: f32 = 20.0;
@@ -29,7 +29,7 @@ const ONLINE_DOT: Color = Color([0.30, 0.80, 0.56, 0.92]);
 /// enough that its status pill and its title keep their own colours. Its rail says the rest.
 /// The HUD blends in linear light, where 4% of a bright colour over a dark panel is already a
 /// plain tint (9% reads as a fill).
-const URGENT_TINT: f32 = 0.04;
+pub(super) const URGENT_TINT: f32 = 0.04;
 
 /// How many columns a window's kind badge holds.
 const KIND_BADGE_COLS: usize = 4;
@@ -38,7 +38,7 @@ const KIND_BADGE_COLS: usize = 4;
 const NAMED_PILL_MAX_W: f32 = 96.0;
 
 /// The status of a pill's label: what follows its `name: `, when it has one.
-fn status_word(label: &str) -> &str {
+pub(super) fn status_word(label: &str) -> &str {
     label
         .rsplit_once(": ")
         .map_or(label, |(_, status)| status)
@@ -46,15 +46,15 @@ fn status_word(label: &str) -> &str {
 }
 
 /// Border of anything that ends a terminal, and the bars of a row whose kill is armed.
-const HAZARD: Color = Color([0.98, 0.48, 0.14, 1.0]);
-const HAZARD_BAR: Color = Color([1.0, 0.72, 0.12, 1.0]);
+pub(super) const HAZARD: Color = Color([0.98, 0.48, 0.14, 1.0]);
+pub(super) const HAZARD_BAR: Color = Color([1.0, 0.72, 0.12, 1.0]);
 
 /// A row being filled from both ends: what is left between `left` and `right` is the title's.
-struct Row {
-    rect: [f32; 4],
-    left: f32,
-    right: f32,
-    tag_h: f32,
+pub(super) struct Row {
+    pub rect: [f32; 4],
+    pub left: f32,
+    pub right: f32,
+    pub tag_h: f32,
 }
 
 /// The button at the right end of a row that closes, kills or stops it.
@@ -76,7 +76,7 @@ fn box_height(count: usize, row_h: f32) -> f32 {
     count * row_h + (count - 1.0).max(0.0) * ROW_GAP + LIST_PAD_Y * 2.0
 }
 
-fn clean_scroll_offset(raw: f32, max_scroll: f32) -> f32 {
+pub(super) fn clean_scroll_offset(raw: f32, max_scroll: f32) -> f32 {
     if raw.is_finite() {
         raw.clamp(0.0, max_scroll.max(0.0))
     } else {
@@ -98,7 +98,7 @@ fn visible_index_range(total: usize, scroll: f32, vp_h: f32, row_h: f32) -> (usi
 /// `path` in at most `max_cols` display columns: whole, or its last folders behind a `…`.
 /// Returns `(shortened, display_cols)` so the caller does not re-measure a non-ASCII `"…"` prefix.
 /// `None` when not even the last folder fits.
-fn shorten_path(path: &str, max_cols: usize) -> Option<(String, usize)> {
+pub(super) fn shorten_path(path: &str, max_cols: usize) -> Option<(String, usize)> {
     if path.is_empty() || max_cols == 0 {
         return None;
     }
@@ -124,7 +124,7 @@ fn shorten_path(path: &str, max_cols: usize) -> Option<(String, usize)> {
 }
 
 /// How much of a kill's confirm time is left, `0.0` when it isn't armed.
-fn armed_progress(progress: f32) -> f32 {
+pub(super) fn armed_progress(progress: f32) -> f32 {
     if progress.is_finite() {
         progress.clamp(0.0, 1.0)
     } else {
@@ -134,7 +134,7 @@ fn armed_progress(progress: f32) -> f32 {
 
 /// True when a group header (`group: Some(_)`) represents a group with hidden terminals tucked
 /// away and zero open panes currently shown under it, so it gets calm dimmed styling.
-fn is_hidden_only_group(
+pub(super) fn is_hidden_only_group(
     entries: &[DockHiddenTerminalEntry],
     idx: usize,
     entry: &DockHiddenTerminalEntry,
@@ -195,8 +195,12 @@ impl Painter<'_> {
         let heading_h = self.caption_h + 4.0;
         let groups_heading_h = GROUPS_HEADER_H + 4.0;
         let groups_chrome_h = 13.0 + groups_heading_h;
-        let min_windows = box_height(1, WINDOW_ROW_H);
-        let min_groups = box_height(1, GROUP_ROW_H);
+        let quiet = self.quiet();
+        let (min_windows, min_groups) = if quiet {
+            (self.quiet_min_list_height(), self.quiet_min_list_height())
+        } else {
+            (box_height(1, WINDOW_ROW_H), box_height(1, GROUP_ROW_H))
+        };
         let avail = (self.max_y - self.y).max(0.0);
 
         match (has_windows, has_groups) {
@@ -214,8 +218,14 @@ impl Painter<'_> {
                     return (Some((avail - heading_h).max(0.0)), None);
                 }
                 let budget = (avail - heading_h - groups_chrome_h).max(0.0);
-                let windows = box_height(model.surfaces.len().max(1), WINDOW_ROW_H);
-                let groups = box_height(model.hidden_terminals.len(), GROUP_ROW_H);
+                let (windows, groups) = if quiet {
+                    (self.quiet_windows_height(), self.quiet_groups_height())
+                } else {
+                    (
+                        box_height(model.surfaces.len().max(1), WINDOW_ROW_H),
+                        box_height(model.hidden_terminals.len(), GROUP_ROW_H),
+                    )
+                };
                 let max_groups = (budget - min_windows).max(min_groups);
                 let spare = budget - windows.max(min_windows);
                 let wanted = if windows + groups <= budget {
@@ -235,6 +245,9 @@ impl Painter<'_> {
         let total = model.surfaces.len();
         self.heading("OTHER WINDOWS", &total.to_string());
         self.y += self.caption_h + 4.0;
+        if self.quiet() {
+            return self.quiet_window_list(h);
+        }
         let content_height = box_height(total, WINDOW_ROW_H);
         let mut viewport_height = 0.0;
         if let Some(vp) = self.list_region(h, "dock:surface_list") {
@@ -273,6 +286,9 @@ impl Painter<'_> {
             self.y += 7.0;
         }
         self.groups_header();
+        if self.quiet() {
+            return self.quiet_group_list(h);
+        }
         let content_height = box_height(total, GROUP_ROW_H);
         let mut viewport_height = 0.0;
         if let Some(vp) = self.list_region(h, "dock:hidden_list") {
@@ -433,11 +449,22 @@ impl Painter<'_> {
     }
 
     /// Lightweight calm Machine section header (`▾ ● WORKSTATION  [DESK] [VIRT] [+]`).
-    fn machine_row(&mut self, rect: [f32; 4], entry: &DockHiddenTerminalEntry) {
+    pub(super) fn machine_row(&mut self, rect: [f32; 4], entry: &DockHiddenTerminalEntry) {
         let t = self.theme;
         let folded = entry.machine.unwrap_or(false);
         let online = entry.open;
-        let fill = if online {
+        let fill = if self.quiet() {
+            // A quiet header has no box: its name, a size up, is the heading.
+            self.quiet_header_fill(
+                &[
+                    "dock:machine:",
+                    "dock:spawn_host:",
+                    "dock:stream_desk:",
+                    "dock:stream_virtual:",
+                ],
+                &entry.termd_id,
+            )
+        } else if online {
             t.bg_panel.with_alpha(0.42)
         } else {
             t.bg_panel.with_alpha(0.18)
@@ -541,7 +568,15 @@ impl Painter<'_> {
         } else {
             t.text_muted.with_alpha(0.65)
         };
-        let host_style = self.title_style(host_color, 0.22);
+        let host_style = TextStyle {
+            px: if self.quiet() {
+                self.body_px
+            } else {
+                self.small_px
+            },
+            color: host_color,
+            z: 0.22,
+        };
 
         let tag = if !entry.subtitle.trim().is_empty() {
             entry.subtitle.trim()
@@ -555,7 +590,7 @@ impl Painter<'_> {
         let dot_size = 6.0_f32.min(row.rect[3] - 6.0).max(2.0);
         let tag_w = self.theme.text_width(tag, self.caption_px);
         let state_w = dot_size + if tag.is_empty() { 0.0 } else { 5.0 + tag_w };
-        let host_w = self.theme.text_width(&host_label, self.small_px);
+        let host_w = self.theme.text_width(&host_label, host_style.px);
         // The state follows the name when both fit, and gives way to the name when not.
         let name_w = if host_w + 8.0 + state_w <= name_avail {
             host_w
@@ -584,7 +619,7 @@ impl Painter<'_> {
     }
 
     /// Open, borderless scroll region on the dock canvas (registers the wheel-scroll hit box).
-    fn list_region(&mut self, h: f32, id: &str) -> Option<[f32; 4]> {
+    pub(super) fn list_region(&mut self, h: f32, id: &str) -> Option<[f32; 4]> {
         let r = clip_to_bounds([self.x, self.y, self.w, h], self.bounds)?;
         self.hit(id, r);
         Some(r)
@@ -633,7 +668,7 @@ impl Painter<'_> {
         self.window_title(&row, entry, armed > 0.0);
     }
 
-    fn close_button(&mut self, row: &mut Row, entry: &DockSurfaceEntry) {
+    pub(super) fn close_button(&mut self, row: &mut Row, entry: &DockSurfaceEntry) {
         let t = self.theme;
         let button = EndButton {
             id: join_prefix_u64("dock:close:", entry.window_id),
@@ -746,7 +781,12 @@ impl Painter<'_> {
 
     /// A group's header (a click folds it) or one of its indented terminals (a click opens it,
     /// or focuses its window).
-    fn group_row(&mut self, rect: [f32; 4], entry: &DockHiddenTerminalEntry, hidden_only: bool) {
+    pub(super) fn group_row(
+        &mut self,
+        rect: [f32; 4],
+        entry: &DockHiddenTerminalEntry,
+        hidden_only: bool,
+    ) {
         let t = self.theme;
         let armed = armed_progress(entry.kill_armed_progress);
         let header = entry.group.is_some();
@@ -770,6 +810,12 @@ impl Painter<'_> {
         let no_border = Color([0.0; 4]);
         let look = if armed > 0.0 {
             (Color([0.95, 0.22, 0.12, 0.24]), HAZARD, 1.25)
+        } else if header && self.quiet() {
+            let fill = self.quiet_header_fill(
+                &["dock:group:", "dock:spawn_group:", "dock:stop_group:"],
+                &entry.termd_id,
+            );
+            (fill, no_border, 0.0)
         } else if header {
             let alpha = if hidden_only { 0.36 } else { 0.72 };
             (t.bg_panel.with_alpha(alpha), no_border, 0.0)
@@ -846,7 +892,12 @@ impl Painter<'_> {
     }
 
     /// Kills a terminal or stops a whole group: the first click arms it, the second does it.
-    fn kill_button(&mut self, row: &mut Row, entry: &DockHiddenTerminalEntry, armed: bool) {
+    pub(super) fn kill_button(
+        &mut self,
+        row: &mut Row,
+        entry: &DockHiddenTerminalEntry,
+        armed: bool,
+    ) {
         let t = self.theme;
         let header = entry.group.is_some();
         let wide = (armed || header) && row.rect[2] > 84.0;
@@ -1012,7 +1063,7 @@ impl Painter<'_> {
     }
 
     /// A row's `(fill, border, border width)` box, with a bar that runs out while a kill is armed.
-    fn row_box(
+    pub(super) fn row_box(
         &mut self,
         rect: [f32; 4],
         (fill, border, border_width): (Color, Color, f32),
@@ -1049,9 +1100,9 @@ impl Painter<'_> {
         }
         let x = row.right - w;
         let y = row.rect[1] + (row.rect[3] - h) * 0.5;
-        let r = if button.ink.fill.0[3] > 0.0
-            || (button.border_width > 0.0 && button.ink.border.0[3] > 0.0)
-        {
+        // A quiet row's buttons are their glyph alone; an armed kill keeps its warning box.
+        let boxed = button.border_width > 0.0 && button.ink.border.0[3] > 0.0;
+        let r = if boxed || (button.ink.fill.0[3] > 0.0 && !self.quiet()) {
             let style = BoxStyle {
                 fill: button.ink.fill,
                 border: button.ink.border,
@@ -1071,7 +1122,14 @@ impl Painter<'_> {
                 color: button.ink.text,
                 z: 0.25,
             };
-            self.text_in(button.label, r[0] + spare * 0.5, r, r[2], style);
+            // Centred in its box; a quiet button has none, so its glyph ends where the box
+            // would: on the edge the rows' captions end on.
+            let inset = if boxed || !self.quiet() {
+                spare * 0.5
+            } else {
+                spare
+            };
+            self.text_in(button.label, r[0] + inset, r, r[2], style);
             self.hit(button.id, r);
         }
         row.right = x - 4.0;
@@ -1113,7 +1171,7 @@ impl Painter<'_> {
         self.boxed([x, y, w, row.tag_h], BoxStyle::flat(ink.fill, 3.0, 0.15))
     }
 
-    fn tag_style(&self, color: Color) -> TextStyle {
+    pub(super) fn tag_style(&self, color: Color) -> TextStyle {
         TextStyle {
             px: self.caption_px,
             color,

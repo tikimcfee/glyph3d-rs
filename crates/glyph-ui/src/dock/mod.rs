@@ -7,6 +7,7 @@
 mod apps;
 mod lists;
 mod painter;
+mod rows;
 mod sections;
 
 use serde::{Deserialize, Serialize};
@@ -84,6 +85,54 @@ pub struct DockSurfaceEntry {
     /// Remaining permanent-kill arm progress (`1.0` freshly armed -> `0.0` expired/unarmed).
     #[serde(default)]
     pub kill_armed_progress: f32,
+}
+
+/// How the dock draws the rows of its lists.
+///
+/// `Classic` is the boxed one-line row with status pills. The other three are the quiet rows:
+/// no box around a row (a fill only when it is hovered, selected, urgent or armed), a left rail
+/// only for a state worth seeing or the selected row, close and kill buttons only on the
+/// hovered or selected row, and no pills.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DockRowStyle {
+    #[default]
+    Classic,
+    /// One line: a state dot in its own column, the title, and at the right the state word
+    /// while the row is busy, else its cwd.
+    Compact,
+    /// Two lines: the title, and under it `state · harness · cwd` in the caption size.
+    TwoLine,
+    /// Agents get the two-line row, plain terminals the compact one.
+    Adaptive,
+}
+
+impl DockRowStyle {
+    /// Every style, the default first.
+    pub const ALL: [Self; 4] = [Self::Classic, Self::Compact, Self::TwoLine, Self::Adaptive];
+
+    /// Canonical name (`classic`, `compact`, `two-line`, `adaptive`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::Compact => "compact",
+            Self::TwoLine => "two-line",
+            Self::Adaptive => "adaptive",
+        }
+    }
+
+    /// Parse a style's name, case-insensitively (`two_line` and `twoline` are `two-line`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "classic" => Some(Self::Classic),
+            "compact" => Some(Self::Compact),
+            "two-line" | "twoline" => Some(Self::TwoLine),
+            "adaptive" => Some(Self::Adaptive),
+            _ => None,
+        }
+    }
 }
 
 /// What a fleet agent is doing, as a dock row words and colours it.
@@ -353,6 +402,13 @@ pub struct DockSidebarModel {
     /// Active `GROUPS` sort pill label (`"Host"`, `"Active"`, or `"Name"`; defaults to `"Host"`).
     #[serde(default)]
     pub group_sort_label: String,
+    /// How the lists' rows are drawn ([`DockRowStyle::Classic`] unless set).
+    #[serde(default)]
+    pub row_style: DockRowStyle,
+    /// The hit id under the pointer (`dock:attach:agents/4`, `dock:close:21`...), when it is
+    /// over the dock. The quiet row styles draw the row it belongs to as hovered.
+    #[serde(default)]
+    pub hovered: Option<String>,
     /// Horizontal space (logical px from the left edge of the dock) reserved in the header for
     /// native macOS window traffic lights when `side == DockSide::Left` (`0.0` elsewhere).
     #[serde(default)]

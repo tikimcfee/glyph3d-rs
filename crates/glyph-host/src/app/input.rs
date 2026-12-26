@@ -655,6 +655,13 @@ impl StageApp {
     /// Clear hover so the window that had it gets a leave event.
     pub(super) fn leave_hover(&mut self) {
         self.clear_hovered_terminal_link();
+        let mut unhovered = false;
+        for out in self.outputs.values_mut() {
+            unhovered |= out.dock.set_hovered(None);
+        }
+        if unhovered {
+            self.screens.mark_redraw_all();
+        }
         if let Some(leave) = self.pointer_router.clear_hover() {
             self.route_surface_events(vec![leave]);
         }
