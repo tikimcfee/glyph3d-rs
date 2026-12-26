@@ -1,5 +1,7 @@
 //! Seat focus and ray-hit target types.
 
+use std::collections::BTreeMap;
+
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
 
@@ -44,12 +46,14 @@ impl PointerHit {
     }
 }
 
-/// Active input seat tracking active output, keyboard focus, and bounded focus history.
+/// Active input seat tracking active output, keyboard focus, bounded focus history, and
+/// per-output remembered focus.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Seat {
     pub active_output: Option<OutputId>,
     pub keyboard_focus: Option<WindowId>,
     pub focus_history: Vec<WindowId>,
+    pub output_focus: BTreeMap<OutputId, WindowId>,
 }
 
 impl Seat {

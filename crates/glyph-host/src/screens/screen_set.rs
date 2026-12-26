@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use glyph_compose::{StageCamera, STAGE_DEPTH_FORMAT};
 use glyph_gpu::gpu::GpuContext;
 use glyph_wm::OutputId;
-use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId as WinitWindowId};
 
@@ -147,6 +147,8 @@ pub struct ScreenSet {
     pub(super) test_media_origin: Option<Instant>,
     #[cfg(test)]
     pub(super) test_cameras: HashMap<OutputId, TestOutputCamera>,
+    #[cfg(test)]
+    pub(super) focus_requests: HashMap<OutputId, usize>,
     #[cfg(target_os = "macos")]
     macos_option_as_alt: MacosOptionAsAlt,
     #[cfg(target_os = "macos")]
@@ -177,6 +179,8 @@ impl ScreenSet {
             test_media_origin: None,
             #[cfg(test)]
             test_cameras: HashMap::new(),
+            #[cfg(test)]
+            focus_requests: HashMap::new(),
             #[cfg(target_os = "macos")]
             macos_option_as_alt: MacosOptionAsAlt::Both,
             #[cfg(target_os = "macos")]
@@ -321,22 +325,31 @@ impl ScreenSet {
         self.screens.is_empty()
     }
 
-    /// Create a new OS window + `wgpu::Surface` + `Depth32Float` target bound to `output_id`.
-    pub fn open_output(
+    /// Create a new OS window + `wgpu::Surface` + `Depth32Float` target bound to `output_id`,
+    /// optionally placing the window at validated physical `outer_position`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "winit window creation requires event_loop, gpu, output id, title, size, optional position, and initial camera"
+    )]
+    pub fn open_output_at(
         &mut self,
         event_loop: &ActiveEventLoop,
         gpu: &GpuContext,
         output_id: OutputId,
         title: &str,
         logical_size: (u32, u32),
+        outer_position: Option<(i32, i32)>,
         initial_camera: StageCamera,
     ) -> Result<(WinitWindowId, (f32, f32), f32, wgpu::TextureFormat), String> {
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title(title)
             .with_inner_size(LogicalSize::new(
                 f64::from(logical_size.0.max(320)),
                 f64::from(logical_size.1.max(240)),
             ));
+        if let Some((x, y)) = outer_position {
+            attrs = attrs.with_position(PhysicalPosition::new(x, y));
+        }
         #[cfg(target_os = "macos")]
         let attrs = {
             use winit::platform::macos::WindowAttributesExtMacOS;
@@ -549,6 +562,30 @@ impl ScreenSet {
         self.by_window.clear();
         self.screens.clear();
         self.draw_states.clear();
+    }
+
+    /// Ask the OS window manager to focus/raise `output_id`'s window.
+    pub fn focus_output_window(&mut self, output_id: OutputId) -> bool {
+        if let Some(screen) = self.screens.get(&output_id) {
+            screen.window.focus_window();
+            #[cfg(test)]
+            {
+                *self.focus_requests.entry(output_id).or_insert(0) += 1;
+            }
+            return true;
+        }
+        #[cfg(test)]
+        if self.draw_states.contains_key(&output_id) {
+            *self.focus_requests.entry(output_id).or_insert(0) += 1;
+            return true;
+        }
+        false
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn focus_requests(&self, output_id: OutputId) -> usize {
+        self.focus_requests.get(&output_id).copied().unwrap_or(0)
     }
 
     #[must_use]

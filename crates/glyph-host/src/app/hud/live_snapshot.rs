@@ -273,7 +273,9 @@ impl StageApp {
             fps: self.metrics.fps_at(now) as f32,
             frame_ms: self.metrics.render_stats().p50_ms as f32,
             perspective: self.wm.projection == CameraProjection::Perspective,
-            dock_collapsed: self.dock.config().collapsed,
+            dock_collapsed: output_id.map_or(self.live_config.dock.collapsed, |id| {
+                self.dock_config_for(id).collapsed
+            }),
             focused_window,
             windows,
             programs: self.live.program_summaries(),

@@ -223,7 +223,15 @@ pub fn builtin_commands_with_dmabuf(
         cmd("Full Width", HostKeyCommand::Wm(WmAction::ToggleFullWidth)),
         cmd("Close Window", HostKeyCommand::Wm(WmAction::CloseFocused)),
         cmd("Kill Focused (Permanent)", HostKeyCommand::KillFocused),
-        cmd("Open Second Output", HostKeyCommand::AddOutputWindow),
+        cmd(
+            "Move Window to Next Output",
+            HostKeyCommand::Wm(WmAction::MoveFocusedToOutput { forward: true }),
+        ),
+        cmd(
+            "Focus Next Output",
+            HostKeyCommand::Wm(WmAction::FocusNextOutput { forward: true }),
+        ),
+        cmd("New Stage Window", HostKeyCommand::AddOutputWindow),
         launch("Launch Alacritty (Wayland)", &["alacritty"]),
         launch("Launch Kate (Wayland)", &["kate"]),
         PaletteCommand {

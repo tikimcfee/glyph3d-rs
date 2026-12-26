@@ -70,9 +70,6 @@ pub(super) struct StageTerminals {
     pub(super) asked: HashSet<String>,
     /// Windows opened without focus and not focused since: marked `new` in the dock.
     pub(super) unseen: HashSet<SurfaceId>,
-    /// Whether the user last left each group folded, by [`group_key`]; the state file keeps it.
-    /// A group never touched is open when it is the start group, folded otherwise.
-    pub(super) folds: BTreeMap<String, bool>,
     /// One Stage per namespace: held for the process's life, released by the kernel on exit.
     pub(super) instance_lock: Option<local_sock::SocketLock>,
     /// Private directory snapshot, retry, hold, and kill-ack tracking.
@@ -105,7 +102,6 @@ impl StageTerminals {
             boot: None,
             known_local: None,
             asked: HashSet::new(),
-            folds: BTreeMap::new(),
             unseen: HashSet::new(),
             instance_lock: None,
             sync: DirectorySyncState::default(),
@@ -118,17 +114,6 @@ impl StageTerminals {
             .chain(self.sync.snapshot.namespaces.keys())
             .find(|t| group_key(t) == key)
             .cloned()
-    }
-
-    fn is_folded(&self, target: &Target, show_hidden_terminals: bool, has_open: bool) -> bool {
-        let touched = self.folds.get(&group_key(target)).copied();
-        match touched {
-            Some(folded) => folded,
-            // When the global `Hidden` toggle is OFF, untouched non-start groups with no open
-            // panes default to folded (`▸`) as calm hidden-only rows; groups showing open panes
-            // (or any untouched group when `Hidden` is toggled ON) show expanded (`▾`).
-            None => !show_hidden_terminals && !has_open && *target != self.local,
-        }
     }
 
     /// The directory's view as Stage last read it.
@@ -155,15 +140,10 @@ impl StageTerminals {
         Some((self.group_target(group)?, id.to_owned()))
     }
 
-    /// Hash dock-relevant local UI state (`folds` + `unseen`) with zero heap allocations for
+    /// Hash dock-relevant local UI state (`unseen`) with zero heap allocations for
     /// `DockCacheKey` invalidation.
     pub(super) fn hash_dock_state<H: std::hash::Hasher>(&self, state: &mut H) {
         use std::hash::Hash;
-        self.folds.len().hash(state);
-        for (k, v) in &self.folds {
-            k.hash(state);
-            v.hash(state);
-        }
         // Order-independent mix of `unseen` surface IDs so HashSet iteration order never jitters
         // the cache key.
         self.unseen.len().hash(state);

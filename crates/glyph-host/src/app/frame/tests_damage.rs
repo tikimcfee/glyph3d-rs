@@ -307,8 +307,10 @@ fn update_meta_marks_only_outputs_displaying_title_or_urgency() {
     settle_and_clear_redraws(&mut app, out_a, out_b, now);
 
     // === Case 1: Dock collapsed (no dock footer or lists on either output) ===
-    app.dock.toggle_collapsed();
-    assert!(app.dock.config().collapsed);
+    app.dock_for_mut(out_a).unwrap().toggle_collapsed();
+    app.dock_for_mut(out_b).unwrap().toggle_collapsed();
+    assert!(app.dock_config_for(out_a).collapsed);
+    assert!(app.dock_config_for(out_b).collapsed);
     app.sync_dock_layers_all();
     now += Duration::from_millis(5);
     settle_and_clear_redraws(&mut app, out_a, out_b, now);
@@ -360,8 +362,10 @@ fn update_meta_marks_only_outputs_displaying_title_or_urgency() {
     app.screens.clear_redraw(out_b);
 
     // === Case 2: Dock expanded on Workspace tab ===
-    app.dock.toggle_collapsed();
-    assert!(!app.dock.config().collapsed);
+    app.dock_for_mut(out_a).unwrap().toggle_collapsed();
+    app.dock_for_mut(out_b).unwrap().toggle_collapsed();
+    assert!(!app.dock_config_for(out_a).collapsed);
+    assert!(!app.dock_config_for(out_b).collapsed);
     app.sync_dock_layers_all();
     now += Duration::from_millis(5);
     settle_and_clear_redraws(&mut app, out_a, out_b, now);
@@ -481,7 +485,9 @@ fn update_meta_marks_only_outputs_displaying_title_or_urgency() {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "local".to_owned()),
     };
-    app.dock.toggle_machine_collapsed(&term_host);
+    app.dock_for_mut(out_b)
+        .unwrap()
+        .toggle_machine_collapsed(&term_host);
     if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid_a_vis) {
         t.push_meta_update_for_test(None, Some(false));
     }
@@ -493,11 +499,15 @@ fn update_meta_marks_only_outputs_displaying_title_or_urgency() {
         "folded machine in B's GROUPS dock hides terminal urgency row"
     );
     app.screens.clear_redraw(out_a);
-    app.dock.toggle_machine_collapsed(&term_host);
+    app.dock_for_mut(out_b)
+        .unwrap()
+        .toggle_machine_collapsed(&term_host);
 
-    // 2g. Switch dock to `Apps` tab -> unfocused terminal urgency no longer appears on B,
+    // 2g. Switch B's dock to `Apps` tab -> unfocused terminal urgency no longer appears on B,
     //     but focused terminal title change on B MUST still redraw A for the dock footer.
-    app.dock.set_active_tab(DockTab::Apps);
+    app.dock_for_mut(out_b)
+        .unwrap()
+        .set_active_tab(DockTab::Apps);
     if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid_a_vis) {
         t.push_meta_update_for_test(None, Some(true));
     }

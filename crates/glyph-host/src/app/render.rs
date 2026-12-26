@@ -420,9 +420,6 @@ impl StageApp {
                 out.last_anim_step = None;
             }
         }
-        if !self.dock.is_scroll_animating() {
-            self.last_global_anim_step = None;
-        }
         self.screens
             .note_output_presented_at(output_id, presented_at, still_animating);
         self.sync_provider_output_state();

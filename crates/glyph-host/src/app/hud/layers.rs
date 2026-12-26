@@ -126,9 +126,12 @@ impl StageApp {
         }
 
         let now = Instant::now();
-        let dock_cfg = self.dock.config().clone();
+        let dock_cfg = self.dock_config_for(output_id).clone();
+        let dock_active_tab = self
+            .dock_for(output_id)
+            .map_or(DockTab::Workspace, crate::dock::DockController::active_tab);
         let dock_cache_allowed = !self.kill_arm.is_active(now)
-            && self.dock.active_tab() != DockTab::Apps
+            && dock_active_tab != DockTab::Apps
             && self.live.loaded_count() == 0;
 
         for placed in placed_layers {
@@ -172,7 +175,9 @@ impl StageApp {
                             (placed.rect.width, placed.rect.height),
                             &self.live_config.theme,
                         );
-                        self.dock.sync_scroll_bounds(bounds);
+                        if let Some(dock) = self.dock_for_mut(output_id) {
+                            dock.sync_scroll_bounds(bounds);
+                        }
                         (Arc::new(dl), bounds)
                     };
                     if let Some(out_state) = self.outputs.get_mut(&output_id) {
@@ -181,9 +186,11 @@ impl StageApp {
                             dock_key.map(|mut key| {
                                 // Stamp post-clamp scroll offsets so shrinking a list does not
                                 // cause a redundant cache miss on the next frame.
-                                key.surface_scroll_bits = self.dock.surface_scroll_px().to_bits();
-                                key.hidden_scroll_bits = self.dock.hidden_scroll_px().to_bits();
-                                key.app_scroll_bits = self.dock.app_scroll_px().to_bits();
+                                key.surface_scroll_bits =
+                                    out_state.dock.surface_scroll_px().to_bits();
+                                key.hidden_scroll_bits =
+                                    out_state.dock.hidden_scroll_px().to_bits();
+                                key.app_scroll_bits = out_state.dock.app_scroll_px().to_bits();
                                 CachedDockDraw {
                                     key,
                                     draw_list: Arc::clone(&dl),
@@ -369,7 +376,7 @@ impl StageApp {
         }
 
         // Native floating two-pane Stage Settings window (`Mod+,`).
-        if self.settings.is_open() && active_output == Some(output_id) {
+        if self.settings_open_on(output_id) {
             let (rect, dl) = self.settings.build_draw_list(
                 logical_size,
                 &self.live_config,
@@ -387,7 +394,7 @@ impl StageApp {
             .map(|f| f.aspect);
 
         // Native floating Stage User Guide window (Command Palette: "Open User Guide").
-        if self.guide.is_open() && active_output == Some(output_id) {
+        if self.guide_open_on(output_id) {
             if let Some(aspect) = font_aspect {
                 self.guide.set_char_aspect(aspect);
             }
@@ -398,7 +405,7 @@ impl StageApp {
         }
 
         // Native floating File / Markdown Viewer modal (`Ctrl`/`Cmd+Click` or `stagectl viewer`).
-        if self.viewer.is_open() && active_output == Some(output_id) {
+        if self.viewer_open_on(output_id) {
             if let Some(aspect) = font_aspect {
                 self.viewer.set_char_aspect(aspect);
             }
@@ -409,7 +416,7 @@ impl StageApp {
         }
 
         // Native Fleet Spawn Modal (`+Agent` / Command Palette: "Spawn Agent…").
-        if self.spawn_modal.is_open() && active_output == Some(output_id) {
+        if self.spawn_modal_open_on(output_id) {
             let roster = self.fleet.roster();
             let (rect, dl) =
                 self.spawn_modal
@@ -418,7 +425,7 @@ impl StageApp {
         }
 
         // Command palette: topmost full-viewport modal overlay (soft scrim + top-anchored card).
-        if self.palette.is_open() && active_output == Some(output_id) {
+        if self.palette_open_on(output_id) {
             let card_size = (
                 self.live_config.palette.width,
                 self.live_config.palette.height,

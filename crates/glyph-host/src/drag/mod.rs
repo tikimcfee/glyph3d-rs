@@ -47,6 +47,20 @@ impl DragController {
         !matches!(self.state, DragState::Idle)
     }
 
+    /// The output that owns the currently active or pending drag gesture, if any.
+    #[must_use]
+    pub fn active_output(&self) -> Option<OutputId> {
+        match self.state {
+            DragState::Idle => None,
+            DragState::PendingTileDrag { output, .. }
+            | DragState::TileReorder { output, .. }
+            | DragState::MoveFloating { output, .. }
+            | DragState::ResizeFloating { output, .. }
+            | DragState::ResizeColumnSeam { output, .. }
+            | DragState::ResizeStackSeam { output, .. } => Some(output),
+        }
+    }
+
     /// The window currently undergoing direct move, resize, or tile reorder (passed as
     /// `direct_drag_window` to [`crate::anim::WindowAnimator::sync_and_step`]).
     #[must_use]

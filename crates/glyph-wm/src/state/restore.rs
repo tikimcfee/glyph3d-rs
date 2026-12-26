@@ -363,6 +363,7 @@ impl<'a> Restore<'a> {
     /// refitted so no surviving window is left scrolled off-screen.
     pub(super) fn normalise(mut self) {
         self.wm.resize_drag.clear();
+        self.wm.seat.output_focus.clear();
         let focus = self.restore_focus();
         self.wm.projection = self.snap.projection;
         self.announce();
@@ -373,7 +374,17 @@ impl<'a> Restore<'a> {
             }
             self.wm.sync_pinned_layout_insets(output);
             self.wm.normalize_workspaces(output);
+            if let Some(win) = self
+                .wm
+                .outputs
+                .get(&output)
+                .and_then(|o| self.wm.workspaces.get(&o.active_workspace))
+                .and_then(Workspace::focus_target)
+            {
+                self.wm.seat.output_focus.insert(output, win);
+            }
         }
+        self.wm.snapshot_outgoing_output_focus();
         let workspaces: Vec<WorkspaceId> = self.wm.workspaces.keys().copied().collect();
         for id in workspaces {
             self.wm.update_view_target(id);

@@ -1,6 +1,6 @@
 //! Stage dock sidebar controller state, per-list scroll manager, and drag lifecycle helpers.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use glam::Vec2;
 use glyph_port::MouseButton;
@@ -102,6 +102,7 @@ pub struct DockController {
     pub(super) config: DockConfig,
     pub(super) active_tab: DockTab,
     pub(super) scroll: DockScrollSet,
+    group_folds: BTreeMap<String, bool>,
     collapsed_machines: BTreeSet<String>,
     pub(super) drag: DockDragState,
 }
@@ -120,9 +121,32 @@ impl DockController {
             config,
             active_tab: DockTab::Workspace,
             scroll: DockScrollSet::new(),
+            group_folds: BTreeMap::new(),
             collapsed_machines: BTreeSet::new(),
             drag: DockDragState::Idle,
         }
+    }
+
+    /// Per-output explicit fold override for group `key`, if set on this output's dock.
+    #[must_use]
+    pub fn group_fold(&self, key: &str) -> Option<bool> {
+        self.group_folds.get(key).copied()
+    }
+
+    /// Set the explicit fold override for group `key` on this output's dock.
+    pub fn set_group_fold(&mut self, key: impl Into<String>, folded: bool) {
+        self.group_folds.insert(key.into(), folded);
+    }
+
+    /// Persisted map of per-group fold overrides on this output's dock.
+    #[must_use]
+    pub fn group_folds(&self) -> &BTreeMap<String, bool> {
+        &self.group_folds
+    }
+
+    /// Restore per-group fold overrides from session state or default seeds.
+    pub fn set_group_folds(&mut self, folds: BTreeMap<String, bool>) {
+        self.group_folds = folds;
     }
 
     /// Normalize a host name for case-insensitive collapsed-machine lookup.
@@ -352,6 +376,7 @@ impl DockController {
 
     /// Clear active interaction if it belonged to a closed `output_id` (keeping current
     /// width/side). Returns `(was_active, config_committed)`.
+    #[cfg(test)]
     pub fn clear_output(&mut self, output_id: OutputId) -> (bool, bool) {
         let matches = match self.drag {
             DockDragState::Idle => false,

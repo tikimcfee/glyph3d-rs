@@ -107,12 +107,8 @@ fn m9_four_rect_tile_batch_followed_by_silence_renders_on_same_tick_n() {
     let wake = Arc::new(WakeSignal::default());
     let mut app = test_app_waking(&dir.0, wake.waker());
     app.live_config.anim.enabled = false;
-    if !app.dock.config().collapsed {
-        app.dock.toggle_collapsed();
-    }
-    if app.dock.config().minimap_visible {
-        app.dock.toggle_minimap();
-    }
+    app.live_config.dock.collapsed = true;
+    app.live_config.dock.minimap_visible = false;
 
     let compositor = StageCompositor::new(&gpu, wgpu::TextureFormat::Bgra8UnormSrgb);
     app.shared_pipelines = Some(Arc::clone(compositor.shared_pipelines()));
@@ -330,12 +326,8 @@ fn retina_2x_scale_fp8_renders_full_buffer_and_rejects_stale_surface_gen() {
     let wake = Arc::new(WakeSignal::default());
     let mut app = test_app_waking(&dir.0, wake.waker());
     app.live_config.anim.enabled = false;
-    if !app.dock.config().collapsed {
-        app.dock.toggle_collapsed();
-    }
-    if app.dock.config().minimap_visible {
-        app.dock.toggle_minimap();
-    }
+    app.live_config.dock.collapsed = true;
+    app.live_config.dock.minimap_visible = false;
 
     let compositor = StageCompositor::new(&gpu, wgpu::TextureFormat::Bgra8UnormSrgb);
     app.shared_pipelines = Some(Arc::clone(compositor.shared_pipelines()));

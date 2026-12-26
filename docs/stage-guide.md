@@ -77,7 +77,7 @@ Each output hosts a growing 2D grid of viewports (rows `1`..`9` via `Mod+1`..`9`
 
 ### Terminals, Selection & Splits
 
-- `Mod+T` (or `Mod+N`) spawns a new terminal in Stage's active group.
+- `Mod+T` spawns a new terminal in Stage's active group (`Mod+N` or `Mod+Shift+O` opens a new Stage window).
 - `Mod+D` splits right (vertical split, side-by-side) and inherits the focused terminal's working directory.
 - `Shift+Mod+D` splits down (horizontal split, stacked in the same column) and inherits the focused terminal's working directory.
 - Terminals created outside Stage inside Stage's active group open automatically without stealing focus and display a `new` badge until focused.
@@ -268,10 +268,12 @@ Default chords below use `Super` (`Cmd` on macOS, or `Ctrl+Alt` when `--stage-mo
 | Navigation | Focus Right | `Super+Right` | `Super+L` | `focus_right` | Move keyboard focus to the neighbor on the right |
 | Navigation | Focus Up | `Super+Up` | — | `focus_up` | Move keyboard focus to the window or workspace above |
 | Navigation | Focus Down | `Super+Down` | `Super+J` | `focus_down` | Move keyboard focus to the window or workspace below |
+| Navigation | Focus Next Output | — | — | `focus_next_output` | Switch keyboard focus to the next Stage output window |
 | Window | Move Window Left | `Shift+Super+Left` | — | `move_left` | Move the focused window or column left |
 | Window | Move Window Right | `Shift+Super+Right` | — | `move_right` | Move the focused window or column right |
 | Window | Move Window Up | `Shift+Super+Up` | — | `move_up` | Move the focused window up |
 | Window | Move Window Down | `Shift+Super+Down` | — | `move_down` | Move the focused window down |
+| Window | Move Window to Next Output | `Shift+Super+M` | — | `move_window_to_next_output` | Move the focused window to the next Stage output window |
 | Window | Pivot Window Left | `Super+[` | — | `pivot_left` | Stack focused window into left neighbor or pivot stacked window left |
 | Window | Pivot Window Right | `Super+]` | — | `pivot_right` | Stack focused window into right neighbor or pivot stacked window right |
 | Window | Resize Split Left | `Ctrl+Super+Left` | `Ctrl+Super+H` | `resize_left` | Move the focused column's adjacent vertical split seam left |
@@ -303,8 +305,8 @@ Default chords below use `Super` (`Cmd` on macOS, or `Ctrl+Alt` when `--stage-mo
 | Stage | Zoom In Content | `Super+=` | `Shift+Super+=`, `Super+NumpadAdd` | `content_zoom_in` | Increase font size of the focused terminal, file viewer, or guide |
 | Stage | Zoom Out Content | `Super+-` | `Shift+Super+-`, `Super+NumpadSubtract` | `content_zoom_out` | Decrease font size of the focused terminal, file viewer, or guide |
 | Stage | Reset Content Zoom | `Super+0` | `Super+Numpad0` | `content_zoom_reset` | Reset focused terminal, file viewer, or guide font size to default |
-| Stage | Open Second Output | `Shift+Super+O` | — | `add_output_window` | Open an additional Stage OS output window |
-| Stage | New Terminal | `Super+T` | `Super+N` | `spawn_terminal` | Spawn a new live terminal window |
+| Stage | New Stage Window | `Super+N` | `Shift+Super+O` | `add_output_window` | Open an additional Stage OS output window |
+| Stage | New Terminal | `Super+T` | — | `spawn_terminal` | Spawn a new live terminal window |
 | Stage | Split Terminal Right (Vertical) | `Super+D` | — | `split_terminal_vertical` | Open a new terminal side-by-side right of the focused pane (inherits CWD) |
 | Stage | Split Terminal Down (Horizontal) | `Shift+Super+D` | — | `split_terminal_horizontal` | Open a new terminal stacked below the focused pane in its column (inherits CWD) |
 | Stage | Open 3D Repo | `Shift+Super+B` | — | `spawn_repo_scene` | Open a new 3D Repo scene window |

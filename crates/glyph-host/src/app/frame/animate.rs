@@ -6,6 +6,7 @@ use std::time::Instant;
 use glyph_wm::{CameraProjection, OutputId, WorkspaceId};
 
 use crate::app::StageApp;
+use crate::dock::DockController;
 
 /// Result of advancing or snapping an output's empty-viewport boundary cue.
 #[derive(Clone, Copy)]
@@ -113,54 +114,53 @@ impl StageApp {
         }
     }
 
-    /// Whether any single-output modal overlay (`palette`, `settings`, `guide`, `viewer`) hosted
-    /// on `output_id` has an active scroll ease.
+    /// Whether any modal overlay (`palette`, `settings`, `guide`, `viewer`) anchored on
+    /// `output_id` has an active scroll ease.
     fn overlay_scroll_animating_on(&self, output_id: OutputId) -> bool {
-        if self.active_overlay_output() != Some(output_id) {
-            return false;
-        }
-        self.palette.is_scroll_animating()
-            || self.settings.is_scroll_animating()
-            || self.guide.is_scroll_animating()
-            || self.viewer.is_scroll_animating()
+        (self.palette_open_on(output_id) && self.palette.is_scroll_animating())
+            || (self.settings_open_on(output_id) && self.settings.is_scroll_animating())
+            || (self.guide_open_on(output_id) && self.guide.is_scroll_animating())
+            || (self.viewer_open_on(output_id) && self.viewer.is_scroll_animating())
     }
 
-    /// Snap scroll offsets on any open single-output modal overlay, returning whether any moved.
-    pub(super) fn snap_open_overlay_scrolls(&mut self) -> bool {
+    /// Snap scroll offsets on any open modal overlay anchored on `output_id`, returning whether
+    /// any moved.
+    pub(super) fn snap_open_overlay_scrolls_on(&mut self, output_id: OutputId) -> bool {
         let mut snapped = false;
-        if self.palette.is_open() {
+        if self.palette_open_on(output_id) {
             snapped |= self.palette.snap_scroll();
         }
-        if self.settings.is_open() {
+        if self.settings_open_on(output_id) {
             snapped |= self.settings.snap_scroll();
         }
-        if self.guide.is_open() {
+        if self.guide_open_on(output_id) {
             snapped |= self.guide.snap_scroll();
         }
-        if self.viewer.is_open() {
+        if self.viewer_open_on(output_id) {
             snapped |= self.viewer.snap_scroll();
         }
         snapped
     }
 
-    /// Step scroll animations on any open single-output modal overlay by `dt`.
-    fn step_open_overlay_scrolls(&mut self, dt: f32) {
-        if self.palette.is_open() {
+    /// Step scroll animations on any open modal overlay anchored on `output_id` by `dt`.
+    fn step_open_overlay_scrolls_on(&mut self, output_id: OutputId, dt: f32) {
+        if self.palette_open_on(output_id) {
             let _ = self.palette.step_scroll(dt);
         }
-        if self.settings.is_open() {
+        if self.settings_open_on(output_id) {
             let _ = self.settings.step_scroll(dt);
         }
-        if self.guide.is_open() {
+        if self.guide_open_on(output_id) {
             let _ = self.guide.step_scroll(dt);
         }
-        if self.viewer.is_open() {
+        if self.viewer_open_on(output_id) {
             let _ = self.viewer.step_scroll(dt);
         }
     }
 
     /// Whether `output_id` has any per-output animation (workspace view easing, window pose/bounds,
-    /// camera lerp, empty-viewport fade, or single-output modal scroll) waiting to step.
+    /// camera lerp, empty-viewport fade, per-output dock scroll, or anchored modal scroll)
+    /// waiting to step.
     fn output_has_per_output_animation(&self, output_id: OutputId) -> bool {
         if !self.live_config.anim.enabled {
             return false;
@@ -172,6 +172,10 @@ impl StageApp {
             || self.screens.camera_needs_step(output_id)
             || self.empty_cue_needs_step(output_id)
             || self.overlay_scroll_animating_on(output_id)
+            || (self.output_has_expanded_dock(output_id)
+                && self
+                    .dock_for(output_id)
+                    .is_some_and(DockController::is_scroll_animating))
     }
 
     /// Whether any shown provider on `output_id` is currently animating (e.g. 3D Repo scene).
@@ -189,9 +193,6 @@ impl StageApp {
         now: Instant,
     ) -> bool {
         self.output_has_per_output_animation(output_id)
-            || (self.live_config.anim.enabled
-                && self.output_has_expanded_dock(output_id)
-                && self.dock.is_scroll_animating())
             || self.output_has_animating_provider(output_id)
             || self.kill_arm.is_active(now)
             || self.live_wants_tick()
@@ -231,12 +232,11 @@ impl StageApp {
 
     /// Render-time animation step executed right before `render_output(output_id)` draws a frame.
     ///
-    /// - Advances per-output animations (`wm.tick_output`, `animator.sync_and_step_output`,
-    ///   `screens.step_camera_without_redraw`, `empty_cue`, and active overlay scroll) using ONLY
-    ///   `output_id`'s monotonic `last_anim_step` (real VSync-to-VSync `dt`, never `AboutToWait`
-    ///   `dt ≈ 1 ms`), leaving sibling outputs completely untouched.
-    /// - Guards shared multi-output `dock` scroll with monotonic `self.last_global_anim_step` so
-    ///   mixed-rate outputs (e.g. 60 Hz + 240 Hz) never double-step shared scroll state.
+    /// Advances strictly per-output animations (`wm.tick_output`, `animator.sync_and_step_output`,
+    /// `screens.step_camera_without_redraw`, `empty_cue`, per-output `dock` scroll, and modal
+    /// overlays anchored on `output_id`) using ONLY `output_id`'s monotonic `last_anim_step`
+    /// (real VSync-to-VSync `dt`, never `AboutToWait` `dt ≈ 1 ms`), leaving sibling outputs
+    /// completely untouched.
     pub(in crate::app) fn step_animations_for_output(&mut self, output_id: OutputId, now: Instant) {
         let anim_enabled = self.live_config.anim.enabled;
         if !anim_enabled {
@@ -247,14 +247,13 @@ impl StageApp {
             self.sync_output_camera_target(output_id);
             let _ = self.screens.snap_camera_without_redraw(output_id);
             let _ = self.step_empty_cue_for_output(output_id, 0.0, false);
-            if self.active_overlay_output() == Some(output_id) {
-                let _ = self.snap_open_overlay_scrolls();
+            let _ = self.snap_open_overlay_scrolls_on(output_id);
+            if let Some(dock) = self.dock_for_mut(output_id) {
+                let _ = dock.snap_scroll();
             }
-            let _ = self.dock.snap_scroll();
             if let Some(out) = self.outputs.get_mut(&output_id) {
                 out.last_anim_step = None;
             }
-            self.last_global_anim_step = None;
             return;
         }
 
@@ -302,10 +301,12 @@ impl StageApp {
             output_dt,
             self.drag.active_window(),
         );
+        let dock_resizing = self
+            .dock_for(output_id)
+            .is_some_and(DockController::is_resizing);
         if let Some(ws_id) = self.drag.direct_snap_workspace().or_else(|| {
-            self.dock
-                .is_resizing()
-                .then(|| self.wm.active_workspace())
+            dock_resizing
+                .then(|| self.wm.outputs.get(&output_id).map(|o| o.active_workspace))
                 .flatten()
         }) {
             if self
@@ -320,7 +321,7 @@ impl StageApp {
 
         // Re-sync `target_camera` after `wm.tick_output` may have moved `view_offset`.
         self.sync_output_camera_target(output_id);
-        let snap_for_dock_drag = self.dock.is_resizing()
+        let snap_for_dock_drag = dock_resizing
             && (self.wm.projection == CameraProjection::Perspective
                 || self.wm.outputs.get(&output_id).is_some_and(|o| o.overview));
         if snap_for_dock_drag {
@@ -333,45 +334,14 @@ impl StageApp {
 
         let _ = self.step_empty_cue_for_output(output_id, output_dt, true);
 
-        if self.active_overlay_output() == Some(output_id) {
-            self.step_open_overlay_scrolls(output_dt);
-        }
+        self.step_open_overlay_scrolls_on(output_id, output_dt);
 
-        // Shared multi-output `dock` scroll: guarded by monotonic `last_global_anim_step` so
-        // rendering a 240 Hz output and a 60 Hz output never double-steps shared dock scroll.
-        if self.output_has_expanded_dock(output_id) && self.dock.is_scroll_animating() {
-            let global_dt = match self.last_global_anim_step {
-                Some(prev) if now > prev => {
-                    self.last_global_anim_step = Some(now);
-                    now.saturating_duration_since(prev)
-                        .as_secs_f32()
-                        .clamp(0.0, 0.1)
-                }
-                Some(_) => 0.0,
-                None => {
-                    self.last_global_anim_step = Some(now);
-                    refresh_dt
-                }
-            };
-            if global_dt > 0.0 {
-                let (dock_moved, dock_still_animating) = self.dock.step_scroll(global_dt);
-                if dock_moved {
-                    let siblings: Vec<OutputId> = self
-                        .screens
-                        .output_ids()
-                        .into_iter()
-                        .filter(|&sib| sib != output_id && self.output_has_expanded_dock(sib))
-                        .collect();
-                    for sib in siblings {
-                        let _ = self.screens.mark_redraw_at(sib, now);
-                    }
-                }
-                if !dock_still_animating {
-                    self.last_global_anim_step = None;
+        if self.output_has_expanded_dock(output_id) && output_dt > 0.0 {
+            if let Some(dock) = self.dock_for_mut(output_id) {
+                if dock.is_scroll_animating() {
+                    let _ = dock.step_scroll(output_dt);
                 }
             }
-        } else if !self.dock.is_scroll_animating() {
-            self.last_global_anim_step = None;
         }
     }
 
@@ -415,7 +385,7 @@ impl StageApp {
         }
 
         let tracked_outputs: Vec<OutputId> = self.outputs.keys().copied().collect();
-        for out_id in tracked_outputs {
+        for &out_id in &tracked_outputs {
             let cue = self.step_empty_cue_for_output(out_id, dt, anim_enabled);
             if cue.changed {
                 self.screens.mark_redraw(out_id);
@@ -425,66 +395,61 @@ impl StageApp {
             }
         }
 
-        if self.palette.is_open() {
+        if let Some(out_id) = self.palette_owner() {
             let (moved, still_anim) = if anim_enabled {
                 self.palette.step_scroll(dt)
             } else {
                 (self.palette.snap_scroll(), false)
             };
             if moved || still_anim {
-                if let Some(out_id) = self.active_overlay_output() {
-                    self.screens.mark_redraw(out_id);
-                }
+                self.screens.mark_redraw(out_id);
             }
             animating |= still_anim;
         }
-        if self.settings.is_open() {
+        if let Some(out_id) = self.settings_owner() {
             let (moved, still_anim) = if anim_enabled {
                 self.settings.step_scroll(dt)
             } else {
                 (self.settings.snap_scroll(), false)
             };
             if moved || still_anim {
-                if let Some(out_id) = self.active_overlay_output() {
-                    self.screens.mark_redraw(out_id);
-                }
+                self.screens.mark_redraw(out_id);
             }
             animating |= still_anim;
         }
-        if self.guide.is_open() {
+        if let Some(out_id) = self.guide_owner() {
             let (moved, still_anim) = if anim_enabled {
                 self.guide.step_scroll(dt)
             } else {
                 (self.guide.snap_scroll(), false)
             };
             if moved || still_anim {
-                if let Some(out_id) = self.active_overlay_output() {
-                    self.screens.mark_redraw(out_id);
-                }
+                self.screens.mark_redraw(out_id);
             }
             animating |= still_anim;
         }
-        if self.viewer.is_open() {
+        if let Some(out_id) = self.viewer_owner() {
             let (moved, still_anim) = if anim_enabled {
                 self.viewer.step_scroll(dt)
             } else {
                 (self.viewer.snap_scroll(), false)
             };
             if moved || still_anim {
-                if let Some(out_id) = self.active_overlay_output() {
-                    self.screens.mark_redraw(out_id);
-                }
+                self.screens.mark_redraw(out_id);
             }
             animating |= still_anim;
         }
-        {
+        for out_id in tracked_outputs {
+            let Some(dock) = self.dock_for_mut(out_id) else {
+                continue;
+            };
             let (moved, still_anim) = if anim_enabled {
-                self.dock.step_scroll(dt)
+                dock.step_scroll(dt)
             } else {
-                (self.dock.snap_scroll(), false)
+                (dock.snap_scroll(), false)
             };
             if moved || still_anim {
-                self.screens.mark_redraw_all();
+                self.screens.mark_redraw(out_id);
             }
             animating |= still_anim;
         }

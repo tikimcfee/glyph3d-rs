@@ -50,22 +50,24 @@ impl StageApp {
             return;
         }
 
-        let overlay_here = self.active_overlay_output() == Some(output_id);
         let view = MotionView {
-            palette_open: self.palette.is_open(),
-            spawn_modal_open: self.spawn_modal.is_open(),
-            context_menu_open: self.context_menu.is_open(),
-            viewer_here: overlay_here,
-            viewer_open: self.viewer.is_open(),
+            palette_open: self.palette_open_on(output_id),
+            spawn_modal_open: self.spawn_modal_open_on(output_id),
+            context_menu_open: self.context_menu.is_open()
+                && self.context_menu.output() == Some(output_id),
+            viewer_here: self.viewer_open_on(output_id),
+            viewer_open: self.viewer_open_on(output_id),
             viewer_captured: self.viewer.has_pointer_capture(),
-            guide_here: overlay_here,
-            guide_open: self.guide.is_open(),
+            guide_here: self.guide_open_on(output_id),
+            guide_open: self.guide_open_on(output_id),
             guide_captured: self.guide.has_pointer_capture(),
-            settings_here: overlay_here,
-            settings_open: self.settings.is_open(),
+            settings_here: self.settings_open_on(output_id),
+            settings_open: self.settings_open_on(output_id),
             settings_captured: self.settings.has_pointer_capture(),
             orbiting_here: self.alt_orbit_drag.is_some_and(|(o, _)| o == output_id),
-            dock_pointer_active: self.dock.is_pointer_active(),
+            dock_pointer_active: self
+                .dock_for(output_id)
+                .is_some_and(crate::dock::DockController::is_pointer_active),
             window_dragging: self.drag.is_active(),
         };
         for stage in route_motion(&view) {
@@ -213,16 +215,21 @@ impl StageApp {
         let Some(viewport) = self.screens.get(output_id).map(|s| s.logical_size) else {
             return;
         };
-        let ev = self.dock.on_mouse_move(output_id, pt, viewport);
+        let Some(ev) = self
+            .dock_for_mut(output_id)
+            .map(|dock| dock.on_mouse_move(output_id, pt, viewport))
+        else {
+            return;
+        };
         if ev.config_mutated {
-            self.sync_dock_layers_all();
+            self.sync_dock_layer_for_output(output_id);
         }
         if let Some(icon) = ev.cursor {
             self.set_output_cursor(output_id, icon);
         }
         if ev.redraw || ev.config_mutated {
             self.drain_wm_effects();
-            self.screens.mark_redraw_all();
+            self.screens.mark_redraw(output_id);
         }
     }
 
@@ -293,10 +300,12 @@ impl StageApp {
                 res.window_ray_hit,
             )
         };
-        let dock = self.outputs.get(&output_id).and_then(|o| o.dock_region());
-        let dock_cursor = dock
-            .filter(|r| !over_popup && res.owner == Some(HoverOwner::HudLayer(r.layer_id)))
-            .and_then(|r| self.dock.hover_cursor(Some(r.rect), Some(&r.draw_list), pt));
+        let dock_cursor = self.outputs.get(&output_id).and_then(|o| {
+            let r = o.dock_region()?;
+            (!over_popup && res.owner == Some(HoverOwner::HudLayer(r.layer_id)))
+                .then(|| o.dock.hover_cursor(Some(r.rect), Some(&r.draw_list), pt))
+                .flatten()
+        });
         let over_terminal_link = !over_popup
             && matches!(res.owner, Some(HoverOwner::WindowSurface(_, _)))
             && self.update_hovered_terminal_link(output_id, pt);
@@ -382,6 +391,12 @@ impl StageApp {
         }
         if pressed {
             self.dismiss_transient_notice_on_user_action();
+            let dismissing_other_context_menu =
+                self.context_menu.is_open() && self.context_menu.output() != Some(output_id);
+            if !dismissing_other_context_menu && self.wm.seat.active_output != Some(output_id) {
+                self.wm.dispatch(WmAction::FocusOutput(output_id));
+                self.drain_wm_effects();
+            }
         } else if self.world_field.end_look_drag(output_id) {
             self.set_output_cursor(output_id, CursorIcon::Default);
             self.screens.mark_redraw(output_id);
@@ -427,7 +442,6 @@ impl StageApp {
         pressed: bool,
         btn: MouseButton,
     ) -> ButtonView {
-        let overlay_here = self.active_overlay_output() == Some(output_id);
         let mods = self.modifiers.modifiers();
         let left = btn == MouseButton::Left;
         let right = btn == MouseButton::Right;
@@ -454,11 +468,11 @@ impl StageApp {
             alt: mods.alt,
             shift: mods.shift,
             super_key: mods.super_key,
-            palette_open: self.palette.is_open(),
-            spawn_modal_open: self.spawn_modal.is_open(),
-            viewer_here: self.viewer.is_open() && overlay_here,
-            guide_here: self.guide.is_open() && overlay_here,
-            settings_here: self.settings.is_open() && overlay_here,
+            palette_open: self.palette_open_on(output_id),
+            spawn_modal_open: self.spawn_modal_open_on(output_id),
+            viewer_here: self.viewer_open_on(output_id),
+            guide_here: self.guide_open_on(output_id),
+            settings_here: self.settings_open_on(output_id),
             overlay_captured: self.template_pointer_captured
                 || self.perf_hud_pointer_captured
                 || self.live_pointer_captured
@@ -466,7 +480,9 @@ impl StageApp {
                 || self.spawn_modal_pointer_captured,
             link_click_captured: self.link_click_captured,
             link_click_candidate: pressed && left && self.link_modifier_held(),
-            dock_pointer_active: self.dock.is_pointer_active(),
+            dock_pointer_active: self
+                .dock_for(output_id)
+                .is_some_and(crate::dock::DockController::is_pointer_active),
             over_template: (pressed && self.live_hud_hit(output_id, pt).is_some())
                 || self.template_hit(output_id, pt).is_some(),
             over_perf_hud: self.perf_hud_hit(output_id, pt).is_some(),
@@ -615,17 +631,22 @@ impl StageApp {
                 true
             }
             ButtonStage::DockRelease => {
-                let ev = self.dock.on_mouse_release(btn);
+                let Some(ev) = self
+                    .dock_for_mut(output_id)
+                    .map(|dock| dock.on_mouse_release(btn))
+                else {
+                    return false;
+                };
                 if ev.consumed {
                     if ev.config_committed {
-                        self.commit_dock_config();
+                        self.commit_dock_config_for(output_id);
                         self.drain_wm_effects();
                     }
                     if let Some(icon) = ev.cursor {
                         self.set_output_cursor(output_id, icon);
                     }
                     if ev.redraw || ev.config_committed {
-                        self.screens.mark_redraw_all();
+                        self.screens.mark_redraw(output_id);
                     }
                 }
                 ev.consumed
@@ -665,7 +686,7 @@ impl StageApp {
                 self.leave_hover();
                 match self.empty_viewport_cue_hit(output_id, pt) {
                     Some(glyph_ui::EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID) => {
-                        self.open_spawn_modal(glyph_ui::SpawnMode::Agent, None);
+                        self.open_spawn_modal(Some(output_id), glyph_ui::SpawnMode::Agent, None);
                     }
                     _ => {
                         let _ = self.spawn_terminal(None, None);
@@ -726,7 +747,7 @@ impl StageApp {
             Some((true, None)) | None => PaletteOutcome::Ignored,
             // A click outside the rendered layer dismisses the palette.
             Some((false, _)) => {
-                self.palette.close();
+                self.close_palette();
                 PaletteOutcome::Closed
             }
         };
@@ -807,11 +828,11 @@ impl StageApp {
             if self.viewer.is_dragging() {
                 self.set_output_cursor(output_id, CursorIcon::Grabbing);
             }
-            self.apply_viewer_outcome(outcome);
+            self.apply_viewer_outcome(output_id, outcome);
             return true;
         }
         if outcome != crate::viewer::ViewerOutcome::Ignored {
-            self.apply_viewer_outcome(outcome);
+            self.apply_viewer_outcome(output_id, outcome);
         }
         false
     }
@@ -841,11 +862,11 @@ impl StageApp {
             if self.guide.is_dragging() {
                 self.set_output_cursor(output_id, CursorIcon::Grabbing);
             }
-            self.apply_guide_outcome(outcome);
+            self.apply_guide_outcome(output_id, outcome);
             return true;
         }
         if outcome != crate::guide::GuideOutcome::Ignored {
-            self.apply_guide_outcome(outcome);
+            self.apply_guide_outcome(output_id, outcome);
         }
         false
     }
@@ -894,15 +915,17 @@ impl StageApp {
             .screens
             .get(output_id)
             .map_or((1600.0, 1000.0), |s| s.logical_size);
-        let dock = self.outputs.get(&output_id).and_then(|o| o.dock_region());
-        let ev = self.dock.on_mouse_press(
-            output_id,
-            pt,
-            dock_viewport,
-            dock.map(|r| r.rect),
-            dock.map(|r| r.draw_list.as_ref()),
-            btn,
-        );
+        let ev = {
+            let Some(out) = self.outputs.get_mut(&output_id) else {
+                return false;
+            };
+            let (rect, dl) = out
+                .dock_region()
+                .map(|r| (r.rect, std::sync::Arc::clone(&r.draw_list)))
+                .unzip();
+            out.dock
+                .on_mouse_press(output_id, pt, dock_viewport, rect, dl.as_deref(), btn)
+        };
         if !ev.consumed {
             return false;
         }
@@ -915,7 +938,9 @@ impl StageApp {
             .into_iter()
             .partition(|a| matches!(a, DockAction::ContextMenu(_)));
         if let Some(DockAction::ContextMenu(target)) = menus.into_iter().next() {
-            let _ = self.dock.clear_interaction();
+            if let Some(dock) = self.dock_for_mut(output_id) {
+                let _ = dock.clear_interaction();
+            }
             self.context_capture = Some(btn);
             self.open_context_menu(output_id, pt, target);
         }
@@ -930,7 +955,7 @@ impl StageApp {
             self.set_output_cursor(output_id, icon);
         }
         self.drain_wm_effects();
-        self.screens.mark_redraw_all();
+        self.screens.mark_redraw(output_id);
         true
     }
 
@@ -1071,14 +1096,14 @@ impl StageApp {
             .get(&window_id)
             .copied()
             .unwrap_or(Vec2::ZERO);
-        let overlay_here = self.active_overlay_output() == Some(output_id);
         let view = WheelView {
-            palette_open: self.palette.is_open(),
-            spawn_modal_open: self.spawn_modal.is_open(),
-            context_menu_open: self.context_menu.is_open(),
-            viewer_here: self.viewer.is_open() && overlay_here,
-            guide_here: self.guide.is_open() && overlay_here,
-            settings_here: self.settings.is_open() && overlay_here,
+            palette_open: self.palette_open_on(output_id),
+            spawn_modal_open: self.spawn_modal_open_on(output_id),
+            context_menu_open: self.context_menu.is_open()
+                && self.context_menu.output() == Some(output_id),
+            viewer_here: self.viewer_open_on(output_id),
+            guide_here: self.guide_open_on(output_id),
+            settings_here: self.settings_open_on(output_id),
             alt: self.modifiers.alt_key(),
             has_screen: self.screens.get(output_id).is_some(),
         };
@@ -1167,21 +1192,18 @@ impl StageApp {
     fn dock_wheel(&mut self, output_id: OutputId, pt: Vec2, delta: MouseScrollDelta) -> bool {
         let scale = self.screens.get(output_id).map_or(1.0, |s| s.scale_factor);
         let wheel = crate::input::VerticalWheel::from_winit(delta, scale);
-        let dock = self.outputs.get(&output_id).and_then(|o| o.dock_region());
-        let bounds = self
-            .outputs
-            .get(&output_id)
-            .map_or(glyph_ui::DockListScrollBounds::default(), |o| {
-                o.dock_scroll_bounds
-            });
-        let (consumed, moved) = self.dock.on_mouse_wheel_in_dock(
-            pt,
-            dock.map(|r| r.rect),
-            dock.map(|r| r.draw_list.as_ref()),
-            wheel,
-            Instant::now(),
-            bounds,
-        );
+        let (consumed, moved) = {
+            let Some(out) = self.outputs.get_mut(&output_id) else {
+                return false;
+            };
+            let bounds = out.dock_scroll_bounds;
+            let (rect, dl) = out
+                .dock_region()
+                .map(|r| (r.rect, std::sync::Arc::clone(&r.draw_list)))
+                .unzip();
+            out.dock
+                .on_mouse_wheel_in_dock(pt, rect, dl.as_deref(), wheel, Instant::now(), bounds)
+        };
         if consumed && moved {
             self.screens.mark_redraw(output_id);
         }

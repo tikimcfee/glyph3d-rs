@@ -23,7 +23,39 @@ impl StageApp {
         if self.request_graceful_close(&action).is_some() {
             return;
         }
+        let cross_output_moved = match action {
+            WmAction::MoveWindowToOutput { window, .. } => Some(window),
+            WmAction::MoveFocusedToOutput { .. } => self.wm.seat.keyboard_focus,
+            _ => None,
+        };
+        let may_raise_output = matches!(
+            action,
+            WmAction::MoveWindowToOutput { .. }
+                | WmAction::MoveFocusedToOutput { .. }
+                | WmAction::FocusOutput(_)
+                | WmAction::FocusNextOutput { .. }
+        );
+        let prev_active_output = self.wm.seat.active_output;
+        let prev_keyboard_focus = self.wm.seat.keyboard_focus;
         self.wm.dispatch(action);
+        if let Some(win_id) = cross_output_moved {
+            self.animator.snap_window(&self.wm, win_id);
+        }
+        // When `keyboard_focus` changes, `focus_changed` raises the target output; handle the
+        // unchanged-focus cases (empty-to-empty output switch or moving the already-focused
+        // window to another output) here so we raise once without duplicating requests.
+        if may_raise_output
+            && self.wm.seat.active_output != prev_active_output
+            && self.wm.seat.keyboard_focus == prev_keyboard_focus
+        {
+            if let Some(target_out) = self.wm.seat.active_output {
+                if self.app_os_focused_output.is_some()
+                    && self.app_os_focused_output != Some(target_out)
+                {
+                    self.screens.focus_output_window(target_out);
+                }
+            }
+        }
         self.mark_state_dirty();
     }
 
@@ -101,8 +133,8 @@ impl StageApp {
                 self.screens.mark_redraw(output_id);
             }
             HostKeyCommand::TogglePalette => {
-                if self.palette.is_open() {
-                    self.palette.close();
+                if self.palette_open_on(output_id) {
+                    self.close_palette();
                 } else {
                     self.open_palette_with_prefix(output_id, None);
                 }
@@ -126,7 +158,11 @@ impl StageApp {
                 let _ = self.trigger_stop_group(&key, ArmedBy::Ui);
             }
             HostKeyCommand::OpenSpawnModal { mode, host } => {
-                self.open_spawn_modal(mode.unwrap_or(glyph_ui::SpawnMode::Agent), host.as_deref());
+                self.open_spawn_modal(
+                    Some(output_id),
+                    mode.unwrap_or(glyph_ui::SpawnMode::Agent),
+                    host.as_deref(),
+                );
             }
             HostKeyCommand::SpawnInGroup(key) => {
                 let _ = self.spawn_in_group(&key);
@@ -169,12 +205,16 @@ impl StageApp {
                 self.set_debug_overlay(next);
             }
             HostKeyCommand::ToggleDock => {
-                self.dock.toggle_collapsed();
-                self.commit_dock_config();
+                if let Some(dock) = self.dock_for_mut(output_id) {
+                    dock.toggle_collapsed();
+                }
+                self.commit_dock_config_for(output_id);
             }
             HostKeyCommand::ToggleMinimap => {
-                self.dock.toggle_minimap();
-                self.commit_dock_config();
+                if let Some(dock) = self.dock_for_mut(output_id) {
+                    dock.toggle_minimap();
+                }
+                self.commit_dock_config_for(output_id);
             }
             HostKeyCommand::ToggleNavigationMode => self.toggle_navigation_mode(),
             HostKeyCommand::ToggleSettings => self.toggle_settings(output_id),
@@ -183,13 +223,13 @@ impl StageApp {
             HostKeyCommand::Paste => self.handle_host_paste(),
             HostKeyCommand::RenameTerminal => self.rename_focused_terminal(output_id),
             HostKeyCommand::ContentZoomIn => {
-                let _ = self.dispatch_content_zoom(ZoomAction::In { repeat });
+                let _ = self.dispatch_content_zoom_on(output_id, ZoomAction::In { repeat });
             }
             HostKeyCommand::ContentZoomOut => {
-                let _ = self.dispatch_content_zoom(ZoomAction::Out { repeat });
+                let _ = self.dispatch_content_zoom_on(output_id, ZoomAction::Out { repeat });
             }
             HostKeyCommand::ContentZoomReset => {
-                let _ = self.dispatch_content_zoom(ZoomAction::Reset);
+                let _ = self.dispatch_content_zoom_on(output_id, ZoomAction::Reset);
             }
         }
         self.sync_macos_option_as_alt();
@@ -208,8 +248,30 @@ impl StageApp {
     ///   unaffected.
     /// - `ContentZoom*` passes through to a focused Wayland app whenever no Stage overlay, chrome
     ///   modal, or Overview intercepts keyboard focus.
+    #[cfg(test)]
     pub(in crate::app) fn should_intercept_keybind(
         &self,
+        cmd: &HostKeyCommand,
+        ui_text_focused: bool,
+    ) -> bool {
+        match self.active_overlay_output() {
+            Some(out) => self.should_intercept_keybind_on(out, cmd, ui_text_focused),
+            None => self.should_intercept_keybind_inner(None, cmd, ui_text_focused),
+        }
+    }
+
+    pub(in crate::app) fn should_intercept_keybind_on(
+        &self,
+        output_id: OutputId,
+        cmd: &HostKeyCommand,
+        ui_text_focused: bool,
+    ) -> bool {
+        self.should_intercept_keybind_inner(Some(output_id), cmd, ui_text_focused)
+    }
+
+    fn should_intercept_keybind_inner(
+        &self,
+        output_id: Option<OutputId>,
         cmd: &HostKeyCommand,
         ui_text_focused: bool,
     ) -> bool {
@@ -229,7 +291,10 @@ impl StageApp {
             }
             HostKeyCommand::ContentZoomIn
             | HostKeyCommand::ContentZoomOut
-            | HostKeyCommand::ContentZoomReset => !self.should_pass_zoom_to_wayland(),
+            | HostKeyCommand::ContentZoomReset => !match output_id {
+                Some(out) => self.should_pass_zoom_to_wayland_on(out),
+                None => self.should_pass_zoom_to_wayland(),
+            },
             _ => true,
         }
     }
@@ -349,38 +414,58 @@ impl StageApp {
         if self.cancel_window_drag() {
             self.set_output_cursor(output_id, CursorIcon::Default);
         }
-        if self.dock.is_dragging() {
-            let (_, dock_committed) = self.dock.clear_interaction();
+        if self
+            .dock_for(output_id)
+            .is_some_and(crate::dock::DockController::is_dragging)
+        {
+            let (_, dock_committed) = self.dock_for_mut(output_id).map_or(
+                (false, false),
+                crate::dock::DockController::clear_interaction,
+            );
             if dock_committed {
-                self.commit_dock_config();
+                self.commit_dock_config_for(output_id);
                 self.drain_wm_effects();
             }
             self.set_output_cursor(output_id, CursorIcon::Default);
         }
         if self.palette.is_open() {
-            self.palette.close();
+            self.close_palette();
         }
     }
 
-    /// Opening Settings ends a kill arm, drags and the palette first.
-    fn toggle_settings(&mut self, output_id: OutputId) {
+    /// Opening Settings ends a kill arm, drags and the palette first; toggling while open on
+    /// another output re-anchors Settings onto `output_id`.
+    pub(in crate::app) fn toggle_settings(&mut self, output_id: OutputId) {
+        if self.settings_open_on(output_id) {
+            self.settings.close();
+            self.modal_outputs.settings = None;
+            return;
+        }
+        self.prepare_modal_overlay_open(output_id);
+        self.guide.on_blur();
+        self.viewer.on_blur();
+        self.clear_hovered_terminal_link();
         if !self.settings.is_open() {
-            self.prepare_modal_overlay_open(output_id);
-            self.guide.on_blur();
-            self.viewer.on_blur();
-            self.clear_hovered_terminal_link();
+            self.settings.open();
         }
-        self.settings.toggle();
+        self.modal_outputs.settings = Some(output_id);
     }
 
-    /// Opening the User Guide ends a kill arm, drags, palette, and active Settings recording first.
-    fn toggle_guide(&mut self, output_id: OutputId) {
-        if !self.guide.is_open() {
-            self.prepare_modal_overlay_open(output_id);
-            let _ = self.settings.yield_to_overlay();
-            self.viewer.on_blur();
-            self.clear_hovered_terminal_link();
+    /// Opening the User Guide ends a kill arm, drags, palette, and active Settings recording
+    /// first; toggling while open on another output re-anchors Guide onto `output_id`.
+    pub(in crate::app) fn toggle_guide(&mut self, output_id: OutputId) {
+        if self.guide_open_on(output_id) {
+            let _ = self.guide.set_open(false, None);
+            self.modal_outputs.guide = None;
+            return;
         }
-        self.guide.toggle();
+        self.prepare_modal_overlay_open(output_id);
+        let _ = self.settings.yield_to_overlay();
+        self.viewer.on_blur();
+        self.clear_hovered_terminal_link();
+        if !self.guide.is_open() {
+            self.guide.toggle();
+        }
+        self.modal_outputs.guide = Some(output_id);
     }
 }

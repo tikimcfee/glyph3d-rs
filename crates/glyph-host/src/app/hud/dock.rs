@@ -20,7 +20,7 @@ use crate::app::{
     DockLiveSummary, DockSidebarModel, KeyboardInteractivity, LayerAnchor, LayerZ, Rect2D,
     StageApp,
 };
-use crate::dock::DockConfig;
+use crate::dock::{DockConfig, DockController};
 use crate::input::HostKeyCommand;
 use crate::metrics::NOTICE_ACTION_WARN_COLOR;
 use crate::providers::HostProvider;
@@ -117,6 +117,17 @@ impl<'a> DockCacheHasher<'a> {
 
 impl StageApp {
     pub(in crate::app) fn install_output_hud_layers(&mut self, output_id: OutputId) {
+        let mut dock = DockController::new(self.live_config.dock.clone());
+        dock.set_group_folds(self.default_dock_folds.clone());
+        dock.set_collapsed_machines(self.default_dock_machine_folds.clone());
+        self.install_output_hud_layers_with_dock(output_id, dock);
+    }
+
+    pub(in crate::app) fn install_output_hud_layers_with_dock(
+        &mut self,
+        output_id: OutputId,
+        dock_ctrl: DockController,
+    ) {
         let dock_surface = self.alloc_surface_id();
         let minimap_surface = self.alloc_surface_id();
         let viewport_w = self
@@ -124,7 +135,7 @@ impl StageApp {
             .outputs
             .get(&output_id)
             .map_or(1600.0, |o| o.logical_size.0);
-        let (dock_anchor, dock_size, dock_excl) = dock_layer_layout(self.dock.config(), viewport_w);
+        let (dock_anchor, dock_size, dock_excl) = dock_layer_layout(dock_ctrl.config(), viewport_w);
 
         let dock = self.wm.add_layer_surface(
             output_id,
@@ -163,16 +174,34 @@ impl StageApp {
             &mut self.wm,
             ids.dock,
             ids.minimap,
-            self.dock.config(),
+            dock_ctrl.config(),
         );
-        self.outputs.insert(output_id, OutputState::new(ids));
+        self.outputs
+            .insert(output_id, OutputState::with_dock(ids, dock_ctrl));
     }
 
+    /// Synchronize only `output_id`'s dock and minimap `LayerSurface`s from `output_id`'s own
+    /// [`DockController`] (never mutating `self.live_config.dock` mid-drag/resize).
+    pub(in crate::app) fn sync_dock_layer_for_output(&mut self, output_id: OutputId) {
+        let Some((ids, cfg)) = self
+            .outputs
+            .get(&output_id)
+            .map(|o| (o.hud, o.dock.config().clone()))
+        else {
+            return;
+        };
+        sync_output_dock_and_minimap_layers(&mut self.wm, ids.dock, ids.minimap, &cfg);
+    }
+
+    /// Synchronize every output's dock and minimap `LayerSurface`s from its own per-output
+    /// [`DockController`].
     pub(in crate::app) fn sync_dock_layers_all(&mut self) {
-        let cfg = self.dock.config().clone();
-        self.live_config.dock = cfg.clone();
-        let hud_ids: Vec<OutputHudIds> = self.outputs.values().map(|o| o.hud).collect();
-        for ids in hud_ids {
+        let entries: Vec<(OutputHudIds, DockConfig)> = self
+            .outputs
+            .values()
+            .map(|o| (o.hud, o.dock.config().clone()))
+            .collect();
+        for (ids, cfg) in entries {
             sync_output_dock_and_minimap_layers(&mut self.wm, ids.dock, ids.minimap, &cfg);
         }
     }
@@ -185,11 +214,13 @@ impl StageApp {
         output_id: OutputId,
         viewport_width: f32,
     ) {
-        let Some(dock_id) = self.outputs.get(&output_id).map(|o| o.hud.dock) else {
+        let Some((dock_id, cfg)) = self
+            .outputs
+            .get(&output_id)
+            .map(|o| (o.hud.dock, o.dock.config().clone()))
+        else {
             return;
         };
-        let cfg = self.dock.config().clone();
-        self.live_config.dock = cfg.clone();
         let _ = crate::dock::sync_output_dock_layer_for_width(
             &mut self.wm,
             dock_id,
@@ -207,9 +238,9 @@ impl StageApp {
         config_committed: bool,
     ) {
         if config_committed {
-            self.commit_dock_config();
+            self.commit_dock_config_for(output_id);
         } else if config_mutated {
-            self.sync_dock_layers_all();
+            self.sync_dock_layer_for_output(output_id);
         }
         for action in actions {
             if !matches!(action, DockAction::KillHidden(_) | DockAction::StopGroup(_))
@@ -243,10 +274,15 @@ impl StageApp {
                 DockAction::KillHidden(termd_id) => {
                     self.trigger_kill_hidden_terminal(&termd_id);
                 }
-                DockAction::FoldGroup(key) => self.toggle_group_fold(&key),
+                DockAction::FoldGroup(key) => self.toggle_group_fold(output_id, &key),
                 DockAction::ToggleMachine(_) => {
+                    if self.wm.outputs.len() <= 1 || self.primary_output_id() == Some(output_id) {
+                        if let Some(dock) = self.dock_for(output_id) {
+                            self.default_dock_machine_folds = dock.collapsed_machines().clone();
+                        }
+                    }
                     self.mark_state_dirty();
-                    self.screens.mark_redraw_all();
+                    self.screens.mark_redraw(output_id);
                 }
                 DockAction::SpawnOnHost(host) => {
                     let mode = self.spawn_mode_for_host(&host);
@@ -262,6 +298,10 @@ impl StageApp {
                 DockAction::StopGroup(key) => {
                     let _ = self.trigger_stop_group(&key, ArmedBy::Ui);
                 }
+                DockAction::SetTab(_) => {
+                    self.mark_state_dirty();
+                    self.screens.mark_redraw(output_id);
+                }
                 DockAction::ToggleCollapse
                 | DockAction::FlipSide
                 | DockAction::SetSide(_)
@@ -269,7 +309,6 @@ impl StageApp {
                 | DockAction::ToggleMinimap
                 | DockAction::ToggleHiddenTerminals
                 | DockAction::CycleGroupSort
-                | DockAction::SetTab(_)
                 | DockAction::ContextMenu(_) => {}
                 DockAction::ToggleLiveApp(_)
                 | DockAction::ToggleKeepLiveApp(_)
@@ -449,9 +488,26 @@ impl StageApp {
         hasher.hash_primary_output(&mut h, out);
         hasher.hash_other_outputs(&mut h, output_id);
 
-        self.dock.collapsed_machines().len().hash(&mut h);
-        for host in self.dock.collapsed_machines() {
-            host.hash(&mut h);
+        if let Some(dock) = self.dock_for(output_id) {
+            dock.collapsed_machines().len().hash(&mut h);
+            for host in dock.collapsed_machines() {
+                host.hash(&mut h);
+            }
+            dock.group_folds().len().hash(&mut h);
+            for (k, v) in dock.group_folds() {
+                k.hash(&mut h);
+                v.hash(&mut h);
+            }
+        } else {
+            self.default_dock_machine_folds.len().hash(&mut h);
+            for host in &self.default_dock_machine_folds {
+                host.hash(&mut h);
+            }
+            self.default_dock_folds.len().hash(&mut h);
+            for (k, v) in &self.default_dock_folds {
+                k.hash(&mut h);
+                v.hash(&mut h);
+            }
         }
         self.terms.hash_dock_state(&mut h);
         let snap = self.terms.snapshot();
@@ -470,6 +526,7 @@ impl StageApp {
             )
         });
 
+        let dock = self.dock_for(output_id);
         DockCacheKey {
             rect_bits: [rect.width.to_bits(), rect.height.to_bits()],
             collapsed: dock_cfg.collapsed,
@@ -477,13 +534,17 @@ impl StageApp {
             minimap_visible: dock_cfg.minimap_visible,
             show_hidden_terminals: dock_cfg.show_hidden_terminals,
             group_sort: dock_cfg.group_sort,
-            active_tab: self.dock.active_tab(),
-            moving: self.dock.is_moving(),
-            resizing: self.dock.is_resizing(),
-            surface_scroll_bits: self.dock.surface_scroll_px().to_bits(),
-            hidden_scroll_bits: self.dock.hidden_scroll_px().to_bits(),
-            app_scroll_bits: self.dock.app_scroll_px().to_bits(),
-            settings_open: self.settings.is_open(),
+            active_tab: dock.map_or(DockTab::Workspace, DockController::active_tab),
+            moving: dock.is_some_and(DockController::is_moving),
+            resizing: dock.is_some_and(DockController::is_resizing),
+            surface_scroll_bits: dock
+                .map_or(0.0f32, DockController::surface_scroll_px)
+                .to_bits(),
+            hidden_scroll_bits: dock
+                .map_or(0.0f32, DockController::hidden_scroll_px)
+                .to_bits(),
+            app_scroll_bits: dock.map_or(0.0f32, DockController::app_scroll_px).to_bits(),
+            settings_open: self.settings_open_on(output_id),
             overview: out.overview,
             fit_all_overview: out.overview && out.overview_fit_all,
             projection: self.wm.projection,
@@ -553,7 +614,8 @@ impl StageApp {
             })
             .collect();
 
-        let active_tab = self.dock.active_tab();
+        let dock = self.dock_for(output_id);
+        let active_tab = dock.map_or(DockTab::Workspace, DockController::active_tab);
         let (surfaces, hidden_terminals, hidden_terminal_count) =
             if active_tab == DockTab::Workspace {
                 let now = Instant::now();
@@ -587,7 +649,13 @@ impl StageApp {
                         .window_progress(WindowId(entry.window_id), now);
                 }
                 let (hidden_terminals, hidden_terminal_count) = self
-                    .build_dock_group_entries_with_fleet(now, &terminal_windows, dock_cfg, fleet);
+                    .build_dock_group_entries_with_fleet(
+                        Some(output_id),
+                        now,
+                        &terminal_windows,
+                        dock_cfg,
+                        fleet,
+                    );
                 (surfaces, hidden_terminals, hidden_terminal_count)
             } else {
                 (Vec::new(), Vec::new(), 0)
@@ -604,23 +672,23 @@ impl StageApp {
             overview: out.overview,
             fit_all_overview: out.overview && out.overview_fit_all,
             minimap_visible: dock_cfg.minimap_visible,
-            settings_open: self.settings.is_open(),
+            settings_open: self.settings_open_on(output_id),
             window_count: self.wm.windows.len(),
             notice: self.status_bar_notice(),
             surfaces,
-            surface_scroll_px: self.dock.surface_scroll_px(),
+            surface_scroll_px: dock.map_or(0.0, DockController::surface_scroll_px),
             hidden_terminals,
-            hidden_scroll_px: self.dock.hidden_scroll_px(),
+            hidden_scroll_px: dock.map_or(0.0, DockController::hidden_scroll_px),
             show_hidden_terminals: dock_cfg.show_hidden_terminals,
             hidden_terminal_count,
             group_sort_label: dock_cfg.group_sort.label().to_owned(),
             traffic_light_inset: self.dock_traffic_light_inset(output_id, dock_cfg),
-            moving: self.dock.is_moving(),
-            resizing: self.dock.is_resizing(),
+            moving: dock.is_some_and(DockController::is_moving),
+            resizing: dock.is_some_and(DockController::is_resizing),
             active_tab,
             live_summary,
             live_apps,
-            live_app_scroll_px: self.dock.app_scroll_px(),
+            live_app_scroll_px: dock.map_or(0.0, DockController::app_scroll_px),
             fleet_enabled: self.fleet.is_enabled(),
         }
     }

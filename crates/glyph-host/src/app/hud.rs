@@ -149,6 +149,9 @@ impl StageApp {
         output_id: OutputId,
         outcome: PaletteOutcome,
     ) {
+        if !self.palette.is_open() {
+            self.modal_outputs.palette = None;
+        }
         match outcome {
             PaletteOutcome::Execute(cmd) => {
                 self.mark_state_dirty();
@@ -156,13 +159,15 @@ impl StageApp {
                 self.dispatch_host_key_command(event_loop, output_id, cmd);
             }
             PaletteOutcome::Closed => {
+                self.modal_outputs.palette = None;
                 self.dismiss_transient_notice_on_user_action();
                 self.screens.mark_redraw_all();
             }
             PaletteOutcome::Updated => {
-                self.screens.mark_redraw_all();
+                self.screens.mark_redraw(output_id);
             }
             PaletteOutcome::Rename { key, label } => {
+                self.modal_outputs.palette = None;
                 self.dismiss_transient_notice_on_user_action();
                 self.rename_terminal_key(&key, &label);
                 self.screens.mark_redraw_all();
@@ -174,7 +179,11 @@ impl StageApp {
     pub(super) fn apply_settings_outcome(&mut self, outcome: SettingsOutcome) {
         match outcome {
             SettingsOutcome::Ignored => {}
-            SettingsOutcome::Redraw | SettingsOutcome::Closed => {
+            SettingsOutcome::Redraw => {
+                self.screens.mark_redraw_all();
+            }
+            SettingsOutcome::Closed => {
+                self.modal_outputs.settings = None;
                 self.screens.mark_redraw_all();
             }
             SettingsOutcome::ApplyConfig {
@@ -202,6 +211,7 @@ impl StageApp {
             Some(p) => self.palette.open_prefilled(p),
             None => self.palette.open(),
         }
+        self.modal_outputs.palette = Some(output_id);
         let cur_pt = self
             .screens
             .get(output_id)
@@ -235,12 +245,14 @@ impl StageApp {
         if self.cancel_window_drag() {
             self.set_output_cursor(output_id, CursorIcon::Default);
         }
-        let (dock_was_active, dock_committed) = self.dock.clear_interaction();
+        let (dock_was_active, dock_committed) = self
+            .dock_for_mut(output_id)
+            .map_or((false, false), DockController::clear_interaction);
         if dock_was_active {
             self.set_output_cursor(output_id, CursorIcon::Default);
         }
         if dock_committed {
-            self.commit_dock_config();
+            self.commit_dock_config_for(output_id);
             self.drain_wm_effects();
         }
         self.settings.on_blur();

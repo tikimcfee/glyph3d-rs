@@ -462,15 +462,6 @@ impl SettingsWindow {
         self.last_draw = None;
     }
 
-    /// Toggle visibility of the Settings window.
-    pub fn toggle(&mut self) {
-        if self.open {
-            self.close();
-        } else {
-            self.open();
-        }
-    }
-
     /// Clear transient drag, pointer capture, search focus, and live key recording on OS blur.
     /// Returns `true` when visible state changed.
     pub fn on_blur(&mut self) -> bool {

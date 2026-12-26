@@ -21,9 +21,20 @@ pub enum CameraProjection {
 pub enum WmAction {
     FocusDir(Direction),
     FocusWindow(WindowId),
+    FocusOutput(OutputId),
+    FocusNextOutput {
+        forward: bool,
+    },
     FocusFirst,
     FocusLast,
     MoveDir(Direction),
+    MoveWindowToOutput {
+        window: WindowId,
+        output: OutputId,
+    },
+    MoveFocusedToOutput {
+        forward: bool,
+    },
     ConsumeOrExpel(Side),
     /// Pivot-rotate the focused tiled window left or right:
     /// - Alone in a column with a neighbor on `dir`: stacks vertically into that neighbor column.

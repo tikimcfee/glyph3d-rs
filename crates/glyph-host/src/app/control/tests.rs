@@ -1183,7 +1183,7 @@ fn sidebar_toggle_and_width_resize_immediately_reflow_tiled_panes_and_configure_
     let w1_open = app.wm.windows[&w1].bounds.width;
 
     // Collapse sidebar (`Super+B`) -> working_area expands to full width & both panes reconfigure.
-    app.dock.toggle_collapsed();
+    app.dock_for_mut(out).unwrap().toggle_collapsed();
     app.sync_dock_layers_all();
     let wa_closed = app.wm.working_area(out);
     assert!(wa_closed.x.abs() < 0.5 && wa_closed.width > wa_open.width + 200.0);
@@ -1199,10 +1199,10 @@ fn sidebar_toggle_and_width_resize_immediately_reflow_tiled_panes_and_configure_
     assert!(configured_ids.contains(&w1) && configured_ids.contains(&w2));
 
     // Re-expand sidebar and widen dock to 340px -> working_area shrinks & both panes reflow cleanly.
-    app.dock.toggle_collapsed();
-    let mut cfg = app.dock.config().clone();
+    app.dock_for_mut(out).unwrap().toggle_collapsed();
+    let mut cfg = app.dock_config_for(out).clone();
     cfg.width = 340.0;
-    app.dock.set_config(cfg);
+    app.dock_for_mut(out).unwrap().set_config(cfg);
     app.sync_dock_layers_all();
     let wa_wide = app.wm.working_area(out);
     assert!((wa_wide.x - 340.0).abs() < 1.0);
@@ -1231,7 +1231,7 @@ fn sidebar_toggle_in_overview_and_3d_freezes_panes_and_minimap_then_reflows_in_2
     app.install_output_hud_layers(out);
 
     // Start with sidebar collapsed so panes fill full 1280px width.
-    app.dock.toggle_collapsed();
+    app.dock_for_mut(out).unwrap().toggle_collapsed();
     app.sync_dock_layers_all();
     let w1 = app
         .wm
@@ -1252,10 +1252,10 @@ fn sidebar_toggle_in_overview_and_3d_freezes_panes_and_minimap_then_reflows_in_2
     // ZERO ConfigureWindow effects while updating live working_area (and preserving layout_area).
     app.wm.dispatch(WmAction::ToggleOverview);
     let _ = app.wm.drain_effects();
-    app.dock.toggle_collapsed();
-    let mut cfg = app.dock.config().clone();
+    app.dock_for_mut(out).unwrap().toggle_collapsed();
+    let mut cfg = app.dock_config_for(out).clone();
     cfg.width = 300.0;
-    app.dock.set_config(cfg);
+    app.dock_for_mut(out).unwrap().set_config(cfg);
     app.sync_dock_layers_all();
 
     let fx_ov = app.wm.drain_effects();
@@ -1297,7 +1297,7 @@ fn sidebar_toggle_in_overview_and_3d_freezes_panes_and_minimap_then_reflows_in_2
         .dispatch(WmAction::SetProjection(CameraProjection::Perspective));
     app.wm.dispatch(WmAction::ToggleOverview);
     let _ = app.wm.drain_effects();
-    app.dock.toggle_collapsed();
+    app.dock_for_mut(out).unwrap().toggle_collapsed();
     app.sync_dock_layers_all();
     let fx_3d = app.wm.drain_effects();
     assert!(
@@ -1310,7 +1310,7 @@ fn sidebar_toggle_in_overview_and_3d_freezes_panes_and_minimap_then_reflows_in_2
     assert_eq!(app.wm.windows[&w2].bounds, w2_bounds_closed);
 
     // Re-open sidebar while still in 3D, then exit back to normal 2D Ortho -> immediate reflow!
-    app.dock.toggle_collapsed();
+    app.dock_for_mut(out).unwrap().toggle_collapsed();
     app.sync_dock_layers_all();
     let _ = app.wm.drain_effects();
     app.wm

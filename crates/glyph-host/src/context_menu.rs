@@ -41,6 +41,8 @@ pub struct TargetFacts {
     pub kill_armed: bool,
     /// Opened from the dock (not from the window itself).
     pub from_dock: bool,
+    /// Cross-output move targets (`(target_output_id, label)`), empty when single-output.
+    pub move_targets: Vec<(OutputId, String)>,
 }
 
 /// One thing the menu can do; the app runs it against the menu's target.
@@ -56,6 +58,8 @@ pub enum MenuAction {
     SplitRight,
     /// A new terminal below the window.
     SplitDown,
+    /// Move the window onto another Stage output window.
+    MoveToOutput(OutputId),
     /// Open a window for a terminal that has none.
     Open,
     /// Focus the terminal's window.
@@ -70,26 +74,57 @@ pub enum MenuAction {
 #[must_use]
 pub fn menu_items(facts: &TargetFacts) -> Vec<(MenuAction, ContextMenuItem)> {
     let window = facts.window.is_some();
-    let mut groups: Vec<Vec<(MenuAction, &str, bool, bool)>> = Vec::new();
+    let mut groups: Vec<Vec<(MenuAction, String, bool, bool)>> = Vec::new();
     if window && facts.terminal_window {
         groups.push(vec![
-            (MenuAction::Copy, "Copy", facts.has_selection, false),
-            (MenuAction::Paste, "Paste", true, false),
+            (
+                MenuAction::Copy,
+                "Copy".to_owned(),
+                facts.has_selection,
+                false,
+            ),
+            (MenuAction::Paste, "Paste".to_owned(), true, false),
         ]);
     }
     if facts.terminal {
-        groups.push(vec![(MenuAction::Rename, "Rename…", true, false)]);
+        groups.push(vec![(
+            MenuAction::Rename,
+            "Rename…".to_owned(),
+            true,
+            false,
+        )]);
     }
     if window {
         groups.push(vec![
-            (MenuAction::SplitRight, "Split Right", true, false),
-            (MenuAction::SplitDown, "Split Down", true, false),
+            (
+                MenuAction::SplitRight,
+                "Split Right".to_owned(),
+                true,
+                false,
+            ),
+            (MenuAction::SplitDown, "Split Down".to_owned(), true, false),
         ]);
     }
+    if window && !facts.move_targets.is_empty() {
+        groups.push(
+            facts
+                .move_targets
+                .iter()
+                .map(|(out_id, label)| {
+                    (
+                        MenuAction::MoveToOutput(*out_id),
+                        label.clone(),
+                        true,
+                        false,
+                    )
+                })
+                .collect(),
+        );
+    }
     if !window && facts.terminal {
-        groups.push(vec![(MenuAction::Open, "Open", true, false)]);
+        groups.push(vec![(MenuAction::Open, "Open".to_owned(), true, false)]);
     } else if window && facts.from_dock && !facts.focused {
-        groups.push(vec![(MenuAction::Focus, "Focus", true, false)]);
+        groups.push(vec![(MenuAction::Focus, "Focus".to_owned(), true, false)]);
     }
     let mut ending = Vec::new();
     if window {
@@ -98,7 +133,7 @@ pub fn menu_items(facts: &TargetFacts) -> Vec<(MenuAction, ContextMenuItem)> {
         } else {
             "Close Window"
         };
-        ending.push((MenuAction::CloseWindow, close, true, false));
+        ending.push((MenuAction::CloseWindow, close.to_owned(), true, false));
     }
     if window || facts.terminal {
         let kill = if facts.terminal {
@@ -106,7 +141,7 @@ pub fn menu_items(facts: &TargetFacts) -> Vec<(MenuAction, ContextMenuItem)> {
         } else {
             "Kill Window"
         };
-        ending.push((MenuAction::Kill, kill, true, true));
+        ending.push((MenuAction::Kill, kill.to_owned(), true, true));
     }
     groups.push(ending);
 
@@ -117,7 +152,7 @@ pub fn menu_items(facts: &TargetFacts) -> Vec<(MenuAction, ContextMenuItem)> {
             rows.push((
                 action,
                 ContextMenuItem {
-                    label: label.to_owned(),
+                    label,
                     hint: kill_hint(action, facts.kill_armed).to_owned(),
                     enabled,
                     danger,
@@ -374,6 +409,7 @@ mod tests {
             terminal: true,
             kill_armed: false,
             from_dock: false,
+            move_targets: Vec::new(),
         }
     }
 

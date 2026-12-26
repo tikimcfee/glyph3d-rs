@@ -8,7 +8,15 @@ impl WmState {
         match action {
             WmAction::FocusDir(dir) => self.focus_dir(dir),
             WmAction::FocusWindow(id) => {
+                self.snapshot_outgoing_output_focus();
                 self.focus_window_anywhere(id);
+                self.snapshot_outgoing_output_focus();
+            }
+            WmAction::FocusOutput(output) => {
+                self.focus_output(output);
+            }
+            WmAction::FocusNextOutput { forward } => {
+                self.focus_next_output(forward);
             }
             WmAction::FocusFirst | WmAction::FocusLast => {
                 let Some(ws_id) = self.active_workspace() else {
@@ -30,6 +38,12 @@ impl WmState {
                 self.push_effect_opt(focus_fx);
             }
             WmAction::MoveDir(dir) => self.move_dir(dir),
+            WmAction::MoveWindowToOutput { window, output } => {
+                self.move_window_to_output(window, output);
+            }
+            WmAction::MoveFocusedToOutput { forward } => {
+                self.move_focused_to_output(forward);
+            }
             WmAction::ConsumeOrExpel(side) => {
                 self.with_focused_layout(|ws, _| {
                     let changed = ws.layout.consume_or_expel(side);
@@ -117,7 +131,11 @@ impl WmState {
                 width,
                 height,
             } => self.resize_floating(window, x, y, width, height),
-            WmAction::RaiseFloating(window) => self.raise_floating(window),
+            WmAction::RaiseFloating(window) => {
+                self.snapshot_outgoing_output_focus();
+                self.raise_floating(window);
+                self.snapshot_outgoing_output_focus();
+            }
             WmAction::ToggleOverview => self.toggle_overview(false),
             WmAction::ToggleFitAllOverview => self.toggle_overview(true),
             WmAction::ToggleProjection => {
@@ -214,7 +232,11 @@ impl WmState {
                 workspace,
                 local_x,
                 local_y,
-            } => self.drop_window(window, workspace, Vec2::new(local_x, local_y)),
+            } => {
+                self.snapshot_outgoing_output_focus();
+                self.drop_window(window, workspace, Vec2::new(local_x, local_y));
+                self.snapshot_outgoing_output_focus();
+            }
         }
     }
 

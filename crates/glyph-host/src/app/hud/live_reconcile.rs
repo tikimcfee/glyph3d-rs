@@ -238,10 +238,14 @@ impl StageApp {
                 budget.summary.need_redraw = true;
             }
             LiveEffect::ToggleDock => {
-                self.dock.toggle_collapsed();
-                self.commit_dock_config();
-                self.drain_wm_effects();
-                budget.summary.need_redraw = true;
+                if let Some(out_id) = self.active_control_output() {
+                    if let Some(dock) = self.dock_for_mut(out_id) {
+                        dock.toggle_collapsed();
+                    }
+                    self.commit_dock_config_for(out_id);
+                    self.drain_wm_effects();
+                    budget.summary.need_redraw = true;
+                }
             }
             LiveEffect::SetProgramEnabled { name, enabled } => {
                 if validate_live_name(&name).is_ok() {

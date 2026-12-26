@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use glyph_wm::SplitPlacement;
+use glyph_wm::{OutputId, SplitPlacement};
 use term_session::Target;
 
 use super::{group_key, TERM_ERR};
@@ -21,10 +21,11 @@ impl StageApp {
     /// focused terminal CWD + quick repo chips, and a non-colliding agent name suggestion.
     pub(in crate::app) fn open_spawn_modal(
         &mut self,
+        output_id: Option<OutputId>,
         mode: glyph_ui::SpawnMode,
         initial_host: Option<&str>,
     ) {
-        self.palette.close();
+        self.close_palette();
         self.close_context_menu();
         self.settings.on_blur();
         self.guide.on_blur();
@@ -32,6 +33,7 @@ impl StageApp {
         self.dismiss_grabbing_popups_except(None);
         self.leave_hover();
         self.fleet.request_refresh();
+        self.modal_outputs.spawn_modal = output_id.or_else(|| self.active_control_output());
 
         let home_dir = std::env::var_os("HOME").map(PathBuf::from);
         let focused_cwd = self.focused_terminal_cwd();
@@ -160,6 +162,8 @@ impl StageApp {
                 self.screens.mark_redraw_all();
             }
             SpawnModalOutcome::Closed => {
+                self.modal_outputs.spawn_modal = None;
+                self.spawn_modal_pointer_captured = false;
                 self.sync_macos_option_as_alt();
                 self.screens.mark_redraw_all();
             }
@@ -168,6 +172,8 @@ impl StageApp {
                 self.sync_spawn_modal_live_data();
             }
             SpawnModalOutcome::SubmitAgent(prepared) => {
+                self.modal_outputs.spawn_modal = None;
+                self.spawn_modal_pointer_captured = false;
                 self.sync_macos_option_as_alt();
                 self.mark_state_dirty();
                 self.spawn_fleet_agent_into_viewport(prepared);
@@ -175,6 +181,8 @@ impl StageApp {
                 self.screens.mark_redraw_all();
             }
             SpawnModalOutcome::SubmitShell(shell) => {
+                self.modal_outputs.spawn_modal = None;
+                self.spawn_modal_pointer_captured = false;
                 self.sync_macos_option_as_alt();
                 self.apply_shell_spawn_submit(shell);
                 self.drain_wm_effects();

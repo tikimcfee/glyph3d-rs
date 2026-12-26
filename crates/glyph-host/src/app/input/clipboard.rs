@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use glyph_port::SurfaceInput;
-use glyph_wm::SurfaceId;
+use glyph_wm::{OutputId, SurfaceId};
 use term_session::ClipboardWrite;
 
 use super::route::UiTextChord;
@@ -155,7 +155,8 @@ impl StageApp {
                         let clean = sanitize_single_line_paste(&text);
                         if !clean.is_empty() {
                             let outcome = self.viewer.handle_text(&clean);
-                            self.apply_viewer_outcome(outcome);
+                            let out = self.viewer_owner().or_else(|| self.active_overlay_output());
+                            self.apply_viewer_outcome_opt(out, outcome);
                             changed = true;
                         }
                     }
@@ -165,7 +166,8 @@ impl StageApp {
                         let clean = sanitize_single_line_paste(&text);
                         if !clean.is_empty() {
                             let outcome = self.guide.handle_text(&clean);
-                            self.apply_guide_outcome(outcome);
+                            let out = self.guide_owner().or_else(|| self.active_overlay_output());
+                            self.apply_guide_outcome_opt(out, outcome);
                             changed = true;
                         }
                     }
@@ -234,9 +236,10 @@ impl StageApp {
         }
     }
 
-    /// Apply a clipboard or line-editing chord to whichever Stage UI text input is focused.
-    pub(super) fn handle_ui_text_chord(&mut self, chord: UiTextChord) {
-        let Some(target) = self.active_ui_text_target() else {
+    /// Apply a clipboard or line-editing chord to whichever Stage UI text input is focused on
+    /// `output_id`.
+    pub(super) fn handle_ui_text_chord(&mut self, output_id: OutputId, chord: UiTextChord) {
+        let Some(target) = self.active_ui_text_target_on(output_id) else {
             return;
         };
         let read_target_text = |app: &Self| -> String {
@@ -252,7 +255,7 @@ impl StageApp {
         let clear_target = |app: &mut Self| match target {
             PasteTarget::Palette => {
                 if app.palette.clear_query() == PaletteOutcome::Updated {
-                    app.screens.mark_redraw_all();
+                    app.screens.mark_redraw(output_id);
                 }
             }
             PasteTarget::SpawnModal => {
@@ -261,11 +264,11 @@ impl StageApp {
             }
             PasteTarget::ViewerSearch => {
                 let outcome = app.viewer.clear_search_query();
-                app.apply_viewer_outcome(outcome);
+                app.apply_viewer_outcome(output_id, outcome);
             }
             PasteTarget::GuideSearch => {
                 let outcome = app.guide.clear_search_query();
-                app.apply_guide_outcome(outcome);
+                app.apply_guide_outcome(output_id, outcome);
             }
             PasteTarget::SettingsText => {
                 let outcome = app.settings.clear_active_text();

@@ -501,7 +501,11 @@ fn dock_groups_machine_tree_hidden_filter_and_truthful_badge_count() {
     );
 
     // 3. Folding `Laptop-M2` hides its groups/terminals but keeps `total_hidden == 3` truthful.
-    assert!(app.dock.toggle_machine_collapsed("laptop-m2"));
+    app.install_output_hud_layers(out);
+    assert!(app
+        .dock_for_mut(out)
+        .unwrap()
+        .toggle_machine_collapsed("laptop-m2"));
     let (rows_folded, total_hidden_folded) =
         app.build_dock_group_entries(Instant::now(), &windows, &cfg);
     assert_eq!(total_hidden_folded, 3);

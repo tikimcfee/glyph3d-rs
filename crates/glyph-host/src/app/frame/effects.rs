@@ -297,6 +297,16 @@ impl StageApp {
                 }
             }
         }
+        if self.app_os_focused_output.is_some() {
+            let target_out = current
+                .and_then(|win| self.output_of_window(win))
+                .or(self.wm.seat.active_output);
+            if let Some(target_out) = target_out {
+                if self.app_os_focused_output != Some(target_out) {
+                    self.screens.focus_output_window(target_out);
+                }
+            }
+        }
         if let Some(ctrl) = &self.control_server {
             ctrl.broadcast_event(&WmEvent::FocusChanged { window: current });
         }

@@ -166,7 +166,10 @@ fn dock_apps_tab_control_port_switches_tab_and_emits_apps_hit_boxes() {
     let mut app = test_app(&dir.0);
     let out_id = *app.wm.outputs.keys().next().expect("output");
     app.install_output_hud_layers(out_id);
-    assert_eq!(app.dock.active_tab(), DockTab::Workspace);
+    assert_eq!(
+        app.dock_for(out_id).unwrap().active_tab(),
+        DockTab::Workspace
+    );
 
     // Switch to `apps` via ControlPort.
     let (resp, mutated) = app.handle_control_request(&ControlRequest {
@@ -177,7 +180,7 @@ fn dock_apps_tab_control_port_switches_tab_and_emits_apps_hit_boxes() {
     });
     assert!(resp.ok && mutated);
     assert_eq!(resp.result.as_ref().unwrap()["tab"], "apps");
-    assert_eq!(app.dock.active_tab(), DockTab::Apps);
+    assert_eq!(app.dock_for(out_id).unwrap().active_tab(), DockTab::Apps);
 
     // Built dock layer reflects `Apps` tab with `dock:app_list` and tab hit boxes.
     let huds = app.build_hud_for_output(out_id, None);
@@ -221,7 +224,7 @@ fn dock_apps_tab_control_port_switches_tab_and_emits_apps_hit_boxes() {
         },
     });
     assert!(!bad.ok && !bad_mut);
-    assert_eq!(app.dock.active_tab(), DockTab::Apps);
+    assert_eq!(app.dock_for(out_id).unwrap().active_tab(), DockTab::Apps);
 
     // Switch back to `workspace`.
     let (back, back_mut) = app.handle_control_request(&ControlRequest {
@@ -231,7 +234,10 @@ fn dock_apps_tab_control_port_switches_tab_and_emits_apps_hit_boxes() {
         },
     });
     assert!(back.ok && back_mut);
-    assert_eq!(app.dock.active_tab(), DockTab::Workspace);
+    assert_eq!(
+        app.dock_for(out_id).unwrap().active_tab(),
+        DockTab::Workspace
+    );
 }
 
 #[cfg(relax)]
@@ -302,7 +308,7 @@ pub fn hud(s: &mut State, h: Host<LiveCtx>) {
             dock_rect.x + hb.rect[0] + hb.rect[2] * 0.5,
             dock_rect.y + hb.rect[1] + hb.rect[3] * 0.5,
         );
-        let ev = app.dock.on_mouse_press(
+        let ev = app.dock_for_mut(out_id).unwrap().on_mouse_press(
             out_id,
             pt,
             (1440.0, 900.0),
@@ -310,7 +316,10 @@ pub fn hud(s: &mut State, h: Host<LiveCtx>) {
             Some(&dock_dl),
             MouseButton::Left,
         );
-        let _ = app.dock.on_mouse_release(MouseButton::Left);
+        let _ = app
+            .dock_for_mut(out_id)
+            .unwrap()
+            .on_mouse_release(MouseButton::Left);
         assert!(ev.consumed, "click on '{hit_id}' must be consumed");
         assert!(
             !ev.config_committed,
@@ -325,7 +334,7 @@ pub fn hud(s: &mut State, h: Host<LiveCtx>) {
     // 1. Click `dock:tab:apps` to switch to the Apps tab.
     let (tab_ev, _) = click_dock(&mut app, "dock:tab:apps");
     assert_eq!(tab_ev.actions, vec![DockAction::SetTab(DockTab::Apps)]);
-    assert_eq!(app.dock.active_tab(), DockTab::Apps);
+    assert_eq!(app.dock_for(out_id).unwrap().active_tab(), DockTab::Apps);
 
     // Confirm program is RUNNING and emitting its HUD card before pausing.
     let (_, _, huds_before) = app.run_presentation_forward_pass(out_id);
@@ -399,9 +408,9 @@ fn dock_and_minimap_caches_reuse_arc_when_unchanged_and_invalidate_on_mutation()
     let mut app = test_app(&dir.0);
     let out_id = *app.wm.outputs.keys().next().expect("output");
     app.install_output_hud_layers(out_id);
-    let mut cfg = app.dock.config().clone();
+    let mut cfg = app.dock_config_for(out_id).clone();
     cfg.minimap_visible = true;
-    app.dock.set_config(cfg);
+    app.dock_for_mut(out_id).unwrap().set_config(cfg);
     app.sync_dock_layers_all();
 
     let group = app.terms.local.clone();

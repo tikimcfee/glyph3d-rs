@@ -30,6 +30,7 @@ const NOTICE_INFO_COLOR: [f32; 4] = [0.38, 0.72, 0.98, 1.0];
 /// In-flight non-blocking `OP_READ_FILE` fetch awaiting its bus reply.
 #[derive(Clone, Debug)]
 pub(super) struct PendingRemoteFile {
+    pub(super) output_id: Option<OutputId>,
     pub(super) host: String,
     pub(super) path: String,
     pub(super) line: Option<u32>,
@@ -200,12 +201,15 @@ impl StageApp {
     /// Returns `true` when an underlined terminal link is currently active under the pointer.
     pub(super) fn update_hovered_terminal_link(&mut self, output_id: OutputId, pt: Vec2) -> bool {
         let blocked = !self.link_modifier_held()
-            || self.palette.is_open()
-            || self.viewer.is_open()
-            || self.guide.is_open()
-            || self.settings.is_open()
+            || self.palette_open_on(output_id)
+            || self.viewer_open_on(output_id)
+            || self.guide_open_on(output_id)
+            || self.settings_open_on(output_id)
+            || self.spawn_modal_open_on(output_id)
             || self.drag.is_active()
-            || self.dock.is_pointer_active()
+            || self
+                .dock_for(output_id)
+                .is_some_and(crate::dock::DockController::is_pointer_active)
             || self.alt_orbit_drag.is_some();
         if blocked {
             self.clear_hovered_terminal_link();
@@ -338,6 +342,7 @@ impl StageApp {
         self.wm.dispatch(glyph_wm::WmAction::FocusWindow(win_id));
         self.drain_wm_effects();
         self.activate_link(
+            Some(output_id),
             link.kind,
             &link.raw,
             link.resolved_file,
@@ -350,8 +355,13 @@ impl StageApp {
     }
 
     /// Dispatch a clicked hyperlink or file reference from a terminal, User Guide, or File Viewer.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "link activation forwards output anchor, link metadata, origin, base_dir, and viewer history flag"
+    )]
     pub(super) fn activate_link(
         &mut self,
+        output_id: Option<OutputId>,
         kind: LinkKind,
         raw: &str,
         resolved_file: Option<ResolvedFilePath>,
@@ -370,7 +380,14 @@ impl StageApp {
                 let resolved = resolved_file.unwrap_or_else(|| {
                     resolve_file_ref(&target, base_dir.and_then(|p| p.to_str()))
                 });
-                self.activate_file_ref(&resolved, &origin, base_dir, push_viewer_history, raw);
+                self.activate_file_ref(
+                    output_id,
+                    &resolved,
+                    &origin,
+                    base_dir,
+                    push_viewer_history,
+                    raw,
+                );
             }
         }
     }
@@ -436,12 +453,14 @@ impl StageApp {
 
     fn activate_file_ref(
         &mut self,
+        output_id: Option<OutputId>,
         resolved: &ResolvedFilePath,
         origin: &LinkOrigin,
         base_dir: Option<&Path>,
         push_viewer_history: bool,
         raw: &str,
     ) {
+        let anchor_output = output_id.or_else(|| self.active_control_output());
         let remote_host = match origin {
             LinkOrigin::Remote { host } => Some(host.as_str()),
             LinkOrigin::Local => resolved
@@ -491,7 +510,7 @@ impl StageApp {
                             title,
                             text,
                         };
-                        self.prepare_viewer_open();
+                        self.prepare_viewer_open(anchor_output);
                         self.viewer.open_loaded(
                             loaded,
                             LinkOrigin::Remote {
@@ -516,6 +535,7 @@ impl StageApp {
                 self.pending_remote_files.insert(
                     ticket,
                     PendingRemoteFile {
+                        output_id: anchor_output,
                         host: host.to_owned(),
                         path: resolved.path.clone(),
                         line: resolved.line,
@@ -551,7 +571,7 @@ impl StageApp {
             .open_local_file(&local_path, resolved.line, push_viewer_history)
         {
             Ok(_) => {
-                self.prepare_viewer_open();
+                self.prepare_viewer_open(anchor_output);
                 self.screens.mark_redraw_all();
             }
             Err(err) => {
@@ -560,19 +580,35 @@ impl StageApp {
         }
     }
 
-    pub(super) fn prepare_viewer_open(&mut self) {
+    pub(super) fn prepare_viewer_open(&mut self, output_id: Option<OutputId>) {
         self.clear_hovered_terminal_link();
         if self.palette.is_open() {
-            self.palette.close();
+            self.close_palette();
         }
         let _ = self.settings.yield_to_overlay();
         let _ = self.guide.on_blur();
+        let resolved = output_id
+            .filter(|id| self.wm.outputs.contains_key(id))
+            .or_else(|| self.active_control_output());
+        self.modal_outputs.viewer = resolved;
     }
 
-    pub(super) fn apply_viewer_outcome(&mut self, outcome: ViewerOutcome) {
+    pub(super) fn apply_viewer_outcome(&mut self, output_id: OutputId, outcome: ViewerOutcome) {
+        self.apply_viewer_outcome_opt(Some(output_id), outcome);
+    }
+
+    pub(super) fn apply_viewer_outcome_opt(
+        &mut self,
+        output_id: Option<OutputId>,
+        outcome: ViewerOutcome,
+    ) {
         match outcome {
             ViewerOutcome::Ignored => {}
-            ViewerOutcome::Redraw | ViewerOutcome::Closed => {
+            ViewerOutcome::Redraw => {
+                self.screens.mark_redraw_all();
+            }
+            ViewerOutcome::Closed => {
+                self.modal_outputs.viewer = None;
                 self.screens.mark_redraw_all();
             }
             ViewerOutcome::OpenLink {
@@ -581,7 +617,16 @@ impl StageApp {
                 base_dir,
                 origin,
             } => {
-                self.activate_link(target, &raw, None, origin, base_dir.as_deref(), true);
+                let anchor = output_id.or_else(|| self.viewer_owner());
+                self.activate_link(
+                    anchor,
+                    target,
+                    &raw,
+                    None,
+                    origin,
+                    base_dir.as_deref(),
+                    true,
+                );
                 self.screens.mark_redraw_all();
             }
             ViewerOutcome::ConfirmLargeRemote(confirm) => {
@@ -593,9 +638,13 @@ impl StageApp {
                     let host = confirm.host.clone();
                     let path = confirm.path.clone();
                     let size = confirm.size;
+                    let anchor = output_id
+                        .or_else(|| self.viewer_owner())
+                        .or_else(|| self.active_control_output());
                     self.pending_remote_files.insert(
                         ticket,
                         PendingRemoteFile {
+                            output_id: anchor,
                             host: confirm.host,
                             path: confirm.path,
                             line: confirm.line,
@@ -636,6 +685,10 @@ impl StageApp {
             let Some(pending) = self.pending_remote_files.remove(&reply.ticket) else {
                 continue;
             };
+            let target_output = pending
+                .output_id
+                .filter(|id| self.wm.outputs.contains_key(id))
+                .or_else(|| self.active_control_output());
             match fleet_client::decode_read_file_reply(&reply) {
                 Ok(fleet_client::ReadFileOutcome::Loaded { path, bytes }) => {
                     let resolved_path = if path.is_empty() { pending.path } else { path };
@@ -652,7 +705,7 @@ impl StageApp {
                                 text,
                             };
                             self.diagnostics.clear_notice();
-                            self.prepare_viewer_open();
+                            self.prepare_viewer_open(target_output);
                             self.viewer.open_loaded(
                                 loaded,
                                 LinkOrigin::Remote { host: pending.host },
@@ -679,7 +732,7 @@ impl StageApp {
                     let resolved_path = if path.is_empty() { pending.path } else { path };
                     if size <= ceiling_bytes {
                         self.diagnostics.clear_notice();
-                        self.prepare_viewer_open();
+                        self.prepare_viewer_open(target_output);
                         self.viewer.open_large_remote_confirm(
                             LargeRemoteConfirm {
                                 host: pending.host,
@@ -717,15 +770,29 @@ impl StageApp {
         }
     }
 
-    pub(super) fn apply_guide_outcome(&mut self, outcome: GuideOutcome) {
+    pub(super) fn apply_guide_outcome(&mut self, output_id: OutputId, outcome: GuideOutcome) {
+        self.apply_guide_outcome_opt(Some(output_id), outcome);
+    }
+
+    pub(super) fn apply_guide_outcome_opt(
+        &mut self,
+        output_id: Option<OutputId>,
+        outcome: GuideOutcome,
+    ) {
         match outcome {
             GuideOutcome::Ignored => {}
-            GuideOutcome::Redraw | GuideOutcome::Closed => {
+            GuideOutcome::Redraw => {
+                self.screens.mark_redraw_all();
+            }
+            GuideOutcome::Closed => {
+                self.modal_outputs.guide = None;
                 self.screens.mark_redraw_all();
             }
             GuideOutcome::OpenLink { target, raw } => {
                 let base_dir = default_guide_base_dir();
+                let anchor = output_id.or_else(|| self.guide_owner());
                 self.activate_link(
+                    anchor,
                     target,
                     &raw,
                     None,
@@ -848,6 +915,7 @@ mod tests {
             host: Some("buildbox".to_owned()),
         };
         app.activate_link(
+            None,
             LinkKind::FileRef(target),
             "/etc/hosts:1",
             None,
@@ -882,6 +950,7 @@ mod tests {
             host: Some("buildbox".to_owned()),
         };
         app.activate_link(
+            None,
             LinkKind::FileRef(target),
             "/srv/docs/notes.md",
             None,
@@ -945,6 +1014,7 @@ mod tests {
         // and posts an actionable dock notice naming host & port.
         assert!(!app.live_config.links.remote_oauth_ssh_forward);
         app.activate_link(
+            None,
             LinkKind::WebUrl(oauth_url.to_owned()),
             oauth_url,
             None,
@@ -965,6 +1035,7 @@ mod tests {
         // (host, loopback_host, port).
         app.live_config.links.remote_oauth_ssh_forward = true;
         app.activate_link(
+            None,
             LinkKind::WebUrl(oauth_url.to_owned()),
             oauth_url,
             None,
@@ -1009,6 +1080,7 @@ mod tests {
             host: Some(local_host),
         };
         app.activate_link(
+            None,
             LinkKind::FileRef(target),
             "hello.rs:1",
             None,
@@ -1030,6 +1102,7 @@ mod tests {
             host: Some("definitely-foreign-host-9999".to_owned()),
         };
         app.activate_link(
+            None,
             LinkKind::FileRef(foreign_target),
             "hello.rs:1",
             None,

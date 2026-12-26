@@ -522,6 +522,8 @@ impl WmState {
 }
 
 #[cfg(test)]
+mod multi_output_tests;
+#[cfg(test)]
 mod restore_tests;
 #[cfg(test)]
 #[path = "state_tests.rs"]

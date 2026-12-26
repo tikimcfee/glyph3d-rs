@@ -223,7 +223,13 @@ fn wm_keymap_covers_all_niri_and_3d_bindings() {
     );
     assert_eq!(
         match_wm_keybind(KeyCode::KeyN, super_only(), StageModKey::Super),
-        Some(HostKeyCommand::SpawnTerminal)
+        Some(HostKeyCommand::AddOutputWindow)
+    );
+    assert_eq!(
+        match_wm_keybind(KeyCode::KeyM, super_shift(), StageModKey::Super),
+        Some(HostKeyCommand::Wm(WmAction::MoveFocusedToOutput {
+            forward: true,
+        }))
     );
     assert_eq!(
         match_wm_keybind(KeyCode::KeyB, super_only(), StageModKey::Super),
@@ -292,13 +298,16 @@ fn wall_muscle_memory_aliases_and_palette_binds() {
             Some(HostKeyCommand::Wm(WmAction::ToggleTabbed)),
             "KeyE under {wm_mod:?}"
         );
-        for code in [KeyCode::KeyT, KeyCode::KeyN] {
-            assert_eq!(
-                match_wm_keybind(code, m, wm_mod),
-                Some(HostKeyCommand::SpawnTerminal),
-                "{code:?} under {wm_mod:?}"
-            );
-        }
+        assert_eq!(
+            match_wm_keybind(KeyCode::KeyT, m, wm_mod),
+            Some(HostKeyCommand::SpawnTerminal),
+            "KeyT under {wm_mod:?}"
+        );
+        assert_eq!(
+            match_wm_keybind(KeyCode::KeyN, m, wm_mod),
+            Some(HostKeyCommand::AddOutputWindow),
+            "KeyN under {wm_mod:?}"
+        );
         for code in [KeyCode::KeyB, KeyCode::Backslash] {
             assert_eq!(
                 match_wm_keybind(code, m, wm_mod),

@@ -4,7 +4,42 @@ use super::*;
 use term_session::Target;
 
 use crate::app::terminals::group_key;
+use crate::dock::DockController;
+use crate::state_store::{
+    dedup_and_cap_saved_outputs, validate_restored_window_position, MonitorRect, SavedOutputState,
+};
 use crate::terminal_plan::BootPending;
+
+fn parse_output_index(name: &str) -> Option<usize> {
+    name.strip_prefix("output-")?.parse::<usize>().ok()
+}
+
+fn available_monitor_rects(event_loop: &ActiveEventLoop) -> Vec<MonitorRect> {
+    event_loop
+        .available_monitors()
+        .map(|m| {
+            let pos = m.position();
+            let size = m.size();
+            MonitorRect {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+            }
+        })
+        .collect()
+}
+
+fn sanitize_saved_dock_config(mut cfg: crate::dock::DockConfig) -> crate::dock::DockConfig {
+    if !cfg.width.is_finite() {
+        cfg.width = crate::dock::DockConfig::default().width;
+    } else {
+        cfg.width = cfg
+            .width
+            .clamp(crate::dock::DOCK_MIN_WIDTH, crate::dock::DOCK_MAX_WIDTH);
+    }
+    cfg
+}
 
 /// Resolve Stage's `ControlPort` socket path from `--stage-socket` and the group name:
 /// - `Some("none")` (case-insensitive) disables the control socket (`Ok(None)`),
@@ -47,7 +82,20 @@ impl StageApp {
         self.env_profile_enabled = gpu.is_profiler_enabled();
         self.gpu = Some(gpu);
 
-        let (initial_size, primary_out) = self.open_primary_output(event_loop)?;
+        // Preload persisted state before opening the primary OS window so saved output names,
+        // sizes, and monitor-validated positions take effect cleanly on startup.
+        let mut preloaded_state = self.load_persisted_state_for_boot();
+        if let Some(saved) = preloaded_state.as_mut() {
+            saved.read_groups();
+        }
+        let monitors = available_monitor_rects(event_loop);
+        let saved_outputs = preloaded_state
+            .as_ref()
+            .map(|s| dedup_and_cap_saved_outputs(&s.outputs))
+            .unwrap_or_default();
+
+        let (initial_size, primary_out) =
+            self.open_primary_output(event_loop, saved_outputs.first(), &monitors)?;
 
         self.bind_control_server();
         self.bind_surface_port();
@@ -59,7 +107,57 @@ impl StageApp {
             .set_titlebar_height(self.live_config.theme.titlebar_height);
         self.sync_text_render_config();
         self.sync_macos_option_as_alt();
-        let preloaded_state = self.reopen_saved_terminals();
+
+        // After `start_watchers` has loaded `stage.json` defaults, apply primary's saved dock
+        // overrides and open persisted secondary outputs with their saved geometry and dock state.
+        if let Some(saved) = preloaded_state.as_ref() {
+            self.seed_default_dock_folds_from_saved(saved);
+            if let Some(primary_saved) = saved_outputs.first() {
+                self.apply_saved_output_dock(
+                    primary_out,
+                    primary_saved,
+                    true,
+                    &saved.dock_folds,
+                    &saved.dock_machine_folds,
+                );
+            } else {
+                self.apply_legacy_primary_dock_folds(
+                    primary_out,
+                    &saved.dock_folds,
+                    &saved.dock_machine_folds,
+                );
+            }
+            for sec_saved in saved_outputs.iter().skip(1) {
+                let sec_size = (
+                    sec_saved.logical_size.0.max(320),
+                    sec_saved.logical_size.1.max(240),
+                );
+                let sec_pos = sec_saved
+                    .outer_position
+                    .and_then(|pos| validate_restored_window_position(pos, sec_size, &monitors));
+                let sec_name = (!sec_saved.name.trim().is_empty()).then(|| sec_saved.name.clone());
+                match self.add_output_window_with_spec(event_loop, sec_name, sec_size, sec_pos) {
+                    Ok(sec_out) => {
+                        self.apply_saved_output_dock(
+                            sec_out,
+                            sec_saved,
+                            false,
+                            &saved.dock_folds,
+                            &saved.dock_machine_folds,
+                        );
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "glyph-host: failed restoring secondary output '{}': {err}",
+                            sec_saved.name
+                        );
+                    }
+                }
+            }
+            self.advance_next_output_index();
+        }
+
+        self.reopen_saved_terminals(preloaded_state.as_ref());
         self.open_initial_repo_scene();
 
         // Restore persisted workspaces, strip columns, tabs, floating rects, and projection.
@@ -70,7 +168,11 @@ impl StageApp {
         self.autosave.mark_saved();
 
         self.drain_wm_effects();
-        self.sync_and_snap_camera(primary_out);
+        self.sync_dock_layers_all();
+        let live_outputs: Vec<OutputId> = self.wm.outputs.keys().copied().collect();
+        for out_id in live_outputs {
+            self.sync_and_snap_camera(out_id);
+        }
         self.screens.mark_redraw_all();
         self.booted = true;
 
@@ -82,12 +184,29 @@ impl StageApp {
     fn open_primary_output(
         &mut self,
         event_loop: &ActiveEventLoop,
+        primary_saved: Option<&SavedOutputState>,
+        monitors: &[MonitorRect],
     ) -> Result<((u32, u32), OutputId), String> {
-        let initial_size = (
-            self.opts.window_size.0.max(320),
-            self.opts.window_size.1.max(240),
-        );
-        let primary_out = self.add_output_window(event_loop, initial_size)?;
+        let (initial_size, primary_name, primary_pos) = match primary_saved {
+            Some(saved) => {
+                let size = (saved.logical_size.0.max(320), saved.logical_size.1.max(240));
+                let pos = saved
+                    .outer_position
+                    .and_then(|p| validate_restored_window_position(p, size, monitors));
+                let name = (!saved.name.trim().is_empty()).then(|| saved.name.clone());
+                (size, name, pos)
+            }
+            None => (
+                (
+                    self.opts.window_size.0.max(320),
+                    self.opts.window_size.1.max(240),
+                ),
+                None,
+                None,
+            ),
+        };
+        let primary_out =
+            self.add_output_window_with_spec(event_loop, primary_name, initial_size, primary_pos)?;
 
         let format = self
             .screens
@@ -295,13 +414,9 @@ impl StageApp {
     /// Persisted state decides which terminals reopen; detached ones stay under HIDDEN.
     /// Saved local terminals reopen as waiting windows (so the layout restore finds them); the
     /// local namespace's first answer decides the rest (`terminal_plan`).
-    fn reopen_saved_terminals(&mut self) -> Option<StageStateFile> {
-        let mut preloaded_state = self.load_persisted_state_for_boot();
-        if let Some(saved) = preloaded_state.as_mut() {
-            saved.read_groups();
-        }
+    fn reopen_saved_terminals(&mut self, preloaded_state: Option<&StageStateFile>) {
         self.sync_terminal_env();
-        let (saved_termd_ids, saved_elsewhere) = match preloaded_state.as_ref() {
+        let (saved_termd_ids, saved_elsewhere) = match preloaded_state {
             Some(saved) => {
                 let (ids, elsewhere) = self.open_saved_terminal_windows(saved);
                 (Some(ids), elsewhere)
@@ -321,7 +436,6 @@ impl StageApp {
             self.terms.dir.watch(&local);
         }
         self.terms.dir.watch_local_groups(None);
-        preloaded_state
     }
 
     /// Open waiting windows for persisted terminal bindings, returning `(saved_local_ids,
@@ -561,6 +675,111 @@ impl StageApp {
         }
     }
 
+    fn seed_default_dock_folds_from_saved(&mut self, saved: &StageStateFile) {
+        self.default_dock_folds = saved.dock_folds.clone();
+        self.default_dock_machine_folds = saved.dock_machine_folds.clone();
+    }
+
+    fn apply_legacy_primary_dock_folds(
+        &mut self,
+        output_id: OutputId,
+        folds: &BTreeMap<String, bool>,
+        machine_folds: &BTreeSet<String>,
+    ) {
+        if let Some(dock) = self.dock_for_mut(output_id) {
+            dock.set_group_folds(folds.clone());
+            dock.set_collapsed_machines(machine_folds.clone());
+        }
+    }
+
+    fn apply_saved_output_dock(
+        &mut self,
+        output_id: OutputId,
+        saved_out: &SavedOutputState,
+        is_primary: bool,
+        top_folds: &BTreeMap<String, bool>,
+        top_machine_folds: &BTreeSet<String>,
+    ) {
+        if let Some(dock) = self.dock_for_mut(output_id) {
+            if let Some(cfg) = &saved_out.dock {
+                dock.set_config(sanitize_saved_dock_config(cfg.clone()));
+            }
+            dock.set_active_tab(saved_out.dock_tab);
+            let folds = if is_primary && saved_out.dock_folds.is_empty() {
+                top_folds.clone()
+            } else {
+                saved_out.dock_folds.clone()
+            };
+            let machine_folds = if is_primary && saved_out.dock_machine_folds.is_empty() {
+                top_machine_folds.clone()
+            } else {
+                saved_out.dock_machine_folds.clone()
+            };
+            dock.set_group_folds(folds);
+            dock.set_collapsed_machines(machine_folds);
+        }
+        self.sync_dock_layer_for_output(output_id);
+    }
+
+    fn apply_saved_outputs_dock_overrides(
+        &mut self,
+        primary_out: OutputId,
+        saved: &StageStateFile,
+    ) {
+        self.seed_default_dock_folds_from_saved(saved);
+        let saved_outputs = dedup_and_cap_saved_outputs(&saved.outputs);
+        if saved_outputs.is_empty() {
+            self.apply_legacy_primary_dock_folds(
+                primary_out,
+                &saved.dock_folds,
+                &saved.dock_machine_folds,
+            );
+            return;
+        }
+        let live: Vec<(OutputId, String)> = self
+            .wm
+            .outputs
+            .values()
+            .map(|o| (o.id, o.name.clone()))
+            .collect();
+        let single_live = live.len() == 1;
+        for (out_id, out_name) in live {
+            let is_primary = out_id == primary_out;
+            let matched = saved_outputs
+                .iter()
+                .find(|s| s.name == out_name)
+                .or_else(|| {
+                    (is_primary && single_live)
+                        .then(|| saved_outputs.first())
+                        .flatten()
+                });
+            if let Some(saved_out) = matched {
+                self.apply_saved_output_dock(
+                    out_id,
+                    saved_out,
+                    is_primary,
+                    &saved.dock_folds,
+                    &saved.dock_machine_folds,
+                );
+            } else if is_primary {
+                self.apply_legacy_primary_dock_folds(
+                    out_id,
+                    &saved.dock_folds,
+                    &saved.dock_machine_folds,
+                );
+            }
+        }
+    }
+
+    /// Ensure `self.next_output_index` stays strictly greater than any live `"output-N"` name.
+    pub(super) fn advance_next_output_index(&mut self) {
+        for out in self.wm.outputs.values() {
+            if let Some(n) = parse_output_index(&out.name) {
+                self.next_output_index = self.next_output_index.max(n.saturating_add(1));
+            }
+        }
+    }
+
     pub(super) fn apply_persisted_state(&mut self, primary_out: OutputId, saved: StageStateFile) {
         self.restore_pane_font_sizes(&saved.pane_font_sizes);
         // Re-open persisted 3D Repo directories if they exist and aren't already open (capped at 4).
@@ -607,22 +826,28 @@ impl StageApp {
         }
 
         let remap = match_restored_windows(&saved, &live_terminals, &live_repos);
-        if self.wm.restore_snapshot(&saved.wm, &remap) {
+        let restored = self.wm.restore_snapshot(&saved.wm, &remap);
+        self.apply_saved_outputs_dock_overrides(primary_out, &saved);
+        self.sync_dock_layers_all();
+        self.advance_next_output_index();
+        if restored {
             if self.opts.initial_perspective {
                 self.wm
                     .dispatch(WmAction::SetProjection(CameraProjection::Perspective));
             }
             self.clear_user_orbits();
-            self.sync_and_snap_camera(primary_out);
+            let live_outputs: Vec<OutputId> = self.wm.outputs.keys().copied().collect();
+            for out_id in live_outputs {
+                self.sync_and_snap_camera(out_id);
+            }
             log::info!(
-                "glyph-host: restored stage layout from {} ({} matched window(s), {} workspace(s))",
+                "glyph-host: restored stage layout from {} ({} matched window(s), {} workspace(s), {} output(s))",
                 self.state_path.display(),
                 remap.len(),
-                self.wm.workspaces.len()
+                self.wm.workspaces.len(),
+                self.wm.outputs.len(),
             );
         }
-        self.terms.folds = saved.dock_folds;
-        self.dock.set_collapsed_machines(saved.dock_machine_folds);
         self.palette
             .set_recent_labels(saved.recent_palette_commands);
         self.spawn_modal
@@ -669,8 +894,63 @@ impl StageApp {
             .known_local
             .as_ref()
             .map(|ids| ids.iter().cloned().collect());
-        state.dock_folds = self.terms.folds.clone();
-        state.dock_machine_folds = self.dock.collapsed_machines().clone();
+        let primary_id = self.primary_output_id();
+        state.dock_folds = primary_id.and_then(|id| self.dock_for(id)).map_or_else(
+            || self.default_dock_folds.clone(),
+            |d| d.group_folds().clone(),
+        );
+        state.dock_machine_folds = primary_id.and_then(|id| self.dock_for(id)).map_or_else(
+            || self.default_dock_machine_folds.clone(),
+            |d| d.collapsed_machines().clone(),
+        );
+        state.outputs = self
+            .wm
+            .outputs
+            .values()
+            .map(|out| {
+                let is_primary = primary_id == Some(out.id);
+                let logical_size = (
+                    out.logical_size.0.round().max(320.0) as u32,
+                    out.logical_size.1.round().max(240.0) as u32,
+                );
+                let outer_position = self
+                    .screens
+                    .get(out.id)
+                    .and_then(|s| s.window.outer_position().ok())
+                    .map(|p| (p.x, p.y))
+                    .or_else(|| self.outputs.get(&out.id).and_then(|o| o.outer_position));
+                let dock_ctrl = self.dock_for(out.id);
+                let dock_cfg = self.dock_config_for(out.id);
+                let dock = (dock_cfg != &self.live_config.dock).then(|| dock_cfg.clone());
+                let dock_tab =
+                    dock_ctrl.map_or(glyph_ui::DockTab::Workspace, DockController::active_tab);
+                // Primary's folds mirror into top-level `dock_folds`/`dock_machine_folds` for v1
+                // compatibility; secondary outputs store their own fold maps directly.
+                let dock_folds = if is_primary {
+                    BTreeMap::new()
+                } else {
+                    dock_ctrl
+                        .map(|d| d.group_folds().clone())
+                        .unwrap_or_default()
+                };
+                let dock_machine_folds = if is_primary {
+                    BTreeSet::new()
+                } else {
+                    dock_ctrl
+                        .map(|d| d.collapsed_machines().clone())
+                        .unwrap_or_default()
+                };
+                SavedOutputState {
+                    name: out.name.clone(),
+                    logical_size,
+                    outer_position,
+                    dock,
+                    dock_tab,
+                    dock_folds,
+                    dock_machine_folds,
+                }
+            })
+            .collect();
         state.recent_palette_commands = self.palette.recent_labels().to_vec();
         state.pane_font_sizes = self.pane_font_sizes.clone();
         state.recent_spawn_models = self.spawn_modal.recent_models().clone();
@@ -727,9 +1007,33 @@ impl StageApp {
         event_loop: &ActiveEventLoop,
         logical_size: (u32, u32),
     ) -> Result<OutputId, String> {
-        let out_idx = self.next_output_index;
-        self.next_output_index += 1;
-        let out_name = format!("output-{out_idx}");
+        self.add_output_window_with_spec(event_loop, None, logical_size, None)
+    }
+
+    pub(super) fn add_output_window_with_spec(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        name: Option<String>,
+        logical_size: (u32, u32),
+        outer_position: Option<(i32, i32)>,
+    ) -> Result<OutputId, String> {
+        let logical_size = (logical_size.0.max(320), logical_size.1.max(240));
+        let out_name = match name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+            Some(explicit) => {
+                if let Some(n) = parse_output_index(&explicit) {
+                    self.next_output_index = self.next_output_index.max(n.saturating_add(1));
+                }
+                explicit
+            }
+            None => loop {
+                let idx = self.next_output_index;
+                self.next_output_index = self.next_output_index.saturating_add(1);
+                let candidate = format!("output-{idx}");
+                if !self.wm.outputs.values().any(|o| o.name == candidate) {
+                    break candidate;
+                }
+            },
+        };
         let title = format!("glyph-host stage — {out_name}");
 
         let (out_id, _ws_id) = self.wm.add_output(
@@ -750,12 +1054,13 @@ impl StageApp {
         );
 
         let gpu_ref = self.gpu.as_ref().ok_or("GPU context not initialized")?;
-        let (_win_id, actual_logical, scale_factor, _format) = match self.screens.open_output(
+        let (_win_id, actual_logical, scale_factor, _format) = match self.screens.open_output_at(
             event_loop,
             gpu_ref,
             out_id,
             &title,
             logical_size,
+            outer_position,
             initial_cam,
         ) {
             Ok(opened) => opened,
@@ -779,8 +1084,18 @@ impl StageApp {
             scale_factor,
         });
         self.install_output_hud_layers(out_id);
+        let initial_pos = self
+            .screens
+            .get(out_id)
+            .and_then(|s| s.window.outer_position().ok())
+            .map(|p| (p.x, p.y))
+            .or(outer_position);
+        if let Some(out_state) = self.outputs.get_mut(&out_id) {
+            out_state.outer_position = initial_pos;
+        }
         self.sync_and_snap_camera(out_id);
         self.sync_provider_output_state();
+        self.mark_state_dirty();
         Ok(out_id)
     }
 }
@@ -844,6 +1159,8 @@ mod tests {
         let original = br#"{"wm":{"gap":3.0}}"#;
         std::fs::write(&config_path, original).unwrap();
         let mut app = test_app(&dir.0);
+        let out = OutputId(1);
+        app.install_output_hud_layers(out);
         app.booted = true;
         app.apply_watched_config_text(original, true);
 
@@ -856,8 +1173,8 @@ mod tests {
         };
 
         // 1. Discrete toggle commits only `"dock"` to stage.json and does NOT dirty state.json.
-        app.dock.toggle_collapsed();
-        app.commit_dock_config();
+        app.dock_for_mut(out).unwrap().toggle_collapsed();
+        app.commit_dock_config_for(out);
         assert!(
             !app.autosave.is_dirty(),
             "dock commit must not dirty state.json"
@@ -875,18 +1192,19 @@ mod tests {
             "state.json must never store dock"
         );
 
-        app.dock.toggle_collapsed();
-        app.dock.toggle_minimap();
-        app.commit_dock_config();
+        app.dock_for_mut(out).unwrap().toggle_collapsed();
+        app.dock_for_mut(out).unwrap().toggle_minimap();
+        app.commit_dock_config_for(out);
         assert!(!disk_dock().collapsed);
         assert!(!disk_dock().minimap_visible);
 
-        // 2. Mid-drag motion and Escape revert perform ZERO writes to stage.json.
+        // 2. Mid-drag motion and Escape revert perform ZERO writes to stage.json and never mutate
+        //    `live_config.dock`.
         let before_drag = std::fs::read(&config_path).unwrap();
-        let (out, viewport) = (OutputId(1), (1440.0, 900.0));
+        let viewport = (1440.0, 900.0);
         let dock_rect = Rect2D::new(0.0, 0.0, 240.0, 900.0);
         let at = |x| Vec2::new(x, 400.0);
-        let press = app.dock.on_mouse_press(
+        let press = app.dock_for_mut(out).unwrap().on_mouse_press(
             out,
             at(238.0),
             viewport,
@@ -894,19 +1212,26 @@ mod tests {
             None,
             glyph_port::MouseButton::Left,
         );
-        assert!(press.consumed && app.dock.is_resizing());
-        let mv = app.dock.on_mouse_move(out, at(338.0), viewport);
+        assert!(press.consumed && app.dock_for(out).unwrap().is_resizing());
+        let mv = app
+            .dock_for_mut(out)
+            .unwrap()
+            .on_mouse_move(out, at(338.0), viewport);
         assert!(mv.config_mutated && !mv.config_committed);
-        app.sync_dock_layers_all();
-        assert_eq!(app.live_config.dock.width, 340.0);
+        app.sync_dock_layer_for_output(out);
+        assert_eq!(app.dock_config_for(out).width, 340.0);
+        assert_eq!(
+            app.live_config.dock.width, 240.0,
+            "mid-drag must not mutate live_config.dock"
+        );
         assert_eq!(
             std::fs::read(&config_path).unwrap(),
             before_drag,
             "mid-drag must not write stage.json"
         );
-        assert!(app.dock.cancel_drag_revert());
-        app.sync_dock_layers_all();
-        assert_eq!(app.live_config.dock.width, 240.0);
+        assert!(app.dock_for_mut(out).unwrap().cancel_drag_revert());
+        app.sync_dock_layer_for_output(out);
+        assert_eq!(app.dock_config_for(out).width, 240.0);
         assert_eq!(
             std::fs::read(&config_path).unwrap(),
             before_drag,
@@ -914,7 +1239,7 @@ mod tests {
         );
 
         // 3. Completed drag release commits once to stage.json.
-        let _ = app.dock.on_mouse_press(
+        let _ = app.dock_for_mut(out).unwrap().on_mouse_press(
             out,
             at(238.0),
             viewport,
@@ -922,11 +1247,18 @@ mod tests {
             None,
             glyph_port::MouseButton::Left,
         );
-        let _ = app.dock.on_mouse_move(out, at(338.0), viewport);
-        app.sync_dock_layers_all();
-        let rel = app.dock.on_mouse_release(glyph_port::MouseButton::Left);
+        let _ = app
+            .dock_for_mut(out)
+            .unwrap()
+            .on_mouse_move(out, at(338.0), viewport);
+        app.sync_dock_layer_for_output(out);
+        let rel = app
+            .dock_for_mut(out)
+            .unwrap()
+            .on_mouse_release(glyph_port::MouseButton::Left);
         assert!(rel.consumed && rel.config_committed);
-        app.commit_dock_config();
+        app.commit_dock_config_for(out);
+        assert_eq!(app.live_config.dock.width, 340.0);
         assert_eq!(disk_dock().width, 340.0);
         assert_eq!(read_json(&config_path)["wm"]["gap"], 3.0);
 
@@ -944,10 +1276,12 @@ mod tests {
     fn external_stage_json_dock_edits_hot_reload_live() {
         let dir = private_dir("dock-hot-reload");
         let mut app = test_app(&dir.0);
+        let out = OutputId(1);
+        app.install_output_hud_layers(out);
         app.booted = true;
         let initial = br#"{"dock":{"side":"left","width":260.0}}"#;
         app.apply_watched_config_text(initial, true);
-        assert_eq!(app.dock.config().width, 260.0);
+        assert_eq!(app.dock_config_for(out).width, 260.0);
 
         let moved = moved_dock();
         let edited = serde_json::json!({
@@ -956,7 +1290,7 @@ mod tests {
         });
         let raw = serde_json::to_vec(&edited).unwrap();
         app.apply_watched_config_text(&raw, false);
-        assert_eq!(app.dock.config(), &moved);
+        assert_eq!(app.dock_config_for(out), &moved);
         assert_eq!(app.live_config.dock, moved);
         assert_eq!(app.live_config.wm.gap, 5.0);
         assert!(!app.autosave.is_dirty());
@@ -971,15 +1305,17 @@ mod tests {
         let original = br#"{"wm":{"gap":3.0}}"#;
         std::fs::write(&config_path, original).unwrap();
         let mut app = test_app(&dir.0);
+        let out = OutputId(1);
+        app.install_output_hud_layers(out);
         app.booted = true;
         app.apply_watched_config_text(original, true);
 
         let external = br#"{"wm":{"gap":9.0}}"#;
         std::fs::write(&config_path, external).unwrap();
 
-        app.dock.toggle_collapsed();
-        app.commit_dock_config();
-        assert!(app.dock.config().collapsed);
+        app.dock_for_mut(out).unwrap().toggle_collapsed();
+        app.commit_dock_config_for(out);
+        assert!(app.dock_config_for(out).collapsed);
         assert!(app.live_config.dock.collapsed);
         assert_eq!(
             std::fs::read(&config_path).unwrap(),
@@ -1008,12 +1344,14 @@ mod tests {
         let dir = private_dir("dock-missing-and-unknown");
         let config_path = dir.0.join("stage.json");
         let mut app = test_app(&dir.0);
+        let out = OutputId(1);
+        app.install_output_hud_layers(out);
         app.booted = true;
         app.start_watchers();
         assert!(!config_path.exists());
 
-        app.dock.toggle_minimap();
-        app.commit_dock_config();
+        app.dock_for_mut(out).unwrap().toggle_minimap();
+        app.commit_dock_config_for(out);
         assert!(config_path.is_file());
         let created = read_json(&config_path);
         assert_eq!(created.as_object().unwrap().len(), 1);
@@ -1033,8 +1371,8 @@ mod tests {
                 crate::metrics::NOTICE_ACTION_WARN_COLOR
             ))
         );
-        app.dock.toggle_collapsed();
-        app.commit_dock_config();
+        app.dock_for_mut(out).unwrap().toggle_collapsed();
+        app.commit_dock_config_for(out);
         let after = read_json(&config_path);
         assert_eq!(after["theme"]["bar_height"], 28.0);
         assert_eq!(after["wm"]["gap"], 4.0);
@@ -1050,8 +1388,8 @@ mod tests {
         // An external edit that causes a refused dock save still surfaces `CFG ERR` over the
         // soft skipped-key notice until dismissed.
         std::fs::write(&config_path, br#"{"wm":{"gap":9.0}}"#).unwrap();
-        app.dock.toggle_collapsed();
-        app.commit_dock_config();
+        app.dock_for_mut(out).unwrap().toggle_collapsed();
+        app.commit_dock_config_for(out);
         assert_eq!(
             app.status_bar_notice(),
             Some((
@@ -1088,22 +1426,26 @@ mod tests {
         };
         let restarted = || {
             let mut app = test_app(&dir.0);
+            app.install_output_hud_layers(OutputId(1));
             let saved = app.load_persisted_state_for_boot().expect("a saved state");
             app.apply_persisted_state(OutputId(1), saved);
             app
         };
         let mut app = test_app(&dir.0);
+        app.install_output_hud_layers(OutputId(1));
         app.booted = true;
         let start = group_header(&app);
         assert_eq!(start.group, Some(false), "the start group starts open");
-        app.toggle_group_fold(&start.termd_id);
+        app.toggle_group_fold(OutputId(1), &start.termd_id);
         assert!(app.autosave.is_dirty());
         assert!(app.write_stage_state());
         assert_eq!(group_header(&restarted()).group, Some(true));
 
         let local_machine = machine_header(&app);
         assert_eq!(local_machine.machine, Some(false));
-        app.dock.toggle_machine_collapsed(&local_machine.termd_id);
+        app.dock_for_mut(OutputId(1))
+            .unwrap()
+            .toggle_machine_collapsed(&local_machine.termd_id);
         assert!(app.write_stage_state());
         assert_eq!(machine_header(&restarted()).machine, Some(true));
 
@@ -1127,7 +1469,7 @@ mod tests {
         let mut app = test_app(&dir.0);
         app.booted = true;
         let roster = crate::fleet_spawn::RosterSnapshot::default();
-        app.open_spawn_modal(glyph_ui::SpawnMode::Agent, None);
+        app.open_spawn_modal(Some(OutputId(1)), glyph_ui::SpawnMode::Agent, None);
         app.spawn_modal
             .apply_hit_id("spawn:harness:custom", &roster);
         app.spawn_modal.insert_text("codex");
@@ -1146,7 +1488,7 @@ mod tests {
         let mut app2 = test_app(&dir.0);
         let saved = app2.load_persisted_state_for_boot().expect("saved state");
         app2.apply_persisted_state(OutputId(1), saved);
-        app2.open_spawn_modal(glyph_ui::SpawnMode::Agent, None);
+        app2.open_spawn_modal(Some(OutputId(1)), glyph_ui::SpawnMode::Agent, None);
         let m = app2.spawn_modal.model(&roster);
         assert!(m.harnesses.iter().any(|h| h.backend == "codex"));
         assert_eq!(m.model_input, "gpt-5.4");

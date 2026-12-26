@@ -248,7 +248,7 @@ fn instant_live_drag_sends_immediate_pty_resizes_with_zero_timers() {
         let _ = t.take_mock_resizes_for_test();
     }
     let dock_rect = glyph_wm::Rect2D::new(0.0, 0.0, 240.0, 800.0);
-    let press = app.dock.on_mouse_press(
+    let press = app.dock_for_mut(out_id).unwrap().on_mouse_press(
         out_id,
         Vec2::new(239.0, 400.0),
         (1243.0, 800.0),
@@ -256,20 +256,20 @@ fn instant_live_drag_sends_immediate_pty_resizes_with_zero_timers() {
         None,
         MouseButton::Left,
     );
-    assert!(press.consumed && app.dock.is_resizing());
+    assert!(press.consumed && app.dock_for(out_id).unwrap().is_resizing());
     let mut dock_steps_changed = 0usize;
     let mut last_dock_cells = match &app.providers[&sid] {
         HostProvider::Terminal(t) => t.desired_cells(),
         _ => panic!(),
     };
     for step in 1..=6u32 {
-        let ev = app.dock.on_mouse_move(
+        let ev = app.dock_for_mut(out_id).unwrap().on_mouse_move(
             out_id,
             Vec2::new(240.0 + (step as f32) * 18.0, 400.0),
             (1243.0, 800.0),
         );
         if ev.config_mutated {
-            app.sync_dock_layers_all();
+            app.sync_dock_layer_for_output(out_id);
             app.drain_wm_effects();
             let now_cells = match &app.providers[&sid] {
                 HostProvider::Terminal(t) => t.desired_cells(),
@@ -291,7 +291,10 @@ fn instant_live_drag_sends_immediate_pty_resizes_with_zero_timers() {
         6,
         "every dock-drag step crossing a cell boundary must send an immediate PTY resize"
     );
-    let _ = app.dock.on_mouse_release(MouseButton::Left);
+    let _ = app
+        .dock_for_mut(out_id)
+        .unwrap()
+        .on_mouse_release(MouseButton::Left);
 }
 
 #[test]
@@ -531,8 +534,8 @@ fn ortho_2d_layout_changes_animate_smoothly_with_frame0_configure_while_direct_d
     assert_all_settled(&app, &[win_a, win_b], "equalize splits");
 
     let w_before_dock = app.wm.windows[&win_a].bounds.width;
-    app.dock.toggle_collapsed();
-    app.sync_dock_layers_all();
+    app.dock_for_mut(out_id).unwrap().toggle_collapsed();
+    app.sync_dock_layer_for_output(out_id);
     app.drain_wm_effects();
     assert!(app.wm.windows[&win_a].bounds.width < w_before_dock);
     let flow_dock = step_render_frame(&mut app, &mut clock);

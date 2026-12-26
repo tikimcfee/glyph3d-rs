@@ -15,7 +15,7 @@ use winit::window::CursorIcon;
 use super::hud::OutputHudIds;
 use super::templates::RenderedTemplate;
 use super::StageApp;
-use crate::dock::DockGroupSort;
+use crate::dock::{DockController, DockGroupSort};
 use crate::input::HudHitRegion;
 
 /// Complete equality key for caching one output's Dock sidebar `Arc<UiDrawList>`.
@@ -85,6 +85,10 @@ pub(super) struct RenderedLiveHudCard {
 /// One output's HUD, hit-testing, pacing and camera state.
 pub(super) struct OutputState {
     pub(super) hud: OutputHudIds,
+    /// Per-output dock sidebar controller (config, active tab, smooth scroll, folds, drag).
+    pub(super) dock: DockController,
+    /// Last observed physical outer position `(x, y)` of this OS window for persistence.
+    pub(super) outer_position: Option<(i32, i32)>,
     /// HUD layers drawn last frame, for pointer hit-testing ahead of the 3D scene.
     pub(super) hit_regions: Vec<HudHitRegion>,
     /// The perf HUD card drawn last frame, when it is shown here.
@@ -126,9 +130,16 @@ pub(super) struct OutputState {
 }
 
 impl OutputState {
+    #[cfg(test)]
     pub(super) fn new(hud: OutputHudIds) -> Self {
+        Self::with_dock(hud, DockController::default())
+    }
+
+    pub(super) fn with_dock(hud: OutputHudIds, dock: DockController) -> Self {
         Self {
             hud,
+            dock,
+            outer_position: None,
             hit_regions: Vec::new(),
             perf_hud: None,
             empty_viewport_cue: None,
@@ -187,21 +198,53 @@ impl StageApp {
     pub(super) fn forget_output(&mut self, closed: OutputId) {
         self.outputs.remove(&closed);
         self.metrics.remove_output(closed);
-        let (_, dock_committed) = self.dock.clear_output(closed);
-        if dock_committed {
-            self.commit_dock_config();
+        if self.app_os_focused_output == Some(closed) {
+            self.app_os_focused_output = None;
         }
         if self.pointer_output == Some(closed) {
             self.pointer_output = None;
+            self.leave_hover();
+        }
+        if self
+            .hovered_link
+            .as_ref()
+            .is_some_and(|h| h.output_id == closed)
+        {
+            self.clear_hovered_terminal_link();
         }
         if self.alt_orbit_drag.is_some_and(|(o, _)| o == closed) {
             self.alt_orbit_drag = None;
         }
-        let _ = self.cancel_window_drag();
-        self.settings.on_blur();
-        self.guide.on_blur();
+        if self.drag.active_output() == Some(closed) {
+            let _ = self.cancel_window_drag();
+        }
+        if self.modal_outputs.palette == Some(closed) {
+            self.close_palette();
+        }
+        if self.modal_outputs.settings == Some(closed) {
+            self.settings.close();
+            self.modal_outputs.settings = None;
+        }
+        if self.modal_outputs.guide == Some(closed) {
+            let _ = self.guide.set_open(false, None);
+            self.modal_outputs.guide = None;
+        }
+        if self.modal_outputs.viewer == Some(closed) {
+            self.viewer.close();
+            self.modal_outputs.viewer = None;
+        }
+        if self.modal_outputs.spawn_modal == Some(closed) {
+            self.spawn_modal.close();
+            self.modal_outputs.spawn_modal = None;
+            self.spawn_modal_pointer_captured = false;
+        }
+        if self.context_menu.output() == Some(closed) {
+            self.context_capture = None;
+            self.close_context_menu();
+        }
         self.wm.dispatch(WmAction::RemoveOutput(closed));
         self.sync_provider_output_state();
+        self.sync_cameras_all();
     }
 }
 
@@ -217,6 +260,8 @@ mod tests {
         let draws = Arc::new(UiDrawList::new(10.0, 10.0));
         OutputState {
             hud,
+            dock: DockController::default(),
+            outer_position: Some((120, 80)),
             hit_regions: vec![HudHitRegion {
                 layer_id: hud.dock,
                 rect: Rect2D::new(0.0, 0.0, 10.0, 10.0),

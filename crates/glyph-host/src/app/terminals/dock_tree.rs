@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use glyph_wm::SurfaceId;
+use glyph_wm::{OutputId, SurfaceId};
 use term_session::Target;
 
 use super::{group_key, shorten_cwd_for_dock};
@@ -279,22 +279,59 @@ fn seed_dock_machines(
 }
 
 impl StageApp {
+    /// Whether group `target` is currently folded in `output_id`'s dock (falling back to
+    /// `default_dock_folds` when `output_id` has no installed dock controller).
+    pub(in crate::app) fn is_group_folded_for(
+        &self,
+        output_id: Option<OutputId>,
+        target: &Target,
+        show_hidden_terminals: bool,
+        has_open: bool,
+    ) -> bool {
+        let key = group_key(target);
+        let touched = if let Some(dock) = output_id.and_then(|id| self.dock_for(id)) {
+            dock.group_fold(&key)
+        } else {
+            self.default_dock_folds.get(&key).copied()
+        };
+        match touched {
+            Some(folded) => folded,
+            // When the `Hidden` toggle is OFF, untouched non-start groups with no open panes
+            // default to folded (`▸`) as calm hidden-only rows; groups showing open panes (or any
+            // untouched group when `Hidden` is toggled ON) show expanded (`▾`).
+            None => !show_hidden_terminals && !has_open && *target != self.terms.local,
+        }
+    }
+
     /// The dock's Machine -> Group -> Terminal tree, plus the truthful total count of hidden
     /// (unmounted) terminals across every machine and group (including folded ones).
+    #[cfg(test)]
     pub(in crate::app) fn build_dock_group_entries(
         &self,
         now: Instant,
         windows: &[glyph_ui::DockSurfaceEntry],
         dock_cfg: &DockConfig,
     ) -> (Vec<DockHiddenTerminalEntry>, usize) {
-        let fleet_view = self.fleet.view();
-        self.build_dock_group_entries_with_fleet(now, windows, dock_cfg, &fleet_view)
+        self.build_dock_group_entries_for(self.primary_output_id(), now, windows, dock_cfg)
     }
 
-    /// Same as [`Self::build_dock_group_entries`], reusing a caller-held [`crate::fleet_bridge::FleetView`]
+    /// Per-output [`Self::build_dock_group_entries`].
+    pub(in crate::app) fn build_dock_group_entries_for(
+        &self,
+        output_id: Option<OutputId>,
+        now: Instant,
+        windows: &[glyph_ui::DockSurfaceEntry],
+        dock_cfg: &DockConfig,
+    ) -> (Vec<DockHiddenTerminalEntry>, usize) {
+        let fleet_view = self.fleet.view();
+        self.build_dock_group_entries_with_fleet(output_id, now, windows, dock_cfg, &fleet_view)
+    }
+
+    /// Same as [`Self::build_dock_group_entries_for`], reusing a caller-held [`crate::fleet_bridge::FleetView`]
     /// snapshot so the entire dock build acquires the fleet lock at most once.
     pub(in crate::app) fn build_dock_group_entries_with_fleet(
         &self,
+        output_id: Option<OutputId>,
         now: Instant,
         windows: &[glyph_ui::DockSurfaceEntry],
         dock_cfg: &DockConfig,
@@ -411,7 +448,8 @@ impl StageApp {
                 });
             }
 
-            let is_folded = self.terms.is_folded(&target, show_hidden, open_count > 0);
+            let is_folded =
+                self.is_group_folded_for(output_id, &target, show_hidden, open_count > 0);
             total_hidden_terminals += hidden_count;
             let tucked_hidden = if !show_hidden || is_folded {
                 hidden_count
@@ -493,19 +531,20 @@ impl StageApp {
         }
         sort_dock_machines(&mut machine_list, sort);
 
-        let entries = self.flatten_dock_machines(machine_list, show_hidden, now);
+        let entries = self.flatten_dock_machines(output_id, machine_list, show_hidden, now);
         (entries, total_hidden_terminals)
     }
 
     fn flatten_dock_machines(
         &self,
+        output_id: Option<OutputId>,
         machine_list: Vec<DockMachineItem>,
         show_hidden: bool,
         now: Instant,
     ) -> Vec<DockHiddenTerminalEntry> {
         let mut entries = Vec::new();
         for machine in machine_list {
-            let folded = self.dock.is_machine_collapsed(&machine.host_name);
+            let folded = self.is_machine_collapsed_for(output_id, &machine.host_name);
             entries.push(DockHiddenTerminalEntry {
                 termd_id: machine.host_name.clone(),
                 title: machine.host_name.clone(),
@@ -560,29 +599,48 @@ impl StageApp {
         entries
     }
 
-    /// The dock's group list using the live `DockConfig`.
+    /// The dock's group list using the primary output's live `DockConfig`.
     pub(in crate::app) fn build_hidden_terminal_entries(
         &self,
         now: Instant,
         windows: &[glyph_ui::DockSurfaceEntry],
     ) -> Vec<DockHiddenTerminalEntry> {
-        self.build_dock_group_entries(now, windows, self.dock.config())
+        self.build_hidden_terminal_entries_for(self.primary_output_id(), now, windows)
+    }
+
+    /// The dock's group list for a specific output (or primary/default fallback when `None`).
+    pub(in crate::app) fn build_hidden_terminal_entries_for(
+        &self,
+        output_id: Option<OutputId>,
+        now: Instant,
+        windows: &[glyph_ui::DockSurfaceEntry],
+    ) -> Vec<DockHiddenTerminalEntry> {
+        let dock_cfg = output_id.map_or(&self.live_config.dock, |id| self.dock_config_for(id));
+        self.build_dock_group_entries_for(output_id, now, windows, dock_cfg)
             .0
     }
 
-    /// Folds or unfolds a group in the dock list.
-    pub(in crate::app) fn toggle_group_fold(&mut self, key: &str) {
+    /// Folds or unfolds a group in `output_id`'s dock list without mutating sibling outputs.
+    pub(in crate::app) fn toggle_group_fold(&mut self, output_id: OutputId, key: &str) {
         if let Some(target) = self.terms.group_target(key) {
             let has_open = self
                 .providers
                 .values()
                 .any(|p| matches!(p, HostProvider::Terminal(t) if t.target() == &target));
-            let folded =
-                self.terms
-                    .is_folded(&target, self.dock.config().show_hidden_terminals, has_open);
-            self.terms.folds.insert(key.to_owned(), !folded);
+            let show_hidden = self.dock_config_for(output_id).show_hidden_terminals;
+            let folded = self.is_group_folded_for(Some(output_id), &target, show_hidden, has_open);
+            let next = !folded;
+            let is_primary = self.outputs.len() <= 1 || self.primary_output_id() == Some(output_id);
+            if let Some(dock) = self.dock_for_mut(output_id) {
+                dock.set_group_fold(key.to_owned(), next);
+                if is_primary {
+                    self.default_dock_folds.insert(key.to_owned(), next);
+                }
+            } else {
+                self.default_dock_folds.insert(key.to_owned(), next);
+            }
             self.mark_state_dirty();
-            self.screens.mark_redraw_all();
+            self.screens.mark_redraw(output_id);
         }
     }
 

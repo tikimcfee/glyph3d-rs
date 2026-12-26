@@ -233,7 +233,7 @@ impl StageApp {
         }
 
         let now = Instant::now();
-        let dock_cfg = self.dock.config();
+        let dock_cfg = self.dock_config_for(output_id);
         let title_ctx = TitleBarFrameContext {
             fleet_gen: self.fleet.generation(),
             config_gen: self.config_gen,

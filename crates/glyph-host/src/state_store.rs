@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 /// Current on-disk schema version for [`StageStateFile`].
 pub const STAGE_STATE_VERSION: u32 = 1;
 
+/// Maximum number of saved Stage OS output windows restored on boot.
+pub const MAX_RESTORED_OUTPUTS: usize = 8;
+
 /// Default autosave debounce window after the most recent layout mutation.
 pub const DEFAULT_AUTOSAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 
@@ -58,6 +61,100 @@ pub use fleet_client::{record_recent_spawn_model, sanitize_recent_spawn_models, 
 #[cfg(test)]
 use fleet_client::{MAX_RECENT_SPAWN_HARNESSES, MAX_RECENT_SPAWN_MODELS_PER_HARNESS};
 
+/// Connected display monitor bounds in physical screen coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MonitorRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Validate a persisted OS window `outer_position` against the currently connected monitors.
+/// Returns `Some(pos)` only when at least 64×48 px of the window (with its top edge at or below
+/// the monitor's top edge) intersects at least one live monitor; returns `None` for disconnected
+/// or off-screen coordinates so the OS places the window visibly.
+#[must_use]
+pub fn validate_restored_window_position(
+    pos: (i32, i32),
+    size: (u32, u32),
+    monitors: &[MonitorRect],
+) -> Option<(i32, i32)> {
+    if monitors.is_empty() {
+        return None;
+    }
+    let w = i64::from(size.0.max(320));
+    let h = i64::from(size.1.max(240));
+    let left = i64::from(pos.0);
+    let top = i64::from(pos.1);
+    let right = left.saturating_add(w);
+    let bottom = top.saturating_add(h);
+    let min_vis_x = 64i64.min(w);
+    let min_vis_y = 48i64.min(h);
+
+    for m in monitors {
+        if m.width == 0 || m.height == 0 {
+            continue;
+        }
+        let m_left = i64::from(m.x);
+        let m_top = i64::from(m.y);
+        let m_right = m_left.saturating_add(i64::from(m.width));
+        let m_bottom = m_top.saturating_add(i64::from(m.height));
+        let ix = right.min(m_right) - left.max(m_left);
+        let iy = bottom.min(m_bottom) - top.max(m_top);
+        if ix >= min_vis_x && iy >= min_vis_y && top >= m_top && top < m_bottom {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+fn is_default_dock_tab(tab: &glyph_ui::DockTab) -> bool {
+    *tab == glyph_ui::DockTab::Workspace
+}
+
+/// Per-output persisted OS window geometry and dock UI state stored in [`StageStateFile::outputs`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedOutputState {
+    pub name: String,
+    pub logical_size: (u32, u32),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer_position: Option<(i32, i32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dock: Option<crate::dock::DockConfig>,
+    #[serde(default, skip_serializing_if = "is_default_dock_tab")]
+    pub dock_tab: glyph_ui::DockTab,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dock_folds: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub dock_machine_folds: BTreeSet<String>,
+}
+
+/// Deduplicate saved outputs by non-empty `name` (keeping first occurrence) and cap at
+/// [`MAX_RESTORED_OUTPUTS`].
+#[must_use]
+pub fn dedup_and_cap_saved_outputs(raw: &[SavedOutputState]) -> Vec<SavedOutputState> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(raw.len().min(MAX_RESTORED_OUTPUTS));
+    for item in raw {
+        let name = item.name.trim();
+        if name.is_empty() || !seen.insert(name.to_owned()) {
+            continue;
+        }
+        let mut cloned = item.clone();
+        cloned.name = name.to_owned();
+        cloned.logical_size = (
+            cloned.logical_size.0.max(320),
+            cloned.logical_size.1.max(240),
+        );
+        out.push(cloned);
+        if out.len() >= MAX_RESTORED_OUTPUTS {
+            break;
+        }
+    }
+    out
+}
+
 /// Persistent Stage WM + provider session state written to disk as v1 JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StageStateFile {
@@ -65,6 +162,9 @@ pub struct StageStateFile {
     pub namespace: String,
     pub wm: WmSnapshot,
     pub bindings: Vec<WindowBinding>,
+    /// Per-output OS window sizes, positions, and per-output dock UI state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<SavedOutputState>,
     /// The dock's groups the user folded (`true`) or opened (`false`), by the name the dock
     /// shows. A group not in it starts as it always has.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -102,6 +202,7 @@ impl StageStateFile {
             namespace: namespace.into(),
             wm,
             bindings,
+            outputs: Vec::new(),
             dock_folds: BTreeMap::new(),
             dock_machine_folds: BTreeSet::new(),
             recent_palette_commands: Vec::new(),

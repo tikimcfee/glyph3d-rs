@@ -341,12 +341,10 @@ impl StageApp {
         self.mark_state_dirty();
         // A newly opened window changes `window_count` / dock lists on outputs with an expanded
         // dock even when `focus == false` (focused opens also emit `FocusChanged`).
-        if !self.dock.config().collapsed {
-            let outputs: Vec<OutputId> = self.wm.outputs.keys().copied().collect();
-            for out_id in outputs {
-                if self.output_has_expanded_dock(out_id) {
-                    self.screens.mark_redraw(out_id);
-                }
+        let outputs: Vec<OutputId> = self.wm.outputs.keys().copied().collect();
+        for out_id in outputs {
+            if self.output_has_expanded_dock(out_id) {
+                self.screens.mark_redraw(out_id);
             }
         }
         if let Some(ctrl) = &self.control_server {

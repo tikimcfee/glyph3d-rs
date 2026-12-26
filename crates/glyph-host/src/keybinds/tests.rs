@@ -126,7 +126,29 @@ fn registry_defaults_overrides_conflicts_and_reset_work() {
     );
     assert_eq!(
         reg.lookup(KeyCode::KeyN, super_only),
-        Some(KeybindAction::SpawnTerminal)
+        Some(KeybindAction::AddOutputWindow)
+    );
+    assert_eq!(
+        reg.lookup(
+            KeyCode::KeyO,
+            Modifiers {
+                super_key: true,
+                shift: true,
+                ..Modifiers::default()
+            }
+        ),
+        Some(KeybindAction::AddOutputWindow)
+    );
+    assert_eq!(
+        reg.lookup(
+            KeyCode::KeyM,
+            Modifiers {
+                super_key: true,
+                shift: true,
+                ..Modifiers::default()
+            }
+        ),
+        Some(KeybindAction::MoveWindowToNextOutput)
     );
     assert_eq!(
         reg.lookup(KeyCode::KeyE, super_only),

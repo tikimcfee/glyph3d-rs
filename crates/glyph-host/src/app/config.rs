@@ -175,7 +175,8 @@ impl StageApp {
                 ConfigSave::Refused(why) => save_refused = Some(why),
             }
         }
-        let dock_changed = next.dock != *self.dock.config();
+        let prev_default_dock = self.live_config.dock.clone();
+        let dock_changed = next.dock != prev_default_dock;
         let titlebar_height_changed =
             (next.theme.titlebar_height - self.live_config.theme.titlebar_height).abs() > 1e-3;
         let compose_3d_changed = (next.compose.perspective_yaw_deg
@@ -224,9 +225,22 @@ impl StageApp {
         let _ = self
             .screens
             .set_frame_latency(self.gpu.as_ref(), next.compose.frame_latency);
-        self.dock.set_config(next.dock.clone());
         if dock_changed {
-            self.sync_dock_layers_all();
+            let sole_output = self.outputs.len() <= 1;
+            let settings_owner = self.settings_owner();
+            let mut updated_outputs = Vec::new();
+            for (&out_id, out_state) in &mut self.outputs {
+                if sole_output
+                    || out_state.dock.config() == &prev_default_dock
+                    || settings_owner == Some(out_id)
+                {
+                    out_state.dock.set_config(next.dock.clone());
+                    updated_outputs.push(out_id);
+                }
+            }
+            for out_id in updated_outputs {
+                self.sync_dock_layer_for_output(out_id);
+            }
         }
         if compose_3d_changed {
             self.clear_user_orbits();
@@ -404,16 +418,27 @@ impl StageApp {
         self.screens.mark_redraw_all();
     }
 
-    /// Apply the current [`DockConfig`](crate::dock::DockConfig) live across all outputs and
-    /// persist only the `"dock"` section into `stage.json` (when a config path is available and
-    /// unchanged on disk).
-    pub(super) fn commit_dock_config(&mut self) {
-        self.sync_dock_layers_all();
+    /// Apply `output_id`'s [`DockConfig`](crate::dock::DockConfig) live onto `output_id` alone:
+    /// - Primary output (`wm.outputs.len() <= 1 || primary_output_id() == Some(output_id)`):
+    ///   updates `live_config.dock` and patches only `"dock"` in `stage.json` (never dirtying
+    ///   `state.json`).
+    /// - Secondary output: never mutates `live_config.dock` or writes `stage.json`; marks state
+    ///   dirty so its per-output [`SavedOutputState`](crate::state_store::SavedOutputState)
+    ///   persists in `state-<ns>.json`.
+    pub(super) fn commit_dock_config_for(&mut self, output_id: OutputId) {
+        self.sync_dock_layer_for_output(output_id);
+        let cfg = self.dock_config_for(output_id).clone();
+        let is_primary = self.wm.outputs.len() <= 1 || self.primary_output_id() == Some(output_id);
+        if !is_primary {
+            self.mark_state_dirty();
+            return;
+        }
+        self.live_config.dock = cfg.clone();
         let Some(target) = self.config_path.clone() else {
             return;
         };
-        let result = format_dock_patch_bytes(self.config_read.as_deref(), self.dock.config())
-            .and_then(|payload| {
+        let result =
+            format_dock_patch_bytes(self.config_read.as_deref(), &cfg).and_then(|payload| {
                 save_config_bytes_if_unchanged(&target, &payload, self.config_read.as_deref())
             });
         match result {
@@ -879,7 +904,8 @@ mod tests {
                 );
                 app.isolated_config_seed = seed;
                 app.terms.local = term_session::Target::namespace(ns);
-                app.wm.add_output("out-1", (1440.0, 900.0), 1.0);
+                let (out_id, _) = app.wm.add_output("out-1", (1440.0, 900.0), 1.0);
+                app.install_output_hud_layers(out_id);
                 app.booted = true;
                 (app, rx)
             };
@@ -893,6 +919,7 @@ mod tests {
             Some(base_cfg.clone()),
             iso_live.clone(),
         );
+        let out_id = OutputId(1);
 
         // Start both watchers: `live-play` seeds once from `default`'s base config!
         def_app.start_watchers();
@@ -903,20 +930,20 @@ mod tests {
             iso_app.live_config.theme.font_px, 16.5,
             "isolated Stage inherits base tuned font_px on first boot"
         );
-        assert!(!def_app.dock.config().collapsed);
-        assert!(!iso_app.dock.config().collapsed);
+        assert!(!def_app.dock_config_for(out_id).collapsed);
+        assert!(!iso_app.dock_config_for(out_id).collapsed);
 
         // 1. Toggle dock (`Super+B`) in `live-play`: writes ONLY to `instances/live-play/stage.json`.
-        iso_app.dock.toggle_collapsed();
-        iso_app.commit_dock_config();
-        assert!(iso_app.dock.config().collapsed);
+        iso_app.dock_for_mut(out_id).unwrap().toggle_collapsed();
+        iso_app.commit_dock_config_for(out_id);
+        assert!(iso_app.dock_config_for(out_id).collapsed);
         std::thread::sleep(Duration::from_millis(80));
         assert!(
             !def_app.drain_watchers(),
             "default Stage watcher must NOT fire when isolated live-play toggles dock"
         );
         assert!(
-            !def_app.dock.config().collapsed,
+            !def_app.dock_config_for(out_id).collapsed,
             "default Stage sidebar must stay untouched when live-play presses Super+B"
         );
 
@@ -928,8 +955,8 @@ mod tests {
             .apply_live_config_inner(def_next, true, false)
             .expect("default save");
         // Now un-collapse `live-play` and confirm `default`'s edit never leaked into `live-play`.
-        iso_app.dock.toggle_collapsed();
-        iso_app.commit_dock_config();
+        iso_app.dock_for_mut(out_id).unwrap().toggle_collapsed();
+        iso_app.commit_dock_config_for(out_id);
         std::thread::sleep(Duration::from_millis(80));
         assert!(
             !iso_app.drain_watchers(),
@@ -939,8 +966,8 @@ mod tests {
             iso_app.live_config.wm.gap,
             StageLiveConfig::default().wm.gap
         );
-        assert!(!iso_app.dock.config().collapsed);
-        assert!(def_app.dock.config().collapsed);
+        assert!(!iso_app.dock_config_for(out_id).collapsed);
+        assert!(def_app.dock_config_for(out_id).collapsed);
 
         // 3. Kept live resident programs + `live/state.json` are completely separate!
         let iso_store = iso_app.live_store.as_ref().expect("isolated live store");

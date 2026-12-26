@@ -478,14 +478,21 @@ impl StageApp {
     }
 
     fn set_dock_tab_reply(&mut self, id: u64, tab: &str) -> ControlResponse {
+        let Some(output_id) = self.active_control_output() else {
+            return ControlResponse::err(id, "no active output available for dock tab");
+        };
         match glyph_ui::DockTab::parse(tab) {
             Some(parsed) => {
-                self.dock.set_active_tab(parsed);
+                if let Some(dock) = self.dock_for_mut(output_id) {
+                    dock.set_active_tab(parsed);
+                }
+                self.mark_state_dirty();
+                let collapsed = self.dock_config_for(output_id).collapsed;
                 ControlResponse::ok(
                     id,
                     serde_json::json!({
                         "tab": parsed.as_str(),
-                        "collapsed": self.dock.config().collapsed,
+                        "collapsed": collapsed,
                     }),
                 )
             }
@@ -504,11 +511,14 @@ impl StageApp {
     ) -> ControlResponse {
         if !open {
             self.settings.close();
+            self.modal_outputs.settings = None;
             return ControlResponse::ok(id, serde_json::json!({ "open": false }));
         }
+        let anchor = self.active_control_output();
         let Some(tab_name) = tab else {
-            self.palette.close();
+            self.close_palette();
             self.settings.open();
+            self.modal_outputs.settings = anchor;
             return ControlResponse::ok(
                 id,
                 serde_json::json!({
@@ -519,8 +529,9 @@ impl StageApp {
         };
         match SettingsTab::parse(&tab_name) {
             Some(parsed) => {
-                self.palette.close();
+                self.close_palette();
                 self.settings.open_tab(parsed);
+                self.modal_outputs.settings = anchor;
                 ControlResponse::ok(
                     id,
                     serde_json::json!({
@@ -728,7 +739,7 @@ impl StageApp {
         }
     }
 
-    fn active_control_output(&self) -> Option<OutputId> {
+    pub(super) fn active_control_output(&self) -> Option<OutputId> {
         self.wm
             .seat
             .active_output
@@ -785,11 +796,12 @@ impl StageApp {
         match prefix {
             Some(p) => {
                 self.settings.close();
+                self.modal_outputs.settings = None;
                 self.open_palette_with_prefix(output_id, Some(&p));
             }
             None => {
-                if self.palette.is_open() {
-                    self.palette.close();
+                if self.palette_open_on(output_id) {
+                    self.close_palette();
                 } else {
                     self.open_palette_with_prefix(output_id, None);
                 }
@@ -812,12 +824,15 @@ impl StageApp {
     ) -> ControlResponse {
         if !open {
             let _ = self.guide.set_open(false, None);
+            self.modal_outputs.guide = None;
             return ControlResponse::ok(id, serde_json::json!({ "open": false }));
         }
+        let anchor = self.active_control_output();
         match self.guide.set_open(true, section.as_deref()) {
             Ok(active_section) => {
-                self.palette.close();
+                self.close_palette();
                 let _ = self.settings.yield_to_overlay();
+                self.modal_outputs.guide = anchor;
                 ControlResponse::ok(
                     id,
                     serde_json::json!({
@@ -839,6 +854,7 @@ impl StageApp {
     ) -> ControlResponse {
         if !open {
             self.viewer.close();
+            self.modal_outputs.viewer = None;
             return ControlResponse::ok(id, serde_json::json!({ "open": false }));
         }
         let Some(raw_path) = path.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
@@ -850,7 +866,8 @@ impl StageApp {
         let resolved = expand_tilde_path(raw_path);
         match self.viewer.open_local_file(&resolved, line, false) {
             Ok(loaded) => {
-                self.prepare_viewer_open();
+                let anchor = self.active_control_output();
+                self.prepare_viewer_open(anchor);
                 ControlResponse::ok(
                     id,
                     serde_json::json!({
@@ -874,6 +891,8 @@ impl StageApp {
     ) -> ControlResponse {
         if !open {
             self.spawn_modal.close();
+            self.modal_outputs.spawn_modal = None;
+            self.spawn_modal_pointer_captured = false;
             self.sync_macos_option_as_alt();
             self.screens.mark_redraw_all();
             return ControlResponse::ok(id, serde_json::json!({ "open": false }));
@@ -890,7 +909,8 @@ impl StageApp {
             },
             None => glyph_ui::SpawnMode::Agent,
         };
-        self.open_spawn_modal(parsed_mode, host.as_deref());
+        let anchor = self.active_control_output();
+        self.open_spawn_modal(anchor, parsed_mode, host.as_deref());
         ControlResponse::ok(
             id,
             serde_json::json!({
@@ -979,16 +999,26 @@ impl StageApp {
                 }
             }
             ContentZoomTarget::Focused => {
-                if self.zoom_blocked_by_chrome() {
+                let active_out = self.active_control_output();
+                let blocked = active_out.map_or_else(
+                    || self.zoom_blocked_by_chrome(),
+                    |o| self.zoom_blocked_by_chrome_on(o),
+                );
+                let viewer_active =
+                    active_out.map_or_else(|| self.viewer.is_open(), |o| self.viewer_open_on(o));
+                let guide_active =
+                    active_out.map_or_else(|| self.guide.is_open(), |o| self.guide_open_on(o));
+                let in_overview = active_out.is_some_and(|o| self.output_in_overview(o));
+                if blocked {
                     Err(
                         "content zoom blocked while a Stage modal is open (pass --window, --target, --viewer, or --guide)"
                             .to_owned(),
                     )
-                } else if self.viewer.is_open() {
+                } else if viewer_active {
                     Ok(self.apply_content_zoom_to_viewer(action, emit_notice))
-                } else if self.guide.is_open() {
+                } else if guide_active {
                     Ok(self.apply_content_zoom_to_guide(action, emit_notice))
-                } else if self.active_output_in_overview() {
+                } else if in_overview {
                     Err(
                         "content zoom disabled in Overview (pass --window, --target, --viewer, or --guide)"
                             .to_owned(),

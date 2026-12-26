@@ -268,7 +268,11 @@ impl StageApp {
                     "hit_boxes": hit_boxes,
                 });
                 if kind == "dock" {
-                    entry["active_tab"] = serde_json::json!(self.dock.active_tab().as_str());
+                    let active_tab = self.dock_for(out.id).map_or(
+                        glyph_ui::DockTab::Workspace,
+                        crate::dock::DockController::active_tab,
+                    );
+                    entry["active_tab"] = serde_json::json!(active_tab.as_str());
                 } else if kind == "palette" {
                     entry["scroll_px"] = serde_json::json!(self.palette.scroll_px());
                 }
@@ -315,12 +319,7 @@ impl StageApp {
                 }));
             }
         }
-        let active_out = self
-            .wm
-            .seat
-            .active_output
-            .or_else(|| self.screens.output_ids().first().copied());
-        if self.settings.is_open() && active_out == Some(out.id) {
+        if self.settings_open_on(out.id) {
             let srect = self.settings.rect(out.logical_size);
             hud_layers.push(serde_json::json!({
                 "layer_id": self.settings_layer.0,
@@ -330,7 +329,7 @@ impl StageApp {
                 "rect": [srect.x, srect.y, srect.width, srect.height],
             }));
         }
-        if self.guide.is_open() && active_out == Some(out.id) {
+        if self.guide_open_on(out.id) {
             let grect = self.guide.rect(out.logical_size);
             hud_layers.push(serde_json::json!({
                 "layer_id": self.guide_layer.0,
@@ -342,7 +341,7 @@ impl StageApp {
                 "rect": [grect.x, grect.y, grect.width, grect.height],
             }));
         }
-        if self.viewer.is_open() && active_out == Some(out.id) {
+        if self.viewer_open_on(out.id) {
             let vrect = self.viewer.rect(out.logical_size);
             hud_layers.push(serde_json::json!({
                 "layer_id": self.viewer_layer.0,
@@ -357,7 +356,7 @@ impl StageApp {
                 "rect": [vrect.x, vrect.y, vrect.width, vrect.height],
             }));
         }
-        if self.spawn_modal.is_open() && active_out == Some(out.id) {
+        if self.spawn_modal_open_on(out.id) {
             hud_layers.push(serde_json::json!({
                 "layer_id": self.spawn_modal_layer.0,
                 "kind": "spawn_modal",

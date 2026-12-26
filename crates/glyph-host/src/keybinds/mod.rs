@@ -37,10 +37,12 @@ pub enum KeybindAction {
     FocusRight,
     FocusUp,
     FocusDown,
+    FocusNextOutput,
     MoveLeft,
     MoveRight,
     MoveUp,
     MoveDown,
+    MoveWindowToNextOutput,
     PivotLeft,
     PivotRight,
     ResizeLeft,
@@ -91,15 +93,17 @@ pub enum KeybindAction {
 
 impl KeybindAction {
     /// Complete ordered list of every bindable Stage action.
-    pub const ALL: [Self; 54] = [
+    pub const ALL: [Self; 56] = [
         Self::FocusLeft,
         Self::FocusRight,
         Self::FocusUp,
         Self::FocusDown,
+        Self::FocusNextOutput,
         Self::MoveLeft,
         Self::MoveRight,
         Self::MoveUp,
         Self::MoveDown,
+        Self::MoveWindowToNextOutput,
         Self::PivotLeft,
         Self::PivotRight,
         Self::ResizeLeft,
@@ -156,10 +160,12 @@ impl KeybindAction {
             Self::FocusRight => "focus_right",
             Self::FocusUp => "focus_up",
             Self::FocusDown => "focus_down",
+            Self::FocusNextOutput => "focus_next_output",
             Self::MoveLeft => "move_left",
             Self::MoveRight => "move_right",
             Self::MoveUp => "move_up",
             Self::MoveDown => "move_down",
+            Self::MoveWindowToNextOutput => "move_window_to_next_output",
             Self::PivotLeft => "pivot_left",
             Self::PivotRight => "pivot_right",
             Self::ResizeLeft => "resize_left",
@@ -223,10 +229,12 @@ impl KeybindAction {
             Self::FocusRight => "Focus Right",
             Self::FocusUp => "Focus Up",
             Self::FocusDown => "Focus Down",
+            Self::FocusNextOutput => "Focus Next Output",
             Self::MoveLeft => "Move Window Left",
             Self::MoveRight => "Move Window Right",
             Self::MoveUp => "Move Window Up",
             Self::MoveDown => "Move Window Down",
+            Self::MoveWindowToNextOutput => "Move Window to Next Output",
             Self::PivotLeft => "Pivot Window Left",
             Self::PivotRight => "Pivot Window Right",
             Self::ResizeLeft => "Resize Split Left",
@@ -258,7 +266,7 @@ impl KeybindAction {
             Self::ContentZoomIn => "Zoom In Content",
             Self::ContentZoomOut => "Zoom Out Content",
             Self::ContentZoomReset => "Reset Content Zoom",
-            Self::AddOutputWindow => "Open Second Output",
+            Self::AddOutputWindow => "New Stage Window",
             Self::SpawnTerminal => "New Terminal",
             Self::SplitTerminalVertical => "Split Terminal Right (Vertical)",
             Self::SplitTerminalHorizontal => "Split Terminal Down (Horizontal)",
@@ -284,10 +292,14 @@ impl KeybindAction {
             Self::FocusRight => "Move keyboard focus to the neighbor on the right",
             Self::FocusUp => "Move keyboard focus to the window or workspace above",
             Self::FocusDown => "Move keyboard focus to the window or workspace below",
+            Self::FocusNextOutput => "Switch keyboard focus to the next Stage output window",
             Self::MoveLeft => "Move the focused window or column left",
             Self::MoveRight => "Move the focused window or column right",
             Self::MoveUp => "Move the focused window up",
             Self::MoveDown => "Move the focused window down",
+            Self::MoveWindowToNextOutput => {
+                "Move the focused window to the next Stage output window"
+            }
             Self::PivotLeft => {
                 "Stack focused window into left neighbor or pivot stacked window left"
             }
@@ -361,11 +373,16 @@ impl KeybindAction {
     #[must_use]
     pub const fn group(self) -> &'static str {
         match self {
-            Self::FocusLeft | Self::FocusRight | Self::FocusUp | Self::FocusDown => "Navigation",
+            Self::FocusLeft
+            | Self::FocusRight
+            | Self::FocusUp
+            | Self::FocusDown
+            | Self::FocusNextOutput => "Navigation",
             Self::MoveLeft
             | Self::MoveRight
             | Self::MoveUp
             | Self::MoveDown
+            | Self::MoveWindowToNextOutput
             | Self::PivotLeft
             | Self::PivotRight
             | Self::ResizeLeft
@@ -422,10 +439,16 @@ impl KeybindAction {
             Self::FocusRight => HostKeyCommand::Wm(WmAction::FocusDir(Direction::Right)),
             Self::FocusUp => HostKeyCommand::Wm(WmAction::FocusDir(Direction::Up)),
             Self::FocusDown => HostKeyCommand::Wm(WmAction::FocusDir(Direction::Down)),
+            Self::FocusNextOutput => {
+                HostKeyCommand::Wm(WmAction::FocusNextOutput { forward: true })
+            }
             Self::MoveLeft => HostKeyCommand::Wm(WmAction::MoveDir(Direction::Left)),
             Self::MoveRight => HostKeyCommand::Wm(WmAction::MoveDir(Direction::Right)),
             Self::MoveUp => HostKeyCommand::Wm(WmAction::MoveDir(Direction::Up)),
             Self::MoveDown => HostKeyCommand::Wm(WmAction::MoveDir(Direction::Down)),
+            Self::MoveWindowToNextOutput => {
+                HostKeyCommand::Wm(WmAction::MoveFocusedToOutput { forward: true })
+            }
             Self::PivotLeft => HostKeyCommand::Wm(WmAction::PivotWindow { dir: Side::Left }),
             Self::PivotRight => HostKeyCommand::Wm(WmAction::PivotWindow { dir: Side::Right }),
             Self::ResizeLeft => HostKeyCommand::Wm(WmAction::ResizeFocusedCoupled {
@@ -507,10 +530,12 @@ impl KeybindAction {
             Self::FocusRight => (KeyCode::ArrowRight, false),
             Self::FocusUp => (KeyCode::ArrowUp, false),
             Self::FocusDown => (KeyCode::ArrowDown, false),
+            Self::FocusNextOutput => return None,
             Self::MoveLeft => (KeyCode::ArrowLeft, true),
             Self::MoveRight => (KeyCode::ArrowRight, true),
             Self::MoveUp => (KeyCode::ArrowUp, true),
             Self::MoveDown => (KeyCode::ArrowDown, true),
+            Self::MoveWindowToNextOutput => (KeyCode::KeyM, true),
             Self::PivotLeft => (KeyCode::BracketLeft, false),
             Self::PivotRight => (KeyCode::BracketRight, false),
             Self::ResizeLeft => {
@@ -591,7 +616,7 @@ impl KeybindAction {
             Self::ContentZoomIn => (KeyCode::Equal, false),
             Self::ContentZoomOut => (KeyCode::Minus, false),
             Self::ContentZoomReset => (KeyCode::Digit0, false),
-            Self::AddOutputWindow => (KeyCode::KeyO, true),
+            Self::AddOutputWindow => (KeyCode::KeyN, false),
             Self::SpawnTerminal => (KeyCode::KeyT, false),
             Self::SplitTerminalVertical => (KeyCode::KeyD, false),
             Self::SplitTerminalHorizontal => (KeyCode::KeyD, true),
@@ -650,8 +675,8 @@ impl KeybindAction {
                 Some(KeyChord::with_wm_mod(KeyCode::Space, wm_mod, false)),
                 None,
             ],
-            Self::SpawnTerminal => [
-                Some(KeyChord::with_wm_mod(KeyCode::KeyN, wm_mod, false)),
+            Self::AddOutputWindow => [
+                Some(KeyChord::with_wm_mod(KeyCode::KeyO, wm_mod, true)),
                 None,
             ],
             Self::ToggleDock => [

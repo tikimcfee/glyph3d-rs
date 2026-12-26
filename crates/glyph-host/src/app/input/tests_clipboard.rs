@@ -25,10 +25,12 @@ fn ui_text_chords_and_terminal_copy_clear_round_trip_through_clipboard() {
     app.clipboard = Some(HostClipboard::in_memory());
     app.wm.add_output("out-1", (1200.0, 800.0), 1.0);
 
+    let out_id = app.wm.seat.active_output.expect("active output");
+
     // 1. Open palette, type, copy, cut, paste (twice -> never deduplicated!), and clear.
     app.palette.open();
     let _ = app.palette.handle_text("hello");
-    app.handle_ui_text_chord(UiTextChord::Copy);
+    app.handle_ui_text_chord(out_id, UiTextChord::Copy);
     assert_eq!(
         app.clipboard
             .as_ref()
@@ -39,7 +41,7 @@ fn ui_text_chords_and_terminal_copy_clear_round_trip_through_clipboard() {
     );
     assert_eq!(app.palette.query_text(), "hello");
 
-    app.handle_ui_text_chord(UiTextChord::Cut);
+    app.handle_ui_text_chord(out_id, UiTextChord::Cut);
     assert_eq!(app.palette.query_text(), "");
     assert_eq!(
         app.clipboard
@@ -55,15 +57,15 @@ fn ui_text_chords_and_terminal_copy_clear_round_trip_through_clipboard() {
         .as_mut()
         .unwrap()
         .write_from_stage("alpha\nbeta".to_owned());
-    app.handle_ui_text_chord(UiTextChord::Paste);
+    app.handle_ui_text_chord(out_id, UiTextChord::Paste);
     assert!(app.drain_clipboard_reads());
     assert_eq!(app.palette.query_text(), "alpha beta");
 
-    app.handle_ui_text_chord(UiTextChord::Paste);
+    app.handle_ui_text_chord(out_id, UiTextChord::Paste);
     assert!(app.drain_clipboard_reads());
     assert_eq!(app.palette.query_text(), "alpha betaalpha beta");
 
-    app.handle_ui_text_chord(UiTextChord::ClearLine);
+    app.handle_ui_text_chord(out_id, UiTextChord::ClearLine);
     assert_eq!(app.palette.query_text(), "");
     app.palette.close();
 

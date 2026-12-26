@@ -64,7 +64,8 @@ fn wayland_frame_animations_rearm_post_present_and_keep_control_flow_wait() {
         app.screens.camera_needs_step(out_b),
         app.empty_cue_needs_step(out_b),
         app.output_has_animating_provider(out_b),
-        app.dock.is_scroll_animating()
+        app.dock_for(out_b)
+            .is_some_and(crate::dock::DockController::is_scroll_animating)
     );
 
     // Start a 2D Ortho fullscreen animation on WaylandFrame out_a (already focused).
@@ -379,18 +380,21 @@ fn render_time_animation_stepping_uses_real_vsync_dt_and_never_double_steps_mixe
         "dock GROUPS list must overflow viewport for real scroll test: {group_bounds:?}"
     );
 
-    // 2. Shared dock scroll across 240 Hz out_fast AND 60 Hz out_slow:
-    //    build an identical standalone reference DockController stepped once by total elapsed
-    //    time (opening 4.167 ms + 4 * 4.167 ms = 20.833 ms) to prove ZERO double-stepping
-    //    when out_fast renders 4 frames and out_slow renders at t = 16.667 ms!
+    // 2. Per-output dock scroll across 240 Hz out_fast AND 60 Hz out_slow:
+    //    starting a scroll ease on out_fast advances strictly on out_fast's 240 Hz timeline
+    //    matching a standalone reference DockController, never double-stepping when out_slow
+    //    renders, and leaving out_slow's own DockController completely idle & untouched.
     let t_scroll0 = t_prep_scroll + Duration::from_millis(50);
-    app.dock.start_hidden_scroll_ease_for_test(
-        group_bounds.content_height,
-        group_bounds.viewport_height,
-        4.0,
-        t_scroll0,
-    );
-    assert!(app.dock.is_scroll_animating());
+    app.dock_for_mut(out_fast)
+        .unwrap()
+        .start_hidden_scroll_ease_for_test(
+            group_bounds.content_height,
+            group_bounds.viewport_height,
+            4.0,
+            t_scroll0,
+        );
+    assert!(app.dock_for(out_fast).unwrap().is_scroll_animating());
+    assert!(!app.dock_for(out_slow).unwrap().is_scroll_animating());
 
     let mut reference_dock = crate::dock::DockController::default();
     reference_dock.start_hidden_scroll_ease_for_test(
@@ -401,12 +405,12 @@ fn render_time_animation_stepping_uses_real_vsync_dt_and_never_double_steps_mixe
     );
 
     // Frame 0 on out_fast at t_scroll0 (opening dt = interval_240), then simultaneous Frame 0
-    // on out_slow at the EXACT same instant t_scroll0 -> monotonic guard gives global_dt = 0.0!
+    // on out_slow at the EXACT same instant t_scroll0 -> out_slow leaves out_fast untouched.
     assert!(app
         .present_output_at_for_test(out_fast, t_scroll0)
         .is_some());
     let _ = reference_dock.step_scroll(interval_240.as_secs_f32());
-    let px_after_fast0 = app.dock.hidden_scroll_px();
+    let px_after_fast0 = app.dock_for(out_fast).unwrap().hidden_scroll_px();
     assert!(
         (px_after_fast0 - reference_dock.hidden_scroll_px()).abs() < 1e-4,
         "opening dock scroll frame must match reference: got {px_after_fast0}, ref {}",
@@ -416,36 +420,44 @@ fn render_time_animation_stepping_uses_real_vsync_dt_and_never_double_steps_mixe
         .present_output_at_for_test(out_slow, t_scroll0)
         .is_some());
     assert_eq!(
-        app.dock.hidden_scroll_px(),
+        app.dock_for(out_fast).unwrap().hidden_scroll_px(),
         px_after_fast0,
-        "rendering out_slow at same timestamp must NOT double-step shared dock scroll"
+        "rendering out_slow at same timestamp must NOT touch out_fast's dock scroll"
+    );
+    assert_eq!(
+        app.dock_for(out_slow).unwrap().hidden_scroll_px(),
+        0.0,
+        "out_slow's own dock scroll must remain isolated at 0.0"
     );
 
     // Advance 4 frames on 240 Hz out_fast (total +16.667 ms), then 1 frame on 60 Hz out_slow
-    // at t_scroll0 + 16.667 ms: out_slow draws the exact monotonic pose with ZERO double-step!
+    // at t_scroll0 + 16.667 ms: out_fast matches reference and out_slow remains untouched!
     for k in 1..=4u32 {
         let tk = t_scroll0 + interval_240 * k;
         assert!(app.present_output_at_for_test(out_fast, tk).is_some());
         let _ = reference_dock.step_scroll(interval_240.as_secs_f32());
     }
-    let px_before_slow = app.dock.hidden_scroll_px();
+    let px_before_slow = app.dock_for(out_fast).unwrap().hidden_scroll_px();
     let t_slow1 = t_scroll0 + interval_240 * 4;
     assert!(app.present_output_at_for_test(out_slow, t_slow1).is_some());
     assert_eq!(
-        app.dock.hidden_scroll_px(),
+        app.dock_for(out_fast).unwrap().hidden_scroll_px(),
         px_before_slow,
-        "60 Hz out_slow render at t_slow1 must NOT double-step shared dock scroll"
+        "60 Hz out_slow render at t_slow1 must NOT step out_fast's dock scroll"
     );
+    assert_eq!(app.dock_for(out_slow).unwrap().hidden_scroll_px(), 0.0);
     assert!(
-        (app.dock.hidden_scroll_px() - reference_dock.hidden_scroll_px()).abs() < 1e-3,
-        "mixed-rate shared dock scroll must equal single-timeline monotonic ease: got {}, ref {}",
-        app.dock.hidden_scroll_px(),
+        (app.dock_for(out_fast).unwrap().hidden_scroll_px() - reference_dock.hidden_scroll_px())
+            .abs()
+            < 1e-3,
+        "per-output dock scroll must equal single-timeline monotonic ease: got {}, ref {}",
+        app.dock_for(out_fast).unwrap().hidden_scroll_px(),
         reference_dock.hidden_scroll_px()
     );
 }
 
 #[test]
-fn mixed_rate_display_link_dock_scroll_settle_notifies_slower_sibling_output() {
+fn mixed_rate_display_link_per_output_dock_scroll_never_wakes_idle_sibling() {
     use crate::output_sync::{DisplayLinkState, OutputSyncMode};
 
     let dir = crate::app::control::tests::private_dir("mixed-rate-dl-dock-settle");
@@ -464,8 +476,7 @@ fn mixed_rate_display_link_dock_scroll_settle_notifies_slower_sibling_output() {
     app.sync_and_snap_camera(out_fast);
     app.sync_and_snap_camera(out_slow);
 
-    // Populate enough background windows so the shared dock GROUPS list overflows the
-    // viewport on both outputs (preserving real `build_hud_layers` scroll bounds).
+    // Populate enough background windows so the dock GROUPS list overflows on both outputs.
     let _ = open_waiting_terminal_on(
         &mut app,
         ws_fast,
@@ -501,6 +512,7 @@ fn mixed_rate_display_link_dock_scroll_settle_notifies_slower_sibling_output() {
 
     let origin = Instant::now();
     app.screens.set_test_media_origin(origin);
+    let _ = app.tick_frame(origin);
     assert!(app.output_has_expanded_dock(out_fast));
     assert!(app.output_has_expanded_dock(out_slow));
     assert!(app.present_output_at_for_test(out_fast, origin).is_some());
@@ -514,115 +526,73 @@ fn mixed_rate_display_link_dock_scroll_settle_notifies_slower_sibling_output() {
         "dock GROUPS list must overflow viewport: {group_bounds:?}"
     );
 
-    // Start a shared dock scroll ease at t = 1.000 s. Both 120 Hz and 60 Hz outputs present
-    // Frame 0 and transition DisplayLink Idle -> Active.
+    // Start a dock scroll ease ONLY on 120 Hz out_fast: out_fast transitions Idle -> Active
+    // while 60 Hz out_slow stays completely Idle (0 Hz, ZERO redraws!).
     let t0 = origin + Duration::from_secs(1);
-    app.dock.start_hidden_scroll_ease_for_test(
-        group_bounds.content_height,
-        group_bounds.viewport_height,
-        4.0,
-        t0,
-    );
-    assert!(app.dock.is_scroll_animating());
+    app.dock_for_mut(out_fast)
+        .unwrap()
+        .start_hidden_scroll_ease_for_test(
+            group_bounds.content_height,
+            group_bounds.viewport_height,
+            4.0,
+            t0,
+        );
+    assert!(app.dock_for(out_fast).unwrap().is_scroll_animating());
+    assert!(!app.dock_for(out_slow).unwrap().is_scroll_animating());
+    let req_slow_0 = app.screens.redraw_requests(out_slow);
     let _ = app.tick_frame(t0);
     assert!(app.present_output_at_for_test(out_fast, t0).is_some());
-    assert!(app.present_output_at_for_test(out_slow, t0).is_some());
     assert_eq!(
         app.screens.sync_state(out_fast).unwrap().dl_state,
         DisplayLinkState::Active
     );
     assert_eq!(
         app.screens.sync_state(out_slow).unwrap().dl_state,
-        DisplayLinkState::Active
-    );
-
-    // Drive 120 Hz VSyncs on out_fast (`t0 + k * 8.333 ms`) and offset 60 Hz VSyncs on
-    // out_slow (`t0 + 4 ms + m * 16.667 ms`, strictly interleaved between 120 Hz ticks)
-    // until out_fast snaps dock scroll to its final settled offset!
-    let mut slow_last_drawn_px = app.dock.hidden_scroll_px();
-    let mut next_fast = t0 + interval_120;
-    let mut next_slow = t0 + Duration::from_millis(4) + interval_60;
-    let mut settled_on_fast = false;
-    let mut req_slow_at_settle = 0;
-
-    for _ in 0..240 {
-        if next_fast <= next_slow {
-            let ts_fast = next_fast.duration_since(origin).as_secs_f64();
-            assert!(
-                app.handle_output_vsync_at(out_fast, ts_fast, 1.0 / 120.0, next_fast),
-                "120 Hz out_fast must draw while dock scroll is animating"
-            );
-            let req_slow_before = app.screens.redraw_requests(out_slow);
-            assert!(app
-                .present_output_at_for_test(out_fast, next_fast + Duration::from_micros(500))
-                .is_some());
-            assert_eq!(
-                app.screens.redraw_requests(out_slow),
-                req_slow_before,
-                "120 Hz dock step must coalesce onto Active 60 Hz DisplayLink with zero mid-interval redraw"
-            );
-            next_fast += interval_120;
-            if !app.dock.is_scroll_animating() {
-                settled_on_fast = true;
-                req_slow_at_settle = req_slow_before;
-                break;
-            }
-        } else {
-            let ts_slow = next_slow.duration_since(origin).as_secs_f64();
-            assert!(
-                app.handle_output_vsync_at(out_slow, ts_slow, 1.0 / 60.0, next_slow),
-                "60 Hz out_slow must draw while dock scroll is animating"
-            );
-            assert!(app
-                .present_output_at_for_test(out_slow, next_slow + Duration::from_micros(500))
-                .is_some());
-            slow_last_drawn_px = app.dock.hidden_scroll_px();
-            next_slow += interval_60;
-        }
-    }
-    assert!(
-        settled_on_fast,
-        "dock scroll must settle on 120 Hz out_fast between 60 Hz ticks"
-    );
-    let final_scroll_px = app.dock.hidden_scroll_px();
-    assert!(
-        final_scroll_px > slow_last_drawn_px,
-        "dock scroll must have moved past out_slow's last painted offset ({slow_last_drawn_px} -> {final_scroll_px})"
-    );
-    assert!(
-        !app.output_has_pending_animation(out_slow, next_slow),
-        "dock scroll is already settled before out_slow's next 60 Hz VSync"
-    );
-    let st_slow_before = app.screens.sync_state(out_slow).unwrap();
-    assert_eq!(st_slow_before.dl_state, DisplayLinkState::Active);
-    assert!(
-        st_slow_before.dl_dirty,
-        "120 Hz settle step must mark 60 Hz sibling dl_dirty so it paints the final settled dock offset"
-    );
-    assert_eq!(app.screens.redraw_requests(out_slow), req_slow_at_settle);
-
-    // Next 60 Hz VSync on out_slow MUST consume dl_dirty and draw the final settled frame
-    // instead of pausing Active -> Idle prematurely!
-    let ts_slow_final = next_slow.duration_since(origin).as_secs_f64();
-    assert!(
-        app.handle_output_vsync_at(out_slow, ts_slow_final, 1.0 / 60.0, next_slow),
-        "60 Hz out_slow must draw the final settled dock scroll frame on its next VSync"
+        DisplayLinkState::Idle,
+        "scrolling out_fast's dock must leave sibling out_slow DisplayLink Idle"
     );
     assert_eq!(
         app.screens.redraw_requests(out_slow),
-        req_slow_at_settle + 1
+        req_slow_0,
+        "scrolling out_fast's dock must trigger ZERO redraws on sibling out_slow"
     );
-    assert!(app
-        .present_output_at_for_test(out_slow, next_slow + Duration::from_micros(500))
-        .is_some());
-    assert_eq!(app.dock.hidden_scroll_px(), final_scroll_px);
 
-    // The following 60 Hz VSync (!dl_dirty && !output_animating) pauses out_slow cleanly (0 Hz).
-    let next_slow_idle = next_slow + interval_60;
-    let ts_slow_idle = next_slow_idle.duration_since(origin).as_secs_f64();
+    // Drive 120 Hz VSyncs on out_fast until settled; out_slow stays 0 Hz the entire time.
+    let mut next_fast = t0 + interval_120;
+    let mut settled_on_fast = false;
+    for _ in 0..240 {
+        let ts_fast = next_fast.duration_since(origin).as_secs_f64();
+        assert!(
+            app.handle_output_vsync_at(out_fast, ts_fast, 1.0 / 120.0, next_fast),
+            "120 Hz out_fast must draw while its own dock scroll is animating"
+        );
+        assert!(app
+            .present_output_at_for_test(out_fast, next_fast + Duration::from_micros(500))
+            .is_some());
+        assert_eq!(
+            app.screens.redraw_requests(out_slow),
+            req_slow_0,
+            "out_fast dock scroll frames must never wake sibling out_slow"
+        );
+        next_fast += interval_120;
+        if !app.dock_for(out_fast).unwrap().is_scroll_animating() {
+            settled_on_fast = true;
+            break;
+        }
+    }
+    assert!(settled_on_fast, "out_fast dock scroll must settle cleanly");
+    assert!(app.dock_for(out_fast).unwrap().hidden_scroll_px() > 0.0);
+    assert_eq!(app.dock_for(out_slow).unwrap().hidden_scroll_px(), 0.0);
+
+    // Next clean 120 Hz VSync pauses out_fast back to Idle (0 Hz).
+    let ts_fast_idle = next_fast.duration_since(origin).as_secs_f64();
     assert!(
-        !app.handle_output_vsync_at(out_slow, ts_slow_idle, 1.0 / 60.0, next_slow_idle),
-        "subsequent clean 60 Hz VSync must pause DisplayLink back to Idle (0 Hz)"
+        !app.handle_output_vsync_at(out_fast, ts_fast_idle, 1.0 / 120.0, next_fast),
+        "clean 120 Hz VSync after settle must pause out_fast back to Idle (0 Hz)"
+    );
+    assert_eq!(
+        app.screens.sync_state(out_fast).unwrap().dl_state,
+        DisplayLinkState::Idle
     );
     assert_eq!(
         app.screens.sync_state(out_slow).unwrap().dl_state,

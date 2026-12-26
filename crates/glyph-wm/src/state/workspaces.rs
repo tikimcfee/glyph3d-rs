@@ -29,6 +29,7 @@ impl WmState {
         let Some(removed_out) = self.outputs.remove(&output) else {
             return false;
         };
+        self.seat.output_focus.remove(&output);
         self.layer_cache.remove_output(output);
 
         // Drop all layer surfaces belonging to this output.
@@ -113,6 +114,7 @@ impl WmState {
                 self.workspaces.remove(&ws_id);
             }
             self.seat.active_output = None;
+            self.seat.output_focus.clear();
             focus_fx = self.update_focus_state(None);
         }
 
@@ -130,10 +132,10 @@ impl WmState {
             None => active_output_was_removed && target_out.is_some(),
         };
         if needs_focus_refresh {
-            let next_focus = target_out
-                .and_then(|o| self.outputs.get(&o))
-                .and_then(|o| self.workspaces.get(&o.active_workspace))
-                .and_then(Workspace::focus_target);
+            let next_focus = target_out.and_then(|o| self.focused_window_for_output(o));
+            if let (Some(out), Some(win)) = (target_out, next_focus) {
+                self.seat.output_focus.insert(out, win);
+            }
             focus_fx = self.update_focus_state(next_focus);
         }
         self.relayout_all();
@@ -343,6 +345,9 @@ impl WmState {
         let Some(output) = self.output_of(ws) else {
             return false;
         };
+        if self.seat.active_output != Some(output) {
+            self.snapshot_outgoing_output_focus();
+        }
         let Some(out) = self.outputs.get_mut(&output) else {
             return false;
         };
@@ -350,6 +355,14 @@ impl WmState {
         out.active_workspace = ws;
         self.seat.active_output = Some(output);
         let focus = self.workspaces.get(&ws).and_then(Workspace::focus_target);
+        match focus {
+            Some(win) => {
+                self.seat.output_focus.insert(output, win);
+            }
+            None => {
+                self.seat.output_focus.remove(&output);
+            }
+        }
         let focus_fx = self.update_focus_state(focus);
         if changed {
             self.effects.push(WmEffect::WorkspaceChanged {
@@ -362,6 +375,257 @@ impl WmState {
         self.relayout_all();
         self.push_effect_opt(focus_fx);
         true
+    }
+
+    /// Resolve which window should receive keyboard focus when `output` is focused:
+    /// 1. the current keyboard focus if it is live on `output`'s active workspace,
+    /// 2. `seat.output_focus[output]` if it is live on `output`'s active workspace,
+    /// 3. the newest live window in `seat.focus_history` on `output`'s active workspace,
+    /// 4. `workspaces[active_workspace].focus_target()` (`None` when the workspace is empty).
+    #[must_use]
+    pub fn focused_window_for_output(&self, output: OutputId) -> Option<WindowId> {
+        let active_ws = self.outputs.get(&output)?.active_workspace;
+        if let Some(current) = self.seat.keyboard_focus {
+            if self.windows.contains_key(&current)
+                && self.window_workspace.get(&current) == Some(&active_ws)
+            {
+                return Some(current);
+            }
+        }
+        if let Some(&remembered) = self.seat.output_focus.get(&output) {
+            if self.windows.contains_key(&remembered)
+                && self.window_workspace.get(&remembered) == Some(&active_ws)
+            {
+                return Some(remembered);
+            }
+        }
+        if let Some(&hist) = self.seat.focus_history.iter().rev().find(|&&wid| {
+            self.windows.contains_key(&wid) && self.window_workspace.get(&wid) == Some(&active_ws)
+        }) {
+            return Some(hist);
+        }
+        self.workspaces
+            .get(&active_ws)
+            .and_then(Workspace::focus_target)
+    }
+
+    /// Snapshot the currently keyboard-focused window into `seat.output_focus` for its hosting
+    /// output whenever it lives on that output's active workspace.
+    pub(super) fn snapshot_outgoing_output_focus(&mut self) {
+        let Some(win) = self.seat.keyboard_focus else {
+            return;
+        };
+        if !self.windows.contains_key(&win) {
+            return;
+        }
+        let Some(ws_id) = self.workspace_of(win) else {
+            return;
+        };
+        let Some(out_id) = self.output_of(ws_id) else {
+            return;
+        };
+        if self
+            .outputs
+            .get(&out_id)
+            .is_some_and(|out| out.active_workspace == ws_id)
+        {
+            self.seat.output_focus.insert(out_id, win);
+        }
+    }
+
+    /// Focus `output`, preserving the outgoing output's remembered focus and restoring `output`'s
+    /// remembered window (or `None` if `output`'s active workspace is empty).
+    pub fn focus_output(&mut self, output: OutputId) -> bool {
+        let Some(active_ws) = self.outputs.get(&output).map(|o| o.active_workspace) else {
+            return false;
+        };
+        self.snapshot_outgoing_output_focus();
+        let target_focus = self.focused_window_for_output(output);
+        let prev_output = self.seat.active_output;
+        self.seat.active_output = Some(output);
+        match target_focus {
+            Some(win) => {
+                self.seat.output_focus.insert(output, win);
+                if let Some(ws) = self.workspaces.get_mut(&active_ws) {
+                    if !ws.floating.contains(&win) {
+                        ws.layout.focus_window(win);
+                    }
+                }
+            }
+            None => {
+                self.seat.output_focus.remove(&output);
+            }
+        }
+        let focus_fx = self.update_focus_state(target_focus);
+        if focus_fx.is_some() {
+            self.relayout_all();
+            self.push_effect_opt(focus_fx);
+        } else if prev_output != Some(output) {
+            self.effects.push(WmEffect::Damage { output });
+        }
+        true
+    }
+
+    /// Cycle keyboard focus to the next (or previous) live output in deterministic `OutputId`
+    /// order.
+    pub fn focus_next_output(&mut self, forward: bool) -> bool {
+        let ids: Vec<OutputId> = self.outputs.keys().copied().collect();
+        if ids.is_empty() {
+            return false;
+        }
+        if ids.len() == 1 {
+            return if self.seat.active_output != Some(ids[0]) {
+                self.focus_output(ids[0])
+            } else {
+                false
+            };
+        }
+        let next = match self
+            .seat
+            .active_output
+            .and_then(|cur| ids.iter().position(|&id| id == cur))
+        {
+            Some(idx) if forward => ids[(idx + 1) % ids.len()],
+            Some(idx) => ids[(idx + ids.len() - 1) % ids.len()],
+            None => ids[0],
+        };
+        self.focus_output(next)
+    }
+
+    /// Move `id` onto `target_output`'s active workspace, preserving tiled vs floating (clamping
+    /// floating rects to `target_output`), updating both outputs' `output_focus` and view targets,
+    /// normalizing both workspaces, and focusing the moved window on `target_output`.
+    pub fn move_window_to_output(&mut self, id: WindowId, target_output: OutputId) -> bool {
+        if !self.windows.contains_key(&id) {
+            return false;
+        }
+        let Some(from_ws) = self.workspace_of(id) else {
+            return false;
+        };
+        let Some(from_out) = self.output_of(from_ws) else {
+            return false;
+        };
+        let Some(target_ws) = self.outputs.get(&target_output).map(|o| o.active_workspace) else {
+            return false;
+        };
+        if from_out == target_output {
+            return false;
+        }
+        self.snapshot_outgoing_output_focus();
+        let was_floating = self.is_floating_window(id);
+        let saved_float_rect = if was_floating {
+            self.windows.get(&id).and_then(|w| w.floating_rect)
+        } else {
+            None
+        };
+        self.resize_drag
+            .clear_if_any(|w| self.window_workspace.get(w) == Some(&from_ws));
+
+        self.detach_from_workspace(id, from_ws);
+
+        if was_floating {
+            let target_wa = self.working_area(target_output);
+            let target_out_size = self
+                .outputs
+                .get(&target_output)
+                .map_or((target_wa.width, target_wa.height), |o| o.logical_size);
+            let titlebar_height = self.titlebar_height;
+            if let Some(ws) = self.workspaces.get_mut(&target_ws) {
+                ws.floating.push(id);
+            }
+            if let Some(win) = self.windows.get_mut(&id) {
+                win.flags.floating = true;
+                let wanted = saved_float_rect.or(win.floating_rect);
+                let (raw_w, raw_h) = wanted.map_or_else(
+                    || {
+                        (
+                            win.bounds.width.min(target_wa.width * FLOAT_MAX_SHARE),
+                            win.bounds.height.min(target_wa.height * FLOAT_MAX_SHARE),
+                        )
+                    },
+                    |r| (r.width, r.height),
+                );
+                let (w, h) = Self::fit_floating_size(
+                    win.constraints,
+                    raw_w,
+                    raw_h,
+                    target_out_size,
+                    titlebar_height,
+                );
+                let (raw_x, raw_y) = wanted.map_or_else(
+                    || {
+                        let c = target_wa.center();
+                        (c.x - w / 2.0, c.y - h / 2.0)
+                    },
+                    |r| (r.x, r.y),
+                );
+                let (x, y) = Self::clamp_floating_origin(raw_x, raw_y, w, h, target_wa);
+                win.floating_rect = Some(Rect2D::new(x, y, w, h));
+            }
+        } else {
+            let to_input = self.layout_input(target_output);
+            if let Some(ws) = self.workspaces.get_mut(&target_ws) {
+                let near = ws.layout.active_window();
+                let vo = ws.target_view_offset;
+                ws.layout.insert_split_window(
+                    id,
+                    near,
+                    SplitPlacement::Default,
+                    to_input,
+                    vo,
+                    true,
+                );
+            }
+        }
+
+        self.window_workspace.insert(id, target_ws);
+        self.update_view_target(from_ws);
+        self.update_view_target(target_ws);
+
+        // Update both outputs' remembered focus now that `id` belongs to `target_ws`.
+        if self.seat.output_focus.get(&from_out) == Some(&id) {
+            self.seat.output_focus.remove(&from_out);
+        }
+        if let Some(next_from) = self.focused_window_for_output(from_out) {
+            self.seat.output_focus.insert(from_out, next_from);
+        } else {
+            self.seat.output_focus.remove(&from_out);
+        }
+        self.seat.output_focus.insert(target_output, id);
+
+        self.normalize_workspaces(from_out);
+        self.normalize_workspaces(target_output);
+        self.seat.active_output = Some(target_output);
+        let focus_fx = self.update_focus_state(Some(id));
+        self.relayout_all();
+        self.push_effect_opt(focus_fx);
+        true
+    }
+
+    /// Move the currently keyboard-focused window to the next (or previous) live output.
+    pub fn move_focused_to_output(&mut self, forward: bool) -> bool {
+        let Some(win_id) = self.seat.keyboard_focus else {
+            return false;
+        };
+        let Some(from_ws) = self.workspace_of(win_id) else {
+            return false;
+        };
+        let Some(from_out) = self.output_of(from_ws) else {
+            return false;
+        };
+        let ids: Vec<OutputId> = self.outputs.keys().copied().collect();
+        if ids.len() <= 1 {
+            return false;
+        }
+        let Some(idx) = ids.iter().position(|&id| id == from_out) else {
+            return false;
+        };
+        let next = if forward {
+            ids[(idx + 1) % ids.len()]
+        } else {
+            ids[(idx + ids.len() - 1) % ids.len()]
+        };
+        self.move_window_to_output(win_id, next)
     }
 
     /// Make `ws` its output's active workspace, leaving the focus alone. Whether it was not.

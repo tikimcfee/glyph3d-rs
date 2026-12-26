@@ -2,7 +2,7 @@
 //! terminals, File Viewer, User Guide, and zoomable surfaces, plus notice formatting and
 //! persisted override synchronization.
 
-use glyph_wm::{SurfaceId, WindowId};
+use glyph_wm::{OutputId, SurfaceId, WindowId};
 
 use crate::app::terminals::term_zoom_key;
 use crate::app::{StageApp, GUIDE_ZOOM_KEY, VIEWER_ZOOM_KEY};
@@ -124,13 +124,13 @@ fn format_doc_zoom_notice(name: &str, px: f32, base_px: f32, is_reset: bool) -> 
 }
 
 impl StageApp {
-    /// True when content zoom chords (`Super+= / - / 0`) should pass straight through to a
-    /// focused nested Wayland app rather than being intercepted by Stage.
-    pub(in crate::app) fn should_pass_zoom_to_wayland(&self) -> bool {
-        if self.zoom_blocked_by_chrome()
-            || self.viewer.is_open()
-            || self.guide.is_open()
-            || self.active_output_in_overview()
+    /// True when content zoom chords (`Super+= / - / 0`) arriving on `output_id` should pass
+    /// straight through to a focused nested Wayland app rather than being intercepted by Stage.
+    pub(in crate::app) fn should_pass_zoom_to_wayland_on(&self, output_id: OutputId) -> bool {
+        if self.zoom_blocked_by_chrome_on(output_id)
+            || self.viewer_open_on(output_id)
+            || self.guide_open_on(output_id)
+            || self.output_in_overview(output_id)
         {
             return false;
         }
@@ -142,18 +142,68 @@ impl StageApp {
             .is_some_and(|p| matches!(p, HostProvider::Wayland(_)))
     }
 
-    /// Apply a zoom action to the top-most eligible focused content pane following strict focus
-    /// safety:
-    /// 1. Any blocking chrome modal (`Settings`, `CommandPalette`, `SpawnModal`, `ContextMenu`,
-    ///    or focused UI text input) returns `None` (no-op; never scales a background pane).
-    /// 2. Open `FileViewer` modal -> zooms `FileViewer`.
-    /// 3. Open `Guide` modal -> zooms `Guide`.
-    /// 4. Overview active -> returns `None` (no-op).
+    /// True when content zoom chords (`Super+= / - / 0`) on the active output should pass
+    /// straight through to a focused nested Wayland app rather than being intercepted by Stage.
+    pub(in crate::app) fn should_pass_zoom_to_wayland(&self) -> bool {
+        match self.active_overlay_output() {
+            Some(out) => self.should_pass_zoom_to_wayland_on(out),
+            None => {
+                if self.zoom_blocked_by_chrome()
+                    || self.viewer.is_open()
+                    || self.guide.is_open()
+                    || self.active_output_in_overview()
+                {
+                    return false;
+                }
+                self.wm
+                    .seat
+                    .keyboard_focus
+                    .and_then(|win_id| self.wm.windows.get(&win_id))
+                    .and_then(|win| self.providers.get(&win.surface))
+                    .is_some_and(|p| matches!(p, HostProvider::Wayland(_)))
+            }
+        }
+    }
+
+    /// Apply a zoom action on `output_id` to the top-most eligible focused content pane following
+    /// strict per-output focus safety:
+    /// 1. Any blocking chrome modal open on `output_id` returns `None` (no-op; never scales a
+    ///    background pane, while modals on sibling outputs do NOT block `output_id`).
+    /// 2. `FileViewer` open on `output_id` -> zooms `FileViewer`.
+    /// 3. `Guide` open on `output_id` -> zooms `Guide`.
+    /// 4. Overview active on `output_id` -> returns `None` (no-op).
     /// 5. Focused zoomable WM window (e.g. `Terminal`) -> zooms that pane.
+    pub(in crate::app) fn dispatch_content_zoom_on(
+        &mut self,
+        output_id: OutputId,
+        action: ZoomAction,
+    ) -> Option<ZoomResult> {
+        if self.zoom_blocked_by_chrome_on(output_id) {
+            return None;
+        }
+        if self.viewer_open_on(output_id) {
+            return Some(self.apply_content_zoom_to_viewer(action, true));
+        }
+        if self.guide_open_on(output_id) {
+            return Some(self.apply_content_zoom_to_guide(action, true));
+        }
+        if self.output_in_overview(output_id) {
+            return None;
+        }
+        let win_id = self.wm.seat.keyboard_focus?;
+        let sid = self.wm.windows.get(&win_id).map(|w| w.surface)?;
+        self.apply_content_zoom_to_surface(win_id, sid, action, true)
+    }
+
+    /// Apply a zoom action on the active output.
+    #[cfg(test)]
     pub(in crate::app) fn dispatch_content_zoom(
         &mut self,
         action: ZoomAction,
     ) -> Option<ZoomResult> {
+        if let Some(out) = self.active_overlay_output() {
+            return self.dispatch_content_zoom_on(out, action);
+        }
         if self.zoom_blocked_by_chrome() {
             return None;
         }

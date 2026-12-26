@@ -56,7 +56,7 @@ fn live_hud_hit_resolves_card_local_hit_boxes_and_applies_effects() {
 
     // Applying bounded LiveEffects mutates notice, dock & projection cleanly.
     let before_proj = app.wm.projection;
-    let before_dock = app.dock.config().collapsed;
+    let before_dock = app.dock_config_for(out_id).collapsed;
     let summary = app.apply_live_effects(vec![
         LiveEffect::Notice {
             label: "arc widened".to_owned(),
@@ -73,7 +73,7 @@ fn live_hud_hit_resolves_card_local_hit_boxes_and_applies_effects() {
         Some(("arc widened".to_owned(), [0.3, 0.8, 0.9, 1.0]))
     );
     assert_ne!(app.wm.projection, before_proj);
-    assert_ne!(app.dock.config().collapsed, before_dock);
+    assert_ne!(app.dock_config_for(out_id).collapsed, before_dock);
 
     // Live guest HUD layer IDs are tagged so render_output excludes them from WM hit regions
     // (preventing guest hit IDs such as `close:7` from reaching `parse_hud_hit_action`).
@@ -178,6 +178,8 @@ fn phase2_micro_drain_delivers_zero_frame_ipc_and_caps_ping_pong_cycles() {
     let _guard = crate::live::runtime::lock_relax_test();
     let dir = private_dir("phase2-ipc");
     let mut app = test_app(&dir.0);
+    let out_id = *app.wm.outputs.keys().next().expect("output");
+    app.install_output_hud_layers(out_id);
     let _ = app.live.warm_up();
 
     // Program A sends IPC to Program B and toggles dock in the same event.
@@ -223,7 +225,7 @@ pub fn hud(st: &State, h: Host<LiveCtx>) {
 "#;
     assert!(app.live.load_or_replace("prog_a", prog_a).ok);
     assert!(app.live.load_or_replace("prog_b", prog_b).ok);
-    assert!(!app.dock.config().collapsed);
+    assert!(!app.dock_config_for(out_id).collapsed);
 
     // Trigger prog_a -> Phase 2 toggles dock AND delivers IPC to prog_b in the SAME frame!
     let snap = app.build_live_snapshot(None, 0.0);
@@ -234,7 +236,7 @@ pub fn hud(st: &State, h: Host<LiveCtx>) {
     let sum = app.reconcile_live_effects(vec![("prog_a".to_owned(), fx)]);
     assert!(!sum.capped);
     assert_eq!(sum.ipc_delivered, 1);
-    assert!(app.dock.config().collapsed);
+    assert!(app.dock_config_for(out_id).collapsed);
     assert_eq!(
         sum.last_reply.as_deref(),
         Some("prog_a:greet:from_a_same_frame|dock=true"),

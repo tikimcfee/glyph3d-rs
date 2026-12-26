@@ -75,7 +75,7 @@ impl StageApp {
                 self.drain_wm_effects();
             }
         }
-        let Some(facts) = self.context_facts(&target) else {
+        let Some(facts) = self.context_facts(output_id, &target) else {
             return;
         };
         self.close_context_menu();
@@ -111,10 +111,13 @@ impl StageApp {
     /// Re-reads the menu's target so its rows are current (a selection made, a kill armed or
     /// expired); closes it when the target is gone.
     pub(super) fn refresh_context_menu(&mut self) {
+        let Some(menu_output) = self.context_menu.output() else {
+            return;
+        };
         let Some(target) = self.context_menu.target().cloned() else {
             return;
         };
-        match self.context_facts(&target) {
+        match self.context_facts(menu_output, &target) {
             Some(facts) => self.context_menu.refresh(&facts),
             None => {
                 let _ = self.context_menu.close();
@@ -122,8 +125,35 @@ impl StageApp {
         }
     }
 
-    /// What the menu shows for `target`; `None` once it is gone.
-    fn context_facts(&self, target: &MenuTarget) -> Option<TargetFacts> {
+    /// Cross-output move targets for `window` when the context menu was opened on `menu_output`.
+    /// Empty in single-output mode (preserving identical menus).
+    fn move_targets_for_window(
+        &self,
+        menu_output: OutputId,
+        window: Option<WindowId>,
+    ) -> Vec<(OutputId, String)> {
+        if self.wm.outputs.len() <= 1 {
+            return Vec::new();
+        }
+        let Some(win_id) = window else {
+            return Vec::new();
+        };
+        let Some(win_output) = self.output_of_window(win_id) else {
+            return Vec::new();
+        };
+        if win_output != menu_output {
+            return vec![(menu_output, "Move Here".to_owned())];
+        }
+        self.wm
+            .outputs
+            .values()
+            .filter(|o| o.id != win_output)
+            .map(|o| (o.id, format!("Move to {}", o.name)))
+            .collect()
+    }
+
+    /// What the menu shows for `target` on `menu_output`; `None` once it is gone.
+    fn context_facts(&self, menu_output: OutputId, target: &MenuTarget) -> Option<TargetFacts> {
         let now = Instant::now();
         match target {
             MenuTarget::Window(win) | MenuTarget::DockWindow(win) => {
@@ -146,6 +176,7 @@ impl StageApp {
                     kill_armed: self.kill_arm.armed_target(now)
                         == Some(&self.window_kill_target(*win)),
                     from_dock: matches!(target, MenuTarget::DockWindow(_)),
+                    move_targets: self.move_targets_for_window(menu_output, Some(*win)),
                 })
             }
             MenuTarget::DockTerminal(key) => {
@@ -177,6 +208,7 @@ impl StageApp {
                     kill_armed: self.kill_arm.armed_target(now)
                         == Some(&ArmedKillTarget::Terminal(group, id)),
                     from_dock: true,
+                    move_targets: self.move_targets_for_window(menu_output, window),
                 })
             }
         }
@@ -375,6 +407,14 @@ impl StageApp {
                     self.attach_hidden_terminal(&format!("{}/{id}", group_key(&group)));
                 }
             }
+            MenuAction::MoveToOutput(target_out) => {
+                if let Some(win) = window {
+                    self.dispatch_wm_action(WmAction::MoveWindowToOutput {
+                        window: win,
+                        output: target_out,
+                    });
+                }
+            }
             MenuAction::CloseWindow => {
                 if let Some(win) = window {
                     self.dispatch_wm_action(WmAction::CloseWindow(win));
@@ -408,6 +448,7 @@ impl StageApp {
             key: format!("{}/{id}", group_key(group)),
             current,
         });
+        self.modal_outputs.palette = Some(output_id);
         self.screens.mark_redraw_all();
     }
 

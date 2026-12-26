@@ -264,10 +264,18 @@ impl StageApp {
                     self.on_output_resized(wid, new_size, None);
                 }
             }
-            WindowEvent::Moved(_) => {
+            WindowEvent::Moved(pos) => {
                 self.screens.refresh_output_rate(output_id);
                 if self.screens.reapply_traffic_lights_for_output(output_id) {
                     self.screens.mark_redraw(output_id);
+                }
+                let next_pos = (pos.x, pos.y);
+                let moved = self
+                    .outputs
+                    .get_mut(&output_id)
+                    .is_some_and(|out| out.outer_position.replace(next_pos) != Some(next_pos));
+                if moved {
+                    self.mark_state_dirty();
                 }
                 self.sync_provider_output_state();
             }
@@ -286,8 +294,10 @@ impl StageApp {
             }
             WindowEvent::ModifiersChanged(new_mods) => {
                 self.modifiers.on_modifiers_changed(new_mods.state());
-                if self.settings.handle_modifiers(self.modifiers.modifiers()) {
-                    self.screens.mark_redraw_all();
+                if self.settings_open_on(output_id)
+                    && self.settings.handle_modifiers(self.modifiers.modifiers())
+                {
+                    self.screens.mark_redraw(output_id);
                 }
                 self.refresh_hovered_terminal_link_from_cursor();
             }
@@ -334,10 +344,24 @@ impl StageApp {
             self.save_state_now();
             self.shutting_down = true;
         }
+        let closed_had_os_focus = self
+            .screens
+            .output_for_window(window_id)
+            .is_some_and(|out| self.app_os_focused_output == Some(out));
         if let Some(closed_out) = self.screens.close_window(window_id) {
             self.forget_output(closed_out);
             if !closing_last {
                 self.mark_state_dirty();
+                if closed_had_os_focus {
+                    if let Some(surviving) = self
+                        .wm
+                        .seat
+                        .active_output
+                        .or_else(|| self.screens.output_ids().first().copied())
+                    {
+                        self.screens.focus_output_window(surviving);
+                    }
+                }
             }
             self.drain_wm_effects();
         }
@@ -362,8 +386,11 @@ impl StageApp {
         }
     }
 
-    fn on_focus_gained(&mut self, output_id: OutputId) {
-        self.wm.seat.active_output = Some(output_id);
+    pub(super) fn on_focus_gained(&mut self, output_id: OutputId) {
+        self.app_os_focused_output = Some(output_id);
+        let prev_focus = self.wm.seat.keyboard_focus;
+        self.wm.dispatch(WmAction::FocusOutput(output_id));
+        self.drain_wm_effects();
         if self.screens.reapply_traffic_lights_for_output(output_id) {
             self.screens.mark_redraw(output_id);
         }
@@ -373,51 +400,77 @@ impl StageApp {
         if let Some(cb) = self.clipboard.as_ref() {
             cb.request_host_sync();
         }
-        self.send_focus_to_focused_window(true);
+        // Only send Focus(true) explicitly when keyboard_focus did not change (e.g. returning from
+        // an external OS app), preventing duplicate Focus(true) after FocusChanged already sent it.
+        if self.wm.seat.keyboard_focus == prev_focus {
+            self.send_focus_to_focused_window(true);
+        }
     }
 
-    /// Losing focus ends every hold: keys, drags, captures and hover.
-    fn on_focus_lost(&mut self, output_id: OutputId) {
-        self.modifiers.clear();
-        self.swallowed_keys.clear();
-        self.key_press_window.clear();
-        self.left_mouse_down = false;
-        self.link_click_captured = false;
-        self.context_capture = None;
-        self.close_context_menu();
-        self.perf_hud_pointer_captured = false;
-        self.empty_cue_pointer_captured = false;
-        self.template_pointer_captured = false;
-        self.live_pointer_captured = false;
-        self.world_field.clear_input();
+    /// Losing focus ends every hold on `output_id`, and clears global app-level focus/keys ONLY
+    /// when `output_id` is still the OS-focused Stage window (preventing an out-of-order
+    /// `Focused(false)` on Window 1 from clobbering a newly focused Window 2).
+    pub(super) fn on_focus_lost(&mut self, output_id: OutputId) {
+        if self.context_menu.output() == Some(output_id) {
+            self.context_capture = None;
+            self.close_context_menu();
+        }
         if self.pointer_output == Some(output_id) {
             self.pointer_output = None;
+            self.leave_hover();
         }
-        self.alt_orbit_drag = None;
-        let _ = self.cancel_window_drag();
-        let (_, dock_committed) = self.dock.clear_interaction();
+        if self
+            .hovered_link
+            .as_ref()
+            .is_some_and(|h| h.output_id == output_id)
+        {
+            self.clear_hovered_terminal_link();
+        }
+        if self.alt_orbit_drag.is_some_and(|(o, _)| o == output_id) {
+            self.alt_orbit_drag = None;
+        }
+        if self.drag.active_output() == Some(output_id) {
+            let _ = self.cancel_window_drag();
+        }
+        let (_, dock_committed) = self.dock_for_mut(output_id).map_or(
+            (false, false),
+            crate::dock::DockController::clear_interaction,
+        );
         if dock_committed {
-            self.commit_dock_config();
+            self.commit_dock_config_for(output_id);
             self.drain_wm_effects();
         }
-        if self.kill_arm.cancel() {
-            self.screens.mark_redraw_all();
+        if self.settings_open_on(output_id) && self.settings.on_blur() {
+            self.screens.mark_redraw(output_id);
         }
-        if self.settings.on_blur() {
-            self.screens.mark_redraw_all();
+        if self.guide_open_on(output_id) && self.guide.on_blur() {
+            self.screens.mark_redraw(output_id);
         }
-        if self.guide.on_blur() {
-            self.screens.mark_redraw_all();
+        if self.viewer_open_on(output_id) && self.viewer.on_blur() {
+            self.screens.mark_redraw(output_id);
         }
-        if self.viewer.on_blur() {
-            self.screens.mark_redraw_all();
-        }
-        self.clear_hovered_terminal_link();
         self.set_output_cursor(output_id, CursorIcon::Default);
-        self.wayland.release_all_keys();
-        self.leave_hover();
-        self.send_focus_to_focused_window(false);
-        self.sync_macos_option_as_alt();
+
+        if self.app_os_focused_output == Some(output_id) {
+            self.app_os_focused_output = None;
+            self.modifiers.clear();
+            self.swallowed_keys.clear();
+            self.key_press_window.clear();
+            self.left_mouse_down = false;
+            self.link_click_captured = false;
+            self.perf_hud_pointer_captured = false;
+            self.empty_cue_pointer_captured = false;
+            self.template_pointer_captured = false;
+            self.live_pointer_captured = false;
+            self.spawn_modal_pointer_captured = false;
+            self.world_field.clear_input();
+            if self.kill_arm.cancel() {
+                self.screens.mark_redraw_all();
+            }
+            self.wayland.release_all_keys();
+            self.send_focus_to_focused_window(false);
+            self.sync_macos_option_as_alt();
+        }
     }
 
     /// A resize or scale change: the swapchain, the WM, the dock layers, every provider and the
@@ -487,7 +540,10 @@ impl StageApp {
             scale_factor: scale,
         });
         let _ = self.wm.snap_views_for_output(out_id);
-        self.sync_dock_layers_all();
+        self.sync_dock_layer_for_output(out_id);
+        if !logical_unchanged {
+            self.mark_state_dirty();
+        }
         self.sync_provider_output_state();
         self.wayland.set_output_scale(f64::from(scale));
         // Snap `WindowAnimator` bounds for this output immediately so slabs track the OS swapchain

@@ -299,7 +299,7 @@ impl StageApp {
     /// Whether `output_id` currently displays an expanded Dock sidebar (the collapsed edge
     /// pull-tab renders only `has_notice`, never window titles, urgency, or lists).
     pub(in crate::app) fn output_has_expanded_dock(&self, output_id: OutputId) -> bool {
-        if self.dock.config().collapsed {
+        if self.dock_config_for(output_id).collapsed {
             return false;
         }
         match self.outputs.get(&output_id) {
@@ -314,7 +314,7 @@ impl StageApp {
 
     /// Whether `output_id` currently displays its Minimap overlay.
     fn output_has_visible_minimap(&self, output_id: OutputId) -> bool {
-        if !self.dock.config().minimap_visible {
+        if !self.dock_config_for(output_id).minimap_visible {
             return false;
         }
         match self.outputs.get(&output_id) {
@@ -327,16 +327,23 @@ impl StageApp {
         }
     }
 
-    /// Whether the dock `GROUPS` machine section hosting `target` is currently folded.
-    fn terminal_machine_collapsed(&self, target: &term_session::Target) -> bool {
+    /// Whether the dock `GROUPS` machine section hosting `target` is currently folded on
+    /// `output_id`.
+    fn terminal_machine_collapsed(
+        &self,
+        output_id: OutputId,
+        target: &term_session::Target,
+    ) -> bool {
         match target {
-            term_session::Target::BusStream { host, .. } => self.dock.is_machine_collapsed(host),
+            term_session::Target::BusStream { host, .. } => {
+                self.is_machine_collapsed_for(Some(output_id), host)
+            }
             _ => {
                 let local_name = self
                     .local_host_name()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "local".to_owned());
-                self.dock.is_machine_collapsed(&local_name)
+                self.is_machine_collapsed_for(Some(output_id), &local_name)
             }
         }
     }
@@ -345,10 +352,14 @@ impl StageApp {
     /// machine section is collapsed; their displayed title reads `win.title` only when not
     /// listed in `terms.snapshot` (otherwise `TermInfo.label`/`title`), while `urgent` always
     /// highlights the row border/bar.
-    fn terminal_dock_meta_visibility(&self, surface: SurfaceId) -> TerminalDockMetaVisibility {
+    fn terminal_dock_meta_visibility(
+        &self,
+        output_id: OutputId,
+        surface: SurfaceId,
+    ) -> TerminalDockMetaVisibility {
         match self.providers.get(&surface) {
             Some(HostProvider::Terminal(term)) => {
-                let machine_open = !self.terminal_machine_collapsed(term.target());
+                let machine_open = !self.terminal_machine_collapsed(output_id, term.target());
                 let listed_in_snapshot = self
                     .terms
                     .terminals_of(term.target())
@@ -394,16 +405,19 @@ impl StageApp {
                     .into_iter()
                     .any(|sib| self.wm.window_shown(sib)));
         let is_focused = self.wm.seat.keyboard_focus == Some(win_id);
-        let workspace_tab = self.dock.active_tab() == DockTab::Workspace;
         let has_live_render = self.has_live_render_work();
         let active_overlay_out = self.active_overlay_output();
-        let term_dock = self.terminal_dock_meta_visibility(surface);
 
         let all_outputs: Vec<OutputId> = self.wm.outputs.keys().copied().collect();
         let mut marked_any = false;
         for out_id in all_outputs {
             let is_owner = owner_out == Some(out_id);
             let expanded_dock = self.output_has_expanded_dock(out_id);
+            let workspace_tab = self
+                .dock_for(out_id)
+                .map_or(DockTab::Workspace, crate::dock::DockController::active_tab)
+                == DockTab::Workspace;
+            let term_dock = self.terminal_dock_meta_visibility(out_id, surface);
 
             let shown_on_owner = is_owner
                 && (tab_title_shown || (win_shown && (urgent_changed || constraints_changed)));

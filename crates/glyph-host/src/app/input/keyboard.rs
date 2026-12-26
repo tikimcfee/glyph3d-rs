@@ -93,34 +93,36 @@ impl StageApp {
         output_id: OutputId,
         text: String,
     ) {
-        // The context menu is modal: composed text never reaches the window under it.
-        if text.is_empty() || self.context_menu.is_open() {
+        // The context menu is modal on its output: composed text never reaches windows under it.
+        if text.is_empty()
+            || (self.context_menu.is_open() && self.context_menu.output() == Some(output_id))
+        {
             return;
         }
-        if self.palette.is_open() {
+        if self.palette_open_on(output_id) {
             let outcome = self.palette.handle_text(&text);
             self.apply_palette_outcome(event_loop, output_id, outcome);
             return;
         }
-        if self.spawn_modal.is_open() {
+        if self.spawn_modal_open_on(output_id) {
             let outcome = self.spawn_modal.insert_text(&text);
             self.apply_spawn_modal_outcome(outcome);
             return;
         }
-        if self.viewer.is_search_focused() {
+        if self.viewer_open_on(output_id) && self.viewer.is_search_focused() {
             let outcome = self.viewer.handle_text(&text);
-            self.apply_viewer_outcome(outcome);
+            self.apply_viewer_outcome(output_id, outcome);
             return;
         }
-        if self.guide.is_search_focused() {
+        if self.guide_open_on(output_id) && self.guide.is_search_focused() {
             let outcome = self.guide.handle_text(&text);
-            self.apply_guide_outcome(outcome);
+            self.apply_guide_outcome(output_id, outcome);
             return;
         }
-        if self.settings.is_recording() {
+        if self.settings_open_on(output_id) && self.settings.is_recording() {
             return;
         }
-        if self.settings.is_open() {
+        if self.settings_open_on(output_id) {
             let outcome = self.settings.handle_text(&text);
             self.apply_settings_outcome(outcome);
             return;
@@ -142,7 +144,7 @@ impl StageApp {
         if code.is_some_and(crate::keybinds::is_modifier_keycode) {
             self.refresh_hovered_terminal_link_from_cursor();
         }
-        let view = self.build_key_view(event, code, pressed, mods);
+        let view = self.build_key_view(output_id, event, code, pressed, mods);
         let (route, dismiss_notice) = route_key(&view);
         if dismiss_notice {
             self.dismiss_transient_notice_on_user_action();
@@ -165,52 +167,66 @@ impl StageApp {
         self.sync_macos_option_as_alt();
     }
 
-    fn build_key_view(
+    pub(super) fn build_key_view(
         &self,
+        output_id: OutputId,
         event: &KeyEvent,
         code: Option<KeyCode>,
         pressed: bool,
         mods: Modifiers,
     ) -> KeyView {
-        let viewer_blocked_by_other_search = !self.viewer.is_search_focused()
-            && (self.guide.is_search_focused() || self.settings.is_search_focused());
-        let guide_blocked_by_settings_search =
-            !self.guide.is_search_focused() && self.settings.is_search_focused();
-        let ui_text_focused = self.active_ui_text_target().is_some();
+        let palette_open = self.palette_open_on(output_id);
+        let spawn_modal_open = self.spawn_modal_open_on(output_id);
+        let viewer_open = self.viewer_open_on(output_id);
+        let guide_open = self.guide_open_on(output_id);
+        let settings_open = self.settings_open_on(output_id);
+        let viewer_search = viewer_open && self.viewer.is_search_focused();
+        let guide_search = guide_open && self.guide.is_search_focused();
+        let settings_search = settings_open && self.settings.is_search_focused();
+        let viewer_blocked_by_other_search = !viewer_search && (guide_search || settings_search);
+        let guide_blocked_by_settings_search = !guide_search && settings_search;
+        let ui_text_focused = self.active_ui_text_target_on(output_id).is_some();
         let looked_up = code.and_then(|c| self.keybinds.lookup_command(c, mods));
-        let keybind = looked_up.filter(|cmd| self.should_intercept_keybind(cmd, ui_text_focused));
+        let keybind = looked_up
+            .filter(|cmd| self.should_intercept_keybind_on(output_id, cmd, ui_text_focused));
         KeyView {
             pressed,
             repeat: event.repeat,
             code,
             mods,
             swallowed: code.is_some_and(|c| self.swallowed_keys.contains(&c)),
-            palette_open: self.palette.is_open(),
-            spawn_modal_open: self.spawn_modal.is_open(),
-            rename_open: self.palette.rename_prompt().is_some(),
-            context_menu_open: self.context_menu.is_open(),
-            viewer_open: self.viewer.is_open(),
-            viewer_key: !viewer_blocked_by_other_search
+            palette_open,
+            spawn_modal_open,
+            rename_open: palette_open && self.palette.rename_prompt().is_some(),
+            context_menu_open: self.context_menu.is_open()
+                && self.context_menu.output() == Some(output_id),
+            viewer_open,
+            viewer_key: viewer_open
+                && !viewer_blocked_by_other_search
                 && self
                     .viewer
                     .handles_key(code, &event.logical_key, event.text.as_deref(), mods),
-            guide_open: self.guide.is_open(),
-            guide_key: !guide_blocked_by_settings_search
+            guide_open,
+            guide_key: guide_open
+                && !guide_blocked_by_settings_search
                 && self
                     .guide
                     .handles_key(code, &event.logical_key, event.text.as_deref(), mods),
-            settings_open: self.settings.is_open(),
-            settings_recording: self.settings.is_recording(),
-            settings_editing_text: self.settings.is_editing_text(),
-            settings_search_key: self.settings.handles_search_key(
-                code,
-                &event.logical_key,
-                event.text.as_deref(),
-                mods,
-            ),
+            settings_open,
+            settings_recording: settings_open && self.settings.is_recording(),
+            settings_editing_text: settings_open && self.settings.is_editing_text(),
+            settings_search_key: settings_open
+                && self.settings.handles_search_key(
+                    code,
+                    &event.logical_key,
+                    event.text.as_deref(),
+                    mods,
+                ),
             ui_text_focused,
             kill_armed: self.kill_arm.is_active(Instant::now()),
-            dock_dragging: self.dock.is_dragging(),
+            dock_dragging: self
+                .dock_for(output_id)
+                .is_some_and(crate::dock::DockController::is_dragging),
             window_dragging: self.drag.is_active(),
             keybind,
             focus_moved_since_press: code
@@ -250,7 +266,7 @@ impl StageApp {
             }
             KeyRoute::UiTextEdit(chord) => {
                 if pressed {
-                    self.handle_ui_text_chord(chord);
+                    self.handle_ui_text_chord(output_id, chord);
                 }
             }
             KeyRoute::ViewerEscape | KeyRoute::Viewer => {
@@ -273,12 +289,15 @@ impl StageApp {
                 self.screens.mark_redraw_all();
             }
             KeyRoute::CancelDockDrag => {
-                if self.dock.cancel_drag_revert() {
-                    self.sync_dock_layers_all();
+                if self
+                    .dock_for_mut(output_id)
+                    .is_some_and(crate::dock::DockController::cancel_drag_revert)
+                {
+                    self.sync_dock_layer_for_output(output_id);
                     self.drain_wm_effects();
                 }
                 self.set_output_cursor(output_id, CursorIcon::Default);
-                self.screens.mark_redraw_all();
+                self.screens.mark_redraw(output_id);
             }
             KeyRoute::CancelWindowDrag => {
                 let _ = self.cancel_window_drag();
@@ -368,7 +387,7 @@ impl StageApp {
             viewport,
             &self.live_config.theme,
         );
-        self.apply_viewer_outcome(outcome);
+        self.apply_viewer_outcome(output_id, outcome);
     }
 
     /// Hand a key press to the floating Guide window.
@@ -386,7 +405,7 @@ impl StageApp {
             viewport,
             &self.live_config.theme,
         );
-        self.apply_guide_outcome(outcome);
+        self.apply_guide_outcome(output_id, outcome);
     }
 
     /// Hand a key to the Settings window as a press (`pressed`) or release.

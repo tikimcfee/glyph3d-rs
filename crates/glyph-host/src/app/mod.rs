@@ -17,6 +17,8 @@ mod links;
 mod live;
 #[cfg(test)]
 mod media_tests;
+#[cfg(test)]
+mod multi_output_tests;
 mod output;
 mod plugins;
 mod remote_stream;
@@ -30,7 +32,7 @@ mod terminals;
 mod wayland;
 mod world;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -149,6 +151,16 @@ pub(super) const VIEWER_ZOOM_KEY: &str = "viewer";
 /// Persistence key in [`StageStateFile::pane_font_sizes`] for the User Guide window.
 pub(super) const GUIDE_ZOOM_KEY: &str = "guide";
 
+/// Which output owns each single-instance floating modal/overlay while it is open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ModalOutputs {
+    pub(super) palette: Option<OutputId>,
+    pub(super) settings: Option<OutputId>,
+    pub(super) guide: Option<OutputId>,
+    pub(super) viewer: Option<OutputId>,
+    pub(super) spawn_modal: Option<OutputId>,
+}
+
 /// Top-level `glyph-host` multi-output compositor application.
 pub struct StageApp {
     opts: StageOptions,
@@ -168,7 +180,10 @@ pub struct StageApp {
     wm: WmState,
     animator: WindowAnimator,
     drag: DragController,
-    dock: DockController,
+    /// Seed group folds for newly opened outputs (mirrored from primary output).
+    default_dock_folds: BTreeMap<String, bool>,
+    /// Seed collapsed machine sections for newly opened outputs (mirrored from primary output).
+    default_dock_machine_folds: BTreeSet<String>,
     kill_arm: ArmedKillState,
     autosave: StateAutosave,
     state_path: PathBuf,
@@ -237,10 +252,6 @@ pub struct StageApp {
     last_providers_phase_ms: f64,
     prev_control_flow_poll: bool,
     had_window_event: bool,
-    /// Monotonic timestamp of the last shared/global UI animation step (dock / overlay scroll)
-    /// so mixed-rate multi-output renders advance shared animations once per elapsed interval
-    /// with zero double-stepping.
-    last_global_anim_step: Option<Instant>,
     /// Last synced `TextRenderConfig` bits (`[gamma, softness, font_weight]`) to skip redundant
     /// `shared_atlas` mutex locks when compose text config has not changed.
     last_text_render_cfg: Option<[u32; 3]>,
@@ -288,6 +299,12 @@ pub struct StageApp {
     spawn_modal: SpawnModalWindow,
     spawn_modal_layer: LayerSurfaceId,
     spawn_modal_pointer_captured: bool,
+    /// Per-modal anchor output so an open modal stays bound to its opening output across
+    /// multi-window focus switches.
+    modal_outputs: ModalOutputs,
+    /// Which Stage OS window currently holds OS keyboard focus (`None` while another OS app is
+    /// focused or before the first `Focused(true)` event).
+    app_os_focused_output: Option<OutputId>,
     pending_agent_spawns: HashMap<u64, PendingAgentSpawn>,
     hovered_link: Option<links::HoveredTerminalLink>,
     hovered_link_gen: u64,
@@ -398,7 +415,8 @@ impl StageApp {
             wm,
             animator: WindowAnimator::new(),
             drag: DragController::new(),
-            dock: DockController::default(),
+            default_dock_folds: BTreeMap::new(),
+            default_dock_machine_folds: BTreeSet::new(),
             kill_arm: ArmedKillState::new(),
             autosave: StateAutosave::new(),
             state_path,
@@ -446,7 +464,6 @@ impl StageApp {
             last_providers_phase_ms: 0.0,
             prev_control_flow_poll: false,
             had_window_event: false,
-            last_global_anim_step: None,
             last_text_render_cfg: None,
             last_font_family: None,
             atlas_rebuild_held: false,
@@ -477,6 +494,8 @@ impl StageApp {
             spawn_modal: SpawnModalWindow::new(),
             spawn_modal_layer: LayerSurfaceId(u64::MAX - 7),
             spawn_modal_pointer_captured: false,
+            modal_outputs: ModalOutputs::default(),
+            app_os_focused_output: None,
             pending_agent_spawns: HashMap::new(),
             hovered_link: None,
             hovered_link_gen: 0,
@@ -557,28 +576,171 @@ impl StageApp {
             .unwrap_or(crate::providers::terminal::DEFAULT_FONT_ASPECT)
     }
 
+    /// Primary output (lowest live [`OutputId`], i.e. the first opened window unless closed).
+    pub(super) fn primary_output_id(&self) -> Option<OutputId> {
+        self.wm.outputs.keys().next().copied()
+    }
+
+    /// Borrow `output_id`'s per-output [`DockController`].
+    pub(super) fn dock_for(&self, output_id: OutputId) -> Option<&DockController> {
+        self.outputs.get(&output_id).map(|o| &o.dock)
+    }
+
+    /// Mutably borrow `output_id`'s per-output [`DockController`].
+    pub(super) fn dock_for_mut(&mut self, output_id: OutputId) -> Option<&mut DockController> {
+        self.outputs.get_mut(&output_id).map(|o| &mut o.dock)
+    }
+
+    /// Effective [`crate::dock::DockConfig`] for `output_id`, falling back to
+    /// `&self.live_config.dock` when `output_id` has no installed HUD state yet.
+    pub(super) fn dock_config_for(&self, output_id: OutputId) -> &crate::dock::DockConfig {
+        self.outputs
+            .get(&output_id)
+            .map_or(&self.live_config.dock, |o| o.dock.config())
+    }
+
+    /// Whether machine section `host` is collapsed in `output_id`'s dock `GROUPS` tree (falling
+    /// back to `default_dock_machine_folds` when `output_id` has no installed dock controller).
+    pub(super) fn is_machine_collapsed_for(&self, output_id: Option<OutputId>, host: &str) -> bool {
+        if let Some(dock) = output_id.and_then(|id| self.dock_for(id)) {
+            dock.is_machine_collapsed(host)
+        } else {
+            let key = host.trim().to_ascii_lowercase();
+            self.default_dock_machine_folds.contains(&key)
+        }
+    }
+
+    fn resolve_modal_owner(&self, owner: Option<OutputId>) -> Option<OutputId> {
+        owner
+            .or_else(|| self.active_overlay_output())
+            .filter(|id| self.wm.outputs.contains_key(id))
+    }
+
+    pub(super) fn palette_owner(&self) -> Option<OutputId> {
+        self.palette
+            .is_open()
+            .then(|| self.resolve_modal_owner(self.modal_outputs.palette))
+            .flatten()
+    }
+
+    pub(super) fn settings_owner(&self) -> Option<OutputId> {
+        self.settings
+            .is_open()
+            .then(|| self.resolve_modal_owner(self.modal_outputs.settings))
+            .flatten()
+    }
+
+    pub(super) fn guide_owner(&self) -> Option<OutputId> {
+        self.guide
+            .is_open()
+            .then(|| self.resolve_modal_owner(self.modal_outputs.guide))
+            .flatten()
+    }
+
+    pub(super) fn viewer_owner(&self) -> Option<OutputId> {
+        self.viewer
+            .is_open()
+            .then(|| self.resolve_modal_owner(self.modal_outputs.viewer))
+            .flatten()
+    }
+
+    pub(super) fn spawn_modal_owner(&self) -> Option<OutputId> {
+        self.spawn_modal
+            .is_open()
+            .then(|| self.resolve_modal_owner(self.modal_outputs.spawn_modal))
+            .flatten()
+    }
+
+    pub(super) fn palette_open_on(&self, output_id: OutputId) -> bool {
+        self.palette_owner() == Some(output_id)
+    }
+
+    pub(super) fn settings_open_on(&self, output_id: OutputId) -> bool {
+        self.settings_owner() == Some(output_id)
+    }
+
+    pub(super) fn guide_open_on(&self, output_id: OutputId) -> bool {
+        self.guide_owner() == Some(output_id)
+    }
+
+    pub(super) fn viewer_open_on(&self, output_id: OutputId) -> bool {
+        self.viewer_owner() == Some(output_id)
+    }
+
+    pub(super) fn spawn_modal_open_on(&self, output_id: OutputId) -> bool {
+        self.spawn_modal_owner() == Some(output_id)
+    }
+
+    pub(super) fn close_palette(&mut self) {
+        self.palette.close();
+        self.modal_outputs.palette = None;
+    }
+
+    /// True when `output_id` is currently in Overview mode.
+    pub(super) fn output_in_overview(&self, output_id: OutputId) -> bool {
+        self.wm.outputs.get(&output_id).is_some_and(|o| o.overview)
+    }
+
     /// True when the active output is currently in Overview mode.
     pub(super) fn active_output_in_overview(&self) -> bool {
         self.wm
             .seat
             .active_output
-            .and_then(|o| self.wm.outputs.get(&o))
-            .is_some_and(|o| o.overview)
+            .is_some_and(|o| self.output_in_overview(o))
     }
 
-    /// Whether a blocking chrome overlay or UI text input owns keyboard focus, preventing content
-    /// zoom chords from silently scaling a background pane.
-    pub(super) fn zoom_blocked_by_chrome(&self) -> bool {
-        self.palette.is_open()
-            || self.spawn_modal.is_open()
+    /// Whether a blocking chrome overlay or UI text input owns keyboard focus on `output_id`,
+    /// preventing content zoom chords from silently scaling a background pane on `output_id`.
+    pub(super) fn zoom_blocked_by_chrome_on(&self, output_id: OutputId) -> bool {
+        self.palette_open_on(output_id)
+            || self.spawn_modal_open_on(output_id)
             || self.context_menu.is_open()
-            || self.settings.is_open()
-            || self.active_ui_text_target().is_some()
+            || self.settings_open_on(output_id)
+            || self.active_ui_text_target_on(output_id).is_some()
     }
 
-    /// Which Stage UI text field currently owns text input focus (matching `on_ime_commit`
-    /// precedence), or `None` when keyboard input targets a window surface.
+    /// Whether a blocking chrome overlay or UI text input owns keyboard focus on the active
+    /// output, preventing content zoom chords from silently scaling a background pane.
+    pub(super) fn zoom_blocked_by_chrome(&self) -> bool {
+        match self.active_overlay_output() {
+            Some(out) => self.zoom_blocked_by_chrome_on(out),
+            None => {
+                self.palette.is_open()
+                    || self.spawn_modal.is_open()
+                    || self.context_menu.is_open()
+                    || self.settings.is_open()
+                    || self.active_ui_text_target().is_some()
+            }
+        }
+    }
+
+    /// Which Stage UI text field currently owns text input focus on `output_id` (matching
+    /// `on_ime_commit` precedence), or `None` when keyboard input on `output_id` targets a
+    /// window surface.
+    pub(super) fn active_ui_text_target_on(&self, output_id: OutputId) -> Option<PasteTarget> {
+        if self.palette_open_on(output_id) {
+            Some(PasteTarget::Palette)
+        } else if self.spawn_modal_open_on(output_id) {
+            Some(PasteTarget::SpawnModal)
+        } else if self.viewer_open_on(output_id) && self.viewer.is_search_focused() {
+            Some(PasteTarget::ViewerSearch)
+        } else if self.guide_open_on(output_id) && self.guide.is_search_focused() {
+            Some(PasteTarget::GuideSearch)
+        } else if self.settings_open_on(output_id)
+            && !self.settings.is_recording()
+            && (self.settings.is_editing_text() || self.settings.is_search_focused())
+        {
+            Some(PasteTarget::SettingsText)
+        } else {
+            None
+        }
+    }
+
+    /// Which Stage UI text field currently owns text input focus on the active output.
     pub(super) fn active_ui_text_target(&self) -> Option<PasteTarget> {
+        if let Some(out) = self.active_overlay_output() {
+            return self.active_ui_text_target_on(out);
+        }
         if self.palette.is_open() {
             Some(PasteTarget::Palette)
         } else if self.spawn_modal.is_open() {

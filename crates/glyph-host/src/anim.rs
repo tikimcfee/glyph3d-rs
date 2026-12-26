@@ -281,6 +281,7 @@ struct WindowAnimState {
     springs: WindowSprings,
     opacity: f32,
     was_visible: bool,
+    last_output: Option<OutputId>,
     last_seen_frame: u64,
 }
 
@@ -334,6 +335,11 @@ impl WindowAnimator {
         let frame = self.frame;
         for (&id, win) in &wm.windows {
             let target_clip = target_clip_bounds(win);
+            let last_output = wm
+                .window_workspace
+                .get(&id)
+                .and_then(|ws| wm.workspaces.get(ws))
+                .map(|ws| ws.output);
             self.entries.insert(
                 id,
                 WindowAnimState {
@@ -343,6 +349,7 @@ impl WindowAnimator {
                     springs: WindowSprings::rest(win.pose, win.bounds, target_clip),
                     opacity: win.opacity,
                     was_visible: win.visible,
+                    last_output,
                     last_seen_frame: frame,
                 },
             );
@@ -350,11 +357,46 @@ impl WindowAnimator {
         self.entries.retain(|_, e| e.last_seen_frame == frame);
     }
 
+    /// Immediately snap a single live window to its authoritative `(pose, bounds, opacity)` so
+    /// cross-output moves never interpolate across mismatched output world coordinates.
+    pub fn snap_window(&mut self, wm: &WmState, id: WindowId) -> bool {
+        let Some(win) = wm.windows.get(&id) else {
+            return self.entries.remove(&id).is_some();
+        };
+        let target_clip = target_clip_bounds(win);
+        let last_output = wm
+            .window_workspace
+            .get(&id)
+            .and_then(|ws| wm.workspaces.get(ws))
+            .map(|ws| ws.output);
+        let next = WindowAnimState {
+            pose: win.pose,
+            bounds: win.bounds,
+            clip_bounds: target_clip,
+            springs: WindowSprings::rest(win.pose, win.bounds, target_clip),
+            opacity: win.opacity,
+            was_visible: win.visible,
+            last_output,
+            last_seen_frame: self.frame,
+        };
+        match self.entries.insert(id, next) {
+            Some(prev) => {
+                prev.pose != next.pose
+                    || prev.bounds != next.bounds
+                    || prev.clip_bounds != next.clip_bounds
+                    || (prev.opacity - next.opacity).abs() > 0.0
+                    || prev.last_output != next.last_output
+            }
+            None => true,
+        }
+    }
+
     /// Immediately snap every live window on `workspace` to its authoritative `(pose, bounds,
     /// opacity)` so multi-pane direct drags (coupled split dividers, live dock width resize)
     /// track the pointer 1:1 with zero rubber-band lag. Returns `true` if any window moved.
     pub fn snap_workspace(&mut self, wm: &WmState, workspace: WorkspaceId) -> bool {
         let frame = self.frame;
+        let ws_output = wm.workspaces.get(&workspace).map(|ws| ws.output);
         let mut changed = false;
         for (&id, win) in &wm.windows {
             if wm.window_workspace.get(&id) != Some(&workspace) {
@@ -368,6 +410,7 @@ impl WindowAnimator {
                 springs: WindowSprings::rest(win.pose, win.bounds, target_clip),
                 opacity: win.opacity,
                 was_visible: win.visible,
+                last_output: ws_output,
                 last_seen_frame: frame,
             };
             if let Some(prev) = self.entries.insert(id, next) {
@@ -408,6 +451,7 @@ impl WindowAnimator {
                 springs: WindowSprings::rest(win.pose, win.bounds, target_clip),
                 opacity: win.opacity,
                 was_visible: win.visible,
+                last_output: Some(output),
                 last_seen_frame: frame,
             };
             if let Some(prev) = self.entries.insert(id, next) {
@@ -513,8 +557,14 @@ impl WindowAnimator {
             }
             let is_direct = direct_drag_window == Some(id);
             let shown = wm.window_shown(id);
-            let win_moved =
-                step_one_window(&mut self.entries, id, win, is_direct || !shown, params);
+            let win_moved = step_one_window(
+                &mut self.entries,
+                id,
+                win,
+                Some(output),
+                is_direct || !shown,
+                params,
+            );
             if win_moved && !is_direct && shown {
                 animating = true;
             }
@@ -553,7 +603,8 @@ impl WindowAnimator {
                 .get(&id)
                 .and_then(|ws| wm.workspaces.get(ws))
                 .map(|ws| ws.output);
-            let win_moved = step_one_window(&mut self.entries, id, win, is_direct, params);
+            let win_moved =
+                step_one_window(&mut self.entries, id, win, win_output, is_direct, params);
             if win_moved {
                 if !is_direct {
                     animating = true;
@@ -663,6 +714,7 @@ fn step_one_window(
     entries: &mut HashMap<WindowId, WindowAnimState>,
     id: WindowId,
     win: &Window,
+    win_output: Option<OutputId>,
     snap_directly: bool,
     p: StepParams,
 ) -> bool {
@@ -676,6 +728,7 @@ fn step_one_window(
                 springs: WindowSprings::rest(win.pose, win.bounds, target_clip),
                 opacity: win.opacity,
                 was_visible: win.visible,
+                last_output: win_output,
                 last_seen_frame: p.frame,
             }
         } else {
@@ -688,11 +741,16 @@ fn step_one_window(
                 springs: WindowSprings::rest(spawn_pose, win.bounds, target_clip),
                 opacity: 0.0,
                 was_visible: true,
+                last_output: win_output,
                 last_seen_frame: p.frame,
             }
         }
     });
     entry.last_seen_frame = p.frame;
+    let moved_across_outputs =
+        entry.last_output.is_some() && win_output.is_some() && entry.last_output != win_output;
+    entry.last_output = win_output;
+    let snap_directly = snap_directly || moved_across_outputs;
 
     // Hidden windows (inactive tabs) track WM state silently without waking the loop.
     if !win.visible {

@@ -406,20 +406,19 @@ impl StageApp {
                 if cue.changed {
                     let _ = self.screens.mark_redraw_at(out_id, now);
                 }
+                if self.snap_open_overlay_scrolls_on(out_id) {
+                    let _ = self.screens.mark_redraw_at(out_id, now);
+                }
+                if self
+                    .dock_for_mut(out_id)
+                    .is_some_and(crate::dock::DockController::snap_scroll)
+                {
+                    let _ = self.screens.mark_redraw_at(out_id, now);
+                }
                 if let Some(out) = self.outputs.get_mut(&out_id) {
                     out.last_anim_step = None;
                 }
             }
-            let overlay_out = self.active_overlay_output();
-            if self.snap_open_overlay_scrolls() {
-                if let Some(out_id) = overlay_out {
-                    let _ = self.screens.mark_redraw_at(out_id, now);
-                }
-            }
-            if self.dock.snap_scroll() {
-                self.screens.mark_redraw_all();
-            }
-            self.last_global_anim_step = None;
             // Even with `anim.enabled == false`, provider animations, kill-arm rings, live guests,
             // or a due atlas rebuild still schedule through `OutputSync`.
             for &out_id in &tracked_ids {
@@ -448,9 +447,6 @@ impl StageApp {
                     self.screens.mark_animating_at(out_id, now);
                     any_output_animating = true;
                 }
-            }
-            if !self.dock.is_scroll_animating() {
-                self.last_global_anim_step = None;
             }
         }
         any_output_animating
