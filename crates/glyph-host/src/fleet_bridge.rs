@@ -103,6 +103,10 @@ pub fn status_pill(status: &AgentStatus) -> (String, [f32; 4]) {
         AgentStatus::Waiting => ("WAIT".to_owned(), [0.95, 0.68, 0.18, 1.0]),
         AgentStatus::Idle => ("IDLE".to_owned(), [0.46, 0.64, 0.88, 1.0]),
         AgentStatus::Ended => ("END".to_owned(), [0.52, 0.54, 0.58, 1.0]),
+        // The fleet's `error` is not a state of its own here, but it is not a shrug either.
+        AgentStatus::Unknown(s) if s.trim().eq_ignore_ascii_case("error") => {
+            ("ERROR".to_owned(), [0.96, 0.44, 0.34, 1.0])
+        }
         AgentStatus::Unknown(s) => {
             let truncated: String = s.trim().to_uppercase().chars().take(6).collect();
             let label = if truncated.is_empty() {
@@ -205,6 +209,25 @@ pub(crate) fn sanitize_badge_name(raw: &str) -> String {
         .trim()
         .to_owned();
     glyph_ui::truncate_with_ellipsis(&cleaned, MAX_BADGE_NAME_CHARS).into_owned()
+}
+
+/// A [`FleetAgent`] as a dock row shows it: its name, what it is doing and its harness.
+#[must_use]
+pub fn dock_agent(agent: &FleetAgent) -> glyph_ui::DockAgent {
+    use glyph_ui::DockAgentState as State;
+    let state = match &agent.status {
+        AgentStatus::Processing => State::Running,
+        AgentStatus::Waiting => State::Waiting,
+        AgentStatus::Idle => State::Idle,
+        AgentStatus::Ended => State::Ended,
+        AgentStatus::Unknown(s) if s.trim().eq_ignore_ascii_case("error") => State::Error,
+        AgentStatus::Unknown(_) => State::Unknown,
+    };
+    glyph_ui::DockAgent {
+        name: sanitize_badge_name(&agent.name),
+        state,
+        harness: sanitize_badge_name(&agent.backend),
+    }
 }
 
 /// Format a titlebar status pill for a matched [`FleetAgent`].
@@ -450,6 +473,25 @@ impl FleetView {
             title,
         )?;
         Some(format_agent_badge(agent, title))
+    }
+
+    /// The local agent a terminal belongs to, with its dock pill: one match for both.
+    #[must_use]
+    pub fn agent_for_terminal(
+        &self,
+        termd_id: Option<&str>,
+        title: &str,
+    ) -> Option<((String, [f32; 4]), glyph_ui::DockAgent)> {
+        if !self.0.connected {
+            return None;
+        }
+        let agent = match_terminal_to_agent_scoped(
+            &self.0.agents,
+            self.0.local_host.as_deref(),
+            termd_id,
+            title,
+        )?;
+        Some((format_agent_badge(agent, title), dock_agent(agent)))
     }
 }
 
@@ -895,6 +937,38 @@ mod tests {
         let (utf8_label, _) = status_pill(&AgentStatus::Unknown("🦀✨🚀🔥🎉🌟⚡".to_owned()));
         assert_eq!(utf8_label.chars().count(), 6);
         assert_eq!(status_pill(&AgentStatus::Unknown(String::new())).0, "UNK");
+
+        // The fleet's `error` has its own pill, in a colour no other status has, and its
+        // own state on a dock row; any other status Stage does not know stays neutral.
+        let error = AgentStatus::parse(" Error ");
+        let (label, color) = status_pill(&error);
+        assert_eq!(label, "ERROR");
+        assert_ne!(color, unk_color);
+        assert!(color[0] > 0.9 && color[1] < 0.5, "{color:?}");
+        let agent = |status: AgentStatus| FleetAgent {
+            name: " atlas\u{7} ".to_owned(),
+            status,
+            backend: "claude".to_owned(),
+            ..FleetAgent::default()
+        };
+        use glyph_ui::DockAgentState as State;
+        for (status, state) in [
+            (AgentStatus::Processing, State::Running),
+            (AgentStatus::Waiting, State::Waiting),
+            (AgentStatus::Idle, State::Idle),
+            (AgentStatus::Ended, State::Ended),
+            (error, State::Error),
+            (
+                AgentStatus::Unknown("bootstrapping".to_owned()),
+                State::Unknown,
+            ),
+        ] {
+            let row = dock_agent(&agent(status));
+            assert_eq!(
+                (row.state, row.name.as_str(), row.harness.as_str()),
+                (state, "atlas", "claude")
+            );
+        }
 
         let agent = sample_agent("builder", AgentStatus::Waiting);
         let json = serde_json::to_string(&agent).expect("serialize");

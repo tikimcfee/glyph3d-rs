@@ -1,7 +1,10 @@
 //! The dock's two scrolling lists: the other windows, and the groups with their terminals.
 
 use super::painter::{BoxStyle, Ink, Painter, TextStyle, SECTION_GAP};
-use super::{DockHiddenTerminalEntry, DockListScrollBounds, DockSurfaceEntry, DockViewportBounds};
+use super::{
+    DockAgentState, DockHiddenTerminalEntry, DockListScrollBounds, DockSurfaceEntry,
+    DockViewportBounds,
+};
 use crate::display_width::display_width;
 use crate::draw::{
     clean_color, clip_to_bounds, decimal_digits, join_prefix_str, join_prefix_u64, join_u64_suffix,
@@ -20,6 +23,23 @@ const GROUPS_HEADER_H: f32 = 20.0;
 
 /// Soft emerald dot for online machine section headers.
 const ONLINE_DOT: Color = Color([0.30, 0.80, 0.56, 0.92]);
+
+/// How much of the urgent colour an urgent row is tinted with: enough to find the row, little
+/// enough that its status pill and its title keep their own colours. Its rail says the rest.
+/// The HUD blends in linear light, where 4% of a bright colour over a dark panel is already a
+/// plain tint (9% reads as a fill).
+const URGENT_TINT: f32 = 0.04;
+
+/// The widest a status pill gets when it names its agent (`cedar: IDLE`).
+const NAMED_PILL_MAX_W: f32 = 96.0;
+
+/// The status of a pill's label: what follows its `name: `, when it has one.
+fn status_word(label: &str) -> &str {
+    label
+        .rsplit_once(": ")
+        .map_or(label, |(_, status)| status)
+        .trim()
+}
 
 /// Border of anything that ends a terminal, and the bars of a row whose kill is armed.
 const HAZARD: Color = Color([0.98, 0.48, 0.14, 1.0]);
@@ -586,11 +606,7 @@ impl Painter<'_> {
         let look = if armed > 0.0 {
             (Color([0.95, 0.25, 0.12, 0.24]), HAZARD, 1.25)
         } else if entry.urgent {
-            (
-                t.border_urgent.with_alpha(0.18),
-                t.border_urgent.with_alpha(0.85),
-                1.0,
-            )
+            (t.border_urgent.with_alpha(URGENT_TINT), no_border, 0.0)
         } else if entry.focused {
             (t.bg_selected.with_alpha(0.88), no_border, 0.0)
         } else if entry.on_active_workspace {
@@ -655,7 +671,8 @@ impl Painter<'_> {
     fn window_tag(&mut self, row: &mut Row, entry: &DockSurfaceEntry) {
         if let Some((label, color)) = &entry.status_badge {
             if !label.trim().is_empty() {
-                return self.status_tag(row, label, *color, 56.0, 40.0);
+                let title_w = self.theme.text_width(&entry.title, self.small_px);
+                return self.status_tag(row, label, *color, title_w);
             }
         }
         if !entry.on_active_workspace && !entry.workspace_name.is_empty() {
@@ -768,11 +785,7 @@ impl Painter<'_> {
             let alpha = if hidden_only { 0.36 } else { 0.72 };
             (t.bg_panel.with_alpha(alpha), no_border, 0.0)
         } else if window.is_some_and(|w| w.urgent) {
-            (
-                t.border_urgent.with_alpha(0.18),
-                t.border_urgent.with_alpha(0.85),
-                1.0,
-            )
+            (t.border_urgent.with_alpha(URGENT_TINT), no_border, 0.0)
         } else if window.is_some_and(|w| w.focused) {
             (t.bg_selected.with_alpha(0.88), no_border, 0.0)
         } else if entry.open {
@@ -829,7 +842,13 @@ impl Painter<'_> {
             .or_else(|| entry.new.then_some(("new", t.accent.0)));
         if let Some((label, color)) = badge {
             if !label.trim().is_empty() {
-                self.status_tag(&mut row, label, color, 52.0, 36.0);
+                // An agent in error is urgent, whatever colour its pill came with.
+                let color = match entry.agent.as_ref().map(|a| a.state) {
+                    Some(DockAgentState::Error) => DockAgentState::Error.color(t).0,
+                    _ => color,
+                };
+                let title_w = self.theme.text_width(&entry.title, self.small_px);
+                self.status_tag(&mut row, label, color, title_w);
             }
         } else if let Some(w) = window {
             self.window_tag(&mut row, w);
@@ -1069,14 +1088,21 @@ impl Painter<'_> {
         row.right = x - 4.0;
     }
 
-    fn status_tag(&mut self, row: &mut Row, label: &str, color: [f32; 4], max_w: f32, room: f32) {
+    /// A status pill at the right of `row`. It is never cut: `name: STATUS` is shown whole
+    /// when the row's title, `title_w` wide, still fits beside it, and as `STATUS` alone when
+    /// it does not.
+    fn status_tag(&mut self, row: &mut Row, label: &str, color: [f32; 4], title_w: f32) {
         let color = Color(clean_color(color));
         let ink = Ink {
             fill: color.with_alpha(0.16),
             border: Color([0.0; 4]),
             text: color.with_alpha(0.95),
         };
-        self.tag(row, label.trim(), (22.0, max_w), room, ink);
+        let whole = label.trim();
+        let whole_w = self.theme.text_width(whole, self.caption_px) + 8.0;
+        let fits = whole_w <= NAMED_PILL_MAX_W && row.left + title_w + 4.0 + whole_w <= row.right;
+        let label = if fits { whole } else { status_word(whole) };
+        self.tag(row, label, (22.0, f32::MAX), 24.0, ink);
     }
 
     /// A tag at the right of `row`, when that leaves the title more than `room`.

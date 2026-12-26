@@ -86,9 +86,20 @@ impl TitleBarMetrics {
         } else {
             (0.0, 0.0)
         };
+        // A status pill is never cut: `name: STATUS` whole when a quarter of the bar holds it,
+        // else `STATUS` alone, at its own width.
+        let status_badge = status_badge.map(|(label, color)| {
+            let whole_w = theme.text_width(label, badge_font_px) + 12.0;
+            if whole_w <= (w * 0.25).max(24.0) {
+                (label, color)
+            } else {
+                let status = label.rsplit_once(": ").map_or(label, |(_, s)| s).trim();
+                (status, color)
+            }
+        });
         let (status_est_w, status_badge_w) = if let Some((badge_label, _)) = status_badge {
             let est = theme.text_width(badge_label, badge_font_px);
-            (est, (est + 12.0).clamp(24.0, (w * 0.25).max(24.0)))
+            (est, (est + 12.0).max(24.0))
         } else {
             (0.0, 0.0)
         };

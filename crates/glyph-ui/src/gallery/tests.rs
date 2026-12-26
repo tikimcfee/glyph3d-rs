@@ -4,7 +4,7 @@ use super::*;
 use crate::draw::UiHitBox;
 use crate::palette::palette_list_metrics;
 use crate::plugin_wire::validate_draw_list;
-use crate::theme::{theme_preset_by_name, THEME_PRESETS};
+use crate::theme::{theme_preset_by_name, Color, THEME_PRESETS};
 
 /// A small laptop, the gallery's default and a large desktop, in logical pixels.
 const SIZES: [(f32, f32); 3] = [(1024.0, 640.0), (1440.0, 900.0), (2560.0, 1440.0)];
@@ -901,5 +901,108 @@ fn a_card_over_other_chrome_is_opaque() {
                 card.fill
             );
         }
+    }
+}
+
+#[test]
+fn a_status_pill_is_never_cut_and_an_error_is_urgent() {
+    use crate::dock::build_dock_sidebar;
+    let statuses = ["RUN", "WAIT", "IDLE", "ERROR"];
+    for preset in &THEME_PRESETS {
+        let theme = (preset.build_tokens)();
+        let urgent = theme.border_urgent.with_alpha(0.95).to_hex();
+        for width in [180.0, 200.0, 240.0, 320.0, 480.0] {
+            let dl = build_dock_sidebar(&fixtures::dock_workspace_model(), (width, 900.0), &theme);
+            let pills: Vec<_> = dl
+                .clips
+                .iter()
+                .flat_map(|c| &c.texts)
+                .filter(|t| statuses.iter().any(|s| t.text.ends_with(s)))
+                .collect();
+            // Every agent's status is there, whole: alone, or after its agent's name.
+            let shown: BTreeSet<&str> = pills.iter().map(|t| t.text.as_str()).collect();
+            for status in statuses {
+                let named = format!("cedar: {status}");
+                assert!(
+                    shown.contains(status) || shown.contains(named.as_str()),
+                    "{} at {width}: no {status} in {shown:?}",
+                    preset.name
+                );
+            }
+            assert_eq!(pills.len(), 4, "{} at {width}: {shown:?}", preset.name);
+            // The name goes when the row is short of room, and comes back when it is not.
+            assert_eq!(
+                shown.contains("cedar: IDLE"),
+                width >= 240.0,
+                "at {width}: {shown:?}"
+            );
+            let error = pills
+                .iter()
+                .find(|t| t.text == "ERROR")
+                .expect("the error pill");
+            assert_eq!(Color(error.color).to_hex(), urgent, "{}", preset.name);
+        }
+    }
+}
+
+#[test]
+fn an_urgent_row_is_tinted_and_railed_and_its_pill_keeps_its_colour() {
+    let rep = scene_report(GalleryScene::DockWorkspace);
+    let dock = layer(&rep, "dock");
+    let row = rep
+        .hit_rect("dock", "dock:attach:agents/5")
+        .expect("the urgent agent's row");
+    let on_row: Vec<_> = dock
+        .boxes
+        .iter()
+        .filter(|b| contains(row, b.rect))
+        .collect();
+    // The row itself: the urgent colour at a few percent, where a pill is at 16.
+    let fill = on_row
+        .iter()
+        .find(|b| b.rect == row)
+        .expect("the row's box");
+    let alpha = u8::from_str_radix(&fill.fill[7..], 16).expect("a translucent fill");
+    assert!((6..=16).contains(&alpha), "the row is filled {}", fill.fill);
+    assert!(fill
+        .fill
+        .starts_with(&dark().theme.border_urgent.to_hex()[..7]));
+    // Its rail: 2 px wide at its left edge, in the urgent colour at full strength.
+    let rail = on_row.iter().find(|b| b.rect[2] == 2.0).expect("a rail");
+    assert!(rail.rect[0] - row[0] <= 3.0);
+    assert_eq!(rail.fill, dark().theme.border_urgent.to_hex());
+    // Its pill is the waiting amber, not the row's red.
+    let pill = dock
+        .texts
+        .iter()
+        .find(|t| t.text == "WAIT" && t.pos[1] > row[1] && t.pos[1] < row[1] + row[3])
+        .expect("the row's pill");
+    assert_eq!(pill.color, "#f2ad2ef2");
+}
+
+#[test]
+fn a_title_bars_status_pill_drops_the_name_before_the_status() {
+    let mut model = fixtures::window_fixtures().remove(1).title_bar;
+    model.status_badge = Some(("cedar: WAIT".to_owned(), [0.95, 0.68, 0.18, 1.0]));
+    let theme = dark().theme;
+    let shown = |width: f32| {
+        let dl = build_title_bar(&model, width, &theme);
+        dl.texts
+            .iter()
+            .find(|t| t.text.ends_with("WAIT"))
+            .map(|t| {
+                (
+                    t.text.clone(),
+                    t.max_width.unwrap_or(0.0),
+                    theme.text_width(&t.text, t.font_px),
+                )
+            })
+            .expect("a status pill")
+    };
+    assert_eq!(shown(640.0).0, "cedar: WAIT");
+    for narrow in [240.0, 160.0, 120.0] {
+        let (text, room, width) = shown(narrow);
+        assert_eq!(text, "WAIT", "at {narrow}");
+        assert!(width <= room, "at {narrow}: {width} in {room}");
     }
 }

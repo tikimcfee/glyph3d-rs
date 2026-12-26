@@ -419,9 +419,10 @@ impl StageApp {
                     title.clone_from(&w.title);
                 }
 
-                let status_badge = is_local_target
-                    .then(|| fleet.badge_for_terminal(Some(&id), &title))
-                    .flatten();
+                let (status_badge, agent) = is_local_target
+                    .then(|| fleet.agent_for_terminal(Some(&id), &title))
+                    .flatten()
+                    .unzip();
                 let subtitle = info
                     .as_ref()
                     .map(|i| shorten_cwd_for_dock(&i.cwd, home))
@@ -434,6 +435,7 @@ impl StageApp {
                     new: sid_opt.is_some_and(|sid| self.terms.unseen.contains(&sid)),
                     indented: true,
                     status_badge,
+                    agent,
                     kill_armed_progress: self.kill_arm.terminal_progress(&target, &id, now),
                     window,
                     ..DockHiddenTerminalEntry::default()

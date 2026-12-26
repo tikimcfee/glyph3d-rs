@@ -86,6 +86,64 @@ pub struct DockSurfaceEntry {
     pub kill_armed_progress: f32,
 }
 
+/// What a fleet agent is doing, as a dock row words and colours it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockAgentState {
+    #[default]
+    Idle,
+    Running,
+    Waiting,
+    Error,
+    Ended,
+    /// A status the host does not know.
+    Unknown,
+}
+
+impl DockAgentState {
+    /// The state as a row's meta line says it.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+            Self::Error => "error",
+            Self::Ended => "ended",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Running, waiting or in error: a state worth seeing from across the room.
+    #[must_use]
+    pub const fn is_busy(self) -> bool {
+        matches!(self, Self::Running | Self::Waiting | Self::Error)
+    }
+
+    /// The state's colour: green while running, amber while waiting, the theme's urgent
+    /// colour in error, its muted text otherwise.
+    #[must_use]
+    pub fn color(self, theme: &ThemeTokens) -> crate::theme::Color {
+        match self {
+            Self::Running => crate::theme::Color([0.22, 0.82, 0.56, 1.0]),
+            Self::Waiting => crate::theme::Color([0.95, 0.68, 0.18, 1.0]),
+            Self::Error => theme.border_urgent.with_alpha(1.0),
+            Self::Idle | Self::Ended | Self::Unknown => theme.text_muted,
+        }
+    }
+}
+
+/// The fleet agent a terminal's row belongs to.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DockAgent {
+    pub name: String,
+    #[serde(default)]
+    pub state: DockAgentState,
+    /// The harness it runs in (`claude`, `codex`...), empty when the fleet does not say.
+    #[serde(default)]
+    pub harness: String,
+}
+
 /// One row of the dock sidebar's `GROUPS` list: a group's header or one of its terminals.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DockHiddenTerminalEntry {
@@ -127,6 +185,9 @@ pub struct DockHiddenTerminalEntry {
     /// Gentle horizontal indent for group headers and child terminals nested under a Machine header.
     #[serde(default)]
     pub indented: bool,
+    /// The fleet agent this terminal belongs to, when it is one's.
+    #[serde(default)]
+    pub agent: Option<DockAgent>,
     /// The terminal's window on this output, as `OTHER WINDOWS` would list it: the row shows
     /// its focus, urgency and workspace, and its `×` hides the window (`dock:close:<id>`)
     /// instead of killing the terminal.

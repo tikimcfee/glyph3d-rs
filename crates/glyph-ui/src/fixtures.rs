@@ -11,8 +11,8 @@
 use crate::chrome::TitleBarModel;
 use crate::context_menu::{ContextMenuItem, ContextMenuModel};
 use crate::dock::{
-    DockHiddenTerminalEntry, DockLiveAppEntry, DockLiveSummary, DockSidebarModel, DockSurfaceEntry,
-    DockTab,
+    DockAgent, DockAgentState, DockHiddenTerminalEntry, DockLiveAppEntry, DockLiveSummary,
+    DockSidebarModel, DockSurfaceEntry, DockTab,
 };
 use crate::palette::{PaletteEntry, PaletteModel};
 use crate::spawn_modal::{
@@ -29,12 +29,11 @@ pub const OFFLINE_HOST: &str = "lab-mini";
 /// Dock key of the terminal the context-menu fixture was opened on (`dock:attach:<key>`).
 pub const CONTEXT_MENU_TERMINAL: &str = "agents/4";
 
-/// Agent pill colours, as `glyph-host` maps a fleet status to them.
+/// Agent pill colours, as `glyph-host` maps a fleet status to them (`status_pill`).
 const PILL_RUN: [f32; 4] = [0.22, 0.82, 0.56, 1.0];
 const PILL_WAIT: [f32; 4] = [0.95, 0.68, 0.18, 1.0];
 const PILL_IDLE: [f32; 4] = [0.46, 0.64, 0.88, 1.0];
-/// A status the host does not know (here `error`) gets the neutral pill.
-const PILL_UNKNOWN: [f32; 4] = [0.58, 0.60, 0.65, 1.0];
+const PILL_ERROR: [f32; 4] = [0.96, 0.44, 0.34, 1.0];
 
 /// The four workspaces: `(id, name, active, urgent)`. `review` holds the urgent window.
 #[must_use]
@@ -133,14 +132,46 @@ fn group(
     }
 }
 
+/// An agent's pill as the host colours and words it, and the agent itself.
+fn agent(name: &str, state: DockAgentState, harness: &str, title: &str) -> AgentRow {
+    let (word, color) = match state {
+        DockAgentState::Running => ("RUN", PILL_RUN),
+        DockAgentState::Waiting => ("WAIT", PILL_WAIT),
+        DockAgentState::Error => ("ERROR", PILL_ERROR),
+        _ => ("IDLE", PILL_IDLE),
+    };
+    // A title that does not name the agent has the host spell it out in the pill.
+    let label = if title.split_whitespace().any(|w| w == name) {
+        word.to_owned()
+    } else {
+        format!("{name}: {word}")
+    };
+    AgentRow {
+        badge: (label, color),
+        agent: DockAgent {
+            name: name.to_owned(),
+            state,
+            harness: harness.to_owned(),
+        },
+    }
+}
+
+struct AgentRow {
+    badge: (String, [f32; 4]),
+    agent: DockAgent,
+}
+
 /// A terminal with a window, under its group.
 fn terminal(
     key: &str,
     cwd: &str,
     window: &Win,
-    badge: Option<(&str, [f32; 4])>,
+    agent: Option<AgentRow>,
 ) -> DockHiddenTerminalEntry {
-    let status_badge = badge.map(|(label, color)| (label.to_owned(), color));
+    let (status_badge, agent) = match agent {
+        Some(row) => (Some(row.badge), Some(row.agent)),
+        None => (None, None),
+    };
     DockHiddenTerminalEntry {
         termd_id: key.to_owned(),
         title: window.title.to_owned(),
@@ -148,6 +179,7 @@ fn terminal(
         status_badge: status_badge.clone(),
         open: true,
         indented: true,
+        agent,
         window: Some(window.entry(status_badge)),
         ..DockHiddenTerminalEntry::default()
     }
@@ -178,6 +210,7 @@ pub fn dock_workspace_model() -> DockSidebarModel {
     };
     let repo = win(42, "stage (3D repo)", "REPO", 2);
 
+    use DockAgentState::{Error, Idle, Running, Waiting};
     let hidden_terminals = vec![
         machine(LOCAL_HOST, true, true),
         // Three open, one hidden: the header counts the open ones.
@@ -190,17 +223,27 @@ pub fn dock_workspace_model() -> DockSidebarModel {
             "agents/4",
             "…/services/api-gateway",
             &atlas,
-            Some(("RUN", PILL_RUN)),
+            Some(agent("atlas", Running, "claude", atlas.title)),
         ),
-        terminal("agents/5", "~/dev/stage", &birch, Some(("WAIT", PILL_WAIT))),
-        // Its title does not name the agent, so the host spells it out in the pill.
+        terminal(
+            "agents/5",
+            "~/dev/stage",
+            &birch,
+            Some(agent("birch", Waiting, "codex", birch.title)),
+        ),
+        // Its title does not name the agent: the pill reads `cedar: IDLE`.
         terminal(
             "agents/6",
             "~/dev/docs-site",
             &cedar,
-            Some(("cedar: IDLE", PILL_IDLE)),
+            Some(agent("cedar", Idle, "claude", cedar.title)),
         ),
-        terminal("agents/7", "~", &delta, Some(("ERROR", PILL_UNKNOWN))),
+        terminal(
+            "agents/7",
+            "~",
+            &delta,
+            Some(agent("delta", Error, "gemini", delta.title)),
+        ),
         machine(REMOTE_HOST, false, true),
         group("default@buildbox", "default", "1", true, 0),
         terminal("default@buildbox/1", "…/out/release", &remote, None),
