@@ -35,6 +35,9 @@ local-sock = { path = "../crates/local-sock" }
 push-scan = { workspace = true }
 # Seed-refresh path-leak scan (`worktree.rs`). Already in the lock.
 regex = "1"
+# Pure-Rust OpenType/CBDT/CBLC/GSUB/cmap parser for emoji sheet & inventory
+# (replaces Python fontTools). Already in the workspace lock via `skrifa`.
+read-fonts = "0.41"
 
 
 [lints]

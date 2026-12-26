@@ -2074,6 +2074,7 @@ dependencies = [
  "local-sock",
  "png",
  "push-scan",
+ "read-fonts",
  "regex",
  "serde",
  "serde_json",
