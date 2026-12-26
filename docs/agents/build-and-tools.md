@@ -324,8 +324,9 @@ naive clone is wrong in three ways, measured:
 
 Then files equal to the seed's revision take the seed checkout's mtimes, and changed files are touched
 last. `cargo glyph wt start` does all of it, after `cargo glyph wt seed-refresh` when the seed's recorded revision
-(`../<repo>-seed/target/.seed-rev`) isn't `origin/main`: no timer, the first worktree after a landing
-pays the refresh. The clone is copy-on-write (btrfs/XFS reflink on Linux, clonefile on macOS APFS), so
+(`../<repo>-seed/target/.seed-rev`) isn't `origin/main` or `rustc --version` differs from
+`../<repo>-seed/target/.seed-rustc`: no timer, the first worktree after a landing or toolchain upgrade
+pays the refresh, serialized against concurrent `wt start` clones via `.git/glyph-seed.lock`. The clone is copy-on-write (btrfs/XFS reflink on Linux, clonefile on macOS APFS), so
 a warm `target/` costs nothing until it is rebuilt. A naive clone without 2 and 3 is safe only while
 every workspace crate rebuilds once anyway (new mtimes everywhere); pinning mtimes without 2 and 3 is not.
 
@@ -335,15 +336,16 @@ with the same safe defaults):
 - Before warming, it wipes `target/` when `--clean` is passed, when `rustc --version` differs from
   `../<repo>-seed/target/.seed-rustc` (catching both toolchain upgrades and legacy seeds without
   `.seed-rustc`), or when `target/` exceeds `--max-gib` (default `32` GiB; `0` disables size-based
-  auto-clean).
+  auto-clean), then stamps `.seed-rustc` ahead of warming so a failed warm keeps its partial progress.
 - After warming and the path-leak check, it strips `incremental/` directories under `<profile>/` and
   `<triple>/<profile>/` (preserving Cargo `.fingerprint/` freshness for CoW clones; pass
-  `--keep-incremental` to retain them), logs the freed and final sizes, and stamps `.seed-rev` and
-  `.seed-rustc`.
+  `--keep-incremental` to retain them), logs the freed and final sizes (warning if fresh `target/`
+  exceeds `--max-gib`), and stamps `.seed-rev`.
 
-Measured on a 32-core host with the seed current: a new worktree in about 6 s; its first clippy 3.6 s,
-`cargo glyph build` 25 s (the path-baking units rebuild); a one-line edit in a leaf crate then costs
-about 1-2 s of clippy. `cargo glyph gpu-run CMD` takes a per-repository lock, because
+Measured on a 32-core host with the seed current (pre-strip baseline with incremental retained): a new
+worktree in about 6 s; its first clippy 3.6 s, `cargo glyph build` 25 s (the path-baking units rebuild);
+a one-line edit in a leaf crate then costs about 1-2 s of clippy (after `incremental/` stripping, the
+first edit of a workspace crate in a fresh worktree populates its own incremental cache once). `cargo glyph gpu-run CMD` takes a per-repository lock, because
 several GPU suites at once on a GPU shared with other work fail with out-of-memory.
 
 ## Tools, and how to read and edit code with them

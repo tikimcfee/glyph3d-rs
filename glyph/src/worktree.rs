@@ -74,6 +74,7 @@ struct RepoLayout {
     seed_wt: PathBuf,
     seed_rev_file: PathBuf,
     seed_rustc_file: PathBuf,
+    seed_lock_file: PathBuf,
 }
 
 impl RepoLayout {
@@ -101,6 +102,7 @@ impl RepoLayout {
         let seed_wt = base.join(format!("{repo}-seed"));
         let seed_rev_file = seed_wt.join("target/.seed-rev");
         let seed_rustc_file = seed_wt.join("target/.seed-rustc");
+        let seed_lock_file = common.join("glyph-seed.lock");
         Ok(Self {
             main,
             base,
@@ -108,6 +110,7 @@ impl RepoLayout {
             seed_wt,
             seed_rev_file,
             seed_rustc_file,
+            seed_lock_file,
         })
     }
 
@@ -370,9 +373,10 @@ fn bytes_as_gib(bytes: u64) -> f64 {
     bytes as f64 / BYTES_PER_GIB as f64
 }
 
-fn rustc_version() -> Result<String, String> {
+fn rustc_version(cwd: &Path) -> Result<String, String> {
     let out = Command::new("rustc")
         .arg("--version")
+        .current_dir(cwd)
         .output()
         .map_err(|e| format!("failed to run rustc --version: {e}"))?;
     if !out.status.success() {
@@ -384,6 +388,69 @@ fn rustc_version() -> Result<String, String> {
         return Err("rustc --version produced empty output".to_string());
     }
     Ok(version)
+}
+
+/// Advisory file lock serializing `seed-refresh` (exclusive) against `wt start` clones (shared).
+struct SeedLock {
+    _file: File,
+}
+
+impl SeedLock {
+    fn acquire(path: &Path, exclusive: bool) -> Result<Self, String> {
+        let file = File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| format!("open seed lock {}: {e}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd as _;
+            let op = if exclusive {
+                libc::LOCK_EX
+            } else {
+                libc::LOCK_SH
+            };
+            loop {
+                // SAFETY: `file.as_raw_fd()` is a live open descriptor and `op` is a valid flock op.
+                let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
+                if rc == 0 {
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("flock {}: {err}", path.display()));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = exclusive;
+        Ok(Self { _file: file })
+    }
+}
+
+fn read_stamp(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Decides whether `wt start` must run `seed-refresh` before cloning the seed.
+fn seed_refresh_trigger(
+    recorded_rev: Option<&str>,
+    origin_main: &str,
+    recorded_rustc: Option<&str>,
+    current_rustc: &str,
+) -> Option<&'static str> {
+    if recorded_rev != Some(origin_main) {
+        return Some("lags origin/main");
+    }
+    if recorded_rustc != Some(current_rustc) {
+        return Some("was built with a different rustc");
+    }
+    None
 }
 
 fn is_real_dir(path: &Path) -> bool {
@@ -478,11 +545,9 @@ fn seed_needs_clean(
     if force_clean {
         return Some("--clean requested".to_string());
     }
-    if recorded_rustc != Some(current_rustc) {
-        let prev = match recorded_rustc {
-            Some(s) if !s.is_empty() => s,
-            _ => "<none>",
-        };
+    let recorded = recorded_rustc.filter(|s| !s.is_empty());
+    if recorded != Some(current_rustc) {
+        let prev = recorded.unwrap_or("<none>");
         return Some(format!("rustc changed ({prev} -> {current_rustc})"));
     }
     if let Some(cap) = max_bytes.filter(|&c| c > 0) {
@@ -565,6 +630,13 @@ fn strip_incremental_dirs(target_dir: &Path) -> Result<(usize, u64), String> {
 }
 
 fn seed_refresh(layout: &RepoLayout, opts: SeedRefreshOpts) -> ExitCode {
+    let _lock = match SeedLock::acquire(&layout.seed_lock_file, true) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("seed-refresh: {e}");
+            return ExitCode::from(2);
+        }
+    };
     if let Err(e) = run_git(&layout.main, &["fetch", "-q", "origin"]) {
         eprintln!("seed-refresh: {e}");
         return ExitCode::from(2);
@@ -608,17 +680,14 @@ fn seed_refresh(layout: &RepoLayout, opts: SeedRefreshOpts) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let current_rustc = match rustc_version() {
+    let current_rustc = match rustc_version(&layout.seed_wt) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("seed-refresh: {e}");
             return ExitCode::from(2);
         }
     };
-    let recorded_rustc = fs::read_to_string(&layout.seed_rustc_file)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let recorded_rustc = read_stamp(&layout.seed_rustc_file);
     let target_dir = layout.seed_wt.join("target");
     let max_bytes = (opts.max_gib > 0).then(|| opts.max_gib.saturating_mul(BYTES_PER_GIB));
     if let Some(reason) = seed_needs_clean(
@@ -636,6 +705,23 @@ fn seed_refresh(layout: &RepoLayout, opts: SeedRefreshOpts) -> ExitCode {
             );
             return ExitCode::from(2);
         }
+    }
+    // Stamp `.seed-rustc` right after the clean decision and before warming so an
+    // interrupted or failed warm preserves partial progress instead of re-wiping on retry.
+    // `.seed-rev` stays at the very end as the "warm completed" marker.
+    if let Err(e) = fs::create_dir_all(&target_dir) {
+        eprintln!(
+            "seed-refresh: failed to create {}: {e}",
+            target_dir.display()
+        );
+        return ExitCode::from(2);
+    }
+    if let Err(e) = fs::write(&layout.seed_rustc_file, format!("{current_rustc}\n")) {
+        eprintln!(
+            "seed-refresh: failed to write {}: {e}",
+            layout.seed_rustc_file.display()
+        );
+        return ExitCode::from(2);
     }
 
     for args in [
@@ -700,7 +786,7 @@ fn seed_refresh(layout: &RepoLayout, opts: SeedRefreshOpts) -> ExitCode {
         return ExitCode::from(3);
     }
 
-    if !opts.keep_incremental {
+    let final_bytes = if !opts.keep_incremental {
         match strip_incremental_dirs(&target_dir) {
             Ok((dirs, freed)) => {
                 let final_bytes = dir_size_bytes(&target_dir);
@@ -709,6 +795,7 @@ fn seed_refresh(layout: &RepoLayout, opts: SeedRefreshOpts) -> ExitCode {
                     bytes_as_gib(freed),
                     bytes_as_gib(final_bytes),
                 );
+                final_bytes
             }
             Err(e) => {
                 eprintln!("seed-refresh: failed to strip incremental/: {e}");
@@ -720,6 +807,15 @@ fn seed_refresh(layout: &RepoLayout, opts: SeedRefreshOpts) -> ExitCode {
         println!(
             "seed-refresh: kept incremental/ (--keep-incremental); target/ is {:.2} GiB",
             bytes_as_gib(final_bytes),
+        );
+        final_bytes
+    };
+    if let Some(cap) = max_bytes.filter(|&c| final_bytes > c) {
+        eprintln!(
+            "seed-refresh: warning: fresh target/ ({:.2} GiB) exceeds --max-gib {} cap ({:.2} GiB); next refresh will wipe and rebuild",
+            bytes_as_gib(final_bytes),
+            opts.max_gib,
+            bytes_as_gib(cap),
         );
     }
 
@@ -734,13 +830,6 @@ fn seed_refresh(layout: &RepoLayout, opts: SeedRefreshOpts) -> ExitCode {
         eprintln!(
             "seed-refresh: failed to write {}: {e}",
             layout.seed_rev_file.display()
-        );
-        return ExitCode::from(2);
-    }
-    if let Err(e) = fs::write(&layout.seed_rustc_file, format!("{current_rustc}\n")) {
-        eprintln!(
-            "seed-refresh: failed to write {}: {e}",
-            layout.seed_rustc_file.display()
         );
         return ExitCode::from(2);
     }
@@ -772,15 +861,47 @@ fn wt_start(layout: &RepoLayout, name: &str, base: &str) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let current_seed = fs::read_to_string(&layout.seed_rev_file)
-        .ok()
-        .map(|s| s.trim().to_string());
-    if current_seed.as_deref() != Some(origin_main.as_str()) {
-        println!("wt-start: the seed lags origin/main; refreshing it first");
+    let rustc_cwd = if layout.seed_wt.is_dir() {
+        layout.seed_wt.as_path()
+    } else {
+        layout.main.as_path()
+    };
+    let current_rustc = match rustc_version(rustc_cwd) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("wt-start: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut seed_lock = match SeedLock::acquire(&layout.seed_lock_file, false) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("wt-start: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let current_seed = read_stamp(&layout.seed_rev_file);
+    let recorded_rustc = read_stamp(&layout.seed_rustc_file);
+    if let Some(reason) = seed_refresh_trigger(
+        current_seed.as_deref(),
+        &origin_main,
+        recorded_rustc.as_deref(),
+        &current_rustc,
+    ) {
+        println!("wt-start: the seed {reason}; refreshing it first");
+        drop(seed_lock);
         let code = seed_refresh(layout, SeedRefreshOpts::default());
         if code != ExitCode::SUCCESS {
             return code;
         }
+        seed_lock = match SeedLock::acquire(&layout.seed_lock_file, false) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("wt-start: {e}");
+                return ExitCode::from(2);
+            }
+        };
     }
     let seed_rev = match fs::read_to_string(&layout.seed_rev_file) {
         Ok(s) => s.trim().to_string(),
@@ -808,6 +929,7 @@ fn wt_start(layout: &RepoLayout, name: &str, base: &str) -> ExitCode {
         eprintln!("wt-start: {e}");
         return ExitCode::from(1);
     }
+    drop(seed_lock);
 
     let from = format!("{}/", layout.seed_wt.display());
     let to = format!("{}/", wt.display());
@@ -1257,19 +1379,69 @@ mod tests {
     }
 
     #[test]
+    fn seed_refresh_trigger_checks_both_rev_and_rustc() {
+        let rev = "abc123";
+        let rustc = "rustc 1.98.1 (deadbeef 2026-09-01)";
+        assert_eq!(
+            seed_refresh_trigger(Some(rev), rev, Some(rustc), rustc),
+            None
+        );
+        assert!(seed_refresh_trigger(Some("old"), rev, Some(rustc), rustc)
+            .unwrap()
+            .contains("origin/main"));
+        assert!(seed_refresh_trigger(None, rev, Some(rustc), rustc)
+            .unwrap()
+            .contains("origin/main"));
+        assert!(
+            seed_refresh_trigger(Some(rev), rev, Some("rustc 1.97.0"), rustc)
+                .unwrap()
+                .contains("rustc")
+        );
+        assert!(seed_refresh_trigger(Some(rev), rev, None, rustc)
+            .unwrap()
+            .contains("rustc"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seed_lock_allows_shared_and_serializes_exclusive() {
+        use std::os::unix::io::AsRawFd as _;
+        let dir = TempDir::new("seed-lock");
+        let lock_path = dir.0.join("glyph-seed.lock");
+
+        let sh1 = SeedLock::acquire(&lock_path, false).unwrap();
+        let sh2 = SeedLock::acquire(&lock_path, false).unwrap();
+        // While shared locks are held, non-blocking exclusive flock must fail with EWOULDBLOCK.
+        let probe = File::options().write(true).open(&lock_path).unwrap();
+        // SAFETY: `probe.as_raw_fd()` is a live open descriptor.
+        let rc = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(rc, -1, "exclusive lock must not succeed while shared held");
+        drop(sh1);
+        drop(sh2);
+
+        let ex = SeedLock::acquire(&lock_path, true).unwrap();
+        // SAFETY: `probe.as_raw_fd()` is a live open descriptor.
+        let rc = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+        assert_eq!(rc, -1, "shared lock must not succeed while exclusive held");
+        drop(ex);
+    }
+
+    #[test]
     fn stripping_incremental_preserves_cargo_fingerprint_freshness() {
         let dir = TempDir::new("cargo-fresh");
         let pkg = dir.0.join("probe");
+        let target = pkg.join("target");
         fs::create_dir_all(pkg.join("src")).unwrap();
         fs::write(
             pkg.join("Cargo.toml"),
-            "[package]\nname = \"seed_gc_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            "[package]\nname = \"seed_gc_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
         )
         .unwrap();
         fs::write(pkg.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
 
         let first = Command::new("cargo")
-            .args(["check", "--offline"])
+            .args(["check", "--offline", "--target-dir"])
+            .arg(&target)
             .current_dir(&pkg)
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("CARGO_BUILD_TARGET_DIR")
@@ -1282,7 +1454,6 @@ mod tests {
             String::from_utf8_lossy(&first.stderr)
         );
 
-        let target = pkg.join("target");
         assert!(
             target.join("debug/incremental").is_dir(),
             "expected cargo check with CARGO_INCREMENTAL=1 to populate target/debug/incremental"
@@ -1294,7 +1465,13 @@ mod tests {
         assert!(!target.join("debug/incremental").exists());
 
         let second = Command::new("cargo")
-            .args(["check", "--offline", "--message-format=json"])
+            .args([
+                "check",
+                "--offline",
+                "--message-format=json",
+                "--target-dir",
+            ])
+            .arg(&target)
             .current_dir(&pkg)
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("CARGO_BUILD_TARGET_DIR")
