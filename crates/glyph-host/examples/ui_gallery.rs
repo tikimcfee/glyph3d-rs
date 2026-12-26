@@ -14,7 +14,9 @@
 //! its scene, theme, size, scale and font, both audits (`glyph_ui::audit_draw_list`'s default
 //! and strict configurations, counted by kind), and every hit box and text run in viewport
 //! pixels, so a reviewer or a harness names an element by its layer and hit id. A run adds its
-//! entries to the manifest that is there, replacing those of the same name.
+//! entries to the manifest that is there, replacing those of the same name, and a line to its
+//! `runs` (revision, adapter, the entries it wrote and, with `--report-vram`, the GPU memory
+//! `nvidia-smi` attributes to the process after its first picture).
 //!
 //! `--no-render` writes the manifest alone and never touches a GPU. A render makes a device:
 //! on a host that shares its GPU, go through `cargo glyph gpu-run`.
@@ -491,25 +493,28 @@ fn inked(image: &image::RgbaImage) -> usize {
     image.pixels().filter(|p| **p != first).count()
 }
 
-/// The manifest at `path` as `name -> entry`, when there is one this tool wrote.
-fn read_entries(path: &Path) -> BTreeMap<String, Value> {
+/// The manifest at `path`, when there is one this tool wrote: its entries by name, and its runs.
+fn read_manifest(path: &Path) -> (BTreeMap<String, Value>, Vec<Value>) {
     let Ok(text) = std::fs::read_to_string(path) else {
-        return BTreeMap::new();
+        return (BTreeMap::new(), Vec::new());
     };
     let Ok(Value::Object(mut manifest)) = serde_json::from_str::<Value>(&text) else {
         eprintln!(
             "ui_gallery: {} is not a manifest; starting a new one",
             path.display()
         );
-        return BTreeMap::new();
+        return (BTreeMap::new(), Vec::new());
     };
-    let Some(Value::Array(entries)) = manifest.remove("entries") else {
-        return BTreeMap::new();
+    let list = |key: &str, manifest: &mut serde_json::Map<String, Value>| match manifest.remove(key)
+    {
+        Some(Value::Array(items)) => items,
+        _ => Vec::new(),
     };
-    entries
+    let entries = list("entries", &mut manifest)
         .into_iter()
         .filter_map(|e| Some((e.get("name")?.as_str()?.to_owned(), e)))
-        .collect()
+        .collect();
+    (entries, list("runs", &mut manifest))
 }
 
 fn run(args: &Args) -> Result<(), String> {
@@ -517,7 +522,8 @@ fn run(args: &Args) -> Result<(), String> {
     let out = &args.out;
     std::fs::create_dir_all(out).map_err(|e| format!("cannot make {}: {e}", out.display()))?;
     let manifest_path = out.join("manifest.json");
-    let mut entries = read_entries(&manifest_path);
+    let (mut entries, mut runs) = read_manifest(&manifest_path);
+    let mut run_entries = Vec::new();
     let (rev, dirty) = git_rev();
 
     let mut renderer = if args.no_render {
@@ -611,19 +617,29 @@ fn run(args: &Args) -> Result<(), String> {
                 let entry = serde_json::to_string(&entry)
                     .and_then(|text| serde_json::from_str::<Value>(&text))
                     .map_err(|e| e.to_string())?;
+                run_entries.push(name.clone());
                 entries.insert(name, entry);
             }
         }
     }
 
     let total = entries.len();
+    runs.push(json!({
+        "git_rev": rev,
+        "git_dirty": dirty,
+        "adapter": adapter,
+        "vram_mib": vram_mib,
+        "pictures": written,
+        "entries": run_entries,
+    }));
+    // The revision and the adapter at the top are the last run's; `runs` has every run's.
     let manifest = json!({
         "tool": "ui_gallery",
         "version": 1,
         "git_rev": rev,
         "git_dirty": dirty,
         "adapter": adapter,
-        "vram_mib": vram_mib,
+        "runs": runs,
         "entries": entries.into_values().collect::<Vec<_>>(),
     });
     let text = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
