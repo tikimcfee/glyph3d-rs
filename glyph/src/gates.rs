@@ -823,9 +823,9 @@ pub(crate) fn gate_orphans() -> bool {
 /// A `kind = "cmd"` gate: its command, bounded by `process_timeout_secs`
 /// (2026-11-01; hyper-oracle runs the renderer).
 fn gate_cmd(g: &Gate, m: &Manifest) -> bool {
-    let cmd = g.cmd.as_deref().unwrap_or_default();
+    let cmd = crate::paths::expand_glyph_placeholder(g.cmd.as_deref().unwrap_or_default());
     let limit = m.settings.process_timeout();
-    let o = sh_within(cmd, &root(), limit);
+    let o = sh_within(&cmd, &root(), limit);
     if let Some(record) = &o.timed_out {
         for l in o
             .out

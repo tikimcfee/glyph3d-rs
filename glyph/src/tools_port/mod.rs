@@ -9,15 +9,6 @@
 //! - [`vendor_manifest`]: `tools/vendor-manifest.py` — verify `tools/vendor/SHA256SUMS`,
 //!   re-derive `hb.cjs`/`hb.wasm`, pin third-party fetch hashes, and regenerate `PROVENANCE.md`.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        unused_imports,
-        reason = "tools_port CLI entrypoints are wired into main.rs by coordinator"
-    )
-)]
-
 pub(crate) mod atlas_verify;
 pub(crate) mod cluster_table;
 pub(crate) mod gen_schema;

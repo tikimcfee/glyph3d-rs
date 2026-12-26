@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use crate::manifest::{Artifact, Class, Manifest};
-use crate::paths::{keep, root, scratch, sh};
+use crate::paths::{expand_glyph_placeholder, keep, root, scratch, sh};
 
 pub(crate) fn verify_committed(m: &Manifest) -> bool {
     let mut ok = true;
@@ -13,7 +13,8 @@ pub(crate) fn verify_committed(m: &Manifest) -> bool {
         .filter(|(_, a)| a.class == Class::Committed)
     {
         if let Some(c) = &a.verify_cmd {
-            let (good, out) = sh(c, &root());
+            let expanded = expand_glyph_placeholder(c);
+            let (good, out) = sh(&expanded, &root());
             let last = out.lines().last().unwrap_or("").to_string();
             if good {
                 println!("PASS  {name} — {last}");

@@ -9,32 +9,9 @@ pub(crate) mod font;
 pub(crate) mod inventory;
 pub(crate) mod sheet;
 
-use clap::Subcommand;
-use std::process::ExitCode;
-
 pub(crate) use corpus::{run_emoji_corpus, EmojiCorpusArgs};
 pub(crate) use inventory::{run_emoji_inventory, EmojiInventoryArgs};
 pub(crate) use sheet::{run_emoji_sheet, EmojiSheetArgs};
-
-/// Optional grouped subcommand surface (`glyph emoji sheet|inventory|corpus`).
-#[derive(Subcommand, Debug)]
-pub(crate) enum EmojiCmd {
-    /// Bake or verify `assets/atlas/emoji-sheet.bin` (`G3ES`) from Noto Color Emoji.
-    Sheet(EmojiSheetArgs),
-    /// Print diagnostic font summary and assert uniform-cell / reachability invariants.
-    Inventory(EmojiInventoryArgs),
-    /// Bake, check, or render-verify `native/fixtures/emoji-corpus-{small,large}.txt`.
-    Corpus(EmojiCorpusArgs),
-}
-
-/// Dispatch a grouped [`EmojiCmd`] to the corresponding runner.
-pub(crate) fn run_emoji(cmd: &EmojiCmd) -> ExitCode {
-    match cmd {
-        EmojiCmd::Sheet(args) => run_emoji_sheet(args),
-        EmojiCmd::Inventory(args) => run_emoji_inventory(args),
-        EmojiCmd::Corpus(args) => run_emoji_corpus(args),
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -43,6 +20,7 @@ mod tests {
     use std::collections::{BTreeMap, HashMap, HashSet};
     use std::fs;
     use std::path::PathBuf;
+    use std::process::ExitCode;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TempDir(PathBuf);
@@ -119,11 +97,11 @@ mod tests {
         );
 
         // Also exercise the --check CLI path against the committed file.
-        let rc = run_emoji(&EmojiCmd::Sheet(EmojiSheetArgs {
+        let rc = run_emoji_sheet(&EmojiSheetArgs {
             check: true,
             font: None,
             output: None,
-        }));
+        });
         assert_eq!(rc, ExitCode::SUCCESS);
     }
 
@@ -163,13 +141,13 @@ mod tests {
         );
 
         // Also exercise the --check CLI path against committed fixtures.
-        let rc = run_emoji(&EmojiCmd::Corpus(EmojiCorpusArgs {
+        let rc = run_emoji_corpus(&EmojiCorpusArgs {
             check: true,
             check_render: false,
             codepoints: None,
             small: None,
             large: None,
-        }));
+        });
         assert_eq!(rc, ExitCode::SUCCESS);
     }
 
@@ -238,7 +216,7 @@ mod tests {
         assert!(report.contains("emoji-inventory: ok"), "{report}");
 
         // CLI wrapper succeeds too.
-        let rc = run_emoji(&EmojiCmd::Inventory(EmojiInventoryArgs { font: None }));
+        let rc = run_emoji_inventory(&EmojiInventoryArgs { font: None });
         assert_eq!(rc, ExitCode::SUCCESS);
 
         // Counterfactual 1: metrics disagree with PNG IHDR dimensions.

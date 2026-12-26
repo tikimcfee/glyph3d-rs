@@ -7,11 +7,11 @@ Moved out of root `AGENTS.md` on 2026-12-05 (t37), unchanged.
 | Path | Status | Why it is fenced |
 |---|---|---|
 | `assets/atlas/{curves,glyphmap,glyphs,codepoints}.bin` | generated | `tools/export-atlas.mjs` from `tools/vendor/ref` AND `emoji-sheet.bin` (the emoji slots after the web's 4,431); hand-edits are reverted by the next rebuild-and-compare |
-| `assets/atlas/emoji-sheet.bin` | generated | `tools/gen_emoji_sheet.py` from the vendored Noto Color Emoji; regenerate it BEFORE the atlas bins, which read it |
-| `assets/atlas/cluster-classes.bin` | generated | `tools/gen_cluster_table.py` from the vendored UCD — the class table every cluster-mode implementation reads; regenerate BEFORE the atlas bins, which carry it verbatim |
-| `native/fixtures/emoji-corpus-{small,large}.txt` | generated | `tools/gen_emoji_corpus.py` from `codepoints.bin`'s v2 sequence section — the cluster demo corpus; a demo asset, not a golden input |
-| `engine/glyph_schema.mjs` | generated | `tools/gen_schema.py` from `schema/glyph-identity.json`; the fixture generators read it, so editing the schema invalidates the corpus |
-| `tools/vendor/` | vendored, hash-pinned | `vendor-manifest.py --check`; upstream drift is information, not failure |
+| `assets/atlas/emoji-sheet.bin` | generated | `cargo glyph emoji-sheet` from the vendored Noto Color Emoji; regenerate it BEFORE the atlas bins, which read it |
+| `assets/atlas/cluster-classes.bin` | generated | `cargo glyph cluster-table` from the vendored UCD — the class table every cluster-mode implementation reads; regenerate BEFORE the atlas bins, which carry it verbatim |
+| `native/fixtures/emoji-corpus-{small,large}.txt` | generated | `cargo glyph emoji-corpus` from `codepoints.bin`'s v2 sequence section — the cluster demo corpus; a demo asset, not a golden input |
+| `engine/glyph_schema.mjs` | generated | `cargo glyph gen-schema` from `schema/glyph-identity.json`; the fixture generators read it, so editing the schema invalidates the corpus |
+| `tools/vendor/` | vendored, hash-pinned | `cargo glyph vendor-manifest --check`; upstream drift is information, not failure |
 | `schema/glyph-identity.json` | vendored verbatim | drift means an upstream refresh, not a local edit |
 | `crates/*/shaders/*.wgsl` (the engine's in `crates/glyph-engine/shaders/` since 2026-12-05) | fenced | the glyph shader's Apple TBDR form is DERIVED from it by anchored substitution (`crates/glyph-field/src/footprint.rs`, C35): an edit to an anchor line panics at pipeline build on Metal and fails the Derived crate's wgsl tests everywhere. The naga tests (`crates/glyph-engine/tests/wgsl.rs`, and each field-mode crate's own `tests/wgsl.rs`) pin the shader *set* — that it compiles and exists, not what it draws. The only thing that sees a pixel change is the golden-view A/B, whose blind spots are in `checks.md`. That gap is why edits here need their own re-baselined change rather than an ordinary commit. (`glyph_field.wgsl`, the Instanced shader, went with that field on 2026-10-31; its emoji alpha contract moved into `glyph_field_derived.wgsl`'s header, a comment-only edit the goldens prove) |
 | `native/fixtures/baseline-view.txt` | IMMUTABLE | it is the input to `text.png`; editing it re-baselines that check silently |
@@ -25,8 +25,8 @@ Moved out of root `AGENTS.md` on 2026-12-05 (t37), unchanged.
 | `out/tooling-ab/baseline/<key>/` | tracked pixel oracle, one set per rasterizer; **golden** in build.toml | changes only on purpose, with a note saying why; the runner refuses to regenerate it. A new host adopts its own set by hand (the gate prints how); it never edits another's |
 
 Hand-editing a generated file buys a failure on the next run. Regenerate instead
-(`python3 tools/gen_schema.py`,
-`node tools/export-atlas.mjs`; `pixi run gen-schema` is the first).
+(`cargo glyph gen-schema`,
+`node tools/export-atlas.mjs`).
 
 **A checker shares no code with what it checks.** Tests are Rust, beside the code they hold. What
 keeps one honest is where its expected answer comes from: worked out in the test from the standard

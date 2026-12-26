@@ -45,6 +45,13 @@ pub(crate) fn run_inventory_to(
     .map_err(|e| e.to_string())?;
 
     let cells = &ef.cells;
+    if ef.glyph_order.len() != ef.num_glyphs as usize {
+        return Err(format!(
+            "FAIL  glyph_order length {} != num_glyphs {}",
+            ef.glyph_order.len(),
+            ef.num_glyphs
+        ));
+    }
     if cells.is_empty() {
         return Err("FAIL  font contains zero bitmap glyphs".to_string());
     }

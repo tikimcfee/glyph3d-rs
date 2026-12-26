@@ -216,3 +216,15 @@ pub(crate) fn self_exe() -> &'static Path {
     static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     EXE.get_or_init(|| std::env::current_exe().unwrap_or_else(|_| PathBuf::from("glyph")))
 }
+
+/// Replace `{glyph}` in a `build.toml` command string with the shell-quoted
+/// path of this already-compiled `glyph` binary, avoiding recursive `cargo`
+/// invocations and target-dir lock contention during parallel gate runs.
+pub(crate) fn expand_glyph_placeholder(cmd: &str) -> String {
+    if !cmd.contains("{glyph}") {
+        return cmd.to_string();
+    }
+    let exe = self_exe().to_string_lossy();
+    let quoted = format!("'{}'", exe.replace('\'', "'\\''"));
+    cmd.replace("{glyph}", &quoted)
+}

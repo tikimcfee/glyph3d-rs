@@ -256,17 +256,17 @@ note = "Pure-Rust native renderer."
 [artifact.emoji-sheet]
 class = "committed"
 outputs = ["assets/atlas/emoji-sheet.bin"]
-inputs = ["tools/vendor/third-party/noto-emoji/NotoColorEmoji.ttf", "tools/gen_emoji_sheet.py", "tools/emoji_font.py"]
-build = "pixi run gen-emoji-sheet"
-verify_cmd = "pixi run python tools/gen_emoji_sheet.py --check"
-note = "Generator-native check mode; fontTools lives in the pixi env. The font is pinned by fetch hash in vendor-manifest.py."
+inputs = ["tools/vendor/third-party/noto-emoji/NotoColorEmoji.ttf", "glyph/src/emoji/sheet.rs", "glyph/src/emoji/font.rs"]
+build = "cargo glyph emoji-sheet"
+verify_cmd = "{glyph} emoji-sheet --check"
+note = "Pure-Rust generator-native check mode via `read-fonts`. The font is pinned by fetch hash in `glyph/src/tools_port/vendor_manifest.rs`."
 
 [artifact.cluster-classes]
 class = "committed"
 outputs = ["assets/atlas/cluster-classes.bin"]
-inputs = ["tools/gen_cluster_table.py", "tools/vendor/third-party/unicode-ucd/*.txt"]
-build = "python3 tools/gen_cluster_table.py"
-verify_cmd = "python3 tools/gen_cluster_table.py --check"
+inputs = ["glyph/src/tools_port/cluster_table.rs", "tools/vendor/third-party/unicode-ucd/*.txt"]
+build = "cargo glyph cluster-table"
+verify_cmd = "{glyph} cluster-table --check"
 note = "Grapheme-cluster class table, generated from the vendored UCD (never hand-written). Carried verbatim into both tries for the general UAX #29 phase; the landed sequence pass reads no classes by design — tests are its only readers today."
 
 # Regeneration is by hand and ORDERED: cluster-classes (from the vendored UCD)
@@ -298,17 +298,17 @@ note = "The Rust-side corpus pin (fixture.rs, 'update deliberately') stays; it a
 [artifact.glyph-schema]
 class = "committed"
 outputs = ["engine/glyph_schema.mjs"]
-inputs = ["tools/gen_schema.py", "schema/glyph-identity.json"]
-build = "python3 tools/gen_schema.py"
-verify_cmd = "python3 tools/gen_schema.py --check"
-note = "The fixture format lanes gen.mjs writes, generated from the schema; --check also runs the schema's own invariant validation. Ungated from the Mojo retirement until 2026-10-09: the generator still emitted a .mojo half whose committed file was gone, so --check was red and no artifact declared it."
+inputs = ["glyph/src/tools_port/gen_schema.rs", "schema/glyph-identity.json"]
+build = "cargo glyph gen-schema"
+verify_cmd = "{glyph} gen-schema --check"
+note = "The fixture format lanes gen.mjs writes, generated from the schema; --check also runs the schema's own invariant validation."
 
 [artifact.emoji-corpus]
 class = "committed"
 outputs = ["native/fixtures/emoji-corpus-small.txt", "native/fixtures/emoji-corpus-large.txt"]
-inputs = ["tools/gen_emoji_corpus.py", "assets/atlas/codepoints.bin"]
-build = "python3 tools/gen_emoji_corpus.py"
-verify_cmd = "python3 tools/gen_emoji_corpus.py --check"
+inputs = ["glyph/src/emoji/corpus.rs", "assets/atlas/codepoints.bin"]
+build = "cargo glyph emoji-corpus"
+verify_cmd = "{glyph} emoji-corpus --check"
 note = "The cluster demo corpus, generated from codepoints.bin's v2 sequence section: the large file carries every table sequence exactly once (asserted at bake), the small one is the one-line-per-class quick check. A demo asset, not a golden input — emoji-cluster/repo-cluster pin the mechanism; this pins the corpus against the table moving. --check-render (manual) diffs the renderer's staged counts against the generator's simulator."
 
 # ── Goldens ──────────────────────────────────────────────────────────────
@@ -491,22 +491,20 @@ name = "atlas-tables"
 scope = "corpus"
 tier = "merge"
 kind = "cmd"
-cmd = "python3 tools/check_atlas.py"
+cmd = "{glyph} atlas-tables"
 pass_line = "ATLAS TABLES OK"
 needs = []
 compare = "codepoints.bin against glyphs.bin (magic, version, shape, upem, missing-block metrics, sequence slots = slotCount - sequences), pinned lookups ('A' 34, ' ' 1, RAT 3839, ROCKET 4759, TAG SPACE missing, the ZWJ family -> 6819), and every entry one em tall with block 0 the missing block"
 blind_to = "any codepoint or sequence outside the pins: it proves the tables are self-consistent and right where pinned, not right everywhere. The font-unit -> world conversion is fu_to_world's unit test, not this. Committed-artifacts proves the bins are what they were; this proves what they MEAN where it can"
 # The other half of the atlas's meaning: the curve and glyph-map textures,
 # glyphs.bin against them, the trie's section layout and the sequence and
-# class sections. tools/verify_atlas.py had asserted all of it since the export
-# was written and was run by nothing (root AGENTS.md listed it as a blind spot
-# until 2026-10-11). 0.14 s.
+# class sections. Pure-Rust `glyph atlas-verify`.
 [[gate]]
 name = "atlas-verify"
 scope = "corpus"
 tier = "merge"
 kind = "cmd"
-cmd = "python3 tools/verify_atlas.py"
+cmd = "{glyph} atlas-verify"
 pass_line = "VERIFY OK"
 needs = []
 compare = "curves.bin (header, 1024-wide texture, 2 texels per curve, payload sized to curveCount, coords fit u16, zero row padding), glyphmap.bin (texels sized to entryCount, every outline range inside [0, curveCount), curveStart monotonic, bitmap entries [0,0,1,cell]), glyphs.bin against the glyphmap texel for texel (record sizes 64/56, slot 0 blank, primaryUpem = font 0), codepoints.bin's section layout (block index, blocks, sequence section ending exactly at the G3CC class section, which equals cluster-classes.bin byte for byte; bitmap advance = 2 x primary), sequence rows (lengths in [2, seqMax], slots consecutive, the ZWJ family -> 6819), lookups ('A' outline, ' ' blank, a bitmap codepoint past the web's 4,431 slots, tag space missing), and every bitmap slot's emojiCell inside emoji-sheet.bin's cell count"
@@ -516,7 +514,7 @@ name = "vendor-hashes"
 scope = "corpus"
 tier = "merge"
 kind = "cmd"
-cmd = "python3 tools/vendor-manifest.py --check"
+cmd = "{glyph} vendor-manifest --check"
 needs = []
 compare = "every file in tools/vendor/SHA256SUMS vs its hash; hb.* also re-derived from their ref sources; third-party files also vs their recorded fetch hash"
 blind_to = "upstream drift (by design) and a wrong-but-self-consistent vendored revision — the fixture corpus gate is the cover for the second"

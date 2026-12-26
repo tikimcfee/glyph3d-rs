@@ -67,9 +67,9 @@ pattern matches something, never that it matches everything that matters.
 **committed-artifacts.** One mechanism per generator, all driven from
 build.toml: generator-native check modes for the schema (`gen_schema.py
 --check`, which also runs the schema's own invariant validation), the emoji
-sheet (`gen_emoji_sheet.py --check`), the cluster class table
-(`gen_cluster_table.py --check`) and the emoji demo corpus
-(`gen_emoji_corpus.py --check`); the four atlas bins are rebuilt by
+sheet (`cargo glyph emoji-sheet --check`), the cluster class table
+(`cargo glyph cluster-table --check`) and the emoji demo corpus
+(`cargo glyph emoji-corpus --check`); the four atlas bins are rebuilt by
 `export-atlas.mjs` into a scratch dir and `cmp`'d. (The schema was ungated from the engine's retirement
 until 2026-10-09: its generator still emitted a half for the retired engine,
 so `--check` was red and no artifact declared it.) Red when a generated
@@ -78,7 +78,7 @@ whether the *inputs* are right: it proves each artifact is what its generator
 makes, not that what it makes is correct. For the atlas's lookup tables,
 atlas-tables (next) checks part of that.
 
-**atlas-tables** (`tools/check_atlas.py`, 2026-10-09). What `codepoints.bin`
+**atlas-tables** (`cargo glyph atlas-tables`, 2026-10-09). What `codepoints.bin`
 and `glyphs.bin` MEAN, where it can be checked: the two agree (magic, version,
 shape, upem, missing-block metrics, the sequence slots ending at glyphs.bin's
 slot count), pinned lookups resolve where they must ('A' 34, ' ' 1, RAT 3839,
@@ -107,7 +107,7 @@ whether the oracle is *correct* — it proves reproducibility, not truth. And
 it only proves the corpus is what it was: whether the Rust layout still
 AGREES with the corpus is cargo-test's job (`fixture::parity`, below).
 
-**atlas-verify** (`tools/verify_atlas.py`, gated 2026-10-11). The other half
+**atlas-verify** (`cargo glyph atlas-verify`, gated 2026-10-11). The other half
 of what the atlas MEANS: the curve texture (header, width, two texels per
 curve, payload sized to the curve count, coordinates that fit u16, zero row
 padding), the glyph-map texture (every outline range inside the curve count,
@@ -703,11 +703,7 @@ and the union is not:
   synthetic tries; hyper-oracle runs both sides on the atlas trie, so a wrong
   advance in `codepoints.bin` moves both sides together.
 - **Nothing executes the benches.** `tools/bench_hyper.py` and `resolve-bench` (crates/glyph-scene-graph) are run by hand; the latter at least holds its resolved world rows to the chain walk after each case.
-- **`tools/preview_glyphs.py` and `repro_pick_oblique.py`** are manual tools,
-  run by **zero** checks, so the oblique-pick repro is exercised by nothing in
-  the battery. (`tools/verify_atlas.py` was on this list until 2026-10-11; it
-  is the atlas-verify gate now. What the atlas's curves DRAW is still seen by
-  pixel-ab alone.)
+- **What the atlas's curves DRAW is still seen by pixel-ab alone** (`atlas-verify` verifies structure and bounds, not rasterized curves).
 - **`--layout-mode library` renders in no golden view** (2026-10-10; a
   probe, `crates/glyph-engine/src/glyph_scene/library.rs`). Its arithmetic is held to the JS
   scheme's numbers and its scene binding (group rows, page turns) by
@@ -733,7 +729,7 @@ and the union is not:
 - **PROVENANCE.md's prose is generated but only partially validated.** The
   fixture count is READ FROM build.toml at generation time — the generator
   refuses to write an unverifiable number — but the rest of the prose is
-  hand-written inside `tools/vendor-manifest.py` and nothing re-validates it;
+  hand-written inside `glyph/src/tools_port/vendor_manifest.rs` and nothing re-validates it;
   the vendor-hashes gate only ever compares hashes and re-derivations.
 
 ### Earning a green

@@ -13,20 +13,17 @@ version = "0.1.0"
 # where Rust came from Homebrew.
 #
 # The artifact/gate graph is declared in build.toml and executed by
-# `glyph` (glyph/src/main.rs). The tasks below are thin doors onto it, plus
-# the generators and the hand-run tools. A gate that needs a tool from this
-# env reaches it with `pixi run`, as build.toml's emoji-sheet check does.
+# `glyph` (glyph/src/main.rs). The tasks below are thin doors onto it plus
+# optional hand-run developer tools. No gate in build.toml requires pixi or Python.
 [tasks]
 glyph = "cargo glyph"
 build = "cargo glyph build"
 # `pixi run check rust` passes the scope through: rust | render | corpus.
 check = "cargo glyph test"
 verify = "cargo glyph test --frozen"
-gen-schema = "python3 tools/gen_schema.py"
-# The emoji tools read the vendored colour font with fontTools, which lives in
-# THIS env (pinned below) rather than whatever the host's python3 has.
-emoji-inventory = "python tools/emoji_inventory.py"
-gen-emoji-sheet = "python tools/gen_emoji_sheet.py"
+gen-schema = "cargo glyph gen-schema"
+emoji-inventory = "cargo glyph emoji-inventory"
+gen-emoji-sheet = "cargo glyph emoji-sheet"
 
 # The cargo-only tools, built from source into this checkout's .pixi/ (on
 # PATH under `pixi run`, see [activation.env]) so they leave nothing in
@@ -57,14 +54,7 @@ bake-atlas-cache = { cmd = "rm -f assets/atlas/emoji-sheet.cache && cargo glyph 
 PATH = "$PIXI_PROJECT_ROOT/.pixi/cargo-tools/bin:$PATH"
 
 [dependencies]
-# For tools/emoji_font.py (the CBDT/CBLC walker behind the emoji sheet). Only
-# tables and verbatim PNG bytes are read through it, so its version cannot
-# change an artifact — but it is pinned to a major so a solve stays boring.
-# build.toml's emoji-sheet check runs in this env.
-fonttools = ">=4.63,<5"
-# Code reading and editing (out/AGENT-TOOLING-2026-10-11.md). ast-grep's
-# matching is syntactic, so its minor pins the grammar a rewrite was checked
-# against.
+# Optional developer tools (no build.toml gate depends on pixi or Python).
 ast-grep = ">=0.45,<0.46"
 difftastic = ">=0.71,<0.72"
 # Hand-run only, never in a gate (see the tasks above).

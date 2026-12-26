@@ -31,13 +31,6 @@ mod bundle;
 mod check;
 mod dist;
 mod doc_refs;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "emoji subcommands are wired into main CLI in the coordinator integration commit"
-    )
-)]
 mod emoji;
 mod floor;
 mod gates;
@@ -194,6 +187,22 @@ enum Cmd {
     /// Hold the dependency graph to `deny.toml`: advisories, licences, sources (cargo-deny;
     /// fetches the advisory database).
     Audit,
+    /// Bake or verify `assets/atlas/emoji-sheet.bin` (`G3ES`) from Noto Color Emoji.
+    EmojiSheet(crate::emoji::EmojiSheetArgs),
+    /// Print diagnostic emoji font summary and assert uniform-cell / reachability invariants.
+    EmojiInventory(crate::emoji::EmojiInventoryArgs),
+    /// Bake, check, or render-verify `native/fixtures/emoji-corpus-{small,large}.txt`.
+    EmojiCorpus(crate::emoji::EmojiCorpusArgs),
+    /// Validate `schema/glyph-identity.json` and emit or check `engine/glyph_schema.mjs`.
+    GenSchema(crate::tools_port::GenSchemaArgs),
+    /// Bake or verify `assets/atlas/cluster-classes.bin` (`G3CC`) from vendored UCD files.
+    ClusterTable(crate::tools_port::ClusterTableArgs),
+    /// Cross-check `assets/atlas/codepoints.bin` against `glyphs.bin` and pinned lookups.
+    AtlasTables(crate::tools_port::AtlasTablesArgs),
+    /// Full structural verification of all six baked atlas binaries.
+    AtlasVerify(crate::tools_port::AtlasVerifyArgs),
+    /// Verify `tools/vendor/SHA256SUMS`, re-derive `hb.*`, and regenerate `PROVENANCE.md`.
+    VendorManifest(crate::tools_port::VendorManifestArgs),
 }
 
 /// `run`: the renderer, current, in YOUR directory. Until C27 (2026-10-10)
@@ -510,6 +519,14 @@ fn main() -> ExitCode {
         Cmd::Bundle(args) => return crate::bundle::run_bundle(&args),
         Cmd::Notices(args) => return crate::thirdparty::run_notices(args),
         Cmd::Audit => return crate::thirdparty::run_audit(),
+        Cmd::EmojiSheet(args) => return crate::emoji::run_emoji_sheet(&args),
+        Cmd::EmojiInventory(args) => return crate::emoji::run_emoji_inventory(&args),
+        Cmd::EmojiCorpus(args) => return crate::emoji::run_emoji_corpus(&args),
+        Cmd::GenSchema(args) => return crate::tools_port::run_gen_schema(&args),
+        Cmd::ClusterTable(args) => return crate::tools_port::run_cluster_table(&args),
+        Cmd::AtlasTables(args) => return crate::tools_port::run_atlas_tables(&args),
+        Cmd::AtlasVerify(args) => return crate::tools_port::run_atlas_verify(&args),
+        Cmd::VendorManifest(args) => return crate::tools_port::run_vendor_manifest(&args),
         _ => {}
     }
     if let Err(msg) = check_cargo_target_dir() {
@@ -645,7 +662,15 @@ fn main() -> ExitCode {
         | Cmd::Install(_)
         | Cmd::Bundle(_)
         | Cmd::Notices(_)
-        | Cmd::Audit => {
+        | Cmd::Audit
+        | Cmd::EmojiSheet(_)
+        | Cmd::EmojiInventory(_)
+        | Cmd::EmojiCorpus(_)
+        | Cmd::GenSchema(_)
+        | Cmd::ClusterTable(_)
+        | Cmd::AtlasTables(_)
+        | Cmd::AtlasVerify(_)
+        | Cmd::VendorManifest(_) => {
             unreachable!()
         }
     };
@@ -922,5 +947,37 @@ mod tests {
         assert_eq!(to.out, Some(PathBuf::from("a b/n.txt")));
         assert!(matches!(parse(&["glyph", "audit"]), Ok(Cmd::Audit)));
         assert!(parse(&["glyph", "audit", "extra"]).is_err());
+        assert!(matches!(
+            parse(&["glyph", "emoji-sheet", "--check"]),
+            Ok(Cmd::EmojiSheet(_))
+        ));
+        assert!(matches!(
+            parse(&["glyph", "emoji-inventory"]),
+            Ok(Cmd::EmojiInventory(_))
+        ));
+        assert!(matches!(
+            parse(&["glyph", "emoji-corpus", "--check"]),
+            Ok(Cmd::EmojiCorpus(_))
+        ));
+        assert!(matches!(
+            parse(&["glyph", "gen-schema", "--check"]),
+            Ok(Cmd::GenSchema(_))
+        ));
+        assert!(matches!(
+            parse(&["glyph", "cluster-table", "--check"]),
+            Ok(Cmd::ClusterTable(_))
+        ));
+        assert!(matches!(
+            parse(&["glyph", "atlas-tables"]),
+            Ok(Cmd::AtlasTables(_))
+        ));
+        assert!(matches!(
+            parse(&["glyph", "atlas-verify"]),
+            Ok(Cmd::AtlasVerify(_))
+        ));
+        assert!(matches!(
+            parse(&["glyph", "vendor-manifest", "--check"]),
+            Ok(Cmd::VendorManifest(_))
+        ));
     }
 }
