@@ -459,7 +459,7 @@ pub fn build_palette(model: &PaletteModel, size: (f32, f32), theme: &ThemeTokens
             if hint_max > 12.0 {
                 dl.texts.push(UiText {
                     pos: [frect[0] + 4.0, text_y_centered(frect, typo.tiny_px)],
-                    text: hint.to_owned(),
+                    text: theme.fit(hint, hint_max, typo.tiny_px).into_owned(),
                     color: clean_color(theme.text_muted.with_alpha(0.78).0),
                     font_px: typo.tiny_px,
                     max_width: Some(hint_max),
@@ -555,7 +555,9 @@ fn render_query_row(
             };
             dl.texts.push(UiText {
                 pos: [text_x, text_y],
-                text: placeholder.to_owned(),
+                text: theme
+                    .fit(placeholder, text_max_w, typo.query_px)
+                    .into_owned(),
                 color: clean_color(theme.text_muted.with_alpha(0.60).0),
                 font_px: typo.query_px,
                 max_width: Some(text_max_w),
@@ -637,7 +639,9 @@ fn render_scroll_list(
         let ty = vp[1] + (vp[3] * 0.35).min((vp[3] - typo.font_px).max(4.0));
         clip.texts.push(UiText {
             pos: [tx, ty],
-            text: msg.to_owned(),
+            text: theme
+                .fit(msg, (vp[2] - 16.0).max(0.0), typo.font_px)
+                .into_owned(),
             color: clean_color(theme.text_muted.with_alpha(0.72).0),
             font_px: typo.font_px,
             max_width: Some((vp[2] - 16.0).max(0.0)),
@@ -659,7 +663,9 @@ fn render_scroll_list(
                 if !heading.is_empty() && row_w > 16.0 {
                     clip.texts.push(UiText {
                         pos: [row_rect[0] + 10.0, text_y_centered(row_rect, typo.tiny_px)],
-                        text: heading,
+                        text: theme
+                            .fit(&heading, (row_w - 16.0).max(0.0), typo.tiny_px)
+                            .into_owned(),
                         color: clean_color(theme.text_muted.with_alpha(0.76).0),
                         font_px: typo.tiny_px,
                         max_width: Some((row_w - 16.0).max(0.0)),
@@ -746,7 +752,9 @@ fn render_scroll_list(
                         };
                         clip.texts.push(UiText {
                             pos: [tx, text_y_centered(brect, typo.tiny_px)],
-                            text: shortcut_trim.to_owned(),
+                            text: theme
+                                .fit(shortcut_trim, (badge_w - 8.0).max(0.0), typo.tiny_px)
+                                .into_owned(),
                             color: clean_color(key_color.0),
                             font_px: typo.tiny_px,
                             max_width: Some((badge_w - 8.0).max(0.0)),
@@ -777,7 +785,9 @@ fn render_scroll_list(
                         let tx = cx + ((cat_w - tw) * 0.5).max(4.0);
                         clip.texts.push(UiText {
                             pos: [tx, text_y_centered(crect, typo.tiny_px)],
-                            text: cat_trim.to_owned(),
+                            text: theme
+                                .fit(cat_trim, (cat_w - 8.0).max(0.0), typo.tiny_px)
+                                .into_owned(),
                             color: clean_color(theme.text_muted.with_alpha(0.84).0),
                             font_px: typo.tiny_px,
                             max_width: Some((cat_w - 8.0).max(0.0)),
@@ -799,7 +809,7 @@ fn render_scroll_list(
                     };
                     clip.texts.push(UiText {
                         pos: [left_x, text_y_centered(row_rect, typo.font_px)],
-                        text: label.clone(),
+                        text: theme.fit(label, label_max_w, typo.font_px).into_owned(),
                         color: clean_color(color.0),
                         font_px: typo.font_px,
                         max_width: Some(label_max_w),

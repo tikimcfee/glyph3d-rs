@@ -157,7 +157,9 @@ pub fn build_context_menu(
         if let Some(r) = clip_to_bounds([PAD, y, inner_w, row_h], (w, h)) {
             dl.texts.push(UiText {
                 pos: [r[0] + ROW_PAD_X, text_y_centered(r, hint)],
-                text: model.title.clone(),
+                text: theme
+                    .fit(&model.title, (r[2] - 2.0 * ROW_PAD_X).max(0.0), hint)
+                    .into_owned(),
                 color: theme.text_muted.0,
                 font_px: hint,
                 max_width: Some((r[2] - 2.0 * ROW_PAD_X).max(0.0)),
@@ -235,7 +237,7 @@ pub fn build_context_menu(
         .max(0.0);
         dl.texts.push(UiText {
             pos: [inner_left, text_y_centered(r, font)],
-            text: item.label.clone(),
+            text: theme.fit(&item.label, label_room, font).into_owned(),
             color,
             font_px: font,
             max_width: Some(label_room),
@@ -245,7 +247,9 @@ pub fn build_context_menu(
             let hint_x = (inner_right - hint_draw_w).max(inner_left);
             dl.texts.push(UiText {
                 pos: [hint_x, text_y_centered(r, hint)],
-                text: item.hint.clone(),
+                text: theme
+                    .fit(&item.hint, (hint_draw_w + 1.0).min(avail_w), hint)
+                    .into_owned(),
                 color: if item.danger && item.enabled {
                     hazard
                 } else {

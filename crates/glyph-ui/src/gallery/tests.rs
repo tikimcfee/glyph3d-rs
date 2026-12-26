@@ -93,106 +93,115 @@ fn every_scene_passes_the_default_audit_for_every_preset_at_three_sizes() {
     assert_eq!(layers, 12 * 3 * (2 + 5 * 2 + 4));
 }
 
-/// What the strict audit finds in the chrome as it is (2026-12): nothing but text runs wider
-/// than the room they are given, which the compositor cuts off at `max_width`. Named by scene,
-/// layer and text; `width` is the viewport width a finding is limited to (`0.0`: every size).
-/// The dock is 240 px wide at all three sizes, so its findings do not depend on the size.
-const PINNED_OVERFLOW: &[(&str, &str, f32, &str)] = &[
-    ("*", "dock", 0.0, "cargo watch -x 'nextest run -p glyph-ui'"),
-    ("*", "dock", 0.0, "cedar: IDLE"),
-    (
-        "dock-apps",
-        "dock",
-        0.0,
-        "sketchbook: line 12: unknown function `stage::pin_window`",
-    ),
-    ("dock-apps", "dock", 0.0, "· [ARR] · arrange, command · 18k"),
-    ("dock-apps", "dock", 0.0, "· [WLD] · world, ~tick · 1.3M"),
-    (
-        "dock-apps",
-        "dock",
-        0.0,
-        "· fuel exhausted in on_event after 2000000 steps",
-    ),
-    ("titlebars", "titlebar:11", 1024.0, "zsh: glyph-ui"),
-    ("titlebars", "titlebar:11", 1024.0, "nvim src/dock/lists.rs"),
-    ("titlebars", "titlebar:11", 1440.0, "nvim src/dock/lists.rs"),
-    (
-        "titlebars",
-        "titlebar:11",
-        0.0,
-        "cargo watch -x 'nextest run -p glyph-ui'",
-    ),
-    (
-        "titlebars",
-        "titlebar:21",
-        1024.0,
-        "atlas: refactor the api-gateway retry middleware and its tests",
-    ),
-    (
-        "titlebars",
-        "titlebar:21",
-        1440.0,
-        "atlas: refactor the api-gateway retry middleware and its tests",
-    ),
-];
-
-/// The pinned `(layer, text)` findings of `scene` on a viewport `width` wide. `*` pins the
-/// Workspace dock, which is every scene's backdrop but the Apps tab's.
-fn pinned_for(scene: GalleryScene, width: f32) -> BTreeSet<(String, String)> {
-    PINNED_OVERFLOW
-        .iter()
-        .filter(|(s, _, w, _)| {
-            let here = if *s == "*" {
-                scene != GalleryScene::DockApps
-            } else {
-                *s == scene.name()
-            };
-            here && (*w == 0.0 || *w == width)
-        })
-        .map(|(_, layer, _, text)| ((*layer).to_owned(), (*text).to_owned()))
-        .collect()
-}
-
+/// The strict audit adds two checks to the default one: no text is wider than the room it is
+/// given (a builder fits what it does not control, `ThemeTokens::fit`), and no two hit boxes
+/// overlap unless one holds the other.
 #[test]
-fn the_strict_audit_finds_only_the_pinned_text_overflows() {
-    let mut compared = 0;
+fn every_scene_passes_the_strict_audit_for_every_preset_at_three_sizes() {
+    let mut texts = 0;
     for preset in &THEME_PRESETS {
         let look = GalleryLook::from_preset(preset);
         for viewport in SIZES {
             for scene in GalleryScene::ALL {
-                let at = format!("{} {} {viewport:?}", scene.name(), preset.name);
-                let found = audit(&build_scene(scene, viewport, &look), &AuditConfig::strict());
-                let other: Vec<_> = found
-                    .findings
-                    .iter()
-                    .filter(|f| f.kind != "text_overflow")
-                    .collect();
-                assert!(other.is_empty(), "{at}: {other:#?}");
-                let got: BTreeSet<(String, String)> = found
-                    .findings
-                    .iter()
-                    .map(|f| {
-                        (
-                            f.layer.clone(),
-                            f.text.clone().expect("a text finding's text"),
-                        )
-                    })
-                    .collect();
-                assert_eq!(got.len(), found.total, "{at}: a text overflows twice");
+                let frame = build_scene(scene, viewport, &look);
+                let found = audit(&frame, &AuditConfig::strict());
                 assert_eq!(
-                    got,
-                    pinned_for(scene, viewport.0),
-                    "{at}: the strict audit's findings moved; if the chrome changed on purpose, \
-                     update PINNED_OVERFLOW"
+                    found.total,
+                    0,
+                    "{} {} {viewport:?}: {:#?}",
+                    scene.name(),
+                    preset.name,
+                    found.findings
                 );
-                compared += found.total;
+                texts += frame_texts(&frame).len();
             }
         }
     }
-    // Per preset: 7 scenes with the Workspace dock (2 each) at 3 sizes, the Apps tab's 4, and
-    // the title bars' 4 + 3 + 1.
-    assert_eq!(compared, 12 * (3 * (7 * 2 + 4) + 8));
+    assert!(texts > 12 * 3 * 600, "only {texts} texts audited");
+}
+
+#[test]
+fn text_that_does_not_fit_ends_in_an_ellipsis_inside_its_room() {
+    // (scene, layer, what the fixture says, how the text it is shown as starts).
+    let long: [(GalleryScene, &str, &str, &str); 7] = [
+        (
+            GalleryScene::DockWorkspace,
+            "dock",
+            "cargo watch -x 'nextest run -p glyph-ui'",
+            "cargo watch -x",
+        ),
+        (
+            GalleryScene::DockApps,
+            "dock",
+            "· fuel exhausted in on_event after 2000000 steps",
+            "· fuel exhausted",
+        ),
+        (
+            GalleryScene::DockApps,
+            "dock",
+            "sketchbook: line 12: unknown function `stage::pin_window`",
+            "sketchbook: line 12",
+        ),
+        (
+            GalleryScene::TitleBars,
+            "titlebar:11",
+            "nvim src/dock/lists.rs",
+            "nvim src/dock",
+        ),
+        (
+            GalleryScene::TitleBars,
+            "titlebar:11",
+            "cargo watch -x 'nextest run -p glyph-ui'",
+            "cargo watch",
+        ),
+        (
+            GalleryScene::TitleBars,
+            "titlebar:21",
+            "atlas: refactor the api-gateway retry middleware and its tests",
+            "atlas: refactor the api-gateway",
+        ),
+        (
+            GalleryScene::TitleBars,
+            "dock",
+            "cargo watch -x 'nextest run -p glyph-ui'",
+            "cargo watch -x",
+        ),
+    ];
+    for (scene, name, whole, start) in long {
+        let rep = scene_report(scene);
+        let layer = layer(&rep, name);
+        assert!(
+            !layer.texts.iter().any(|t| t.text == whole),
+            "{} {name}: {whole:?} is drawn whole",
+            scene.name()
+        );
+        let shown = layer
+            .texts
+            .iter()
+            .find(|t| t.text.starts_with(start) && t.text.ends_with('…'))
+            .unwrap_or_else(|| panic!("{} {name}: nothing starts {start:?}", scene.name()));
+        // What is kept is the text's own beginning, with no space left before the ellipsis.
+        let kept = shown.text.trim_end_matches('…');
+        assert!(whole.starts_with(kept), "{kept:?} of {whole:?}");
+        assert!(!kept.ends_with(' '), "{:?}", shown.text);
+        // It fits its room, and one more column would not.
+        let room = shown.max_width.expect("a fitted text has a room");
+        let width = drawn_width(shown);
+        let advance = shown.font_px * NEON_ADVANCE_EM;
+        assert!(width <= room + 0.02, "{:?}: {width} in {room}", shown.text);
+        let dropped_space = whole[kept.len()..].starts_with(' ');
+        assert!(
+            width + advance > room || dropped_space,
+            "{:?}: {width} leaves a column of {room}",
+            shown.text
+        );
+    }
+    // A text that fits is left alone.
+    let rep = scene_report(GalleryScene::TitleBars);
+    assert!(layer(&rep, "titlebar:22")
+        .texts
+        .iter()
+        .any(|t| t.text == "birch"));
 }
 
 #[test]
@@ -472,12 +481,10 @@ fn a_report_places_every_element_in_the_viewport_and_serializes() {
 
     let json = serde_json::to_value(&rep).expect("a report serializes");
     assert_eq!(json["layers"][1]["name"], "context-menu");
-    let overflows = rep.audit.by_kind["text_overflow"];
-    assert!(overflows > 0 && overflows == rep.audit.total);
-    assert_eq!(json["audit"]["by_kind"]["text_overflow"], overflows);
+    assert_eq!(json["audit"]["total"], rep.audit.total);
     assert_eq!(
         json["audit"]["findings"].as_array().map(Vec::len),
-        Some(overflows)
+        Some(rep.audit.total)
     );
     assert_eq!(
         json["layers"][1]["hit_boxes"].as_array().map(Vec::len),

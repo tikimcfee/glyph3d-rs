@@ -163,7 +163,7 @@ impl Painter<'_> {
         let line1_rect = [r[0], r[1] + 4.0, r[2], line_h];
         if !summary.live_runtime {
             self.text_in(
-                "Launch with cargo glyph live for live apps",
+                "Run cargo glyph live for live apps",
                 text_x,
                 line1_rect,
                 inner_w,
@@ -229,7 +229,7 @@ impl Painter<'_> {
         } else {
             (
                 "Live runtime inactive",
-                "Launch with cargo glyph live for live apps",
+                "Run cargo glyph live for live apps",
             )
         };
         self.text(

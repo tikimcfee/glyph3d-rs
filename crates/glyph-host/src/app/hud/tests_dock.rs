@@ -196,7 +196,7 @@ fn dock_apps_tab_control_port_switches_tab_and_emits_apps_hit_boxes() {
     assert!(dock_dl.hit_boxes.iter().any(|h| h.id == "dock:tab:apps"));
     assert!(dock_dl.hit_boxes.iter().any(|h| h.id == "dock:app_list"));
     if !crate::live::runtime::LiveRuntime::is_available() {
-        assert!(all_texts(dock_dl).any(|t| t.text == "Launch with cargo glyph live for live apps"));
+        assert!(all_texts(dock_dl).any(|t| t.text == "Run cargo glyph live for live apps"));
     }
 
     // SurfaceTree includes `active_tab: "apps"` on the dock layer.

@@ -109,7 +109,7 @@ impl<'a> Painter<'a> {
             }
         };
         Self {
-            canvas: UiCanvas::with_capacity(w, h, rects_cap, texts_cap, hits_cap),
+            canvas: UiCanvas::with_capacity(w, h, rects_cap, texts_cap, hits_cap).measuring(theme),
             model,
             theme,
             bounds: (w, h),

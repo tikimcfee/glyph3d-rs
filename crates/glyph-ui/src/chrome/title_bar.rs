@@ -257,7 +257,13 @@ impl TitleBarPainter<'_> {
                 let tx = rect[0] + ((rect[2] - self.m.app_est_w).max(0.0) * 0.5).min(6.0);
                 self.dl.texts.push(UiText {
                     pos: [tx, text_y_centered(rect, self.m.badge_font_px)],
-                    text: model.app_id.clone(),
+                    text: theme
+                        .fit(
+                            &model.app_id,
+                            (rect[2] - 8.0).max(0.0),
+                            self.m.badge_font_px,
+                        )
+                        .into_owned(),
                     color: if model.focused {
                         theme.accent.with_alpha(0.95).0
                     } else {
@@ -309,7 +315,9 @@ impl TitleBarPainter<'_> {
                 if rect[2] > 8.0 && !tab_label.is_empty() {
                     self.dl.texts.push(UiText {
                         pos: [rect[0] + 6.0, text_y_centered(rect, self.m.tab_font_px)],
-                        text: tab_label.clone(),
+                        text: theme
+                            .fit(tab_label, (rect[2] - 12.0).max(0.0), self.m.tab_font_px)
+                            .into_owned(),
                         color: tab_text,
                         font_px: self.m.tab_font_px,
                         max_width: Some((rect[2] - 12.0).max(0.0)),
@@ -333,7 +341,9 @@ impl TitleBarPainter<'_> {
             if rect[2] > 4.0 {
                 self.dl.texts.push(UiText {
                     pos: [rect[0] + 2.0, text_y_centered(rect, self.m.font_px)],
-                    text: model.title.clone(),
+                    text: theme
+                        .fit(&model.title, (rect[2] - 4.0).max(0.0), self.m.font_px)
+                        .into_owned(),
                     color: if model.focused {
                         theme.text_primary.0
                     } else {

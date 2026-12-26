@@ -160,7 +160,9 @@ impl MinimapPainter<'_> {
                     if lrect[2] > 6.0 {
                         self.dl.texts.push(UiText {
                             pos: [lrect[0] + 2.0, text_y_centered(lrect, self.label_font_px)],
-                            text: ws.name.clone(),
+                            text: theme
+                                .fit(&ws.name, (lrect[2] - 4.0).max(0.0), self.label_font_px)
+                                .into_owned(),
                             color: if ws.active {
                                 theme.text_primary.0
                             } else {

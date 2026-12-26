@@ -124,7 +124,8 @@ impl<'a> ModalPainter<'a> {
                 item_est + 8,
                 item_est + 12,
                 item_est + 4,
-            ),
+            )
+            .measuring(theme),
             theme,
             bounds,
             font_px,

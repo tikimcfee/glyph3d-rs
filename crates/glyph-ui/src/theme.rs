@@ -1,5 +1,7 @@
 //! Deep-merge theme tokens for native `glyph-ui` surfaces (zero `egui`).
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::color_space::{
@@ -365,6 +367,13 @@ impl ThemeTokens {
     #[must_use]
     pub fn text_width(&self, text: &str, font_px: f32) -> f32 {
         crate::draw::text_width(text, font_px, self.effective_char_aspect())
+    }
+
+    /// `text` as it fits `max_width` at `font_px`: whole, or cut on a grapheme boundary and
+    /// ended with an ellipsis. Every builder's fit for text it does not control.
+    #[must_use]
+    pub fn fit<'a>(&self, text: &'a str, max_width: f32, font_px: f32) -> Cow<'a, str> {
+        crate::draw::fit_text(text, max_width, font_px, self.effective_char_aspect())
     }
 
     /// How many whole display columns fit in `width` at `font_px`.

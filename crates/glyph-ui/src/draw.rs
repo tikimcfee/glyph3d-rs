@@ -2,9 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::display_width::display_width;
+use std::borrow::Cow;
+
+use crate::display_width::{display_width, truncate_with_ellipsis};
 use crate::layout::clean_non_neg;
-use crate::theme::{Color, ThemeTokens};
+use crate::theme::{Color, ThemeTokens, DEFAULT_UI_CHAR_ASPECT};
 
 /// Instanced rounded/bordered rectangle emitted by `glyph-ui`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -157,6 +159,31 @@ pub(crate) fn text_width(text: &str, font_px: f32, char_aspect: f32) -> f32 {
     cols_width(display_width(text), font_px, char_aspect)
 }
 
+/// `text` as it fits `max_width` at `font_px`: whole when it does, else cut on a grapheme
+/// boundary to the whole columns that fit, the last of them an ellipsis (and no space before
+/// it). The one fit for text a builder does not control: a title, a cwd, a label.
+#[must_use]
+pub(crate) fn fit_text(text: &str, max_width: f32, font_px: f32, char_aspect: f32) -> Cow<'_, str> {
+    let advance = cols_width(1, font_px, char_aspect);
+    if advance <= 0.0 || !max_width.is_finite() {
+        return Cow::Borrowed(text);
+    }
+    // A hair of slack, so a width computed from N columns holds N columns.
+    let cols = ((max_width.max(0.0) + 0.01) / advance) as usize;
+    match truncate_with_ellipsis(text, cols) {
+        Cow::Owned(cut) => {
+            let kept = cut.trim_end_matches('…');
+            let trimmed = kept.trim_end();
+            if trimmed.len() == kept.len() || trimmed.is_empty() {
+                Cow::Owned(cut)
+            } else {
+                Cow::Owned(join_prefix_str(trimmed, "…"))
+            }
+        }
+        whole => whole,
+    }
+}
+
 /// Format an unsigned integer into a stack ASCII decimal buffer and return the valid slice.
 #[inline]
 fn fmt_u64_buf(mut value: u64, buf: &mut [u8; 20]) -> &str {
@@ -285,6 +312,8 @@ pub(crate) fn safe_border(border_width: f32, rect: [f32; 4]) -> f32 {
 pub(crate) struct UiCanvas {
     pub dl: UiDrawList,
     active_clip: Option<UiClipRegion>,
+    /// The advance in em text is fitted with ([`Self::measuring`]).
+    char_aspect: f32,
 }
 
 impl UiCanvas {
@@ -293,6 +322,7 @@ impl UiCanvas {
         Self {
             dl: UiDrawList::new(width, height),
             active_clip: None,
+            char_aspect: DEFAULT_UI_CHAR_ASPECT,
         }
     }
 
@@ -307,7 +337,15 @@ impl UiCanvas {
         Self {
             dl: UiDrawList::with_capacity(width, height, rects, texts, hit_boxes),
             active_clip: None,
+            char_aspect: DEFAULT_UI_CHAR_ASPECT,
         }
+    }
+
+    /// This canvas fitting text as `theme` measures it.
+    #[must_use]
+    pub fn measuring(mut self, theme: &ThemeTokens) -> Self {
+        self.char_aspect = theme.effective_char_aspect();
+        self
     }
 
     #[inline]
@@ -414,7 +452,8 @@ impl UiCanvas {
         self.set_last_rect_corners(corners);
     }
 
-    /// Emit a [`UiText`] run routed to the active clip region or top-level draw list.
+    /// Emit a [`UiText`] run routed to the active clip region or top-level draw list. A text
+    /// wider than `max_width` ends in an ellipsis ([`fit_text`]).
     pub fn text(
         &mut self,
         pos: [f32; 2],
@@ -424,9 +463,15 @@ impl UiCanvas {
         max_width: f32,
         z: f32,
     ) {
+        let mut text: String = text.into();
+        if max_width > 0.0 {
+            if let Cow::Owned(cut) = fit_text(&text, max_width, font_px, self.char_aspect) {
+                text = cut;
+            }
+        }
         let prim = UiText {
             pos,
-            text: text.into(),
+            text,
             color: clean_color(color.0),
             font_px,
             max_width: Some(clean_non_neg(max_width)),
@@ -503,6 +548,61 @@ mod tests {
         assert!((theme.text_width("❤︎", px) - col).abs() < 1e-5);
         assert!((theme.text_width("🇺🇸", px) - 2.0 * col).abs() < 1e-5);
         assert!((theme.text_width("e\u{0301}", px) - col).abs() < 1e-5);
+    }
+
+    #[test]
+    fn fit_text_cuts_on_a_cell_boundary_and_ends_in_an_ellipsis() {
+        let px = 10.0;
+        let theme = ThemeTokens::dark().with_char_aspect(0.5);
+        let room = |cols: f32| cols * 5.0;
+        // What fits is borrowed, untouched.
+        assert!(matches!(
+            theme.fit("abcdef", room(6.0), px),
+            Cow::Borrowed("abcdef")
+        ));
+        assert_eq!(theme.fit("abcdef", room(5.9), px), "abcd…");
+        assert_eq!(theme.fit("abcdef", room(1.0), px), "…");
+        assert_eq!(theme.fit("abcdef", room(0.9), px), "");
+        assert_eq!(theme.fit("abcdef", 0.0, px), "");
+        // No space is left hanging before the ellipsis.
+        assert_eq!(theme.fit("ab cdef", room(4.0), px), "ab…");
+        assert_eq!(theme.fit("ab  cdef", room(5.0), px), "ab…");
+        // A wide character or a cluster is kept whole or dropped whole.
+        assert_eq!(theme.fit("漢字漢字", room(5.0), px), "漢字…");
+        assert_eq!(theme.fit("漢字漢字", room(4.0), px), "漢…");
+        assert_eq!(theme.fit("a👨‍👩‍👧b👨‍👩‍👧", room(4.0), px), "a👨‍👩‍👧…");
+        assert_eq!(
+            theme.fit("e\u{0301}e\u{0301}e\u{0301}", room(2.0), px),
+            "e\u{0301}…"
+        );
+        // The result never measures wider than its room.
+        for cols in 0..12 {
+            for text in [
+                "plain ascii text",
+                "漢字 mixed 👍🏽 text",
+                "  spaces  inside  ",
+            ] {
+                let fitted = theme.fit(text, room(cols as f32), px);
+                assert!(
+                    theme.text_width(&fitted, px) <= room(cols as f32) + 0.01,
+                    "{fitted:?}"
+                );
+            }
+        }
+        // A canvas fits what it is given the same way.
+        let mut c = UiCanvas::new(100.0, 20.0).measuring(&theme);
+        c.text(
+            [0.0, 0.0],
+            "abcdefgh",
+            theme.text_primary,
+            px,
+            room(4.0),
+            0.0,
+        );
+        c.text([0.0, 0.0], "abcd", theme.text_primary, px, room(4.0), 0.0);
+        let dl = c.finish();
+        assert_eq!(dl.texts[0].text, "abc…");
+        assert_eq!(dl.texts[1].text, "abcd");
     }
 
     #[test]

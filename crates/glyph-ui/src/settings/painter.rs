@@ -37,7 +37,7 @@ impl<'a> Painter<'a> {
     pub(super) fn new(w: f32, h: f32, theme: &'a ThemeTokens) -> Self {
         let font_px = clean_non_neg(theme.font_px).clamp(9.0, 18.0);
         Self {
-            canvas: UiCanvas::new(w, h),
+            canvas: UiCanvas::new(w, h).measuring(theme),
             theme,
             font_px,
             small_px: (font_px - 1.5).clamp(8.5, 15.0),
