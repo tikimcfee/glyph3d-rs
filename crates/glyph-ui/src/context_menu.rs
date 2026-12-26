@@ -140,7 +140,9 @@ pub fn build_context_menu(
     };
     dl.rects.push(UiRect {
         rect: card,
-        fill: theme.bg_panel.0,
+        // Opaque, as the dock and the palette's card are: the HUD blends in linear light, so
+        // even 4% of what is under a dark card reads through it as ghost text.
+        fill: theme.bg_panel.with_alpha(1.0).0,
         border: theme.border_focused.with_alpha(0.85).0,
         border_width: safe_border(theme.border_width.max(1.0), card),
         radius: safe_radius(theme.radius_md, card),

@@ -860,3 +860,46 @@ fn right_aligned_text_reaches_its_edge() {
         "{hint_end}"
     );
 }
+
+#[test]
+fn a_card_over_other_chrome_is_opaque() {
+    // (scene, layer, a hit box on the card): the card is the largest box under that point
+    // that is not the layer's scrim.
+    for (scene, name, on_card) in [
+        (GalleryScene::DockWorkspace, "dock", "dock:drag_move"),
+        (GalleryScene::PaletteBrowse, "palette", "palette:0"),
+        (GalleryScene::SpawnAgent, "spawn-modal", "spawn:submit"),
+        (GalleryScene::ContextMenu, "context-menu", "ctx:2"),
+    ] {
+        for preset in &THEME_PRESETS {
+            let frame = build_scene(scene, SIZES[1], &GalleryLook::from_preset(preset));
+            let rep = report(&frame, &AuditConfig::default());
+            let layer = layer(&rep, name);
+            let at = rep.hit_rect(name, on_card).expect("a hit box on the card");
+            let at = [at[0] + 1.0, at[1] + 1.0];
+            let scrimmed = matches!(
+                scene,
+                GalleryScene::PaletteBrowse | GalleryScene::SpawnAgent
+            );
+            let card = layer
+                .boxes
+                .iter()
+                .filter(|b| {
+                    let [x, y, w, h] = b.rect;
+                    at[0] >= x && at[0] <= x + w && at[1] >= y && at[1] <= y + h
+                })
+                .filter(|b| !scrimmed || b.rect[2] < layer.rect[2] - 1.0)
+                .max_by(|a, b| (a.rect[2] * a.rect[3]).total_cmp(&(b.rect[2] * b.rect[3])))
+                .expect("a card");
+            // `#rrggbb`: an opaque fill has no alpha pair.
+            assert_eq!(
+                card.fill.len(),
+                7,
+                "{} {}: the card is filled {}",
+                scene.name(),
+                preset.name,
+                card.fill
+            );
+        }
+    }
+}
