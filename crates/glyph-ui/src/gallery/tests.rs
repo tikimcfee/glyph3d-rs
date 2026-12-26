@@ -675,7 +675,11 @@ fn a_caret_sits_on_the_text_it_follows() {
     ] {
         let rep = scene_report(scene);
         let layer = layer(&rep, name);
-        let carets: Vec<_> = layer.boxes.iter().filter(|b| b.rect[2] == 1.5).collect();
+        let carets: Vec<_> = layer
+            .boxes
+            .iter()
+            .filter(|b| (b.rect[2] - 1.5).abs() < 0.01)
+            .collect();
         assert_eq!(carets.len(), 1, "{}: {carets:?}", scene.name());
         let t = text(layer, before);
         let end = t.pos[0] + drawn_width(t);
@@ -735,12 +739,7 @@ fn a_label_is_centred_in_its_pill() {
         (
             GalleryScene::PaletteSearch,
             "palette",
-            &[
-                "Super+O",
-                "Shift+Super+F",
-                "View & Workspaces",
-                "Apps & Stage",
-            ],
+            &["Super+O", "Shift+Super+F", "Super+Enter"],
         ),
         (
             GalleryScene::SpawnAgent,
@@ -806,7 +805,7 @@ fn a_label_is_centred_in_its_pill() {
             );
         }
     }
-    assert!(checked >= 80, "only {checked} labels checked");
+    assert!(checked >= 70, "only {checked} labels checked");
 }
 
 #[test]
@@ -1057,5 +1056,133 @@ fn the_groups_tree_indents_with_depth_and_each_depth_has_one_left_edge() {
     assert!(
         machine.2 >= group.2 && machine.2 >= terminal.2,
         "{machine:?} {group:?}"
+    );
+}
+
+#[test]
+fn the_palettes_tags_are_one_column_and_its_keycaps_share_an_edge() {
+    let rep = scene_report(GalleryScene::PaletteSearch);
+    let palette = layer(&rep, "palette");
+    let categories = ["View & Workspaces", "Windows & Layout", "Apps & Stage"];
+    let tags: Vec<_> = palette
+        .texts
+        .iter()
+        .filter(|t| categories.contains(&t.text.as_str()))
+        .collect();
+    let keycaps: Vec<_> = palette
+        .texts
+        .iter()
+        .filter(|t| t.text.starts_with("Super+") || t.text.starts_with("Shift+"))
+        .collect();
+    assert_eq!((tags.len(), keycaps.len()), (8, 8));
+    let pill = |t: &TextElement| {
+        palette
+            .box_at([t.pos[0] + 1.0, t.pos[1] + 1.0])
+            .expect("a pill")
+            .rect
+    };
+    // Every tag: the same box, left to right, and its text at the same inset.
+    let first = pill(tags[0]);
+    for tag in &tags {
+        let r = pill(tag);
+        assert_eq!((r[0], r[2]), (first[0], first[2]), "{:?}", tag.text);
+        assert_eq!(tag.pos[0], tags[0].pos[0], "{:?}", tag.text);
+    }
+    // The column is as wide as its widest tag needs: that one's text is 6 px from both sides.
+    let widest = tags.iter().map(|t| drawn_width(t)).fold(0.0_f32, f32::max);
+    assert!(
+        (first[2] - widest - 12.0).abs() <= 0.1,
+        "{first:?} for {widest}"
+    );
+    // Every keycap ends at one edge, and no tag reaches the widest keycap.
+    let edge = pill(keycaps[0])[0] + pill(keycaps[0])[2];
+    let leftmost = keycaps.iter().map(|k| pill(k)[0]).fold(f32::MAX, f32::min);
+    for keycap in &keycaps {
+        let r = pill(keycap);
+        assert!((r[0] + r[2] - edge).abs() <= 0.01, "{:?}", keycap.text);
+    }
+    assert!(
+        first[0] + first[2] + 5.9 <= leftmost,
+        "{first:?} then {leftmost}"
+    );
+}
+
+#[test]
+fn the_palettes_card_is_as_tall_as_what_it_lists() {
+    use crate::palette::{PALETTE_DEFAULT_HEIGHT, PALETTE_MIN_HEIGHT};
+    let theme = dark().theme;
+    let card = |model: &PaletteModel| palette_list_metrics(model, SIZES[1], &theme);
+
+    // Browsing, the list is longer than the card: the card is its configured height.
+    let browse = card(&fixtures::palette_browse_model());
+    assert_eq!(browse.card_rect[3], PALETTE_DEFAULT_HEIGHT);
+    assert!(browse.max_scroll_px > 0.0);
+
+    // Eight hits: the card ends right under them, with nothing to scroll.
+    let model = fixtures::palette_search_model();
+    let search = card(&model);
+    assert!(
+        search.card_rect[3] < PALETTE_DEFAULT_HEIGHT - 150.0,
+        "{:?}",
+        search.card_rect
+    );
+    assert!(search.card_rect[3] >= PALETTE_MIN_HEIGHT);
+    assert_eq!(search.max_scroll_px, 0.0);
+    assert_eq!(search.viewport_rect[3], search.content_height);
+    let rep = scene_report(GalleryScene::PaletteSearch);
+    let last = rep.hit_rect("palette", "palette:7").expect("the last hit");
+    let list_end = search.viewport_rect[1] + search.viewport_rect[3];
+    assert!(
+        (list_end - (last[1] + last[3]) - 6.0).abs() <= 0.5,
+        "{last:?} in {list_end}"
+    );
+
+    // One hit: its minimum height, not a sliver. Many: its configured height again.
+    let mut one = model.clone();
+    one.entries.truncate(1);
+    assert_eq!(card(&one).card_rect[3], PALETTE_MIN_HEIGHT);
+    let mut many = model.clone();
+    let row = many.entries[0].clone();
+    many.entries = (0..40)
+        .map(|index| match &row {
+            crate::palette::PaletteEntry::Item {
+                label,
+                category,
+                shortcut,
+                ..
+            } => crate::palette::PaletteEntry::Item {
+                index,
+                label: label.clone(),
+                category: category.clone(),
+                shortcut: shortcut.clone(),
+            },
+            header => header.clone(),
+        })
+        .collect();
+    assert_eq!(card(&many).card_rect[3], PALETTE_DEFAULT_HEIGHT);
+
+    // The rename prompt stays as compact as it was: shorter than the minimum.
+    assert!(card(&fixtures::palette_rename_model()).card_rect[3] < PALETTE_MIN_HEIGHT);
+}
+
+#[test]
+fn the_palettes_placeholder_starts_after_its_caret() {
+    let rep = scene_report(GalleryScene::PaletteBrowse);
+    let palette = layer(&rep, "palette");
+    let caret = palette
+        .boxes
+        .iter()
+        .find(|b| (b.rect[2] - 1.5).abs() < 0.01)
+        .expect("the caret")
+        .rect;
+    let placeholder = palette
+        .texts
+        .iter()
+        .find(|t| t.text.starts_with("Type a command"))
+        .expect("the placeholder");
+    let gap = placeholder.pos[0] - (caret[0] + caret[2]);
+    assert!(
+        (3.0..=6.0).contains(&gap),
+        "the placeholder starts {gap} px after the caret"
     );
 }

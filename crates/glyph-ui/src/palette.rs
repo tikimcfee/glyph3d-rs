@@ -148,6 +148,8 @@ impl PaletteListMetrics {
     }
 }
 
+/// How far the placeholder starts after the query's left edge: the caret and a gap.
+const PLACEHOLDER_INSET: f32 = 6.0;
 const ROW_GAP: f32 = 2.0;
 const HEADER_TOP_GAP: f32 = 8.0;
 const LIST_PAD_Y: f32 = 6.0;
@@ -261,13 +263,16 @@ fn palette_card_geometry(
     let chrome_h = pad_y + typo.query_h + 1.0 + 1.0 + typo.footer_h + pad_y;
 
     let max_card_h = avail_h.max(h.min(120.0)).min(h);
-    let card_h = if model.rename_mode {
-        let min_body = typo.item_row_h + LIST_PAD_Y * 2.0;
-        let compact = chrome_h + content_height.max(min_body);
-        compact.min(req_h).min(max_card_h)
+    // As tall as what it lists: its configured height at most, and unless it is the rename
+    // prompt its minimum at least, so a search does not leave half a card empty.
+    let min_body = typo.item_row_h + LIST_PAD_Y * 2.0;
+    let wanted = chrome_h + content_height.max(min_body);
+    let floor = if model.rename_mode {
+        0.0
     } else {
-        req_h.min(max_card_h)
+        PALETTE_MIN_HEIGHT.min(req_h)
     };
+    let card_h = wanted.max(floor).min(req_h).min(max_card_h);
 
     let card_x = ((w - card_w) * 0.5).floor().max(0.0);
     let max_y = (h - margin_y - card_h).max(0.0);
@@ -553,6 +558,9 @@ fn render_query_row(
             } else {
                 "Type a command..."
             };
+            // After the caret, which stands where typing starts, not under it.
+            let text_x = text_x + PLACEHOLDER_INSET;
+            let text_max_w = (text_max_w - PLACEHOLDER_INSET).max(0.0);
             dl.texts.push(UiText {
                 pos: [text_x, text_y],
                 text: theme
@@ -631,6 +639,27 @@ fn render_scroll_list(
         rects: Vec::with_capacity(3 + vis_n * per_row_badges),
         texts: Vec::with_capacity(vis_n * (1 + per_row_badges) + 1),
     };
+
+    // The widest keycap and the widest category tag of the whole list, not of what is in
+    // view: the tag column is that wide on every row and stands left of where the widest
+    // keycap would start, so tags line up on both sides and keycaps on their right.
+    let (mut keycap_col_w, mut tag_col_w) = (0.0_f32, 0.0_f32);
+    for entry in &model.entries {
+        if let PaletteEntry::Item {
+            category, shortcut, ..
+        } = entry
+        {
+            let (shortcut, category) = (shortcut.trim(), category.trim());
+            if !shortcut.is_empty() {
+                keycap_col_w = keycap_col_w.max(theme.text_width(shortcut, typo.tiny_px) + 12.0);
+            }
+            if model.show_category_tags && !category.is_empty() {
+                tag_col_w = tag_col_w.max(theme.text_width(category, typo.tiny_px) + 12.0);
+            }
+        }
+    }
+    let keycap_col_w = keycap_col_w.min((row_w * 0.34).max(24.0));
+    let tag_col_w = tag_col_w.min((row_w * 0.32).max(24.0));
 
     if model.entries.is_empty() && !model.rename_mode && vp[2] > 40.0 && vp[3] >= typo.font_px {
         let msg = "No matching commands";
@@ -764,14 +793,14 @@ fn render_scroll_list(
                     }
                 }
 
-                // Quiet category pill during flat search (`show_category_tags == true`).
+                // Quiet category tag during flat search (`show_category_tags == true`): one
+                // column, as wide on every row, its text starting at one edge.
                 let cat_trim = category.trim();
-                if model.show_category_tags && !cat_trim.is_empty() && right_x - left_x > 72.0 {
-                    let cat_text_w = theme.text_width(cat_trim, typo.tiny_px);
-                    let cat_w = (cat_text_w + 12.0).min((row_w * 0.32).max(24.0));
-                    if right_x - cat_w > left_x + 48.0 {
-                        let cx = right_x - cat_w;
-                        let crect = [cx, badge_y, cat_w, badge_h];
+                let row_right = row_rect[0] + row_rect[2] - 8.0;
+                let tag_x = row_right - keycap_col_w - 6.0 - tag_col_w;
+                if model.show_category_tags && tag_col_w > 0.0 && tag_x > left_x + 48.0 {
+                    if !cat_trim.is_empty() {
+                        let crect = [tag_x, badge_y, tag_col_w, badge_h];
                         clip.rects.push(UiRect {
                             rect: crect,
                             fill: clean_color(theme.bg_raised.with_alpha(0.36).0),
@@ -781,20 +810,17 @@ fn render_scroll_list(
                             corners: 0,
                             z: 0.18,
                         });
-                        let tw = cat_text_w.min((cat_w - 8.0).max(0.0));
-                        let tx = cx + ((cat_w - tw) * 0.5).max(4.0);
+                        let room = (tag_col_w - 12.0).max(0.0);
                         clip.texts.push(UiText {
-                            pos: [tx, text_y_centered(crect, typo.tiny_px)],
-                            text: theme
-                                .fit(cat_trim, (cat_w - 8.0).max(0.0), typo.tiny_px)
-                                .into_owned(),
+                            pos: [tag_x + 6.0, text_y_centered(crect, typo.tiny_px)],
+                            text: theme.fit(cat_trim, room, typo.tiny_px).into_owned(),
                             color: clean_color(theme.text_muted.with_alpha(0.84).0),
                             font_px: typo.tiny_px,
-                            max_width: Some((cat_w - 8.0).max(0.0)),
+                            max_width: Some(room),
                             z: 0.24,
                         });
-                        right_x = cx - 6.0;
                     }
+                    right_x = tag_x - 6.0;
                 }
 
                 // Command label.
