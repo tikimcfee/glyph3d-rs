@@ -326,8 +326,20 @@ Then files equal to the seed's revision take the seed checkout's mtimes, and cha
 last. `cargo glyph wt start` does all of it, after `cargo glyph wt seed-refresh` when the seed's recorded revision
 (`../<repo>-seed/target/.seed-rev`) isn't `origin/main`: no timer, the first worktree after a landing
 pays the refresh. The clone is copy-on-write (btrfs/XFS reflink on Linux, clonefile on macOS APFS), so
-a 20 GB `target/` costs nothing until it is rebuilt. A naive clone without 2 and 3 is safe only while
+a warm `target/` costs nothing until it is rebuilt. A naive clone without 2 and 3 is safe only while
 every workspace crate rebuilds once anyway (new mtimes everywhere); pinning mtimes without 2 and 3 is not.
+
+`cargo glyph wt seed-refresh` keeps `../<repo>-seed/target` lean automatically (and `wt start` invokes it
+with the same safe defaults):
+
+- Before warming, it wipes `target/` when `--clean` is passed, when `rustc --version` differs from
+  `../<repo>-seed/target/.seed-rustc` (catching both toolchain upgrades and legacy seeds without
+  `.seed-rustc`), or when `target/` exceeds `--max-gib` (default `32` GiB; `0` disables size-based
+  auto-clean).
+- After warming and the path-leak check, it strips `incremental/` directories under `<profile>/` and
+  `<triple>/<profile>/` (preserving Cargo `.fingerprint/` freshness for CoW clones; pass
+  `--keep-incremental` to retain them), logs the freed and final sizes, and stamps `.seed-rev` and
+  `.seed-rustc`.
 
 Measured on a 32-core host with the seed current: a new worktree in about 6 s; its first clippy 3.6 s,
 `cargo glyph build` 25 s (the path-baking units rebuild); a one-line edit in a leaf crate then costs

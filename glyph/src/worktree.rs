@@ -2,7 +2,8 @@
 //!
 //! Clones a warm seed `target/` and rewrites cargo's fingerprints for the new path: `<repo>-<4char>`
 //! layout, in-tree `<worktree>/target/`, equal-length `.fingerprint`/`.d`/`build/*/output` path
-//! rewriting, mtime matching against `<repo>-seed`, and path-leak checks on seed builds.
+//! rewriting, mtime matching against `<repo>-seed`, path-leak checks, `.seed-rustc` drift/size-cap
+//! resets, and post-warm `incremental/` stripping on seed builds.
 
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::CString;
@@ -15,6 +16,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Subcommand;
 use regex::bytes::Regex as BytesRegex;
+
+const DEFAULT_SEED_MAX_GIB: u64 = 32;
+const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 
 #[derive(Subcommand)]
 pub(crate) enum WtCmd {
@@ -32,7 +36,34 @@ pub(crate) enum WtCmd {
         name: String,
     },
     /// Refresh `<repo>-seed` to `origin/main`, warm clippy/test/doc/glyph build, and check leaks.
-    SeedRefresh,
+    SeedRefresh {
+        /// Wipe `<repo>-seed/target` before warming.
+        #[arg(long)]
+        clean: bool,
+        /// Auto-clean `<repo>-seed/target` before warming if it exceeds this size in GiB (0 disables).
+        #[arg(long, default_value_t = DEFAULT_SEED_MAX_GIB)]
+        max_gib: u64,
+        /// Keep `incremental/` directories after warming instead of stripping them.
+        #[arg(long)]
+        keep_incremental: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SeedRefreshOpts {
+    clean: bool,
+    max_gib: u64,
+    keep_incremental: bool,
+}
+
+impl Default for SeedRefreshOpts {
+    fn default() -> Self {
+        Self {
+            clean: false,
+            max_gib: DEFAULT_SEED_MAX_GIB,
+            keep_incremental: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +73,7 @@ struct RepoLayout {
     repo: String,
     seed_wt: PathBuf,
     seed_rev_file: PathBuf,
+    seed_rustc_file: PathBuf,
 }
 
 impl RepoLayout {
@@ -68,12 +100,14 @@ impl RepoLayout {
             .ok_or_else(|| format!("main checkout has no directory name: {}", main.display()))?;
         let seed_wt = base.join(format!("{repo}-seed"));
         let seed_rev_file = seed_wt.join("target/.seed-rev");
+        let seed_rustc_file = seed_wt.join("target/.seed-rustc");
         Ok(Self {
             main,
             base,
             repo,
             seed_wt,
             seed_rev_file,
+            seed_rustc_file,
         })
     }
 
@@ -332,7 +366,205 @@ pub(crate) fn find_leaked_checkout_paths(
     Ok(leaks.into_iter().collect())
 }
 
-fn seed_refresh(layout: &RepoLayout) -> ExitCode {
+fn bytes_as_gib(bytes: u64) -> f64 {
+    bytes as f64 / BYTES_PER_GIB as f64
+}
+
+fn rustc_version() -> Result<String, String> {
+    let out = Command::new("rustc")
+        .arg("--version")
+        .output()
+        .map_err(|e| format!("failed to run rustc --version: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("rustc --version failed: {}", err.trim()));
+    }
+    let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if version.is_empty() {
+        return Err("rustc --version produced empty output".to_string());
+    }
+    Ok(version)
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+}
+
+/// Disk usage of `root` in bytes, counting each `(dev, ino)` once via 512-byte allocated blocks
+/// on the same filesystem (`dev == root_dev`, matching `du -xs` on Linux and macOS) without
+/// following symlinks.
+fn dir_size_bytes(root: &Path) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let Ok(root_meta) = fs::symlink_metadata(root) else {
+            return 0;
+        };
+        let root_dev = root_meta.dev();
+        let mut seen: HashSet<(u64, u64)> = HashSet::new();
+        seen.insert((root_dev, root_meta.ino()));
+        let mut total = root_meta.blocks().saturating_mul(512);
+        if !root_meta.file_type().is_dir() {
+            return total;
+        }
+
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.dev() != root_dev {
+                    continue;
+                }
+                if !seen.insert((meta.dev(), meta.ino())) {
+                    continue;
+                }
+                total = total.saturating_add(meta.blocks().saturating_mul(512));
+                if meta.file_type().is_dir() {
+                    stack.push(path);
+                }
+            }
+        }
+        total
+    }
+    #[cfg(not(unix))]
+    {
+        let Ok(root_meta) = fs::symlink_metadata(root) else {
+            return 0;
+        };
+        if !root_meta.file_type().is_dir() {
+            return root_meta.len();
+        }
+        let mut total = 0u64;
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_dir() {
+                    stack.push(path);
+                } else if meta.file_type().is_file() {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+        total
+    }
+}
+
+/// Decides whether `<repo>-seed/target` should be wiped before warming, returning a
+/// human-readable reason when a clean is needed.
+fn seed_needs_clean(
+    target_dir: &Path,
+    recorded_rustc: Option<&str>,
+    current_rustc: &str,
+    max_bytes: Option<u64>,
+    force_clean: bool,
+) -> Option<String> {
+    if !target_dir.exists() {
+        return None;
+    }
+    if force_clean {
+        return Some("--clean requested".to_string());
+    }
+    if recorded_rustc != Some(current_rustc) {
+        let prev = match recorded_rustc {
+            Some(s) if !s.is_empty() => s,
+            _ => "<none>",
+        };
+        return Some(format!("rustc changed ({prev} -> {current_rustc})"));
+    }
+    if let Some(cap) = max_bytes.filter(|&c| c > 0) {
+        let size = dir_size_bytes(target_dir);
+        if size > cap {
+            return Some(format!(
+                "target/ is {:.1}G (> {:.1}G cap)",
+                bytes_as_gib(size),
+                bytes_as_gib(cap)
+            ));
+        }
+    }
+    None
+}
+
+/// Removes real non-symlink `incremental/` directories at depth 1 (`target/<profile>/incremental`)
+/// and depth 2 (`target/<triple>/<profile>/incremental`), returning `(dirs_removed, bytes_freed)`.
+fn strip_incremental_dirs(target_dir: &Path) -> Result<(usize, u64), String> {
+    if !is_real_dir(target_dir) {
+        return Ok((0, 0));
+    }
+
+    let mut dirs_removed = 0usize;
+    let mut bytes_freed = 0u64;
+
+    let entries1 =
+        fs::read_dir(target_dir).map_err(|e| format!("read {}: {e}", target_dir.display()))?;
+    for entry1 in entries1 {
+        let entry1 = entry1.map_err(|e| format!("read entry in {}: {e}", target_dir.display()))?;
+        let p1 = entry1.path();
+        if !is_real_dir(&p1) {
+            continue;
+        }
+        let Some(name1) = p1.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name1.starts_with('.') || matches!(name1, "doc" | "tmp" | "package" | "incremental") {
+            continue;
+        }
+
+        // Depth 1: target/<profile>/incremental
+        let inc1 = p1.join("incremental");
+        if is_real_dir(&inc1) {
+            let size = dir_size_bytes(&inc1);
+            fs::remove_dir_all(&inc1).map_err(|e| format!("remove {}: {e}", inc1.display()))?;
+            dirs_removed += 1;
+            bytes_freed = bytes_freed.saturating_add(size);
+        }
+
+        // Depth 2: target/<triple>/<profile>/incremental
+        let entries2 = fs::read_dir(&p1).map_err(|e| format!("read {}: {e}", p1.display()))?;
+        for entry2 in entries2 {
+            let entry2 = entry2.map_err(|e| format!("read entry in {}: {e}", p1.display()))?;
+            let p2 = entry2.path();
+            if !is_real_dir(&p2) {
+                continue;
+            }
+            let Some(name2) = p2.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name2.starts_with('.')
+                || matches!(
+                    name2,
+                    "deps" | "build" | "examples" | "incremental" | "doc" | "tmp" | "package"
+                )
+            {
+                continue;
+            }
+            let inc2 = p2.join("incremental");
+            if is_real_dir(&inc2) {
+                let size = dir_size_bytes(&inc2);
+                fs::remove_dir_all(&inc2).map_err(|e| format!("remove {}: {e}", inc2.display()))?;
+                dirs_removed += 1;
+                bytes_freed = bytes_freed.saturating_add(size);
+            }
+        }
+    }
+
+    Ok((dirs_removed, bytes_freed))
+}
+
+fn seed_refresh(layout: &RepoLayout, opts: SeedRefreshOpts) -> ExitCode {
     if let Err(e) = run_git(&layout.main, &["fetch", "-q", "origin"]) {
         eprintln!("seed-refresh: {e}");
         return ExitCode::from(2);
@@ -374,6 +606,36 @@ fn seed_refresh(layout: &RepoLayout) -> ExitCode {
     ) {
         eprintln!("seed-refresh: {e}");
         return ExitCode::from(2);
+    }
+
+    let current_rustc = match rustc_version() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("seed-refresh: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let recorded_rustc = fs::read_to_string(&layout.seed_rustc_file)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let target_dir = layout.seed_wt.join("target");
+    let max_bytes = (opts.max_gib > 0).then(|| opts.max_gib.saturating_mul(BYTES_PER_GIB));
+    if let Some(reason) = seed_needs_clean(
+        &target_dir,
+        recorded_rustc.as_deref(),
+        &current_rustc,
+        max_bytes,
+        opts.clean,
+    ) {
+        println!("seed-refresh: {reason}; cleaning {}", target_dir.display());
+        if let Err(e) = fs::remove_dir_all(&target_dir) {
+            eprintln!(
+                "seed-refresh: failed to clean {}: {e}",
+                target_dir.display()
+            );
+            return ExitCode::from(2);
+        }
     }
 
     for args in [
@@ -438,6 +700,29 @@ fn seed_refresh(layout: &RepoLayout) -> ExitCode {
         return ExitCode::from(3);
     }
 
+    if !opts.keep_incremental {
+        match strip_incremental_dirs(&target_dir) {
+            Ok((dirs, freed)) => {
+                let final_bytes = dir_size_bytes(&target_dir);
+                println!(
+                    "seed-refresh: stripped {dirs} incremental/ dir(s) ({:.2} GiB freed); target/ is {:.2} GiB",
+                    bytes_as_gib(freed),
+                    bytes_as_gib(final_bytes),
+                );
+            }
+            Err(e) => {
+                eprintln!("seed-refresh: failed to strip incremental/: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        let final_bytes = dir_size_bytes(&target_dir);
+        println!(
+            "seed-refresh: kept incremental/ (--keep-incremental); target/ is {:.2} GiB",
+            bytes_as_gib(final_bytes),
+        );
+    }
+
     let head_rev = match run_git(&layout.seed_wt, &["rev-parse", "HEAD"]) {
         Ok(b) => String::from_utf8_lossy(&b).trim().to_string(),
         Err(e) => {
@@ -449,6 +734,13 @@ fn seed_refresh(layout: &RepoLayout) -> ExitCode {
         eprintln!(
             "seed-refresh: failed to write {}: {e}",
             layout.seed_rev_file.display()
+        );
+        return ExitCode::from(2);
+    }
+    if let Err(e) = fs::write(&layout.seed_rustc_file, format!("{current_rustc}\n")) {
+        eprintln!(
+            "seed-refresh: failed to write {}: {e}",
+            layout.seed_rustc_file.display()
         );
         return ExitCode::from(2);
     }
@@ -485,7 +777,7 @@ fn wt_start(layout: &RepoLayout, name: &str, base: &str) -> ExitCode {
         .map(|s| s.trim().to_string());
     if current_seed.as_deref() != Some(origin_main.as_str()) {
         println!("wt-start: the seed lags origin/main; refreshing it first");
-        let code = seed_refresh(layout);
+        let code = seed_refresh(layout, SeedRefreshOpts::default());
         if code != ExitCode::SUCCESS {
             return code;
         }
@@ -622,7 +914,18 @@ pub(crate) fn run_wt(cmd: WtCmd) -> ExitCode {
     match cmd {
         WtCmd::Start { name, base } => wt_start(&layout, &name, &base),
         WtCmd::Clean { name } => wt_clean(&layout, &name),
-        WtCmd::SeedRefresh => seed_refresh(&layout),
+        WtCmd::SeedRefresh {
+            clean,
+            max_gib,
+            keep_incremental,
+        } => seed_refresh(
+            &layout,
+            SeedRefreshOpts {
+                clean,
+                max_gib,
+                keep_incremental,
+            },
+        ),
     }
 }
 
@@ -732,5 +1035,295 @@ mod tests {
             b"prefix /work/glyph3d-rs-ab12/native/src/lib.rs /work/glyph3d-rs/Cargo.toml";
         let leaks = find_leaked_checkout_paths(bad_bytes, base, "glyph3d-rs", seed).unwrap();
         assert_eq!(leaks, vec!["/work/glyph3d-rs-ab12/", "/work/glyph3d-rs/"]);
+    }
+
+    #[test]
+    fn seed_needs_clean_handles_missing_force_rustc_and_size_cap() {
+        let dir = TempDir::new("needs-clean");
+        let missing = dir.0.join("does-not-exist");
+        let cur = "rustc 1.86.0 (abc 2026-01-01)";
+
+        // Missing target dir: never needs clean, even with --clean or mismatched rustc.
+        assert_eq!(
+            seed_needs_clean(&missing, None, cur, Some(1), true),
+            None,
+            "missing target/ should not request clean"
+        );
+
+        let tgt = dir.0.join("target");
+        fs::create_dir_all(&tgt).unwrap();
+        // Write 128 KiB of non-zero data so allocated blocks are definitely > 0 across filesystems.
+        fs::write(tgt.join("blob.bin"), vec![0xA5u8; 128 * 1024]).unwrap();
+        let actual_size = dir_size_bytes(&tgt);
+        assert!(actual_size >= 128 * 1024, "actual_size={actual_size}");
+
+        // --clean always wins when target exists.
+        let reason = seed_needs_clean(&tgt, Some(cur), cur, None, true)
+            .expect("--clean should request clean");
+        assert!(reason.contains("--clean"), "{reason}");
+
+        // Missing .seed-rustc (legacy bloated seed) triggers reset.
+        let reason = seed_needs_clean(&tgt, None, cur, None, false)
+            .expect("missing .seed-rustc should trigger clean");
+        assert!(
+            reason.contains("rustc changed") && reason.contains("<none>") && reason.contains(cur),
+            "{reason}"
+        );
+
+        // Mismatched .seed-rustc (toolchain upgrade) triggers reset.
+        let old = "rustc 1.85.0 (old 2025-12-01)";
+        let reason = seed_needs_clean(&tgt, Some(old), cur, None, false)
+            .expect("mismatched .seed-rustc should trigger clean");
+        assert!(
+            reason.contains("rustc changed") && reason.contains(old) && reason.contains(cur),
+            "{reason}"
+        );
+
+        // Matching .seed-rustc under cap does not clean.
+        assert_eq!(
+            seed_needs_clean(&tgt, Some(cur), cur, Some(actual_size), false),
+            None,
+            "size == cap should not clean"
+        );
+        assert_eq!(
+            seed_needs_clean(&tgt, Some(cur), cur, Some(actual_size + 65_536), false),
+            None,
+            "size < cap should not clean"
+        );
+
+        // Matching .seed-rustc over cap triggers clean.
+        let cap = actual_size - 1;
+        let reason = seed_needs_clean(&tgt, Some(cur), cur, Some(cap), false)
+            .expect("size > cap should trigger clean");
+        assert!(
+            reason.contains("target/ is") && reason.contains("cap)"),
+            "{reason}"
+        );
+
+        // Cap 0 (and None) disables size-based auto-clean.
+        assert_eq!(
+            seed_needs_clean(&tgt, Some(cur), cur, Some(0), false),
+            None,
+            "cap 0 disables auto-clean"
+        );
+        assert_eq!(
+            seed_needs_clean(&tgt, Some(cur), cur, None, false),
+            None,
+            "None disables auto-clean"
+        );
+    }
+
+    #[test]
+    fn strip_incremental_dirs_removes_depth_1_and_2_preserves_rest_and_skips_symlinks() {
+        let dir = TempDir::new("strip-inc");
+        let tgt = dir.0.join("target");
+        let payload = vec![0x5Au8; 64 * 1024];
+
+        // Depth-1 and depth-2 real incremental/ directories that MUST be removed.
+        let inc_debug = tgt.join("debug/incremental/pkg-1");
+        let inc_release = tgt.join("release/incremental/pkg-2");
+        let inc_triple = tgt.join("aarch64-unknown-linux-gnu/release/incremental/pkg-3");
+        for p in [&inc_debug, &inc_release, &inc_triple] {
+            fs::create_dir_all(p).unwrap();
+            fs::write(p.join("query-cache.bin"), &payload).unwrap();
+        }
+
+        // Sibling directories and stamp files that MUST remain untouched.
+        let keep_files = [
+            tgt.join("debug/deps/libdemo.rlib"),
+            tgt.join("debug/.fingerprint/demo-123/dep-lib-demo"),
+            tgt.join("debug/build/demo-456/output"),
+            tgt.join("aarch64-unknown-linux-gnu/release/deps/libcross.rlib"),
+            tgt.join(".seed-rev"),
+            tgt.join(".seed-rustc"),
+        ];
+        for f in &keep_files {
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, b"keep").unwrap();
+        }
+
+        // Symlink traps: neither symlinked `incremental` nor symlinked profile dirs may be followed.
+        #[cfg(unix)]
+        let outside_keep_files = {
+            let outside_inc = dir.0.join("outside-inc");
+            fs::create_dir_all(&outside_inc).unwrap();
+            let outside_inc_file = outside_inc.join("must-survive.bin");
+            fs::write(&outside_inc_file, &payload).unwrap();
+
+            let dist_profile = tgt.join("dist");
+            fs::create_dir_all(&dist_profile).unwrap();
+            std::os::unix::fs::symlink(&outside_inc, dist_profile.join("incremental")).unwrap();
+
+            let triple_debug = tgt.join("aarch64-unknown-linux-gnu/debug");
+            fs::create_dir_all(&triple_debug).unwrap();
+            std::os::unix::fs::symlink(&outside_inc, triple_debug.join("incremental")).unwrap();
+
+            let outside_profile = dir.0.join("outside-profile");
+            fs::create_dir_all(outside_profile.join("incremental")).unwrap();
+            let outside_prof_file = outside_profile.join("incremental/must-survive-2.bin");
+            fs::write(&outside_prof_file, &payload).unwrap();
+            std::os::unix::fs::symlink(&outside_profile, tgt.join("linked-profile")).unwrap();
+
+            vec![outside_inc_file, outside_prof_file]
+        };
+
+        let (removed, freed) = strip_incremental_dirs(&tgt).unwrap();
+        assert_eq!(
+            removed, 3,
+            "only the 3 real incremental/ dirs should be removed"
+        );
+        assert!(
+            freed >= 3 * 64 * 1024,
+            "expected >= 192 KiB freed, got {freed}"
+        );
+
+        assert!(!tgt.join("debug/incremental").exists());
+        assert!(!tgt.join("release/incremental").exists());
+        assert!(!tgt
+            .join("aarch64-unknown-linux-gnu/release/incremental")
+            .exists());
+
+        for f in &keep_files {
+            assert!(f.is_file(), "preserved file disappeared: {}", f.display());
+        }
+
+        #[cfg(unix)]
+        {
+            assert!(fs::symlink_metadata(tgt.join("dist/incremental"))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert!(
+                fs::symlink_metadata(tgt.join("aarch64-unknown-linux-gnu/debug/incremental"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(fs::symlink_metadata(tgt.join("linked-profile"))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            for f in &outside_keep_files {
+                assert!(
+                    f.is_file(),
+                    "symlink target file was harmed: {}",
+                    f.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dir_size_bytes_deduplicates_hardlinks() {
+        let dir = TempDir::new("dir-size");
+        assert_eq!(dir_size_bytes(&dir.0.join("missing")), 0);
+
+        let sub = dir.0.join("tree");
+        fs::create_dir_all(&sub).unwrap();
+        let file_a = sub.join("a.bin");
+        fs::write(&file_a, vec![0xABu8; 128 * 1024]).unwrap();
+
+        let size_one = dir_size_bytes(&sub);
+        assert!(size_one >= 128 * 1024, "size_one={size_one}");
+
+        let link_a = sub.join("a-hardlink.bin");
+        fs::hard_link(&file_a, &link_a).unwrap();
+        let size_hardlinked = dir_size_bytes(&sub);
+        assert_eq!(
+            size_hardlinked, size_one,
+            "hardlink to same inode must not be double-counted"
+        );
+
+        let file_b = sub.join("b.bin");
+        fs::write(&file_b, vec![0xCDu8; 128 * 1024]).unwrap();
+        let size_two = dir_size_bytes(&sub);
+        assert!(
+            size_two >= size_one + 128 * 1024,
+            "distinct file must add to total: size_one={size_one}, size_two={size_two}"
+        );
+
+        // Symlink to an external file must not count the target's blocks.
+        #[cfg(unix)]
+        {
+            let outside = dir.0.join("outside.bin");
+            fs::write(&outside, vec![0xEFu8; 256 * 1024]).unwrap();
+            std::os::unix::fs::symlink(&outside, sub.join("ext-link")).unwrap();
+            let size_with_symlink = dir_size_bytes(&sub);
+            assert!(
+                size_with_symlink < size_two + 128 * 1024,
+                "symlink target must not be followed: before={size_two}, after={size_with_symlink}"
+            );
+        }
+    }
+
+    #[test]
+    fn stripping_incremental_preserves_cargo_fingerprint_freshness() {
+        let dir = TempDir::new("cargo-fresh");
+        let pkg = dir.0.join("probe");
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::write(
+            pkg.join("Cargo.toml"),
+            "[package]\nname = \"seed_gc_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(pkg.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+
+        let first = Command::new("cargo")
+            .args(["check", "--offline"])
+            .current_dir(&pkg)
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
+            .env("CARGO_INCREMENTAL", "1")
+            .output()
+            .expect("run initial cargo check --offline");
+        assert!(
+            first.status.success(),
+            "initial cargo check --offline failed: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+
+        let target = pkg.join("target");
+        assert!(
+            target.join("debug/incremental").is_dir(),
+            "expected cargo check with CARGO_INCREMENTAL=1 to populate target/debug/incremental"
+        );
+
+        let (removed, freed) = strip_incremental_dirs(&target).unwrap();
+        assert_eq!(removed, 1);
+        assert!(freed > 0, "expected non-zero incremental bytes freed");
+        assert!(!target.join("debug/incremental").exists());
+
+        let second = Command::new("cargo")
+            .args(["check", "--offline", "--message-format=json"])
+            .current_dir(&pkg)
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
+            .env("CARGO_INCREMENTAL", "1")
+            .output()
+            .expect("run second cargo check --offline");
+        assert!(
+            second.status.success(),
+            "second cargo check --offline failed: {}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+
+        let mut artifact_count = 0usize;
+        for line in String::from_utf8_lossy(&second.stdout).lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if v["reason"].as_str() == Some("compiler-artifact") {
+                artifact_count += 1;
+                assert_eq!(
+                    v["fresh"].as_bool(),
+                    Some(true),
+                    "expected fresh=true after stripping incremental/, got: {line}"
+                );
+            }
+        }
+        assert!(
+            artifact_count >= 1,
+            "expected at least one compiler-artifact message in cargo JSON output"
+        );
     }
 }

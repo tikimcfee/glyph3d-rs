@@ -36,8 +36,11 @@ and friends), so a test would read the other checkout's files.
 **Seeded worktrees (several builders on one host).** `cargo glyph wt start NAME`
 (NAME: 4 of `[a-z0-9]`) makes `../<repo>-NAME` on branch `wt/NAME` with a warm
 `target/` cloned from the seed checkout `../<repo>-seed`, which it refreshes first
-whenever the seed lags `origin/main`. It handles every trap above; `cargo glyph wt clean
-NAME` removes it. Run GPU-using suites through `cargo glyph gpu-run CMD` (one at a time).
+whenever the seed lags `origin/main` via `cargo glyph wt seed-refresh` (auto-cleans
+on `rustc` drift via `.seed-rustc` or over `--max-gib`, default 32 GiB, and strips
+`incremental/` unless `--keep-incremental`; `--clean` forces a wipe). It handles every
+trap above; `cargo glyph wt clean NAME` removes it. Run GPU-using suites through
+`cargo glyph gpu-run CMD` (one at a time).
 Details: `docs/agents/build-and-tools.md` § Seeded worktrees.
 
 **Exploring is cheap; landing is the gate.** Your branch and your worktree are

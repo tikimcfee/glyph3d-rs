@@ -887,7 +887,50 @@ mod tests {
         assert!(Cli::try_parse_from(["glyph", "wt", "start", "ab12"]).is_ok());
         assert!(Cli::try_parse_from(["glyph", "wt", "start", "ab12", "HEAD"]).is_ok());
         assert!(Cli::try_parse_from(["glyph", "wt", "clean", "ab12"]).is_ok());
-        assert!(Cli::try_parse_from(["glyph", "wt", "seed-refresh"]).is_ok());
+        match Cli::try_parse_from(["glyph", "wt", "seed-refresh"]).map(|c| c.cmd) {
+            Ok(Cmd::Wt {
+                cmd:
+                    crate::worktree::WtCmd::SeedRefresh {
+                        clean,
+                        max_gib,
+                        keep_incremental,
+                    },
+            }) => assert_eq!((clean, max_gib, keep_incremental), (false, 32, false)),
+            _ => panic!("`glyph wt seed-refresh` should parse with defaults"),
+        }
+        match Cli::try_parse_from([
+            "glyph",
+            "wt",
+            "seed-refresh",
+            "--clean",
+            "--max-gib",
+            "0",
+            "--keep-incremental",
+        ])
+        .map(|c| c.cmd)
+        {
+            Ok(Cmd::Wt {
+                cmd:
+                    crate::worktree::WtCmd::SeedRefresh {
+                        clean,
+                        max_gib,
+                        keep_incremental,
+                    },
+            }) => assert_eq!((clean, max_gib, keep_incremental), (true, 0, true)),
+            _ => panic!("`glyph wt seed-refresh` flags should parse"),
+        }
+        match Cli::try_parse_from(["glyph", "wt", "seed-refresh", "--max-gib", "16"]).map(|c| c.cmd)
+        {
+            Ok(Cmd::Wt {
+                cmd:
+                    crate::worktree::WtCmd::SeedRefresh {
+                        clean,
+                        max_gib,
+                        keep_incremental,
+                    },
+            }) => assert_eq!((clean, max_gib, keep_incremental), (false, 16, false)),
+            _ => panic!("`glyph wt seed-refresh --max-gib 16` should parse"),
+        }
         assert!(Cli::try_parse_from(["glyph", "private-names", "--root", "/tmp/r"]).is_ok());
         assert!(Cli::try_parse_from(["glyph", "check-private-names"]).is_ok());
         assert!(Cli::try_parse_from([
