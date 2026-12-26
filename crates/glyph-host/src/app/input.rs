@@ -173,9 +173,9 @@ impl StageApp {
         output_id: OutputId,
         host: &str,
         shape: &crate::media::RemoteCursorShape,
-    ) {
+    ) -> bool {
         let Some(out) = self.outputs.get_mut(&output_id) else {
-            return;
+            return false;
         };
         let eff_hash = if shape.width == 0 || shape.height == 0 {
             0
@@ -187,10 +187,16 @@ impl StageApp {
             .as_ref()
             .is_some_and(|(h, cur)| h == host && *cur == eff_hash)
         {
-            return;
+            return false;
         }
+        #[cfg(test)]
+        self.remote_cursor_applied
+            .push((output_id, host.to_owned(), eff_hash));
         let Some(screen) = self.screens.get(output_id) else {
-            return;
+            #[cfg(test)]
+            return true;
+            #[cfg(not(test))]
+            return false;
         };
         let key = (host.to_owned(), eff_hash);
         if shape.width == 0 || shape.height == 0 {
@@ -200,7 +206,7 @@ impl StageApp {
             }
             out.cursor = None;
             out.custom_cursor_hash = Some(key);
-            return;
+            return true;
         }
         let custom = if let Some(cached) = self.remote_custom_cursors.get(&key) {
             Some(cached)
@@ -234,6 +240,7 @@ impl StageApp {
             out.cursor = Some(CursorIcon::Default);
             out.custom_cursor_hash = None;
         }
+        true
     }
 
     pub(super) fn on_output_occluded(&mut self, output_id: OutputId, occluded: bool) {

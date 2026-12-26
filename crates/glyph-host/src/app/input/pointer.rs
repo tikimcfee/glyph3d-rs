@@ -437,8 +437,7 @@ impl StageApp {
         let Some((output_id, host, shape)) = self.resolve_hovered_remote_cursor(sid) else {
             return false;
         };
-        self.set_output_remote_cursor(event_loop, output_id, &host, &shape);
-        true
+        self.set_output_remote_cursor(event_loop, output_id, &host, &shape)
     }
 
     pub(super) fn on_mouse_button(

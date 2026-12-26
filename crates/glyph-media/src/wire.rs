@@ -706,6 +706,18 @@ impl MediaGopSender {
             .min(STALL_PROBE_MAX_INTERVAL)
     }
 
+    /// Next silence-supervision deadline at which a frame dropped under the stall cap may be
+    /// re-probed if capture goes idle, or `None` when not currently stall-capped.
+    #[must_use]
+    pub fn next_stall_probe_deadline(&self) -> Option<Instant> {
+        if self.stalled_episode && self.inflight_frames >= self.max_inflight_frames {
+            self.last_stalled_send_at
+                .map(|t| t + self.stall_probe_interval())
+        } else {
+            None
+        }
+    }
+
     /// Current active GOP ID (`0` before the first IDR has been emitted).
     #[must_use]
     pub const fn current_gop_id(&self) -> u32 {
@@ -1824,6 +1836,35 @@ mod tests {
             .expect("capped after probe")
             .is_empty());
 
+        // Probe deadline scales with `clamp(2 * srtt, 250 ms..=1000 ms)`.
+        let high_srtt_stalled = PathTelemetry {
+            srtt_us: 200_000, // 2 * 200 ms = 400 ms
+            ..stalled
+        };
+        assert!(sender.handle_telemetry(high_srtt_stalled).is_empty());
+        assert_eq!(
+            sender.next_stall_probe_deadline(),
+            Some(t0 + Duration::from_millis(280 + 400))
+        );
+        // Inside 400 ms (at +350 ms > 250 ms floor!) -> still dropped, proving `2 * srtt` scaling!
+        assert!(sender
+            .submit_frame_at(
+                &test_frame(8, 8, [6, 6, 6, 255], 62),
+                t0 + Duration::from_millis(280 + 350),
+            )
+            .expect("still capped inside 2*srtt")
+            .is_empty());
+        // Very high SRTT (800 ms -> 2 * 800 ms = 1600 ms) clamps to STALL_PROBE_MAX_INTERVAL (1 s).
+        let huge_srtt_stalled = PathTelemetry {
+            srtt_us: 800_000,
+            ..stalled
+        };
+        assert!(sender.handle_telemetry(huge_srtt_stalled).is_empty());
+        assert_eq!(
+            sender.next_stall_probe_deadline(),
+            Some(t0 + Duration::from_millis(280 + 1_000))
+        );
+
         // Probe triggers piggybacked healthy telemetry -> full-rate streaming resumes immediately!
         let healthy = PathTelemetry {
             tx_queue_age_ms: 4,
@@ -1831,6 +1872,7 @@ mod tests {
             ..stalled
         };
         assert!(sender.handle_telemetry(healthy).is_empty());
+        assert!(sender.next_stall_probe_deadline().is_none());
         let recovered = sender
             .submit_frame_at(
                 &test_frame(8, 8, [7, 7, 7, 255], 70),

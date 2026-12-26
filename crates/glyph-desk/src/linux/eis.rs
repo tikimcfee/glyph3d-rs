@@ -379,10 +379,9 @@ impl<D: Clone + PartialEq, K, P, B, S> EisDeviceTracker<D, K, P, B, S> {
 
     fn classify_read_result(&mut self, res: io::Result<usize>) -> ReadOutcome {
         match res {
-            Ok(0) => {
-                self.record_fatal("EIS socket closed (EOF)".to_owned());
-                ReadOutcome::Fatal
-            }
+            // `reis::ei::Context::read()` returns `Ok(total_count)` on `WOULDBLOCK` (`Ok(0)` when
+            // woken with no bytes ready) and `Err(UnexpectedEof)` on actual socket EOF.
+            Ok(0) => ReadOutcome::RetryLater,
             Ok(_) => ReadOutcome::DataReady,
             Err(err)
                 if matches!(
@@ -502,6 +501,15 @@ impl EisHub {
         targets: Vec<EisMonitorTarget>,
         on_fatal: Option<EisFatalCallback>,
     ) -> Result<Self, String> {
+        Self::connect_with_ready_timeout(eis_fd, targets, on_fatal, Duration::from_secs(1))
+    }
+
+    fn connect_with_ready_timeout(
+        eis_fd: OwnedFd,
+        targets: Vec<EisMonitorTarget>,
+        on_fatal: Option<EisFatalCallback>,
+        ready_timeout: Duration,
+    ) -> Result<Self, String> {
         let queue = Arc::new(EisCommandQueue::new()?);
         let fatal_error = Arc::new(Mutex::new(None));
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
@@ -515,13 +523,15 @@ impl EisHub {
         let worker_fatal = Arc::clone(&fatal_error);
         let join = thread::Builder::new()
             .name("g3d-desk-eis".to_owned())
-            .spawn(move || match EisWorker::connect(stream, targets) {
-                Ok(mut worker) => {
-                    let _ = ready_tx.send(Ok(()));
-                    worker.run(&worker_queue, &worker_fatal, on_fatal);
-                }
-                Err(err) => {
-                    let _ = ready_tx.send(Err(err));
+            .spawn(move || {
+                match EisWorker::connect_with_ready_timeout(stream, targets, ready_timeout) {
+                    Ok(mut worker) => {
+                        let _ = ready_tx.send(Ok(()));
+                        worker.run(&worker_queue, &worker_fatal, on_fatal);
+                    }
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                    }
                 }
             })
             .map_err(|e| format!("spawn EIS thread: {e}"))?;
@@ -633,7 +643,11 @@ struct EisWorker {
 }
 
 impl EisWorker {
-    fn connect(stream: UnixStream, targets: Vec<EisMonitorTarget>) -> Result<Self, String> {
+    fn connect_with_ready_timeout(
+        stream: UnixStream,
+        targets: Vec<EisMonitorTarget>,
+        ready_timeout: Duration,
+    ) -> Result<Self, String> {
         let ctx = ei::Context::new(stream).map_err(|e| format!("ei::Context::new: {e}"))?;
         let resp = ei_handshake_blocking(&ctx, "g3d-desk", ei::handshake::ContextType::Sender)
             .map_err(|e| format!("EI handshake failed: {e}"))?;
@@ -662,13 +676,16 @@ impl EisWorker {
             start_instant: Instant::now(),
         };
 
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + ready_timeout;
         while Instant::now() < deadline
             && worker.devices.fatal_error().is_none()
-            && (!worker.devices.has_keyboard() || !worker.devices.has_pointer_abs())
+            && (worker.devices.active_keyboard().is_none()
+                || worker.devices.active_pointer_abs().is_none())
         {
-            if !worker.poll_ei_once(Duration::from_millis(25))
-                && (worker.devices.has_keyboard() || worker.devices.has_pointer_abs())
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if !worker.poll_ei_once(rem.min(Duration::from_millis(25)))
+                && (worker.devices.active_keyboard().is_some()
+                    || worker.devices.active_pointer_abs().is_some())
             {
                 break;
             }
@@ -1021,25 +1038,25 @@ impl EisWorker {
                 let Some(evdev) = w3c_to_evdev(code.as_deref(), &key) else {
                     return;
                 };
-                if pressed {
-                    if !self.pressed_keys.insert(evdev) {
-                        return;
-                    }
-                } else if !self.pressed_keys.remove(&evdev) {
+                if !pressed && !self.pressed_keys.remove(&evdev) {
                     return;
                 }
                 let serial = self.converter.connection().serial();
                 let ts = self.now_us();
-                if let Some((dev, kb)) = self.devices.active_keyboard() {
-                    let state = if pressed {
-                        ei::keyboard::KeyState::Press
-                    } else {
-                        ei::keyboard::KeyState::Released
-                    };
-                    kb.key(evdev, state);
-                    dev.device().frame(serial, ts);
-                    self.flush_ei();
+                let Some((dev, kb)) = self.devices.active_keyboard() else {
+                    return;
+                };
+                if pressed && !self.pressed_keys.insert(evdev) {
+                    return;
                 }
+                let state = if pressed {
+                    ei::keyboard::KeyState::Press
+                } else {
+                    ei::keyboard::KeyState::Released
+                };
+                kb.key(evdev, state);
+                dev.device().frame(serial, ts);
+                self.flush_ei();
             }
             SurfaceInput::PointerMotion { x, y, .. } => {
                 self.send_abs_motion(monitor_idx, x, y);
@@ -1055,23 +1072,25 @@ impl EisWorker {
                 let Some(btn_code) = mouse_button_to_evdev(button) else {
                     return;
                 };
-                if pressed {
-                    self.pressed_buttons.insert(btn_code);
-                } else {
+                if !pressed {
                     self.pressed_buttons.remove(&btn_code);
                 }
                 let serial = self.converter.connection().serial();
                 let ts = self.now_us();
-                if let Some((dev, btn)) = self.devices.active_button() {
-                    let state = if pressed {
-                        ei::button::ButtonState::Press
-                    } else {
-                        ei::button::ButtonState::Released
-                    };
-                    btn.button(btn_code, state);
-                    dev.device().frame(serial, ts);
-                    self.flush_ei();
+                let Some((dev, btn)) = self.devices.active_button() else {
+                    return;
+                };
+                if pressed {
+                    self.pressed_buttons.insert(btn_code);
                 }
+                let state = if pressed {
+                    ei::button::ButtonState::Press
+                } else {
+                    ei::button::ButtonState::Released
+                };
+                btn.button(btn_code, state);
+                dev.device().frame(serial, ts);
+                self.flush_ei();
             }
             SurfaceInput::Scroll { dx, dy, x, y, .. } => {
                 self.send_abs_motion(monitor_idx, x, y);
@@ -1189,9 +1208,14 @@ mod tests {
             tracker.classify_read_result(Err(io::Error::from(io::ErrorKind::Interrupted))),
             ReadOutcome::RetryLater
         );
+        // `reis::ei::Context::read()` returns `Ok(0)` on `WOULDBLOCK`, NOT EOF.
+        assert_eq!(tracker.classify_read_result(Ok(0)), ReadOutcome::RetryLater);
         assert!(tracker.fatal_error().is_none());
 
-        assert_eq!(tracker.classify_read_result(Ok(0)), ReadOutcome::Fatal);
+        assert_eq!(
+            tracker.classify_read_result(Err(io::Error::from(io::ErrorKind::UnexpectedEof))),
+            ReadOutcome::Fatal
+        );
         assert!(tracker.fatal_error().is_some());
 
         let mut tracker2 = EisDeviceTracker::<u32, (), (), (), ()>::default();
@@ -1207,6 +1231,130 @@ mod tests {
             ReadOutcome::Fatal
         );
         assert!(tracker3.fatal_error().is_some());
+    }
+
+    fn complete_mock_eis_handshake(
+        srv_stream: UnixStream,
+    ) -> (reis::eis::Context, reis::handshake::EisHandshakeResp) {
+        let ctx = reis::eis::Context::new(srv_stream).expect("eis::Context::new");
+        let mut handshaker = reis::handshake::EisHandshaker::new(&ctx, 1);
+        loop {
+            match ctx.read() {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let mut pfd = libc::pollfd {
+                        fd: ctx.as_fd().as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: valid 1-element stack pollfd.
+                    let _ = unsafe { libc::poll(&mut pfd, 1, 50) };
+                }
+                Err(e) => panic!("mock EIS handshake read failed: {e}"),
+            }
+            while let Some(res) = ctx.pending_request() {
+                if let reis::PendingRequestResult::Request(req) = res {
+                    if let Some(resp) = handshaker.handle_request(req).expect("handle_request") {
+                        let _ = ctx.flush();
+                        return (ctx, resp);
+                    }
+                }
+            }
+            let _ = ctx.flush();
+        }
+    }
+
+    #[test]
+    fn eis_hub_peer_socket_drop_triggers_pollhup_on_fatal_and_sink_fatal_error() {
+        let (srv_sock, cli_sock) = UnixStream::pair().expect("pair");
+        let (drop_tx, drop_rx) = mpsc::sync_channel::<()>(1);
+        let srv = thread::spawn(move || {
+            let (ctx, resp) = complete_mock_eis_handshake(srv_sock);
+            let _ = drop_rx.recv_timeout(Duration::from_secs(3));
+            drop(resp);
+            drop(ctx);
+        });
+
+        let (fatal_tx, fatal_rx) = mpsc::sync_channel::<String>(1);
+        let hub = EisHub::connect_with_ready_timeout(
+            cli_sock.into(),
+            vec![EisMonitorTarget {
+                desktop_w: 1920,
+                desktop_h: 1080,
+                mapping_id: None,
+                position: None,
+            }],
+            Some(Box::new(move |err| {
+                let _ = fatal_tx.send(err);
+            })),
+            Duration::from_millis(10),
+        )
+        .expect("EisHub::connect");
+        let sink = hub.monitor_sink(0);
+        assert!(hub.fatal_error().is_none());
+        assert!(sink.fatal_error().is_none());
+
+        // Drop the peer EIS socket -> worker MUST wake on POLLHUP/EOF and fire on_fatal.
+        let _ = drop_tx.send(());
+        let err = fatal_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("on_fatal must fire when EIS peer drops socket");
+        assert!(
+            hub.fatal_error().is_some(),
+            "hub.fatal_error() must be set after peer drop"
+        );
+        assert_eq!(sink.fatal_error().as_deref(), Some(err.as_str()));
+        srv.join().expect("mock server joined");
+    }
+
+    #[test]
+    fn eis_hub_disconnected_event_triggers_on_fatal_with_explanation() {
+        let (srv_sock, cli_sock) = UnixStream::pair().expect("pair");
+        let (send_tx, send_rx) = mpsc::sync_channel::<()>(1);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+        let srv = thread::spawn(move || {
+            let (ctx, resp) = complete_mock_eis_handshake(srv_sock);
+            let _ = send_rx.recv_timeout(Duration::from_secs(3));
+            // Keep socket open while sending an explicit protocol Disconnected event.
+            resp.connection.disconnected(
+                2,
+                reis::eis::connection::DisconnectReason::Error,
+                Some("portal revoked"),
+            );
+            let _ = ctx.flush();
+            let _ = done_rx.recv_timeout(Duration::from_secs(3));
+            drop(resp);
+            drop(ctx);
+        });
+
+        let (fatal_tx, fatal_rx) = mpsc::sync_channel::<String>(1);
+        let hub = EisHub::connect_with_ready_timeout(
+            cli_sock.into(),
+            vec![EisMonitorTarget {
+                desktop_w: 1920,
+                desktop_h: 1080,
+                mapping_id: None,
+                position: None,
+            }],
+            Some(Box::new(move |err| {
+                let _ = fatal_tx.send(err);
+            })),
+            Duration::from_millis(10),
+        )
+        .expect("EisHub::connect");
+        let sink = hub.monitor_sink(0);
+
+        let _ = send_tx.send(());
+        let err = fatal_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("on_fatal must fire on EiEvent::Disconnected");
+        assert!(
+            err.contains("portal revoked"),
+            "fatal message must preserve Disconnected explanation, got: {err}"
+        );
+        assert_eq!(sink.fatal_error().as_deref(), Some(err.as_str()));
+        let _ = done_tx.send(());
+        srv.join().expect("mock server joined");
     }
 
     #[test]

@@ -1290,6 +1290,7 @@ fn remote_media_cursor_shape_triggers_immediate_refresh_on_hovered_output_withou
     let dir = private_dir("cursor-immediate");
     let mut app = test_app(&dir.0);
     let out_id = app.wm.outputs.keys().copied().next().expect("output");
+    app.install_output_hud_layers(out_id);
     let ws_id = app.wm.workspaces.keys().copied().next().expect("workspace");
 
     let (_ctrl_peer, ctrl) = UnixStream::pair().expect("ctrl");
@@ -1341,6 +1342,11 @@ fn remote_media_cursor_shape_triggers_immediate_refresh_on_hovered_output_withou
         out1.hovered_cursors_refreshed, 1,
         "new cursor_shape in drain_mailbox must immediately refresh hovered output"
     );
+    assert_eq!(
+        app.remote_cursor_applied,
+        vec![(out_id, "peer".to_owned(), 0x1111)],
+        "refresh must invoke set_output_remote_cursor with the resolved output, host, and hash"
+    );
 
     // 2. Subsequent drain with no new shape or duplicate hash performs zero redundant refreshes.
     let out2 = app.drain_remote_stream_events_with_event_loop(None);
@@ -1350,6 +1356,7 @@ fn remote_media_cursor_shape_triggers_immediate_refresh_on_hovered_output_withou
     }
     let out3 = app.drain_remote_stream_events_with_event_loop(None);
     assert_eq!(out3.hovered_cursors_refreshed, 0);
+    assert_eq!(app.remote_cursor_applied.len(), 1);
 
     // 3. Cursor shape arriving while NOT hovering `sid` does not refresh any output.
     app.pointer_router.set_hovered_for_test(None);
@@ -1359,6 +1366,7 @@ fn remote_media_cursor_shape_triggers_immediate_refresh_on_hovered_output_withou
     let out4 = app.drain_remote_stream_events_with_event_loop(None);
     assert!(out4.changed);
     assert_eq!(out4.hovered_cursors_refreshed, 0);
+    assert_eq!(app.remote_cursor_applied.len(), 1);
 
     // 4. Cursor shape while pointer is on a different output does not refresh the wrong output.
     app.pointer_router
@@ -1369,6 +1377,7 @@ fn remote_media_cursor_shape_triggers_immediate_refresh_on_hovered_output_withou
     }
     let out5 = app.drain_remote_stream_events_with_event_loop(None);
     assert_eq!(out5.hovered_cursors_refreshed, 0);
+    assert_eq!(app.remote_cursor_applied.len(), 1);
 
     // 5. Restoring pointer_output to `out_id` refreshes immediately on the next distinct shape.
     app.pointer_output = Some(out_id);
@@ -1377,4 +1386,11 @@ fn remote_media_cursor_shape_triggers_immediate_refresh_on_hovered_output_withou
     }
     let out6 = app.drain_remote_stream_events_with_event_loop(None);
     assert_eq!(out6.hovered_cursors_refreshed, 1);
+    assert_eq!(
+        app.remote_cursor_applied,
+        vec![
+            (out_id, "peer".to_owned(), 0x1111),
+            (out_id, "peer".to_owned(), 0x4444),
+        ]
+    );
 }

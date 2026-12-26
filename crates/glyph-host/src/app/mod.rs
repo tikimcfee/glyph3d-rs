@@ -238,6 +238,8 @@ pub struct StageApp {
     desk_audio_muted: bool,
     /// Bounded LRU cache (`<= 32` entries) of compiled OS hardware cursors keyed by `(host, hash)` (`m7`).
     remote_custom_cursors: input::BoundedLruCache<(String, u64), winit::window::CustomCursor>,
+    #[cfg(test)]
+    pub(super) remote_cursor_applied: Vec<(OutputId, String, u64)>,
     /// Event-driven completion channel for off-UI-thread `+Repo` loads (paired with `self.wake`).
     repo_load_tx: mpsc::Sender<crate::providers::repo_scene::RepoLoadCompletion>,
     repo_load_rx: mpsc::Receiver<crate::providers::repo_scene::RepoLoadCompletion>,
@@ -452,6 +454,8 @@ impl StageApp {
             desk_audio: HashMap::new(),
             desk_audio_muted: false,
             remote_custom_cursors: input::BoundedLruCache::new(input::REMOTE_CURSOR_CACHE_CAP),
+            #[cfg(test)]
+            remote_cursor_applied: Vec::new(),
             repo_load_tx,
             repo_load_rx,
             control_server: None,

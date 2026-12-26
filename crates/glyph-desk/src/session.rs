@@ -526,9 +526,10 @@ pub fn run_desk_session(
                 Ok(_) => {}
                 Err(err) => {
                     log::info!("g3d-desk: data_fd read ended: {err}");
-                    dr_stop.store(true, Ordering::Release);
-                    dr_mailbox.close();
-                    let _ = ctrl_shutdown_ctl.shutdown(Shutdown::Both);
+                    if !dr_stop.swap(true, Ordering::AcqRel) {
+                        dr_mailbox.close();
+                        let _ = ctrl_shutdown_ctl.shutdown(Shutdown::Both);
+                    }
                     break;
                 }
             }
@@ -542,6 +543,7 @@ pub fn run_desk_session(
     let mut last_bitrate_adjust = Instant::now();
     let mut frames_sent: u64 = 0;
     let mut last_frame: Option<MediaFrameInput> = None;
+    let mut stall_resend_pending = false;
     let mut resize_debouncer = VirtualResizeDebouncer::new(
         cfg.initial_width,
         cfg.initial_height,
@@ -549,7 +551,20 @@ pub fn run_desk_session(
         Duration::from_millis(150),
     );
 
-    while let Some(batch) = mailbox.wait_batch(resize_debouncer.next_deadline(Instant::now())) {
+    loop {
+        let now_wait = Instant::now();
+        let resize_deadline = resize_debouncer.next_deadline(now_wait);
+        let stall_deadline = (stall_resend_pending && gop_sender.is_visible())
+            .then(|| gop_sender.next_stall_probe_deadline())
+            .flatten()
+            .map(|d| d.saturating_duration_since(now_wait));
+        let wait_deadline = match (resize_deadline, stall_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let Some(batch) = mailbox.wait_batch(wait_deadline) else {
+            break;
+        };
         if stop.load(Ordering::Acquire) {
             break;
         }
@@ -660,8 +675,16 @@ pub fn run_desk_session(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        // Cache the latest valid captured frame so `Visibility(false -> true)` or `Pli` on an
-        // idle KWin screen immediately re-encodes a fresh IDR instead of freezing on a stale frame.
+        if !gop_sender.is_visible() {
+            stall_resend_pending = false;
+        }
+        // Cache the latest valid captured frame so `Visibility(false -> true)`, `Pli`, or a
+        // stall-cap silence deadline on an idle KWin screen re-encodes instead of freezing stale.
+        let stall_probe_due = stall_resend_pending
+            && gop_sender.is_visible()
+            && gop_sender
+                .next_stall_probe_deadline()
+                .is_none_or(|d| Instant::now() >= d);
         let frame_to_encode = if let Some(fresh) = batch.frame {
             let (fw, fh) = fresh.size();
             if fw == 0 || fh == 0 {
@@ -669,7 +692,7 @@ pub fn run_desk_session(
             }
             last_frame = Some(fresh);
             last_frame.as_ref()
-        } else if idr_trigger && gop_sender.is_visible() {
+        } else if (idr_trigger || stall_probe_due) && gop_sender.is_visible() {
             if let Some(ref mut cached) = last_frame {
                 match cached {
                     MediaFrameInput::BgraCpu { pts_us, .. }
@@ -722,14 +745,21 @@ pub fn run_desk_session(
 
         match gop_sender.submit_frame(frame) {
             Ok(out_frames) => {
-                for df in out_frames {
-                    if let Err(err) = write_data_frame(&mut data_writer, &df) {
-                        log::info!("g3d-desk: viewer data_fd closed ({err})");
-                        stop.store(true, Ordering::Release);
-                        break;
+                if out_frames.is_empty() {
+                    if gop_sender.is_visible() && gop_sender.next_stall_probe_deadline().is_some() {
+                        stall_resend_pending = true;
                     }
+                } else {
+                    stall_resend_pending = false;
+                    for df in out_frames {
+                        if let Err(err) = write_data_frame(&mut data_writer, &df) {
+                            log::info!("g3d-desk: viewer data_fd closed ({err})");
+                            stop.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                    frames_sent += 1;
                 }
-                frames_sent += 1;
             }
             Err(err) => {
                 log::warn!("g3d-desk: encode_frame failed: {err}");
@@ -1499,5 +1529,178 @@ mod tests {
             res.is_err_and(|e| e.contains("EIS disconnected")),
             "run_desk_session must propagate fatal EIS error"
         );
+    }
+
+    #[test]
+    fn desk_session_ctrl_rx_propagates_input_sink_fatal_error_on_input() {
+        struct FailingOnInputSink {
+            fatal: Option<String>,
+        }
+        impl InputSink for FailingOnInputSink {
+            fn set_desktop_size(&mut self, _width: u16, _height: u16) {}
+            fn handle_input(&mut self, _event: glyph_port::SurfaceInput) {
+                self.fatal = Some("EIS sink died on input".to_owned());
+            }
+            fn release_all(&mut self) {}
+            fn fatal_error(&self) -> Option<String> {
+                self.fatal.clone()
+            }
+        }
+
+        let (host_ctrl, mut peer_ctrl) = UnixStream::pair().expect("ctrl pair");
+        let (host_data, _peer_data) = UnixStream::pair().expect("data pair");
+        peer_ctrl
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let mailbox = Arc::new(FrameMailbox::new());
+        let worker = thread::spawn(move || {
+            run_desk_session(
+                host_ctrl,
+                host_data,
+                DeskSessionConfig {
+                    title: "ctrl rx fatal sink test".to_owned(),
+                    codec_id: CodecId::Raw,
+                    initial_width: 32,
+                    initial_height: 32,
+                    target_fps: 60,
+                    initial_bitrate_kbps: 8_000,
+                    max_bitrate_kbps: 20_000,
+                    min_bitrate_kbps: 2_000,
+                    virtual_output: false,
+                    max_virtual_dim: 4096,
+                    sibling_monitors: Vec::new(),
+                },
+                Box::new(RawBgraCodec::new()),
+                mailbox,
+                Box::new(FailingOnInputSink { fatal: None }),
+                None,
+            )
+        });
+
+        let _hello = read_ctrl_msg(&mut peer_ctrl).expect("Hello");
+        write_ctrl_msg(
+            &mut peer_ctrl,
+            &PairedControlMsg::Input {
+                event: glyph_port::SurfaceInput::PointerMotion {
+                    x: 10.0,
+                    y: 20.0,
+                    mods: glyph_port::Modifiers::default(),
+                },
+            },
+        )
+        .expect("send input");
+
+        let close_msg = read_ctrl_msg(&mut peer_ctrl).expect("Close after sink fatal");
+        assert!(matches!(close_msg, PairedControlMsg::Close));
+
+        let res = worker.join().expect("worker joined");
+        assert!(
+            res.is_err_and(|e| e.contains("EIS sink died on input")),
+            "ctrl_rx must close session and propagate InputSink::fatal_error()"
+        );
+    }
+
+    #[test]
+    fn desk_session_resubmits_dropped_stall_frame_when_screen_goes_idle() {
+        let (host_ctrl, mut peer_ctrl) = UnixStream::pair().expect("ctrl pair");
+        let (host_data, mut peer_data) = UnixStream::pair().expect("data pair");
+        peer_ctrl
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        peer_data
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let mailbox = Arc::new(FrameMailbox::new());
+        let mb_tx = Arc::clone(&mailbox);
+        let worker = thread::spawn(move || {
+            run_desk_session(
+                host_ctrl,
+                host_data,
+                DeskSessionConfig {
+                    title: "idle stall resend test".to_owned(),
+                    codec_id: CodecId::Raw,
+                    initial_width: 16,
+                    initial_height: 16,
+                    target_fps: 60,
+                    initial_bitrate_kbps: 8_000,
+                    max_bitrate_kbps: 20_000,
+                    min_bitrate_kbps: 2_000,
+                    virtual_output: false,
+                    max_virtual_dim: 4096,
+                    sibling_monitors: Vec::new(),
+                },
+                Box::new(RawBgraCodec::new()),
+                mailbox,
+                Box::new(NullInputSink),
+                None,
+            )
+            .expect("run_desk_session");
+        });
+
+        let _hello = read_ctrl_msg(&mut peer_ctrl).expect("Hello");
+
+        let mk = |pts_us: u64, byte: u8| MediaFrameInput::BgraCpu {
+            width: 16,
+            height: 16,
+            stride: 16 * 4,
+            pts_us,
+            data: vec![byte; 16 * 16 * 4],
+        };
+
+        // Establish GOP 1 before entering a stall episode so STALLED_50MS sheds an active GOP.
+        mb_tx.push_frame(mk(50, 0x01));
+        assert!(matches!(
+            read_data_frame(&mut peer_data).expect("initial GOP 1"),
+            DataFrame::StreamNew(_)
+        ));
+
+        // Enter a stall episode (`STALLED_50MS`, srtt = 10 ms -> 250 ms probe deadline).
+        let stalled = agent_dp_wire::PathTelemetry {
+            srtt_us: 10_000,
+            cwnd_bytes: 16_384,
+            lost_packets: 1,
+            max_datagram_payload: 1_200,
+            tx_queue_age_ms: 60,
+            flags: agent_dp_wire::TELEMETRY_FLAG_STALLED_50MS,
+            pacing_rate_kbps: 2_000,
+        };
+        write_data_frame(&mut peer_data, &DataFrame::PathTelemetry(stalled)).unwrap();
+        // Wait for the shed StreamReset so we know the session observed STALLED_50MS.
+        let reset = read_data_frame(&mut peer_data).expect("stall shed reset");
+        assert!(matches!(reset, DataFrame::StreamReset { .. }));
+
+        // Emit 2 in-flight frames (saturating max_inflight_frames = 2), then a 3rd final hover
+        // frame that gets shed by the stall cap, and then go completely idle (no more frames!).
+        mb_tx.push_frame(mk(100, 0x11));
+        assert!(matches!(
+            read_data_frame(&mut peer_data).expect("frame 1"),
+            DataFrame::StreamNew(_)
+        ));
+        mb_tx.push_frame(mk(200, 0x22));
+        assert!(matches!(
+            read_data_frame(&mut peer_data).expect("frame 2"),
+            DataFrame::StreamAppend(_)
+        ));
+        // Frame 3 arrives while stall-capped (inside 250 ms window) and screen then stays idle!
+        mb_tx.push_frame(mk(300, 0x33));
+
+        // Without ANY further captured frames, session MUST wake at the ~250 ms silence-supervision
+        // deadline and deliver the cached 3rd frame (`pts_us >= 300`).
+        let DataFrame::StreamAppend(probe_bytes) =
+            read_data_frame(&mut peer_data).expect("idle stall probe resend")
+        else {
+            panic!("expected StreamAppend for stall-probe resend of cached frame 3");
+        };
+        let probe_unit = glyph_media::parse_au(&probe_bytes, CodecId::Raw, 1).expect("parse au");
+        assert!(
+            probe_unit.pts_us >= 300,
+            "re-probed frame must carry cached frame 3's pts_us, got {}",
+            probe_unit.pts_us
+        );
+
+        write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::Close).unwrap();
+        worker.join().expect("worker joined cleanly");
     }
 }
