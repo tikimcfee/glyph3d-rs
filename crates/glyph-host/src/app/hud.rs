@@ -145,7 +145,7 @@ impl StageApp {
     /// Act on a palette outcome; returns `true` when the event was the palette's.
     pub(super) fn apply_palette_outcome(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: Option<&ActiveEventLoop>,
         output_id: OutputId,
         outcome: PaletteOutcome,
     ) {

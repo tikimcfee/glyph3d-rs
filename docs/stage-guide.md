@@ -255,6 +255,7 @@ TinyTab is a lightweight companion terminal-tab and fleet client maintained in i
 | `--stage-plugin-dir` | `DIR` | — | Allowlisted directory for dev `cdylib` plugins |
 | `--stage-ui-plugin` | `PATH` | — | Initial, watched UI chrome `cdylib` |
 | `--stage-perspective` | — | `false` | Start in the 3D perspective camera instead of the orthographic one |
+| `--stage-allow-input-injection` | — | `false` | Take synthetic pointer, key and text input over the control socket (`stagectl input`; for UI tests on a private Stage) |
 <!-- END:stage-cli -->
 
 ## Keybindings Reference

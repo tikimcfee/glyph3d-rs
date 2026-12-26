@@ -2,7 +2,7 @@
 
 use glyph_port::{Modifiers, SurfaceInput};
 use winit::event::{ElementState, KeyEvent};
-use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey, SmolStr};
 
 use crate::live_config::MacosOptionAsAlt;
 use crate::StageModKey;
@@ -289,15 +289,48 @@ pub fn key_parts_to_surface_input(
     }
 }
 
-/// Translate a `winit::event::KeyEvent` into a `SurfaceInput::Key` with W3C naming.
-#[must_use]
-pub fn key_event_to_surface_input(ev: &KeyEvent, mods: Modifiers) -> SurfaceInput {
-    key_parts_to_surface_input(
-        ev.physical_key,
-        &ev.logical_key,
-        ev.text.as_deref(),
-        ev.state,
-        ev.repeat,
-        mods,
-    )
+/// The parts of a key event that Stage's key route reads. A `winit::event::KeyEvent` cannot be
+/// built outside winit, so the route takes these: a real event's parts
+/// ([`KeyParts::from_event`]) or a synthetic key's (`stagectl input key`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyParts {
+    pub physical_key: PhysicalKey,
+    pub logical_key: Key,
+    /// What the press typed, as winit reports it (a control character under `Ctrl`).
+    pub text: Option<SmolStr>,
+    pub state: ElementState,
+    pub repeat: bool,
+}
+
+impl KeyParts {
+    /// The parts of a real key event.
+    #[must_use]
+    pub fn from_event(ev: &KeyEvent) -> Self {
+        Self {
+            physical_key: ev.physical_key,
+            logical_key: ev.logical_key.clone(),
+            text: ev.text.clone(),
+            state: ev.state,
+            repeat: ev.repeat,
+        }
+    }
+
+    /// Whether this is a press (or a repeat of one).
+    #[must_use]
+    pub fn pressed(&self) -> bool {
+        self.state == ElementState::Pressed
+    }
+
+    /// This key as a `SurfaceInput::Key` with W3C naming.
+    #[must_use]
+    pub fn to_surface_input(&self, mods: Modifiers) -> SurfaceInput {
+        key_parts_to_surface_input(
+            self.physical_key,
+            &self.logical_key,
+            self.text.as_deref(),
+            self.state,
+            self.repeat,
+            mods,
+        )
+    }
 }

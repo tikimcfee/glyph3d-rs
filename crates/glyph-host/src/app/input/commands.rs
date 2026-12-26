@@ -184,7 +184,7 @@ impl StageApp {
 
     pub(in crate::app) fn dispatch_host_key_command(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: Option<&ActiveEventLoop>,
         output_id: OutputId,
         cmd: HostKeyCommand,
     ) {
@@ -193,7 +193,7 @@ impl StageApp {
 
     pub(in crate::app) fn dispatch_host_key_command_with_repeat(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: Option<&ActiveEventLoop>,
         output_id: OutputId,
         cmd: HostKeyCommand,
         repeat: bool,
@@ -427,9 +427,15 @@ impl StageApp {
         self.open_palette_with_prefix(output_id, Some("repo "));
     }
 
-    fn add_output_window_command(&mut self, event_loop: &ActiveEventLoop) {
+    /// Open another output window. Only winit's event loop can open one: without it (a
+    /// headless test) the command fails as a refused window does.
+    fn add_output_window_command(&mut self, event_loop: Option<&ActiveEventLoop>) {
         let size = self.opts.window_size;
-        if let Err(err) = self.add_output_window(event_loop, size) {
+        let opened = match event_loop {
+            Some(event_loop) => self.add_output_window(event_loop, size).map(|_| ()),
+            None => Err("no event loop to open a window on".to_owned()),
+        };
+        if let Err(err) = opened {
             tracing::warn!(
                 target: "glyph_host::output",
                 error = %err,

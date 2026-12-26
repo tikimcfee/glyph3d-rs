@@ -5,21 +5,21 @@ use std::time::Instant;
 
 use glyph_port::{CompositorMessage, Modifiers, SurfaceInput};
 use glyph_wm::{OutputId, SurfaceId};
-use winit::event::{ElementState, KeyEvent};
+use winit::event::KeyEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::CursorIcon;
 
 use super::route::{route_key, KeyRoute, KeyView};
 use crate::app::StageApp;
-use crate::input::key_event_to_surface_input;
+use crate::input::KeyParts;
 use crate::providers::HostProvider;
 
 /// Per-event immutable keyboard context shared across [`StageApp::apply_key_route`].
 struct KeyDispatchCtx<'a> {
-    event_loop: &'a ActiveEventLoop,
+    event_loop: Option<&'a ActiveEventLoop>,
     output_id: OutputId,
-    event: &'a KeyEvent,
+    event: &'a KeyParts,
     code: Option<KeyCode>,
     pressed: bool,
     mods: Modifiers,
@@ -89,7 +89,7 @@ impl StageApp {
 
     pub(super) fn on_ime_commit(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: Option<&ActiveEventLoop>,
         output_id: OutputId,
         text: String,
     ) {
@@ -132,11 +132,22 @@ impl StageApp {
 
     pub(super) fn on_key(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: Option<&ActiveEventLoop>,
         output_id: OutputId,
         event: &KeyEvent,
     ) {
-        let pressed = event.state == ElementState::Pressed;
+        self.on_key_parts(event_loop, output_id, &KeyParts::from_event(event));
+    }
+
+    /// Route one key from its parts: a real `KeyEvent`'s ([`Self::on_key`]) or a synthetic
+    /// key's (`app/input/inject.rs`). Everything a key does starts here.
+    pub(super) fn on_key_parts(
+        &mut self,
+        event_loop: Option<&ActiveEventLoop>,
+        output_id: OutputId,
+        event: &KeyParts,
+    ) {
+        let pressed = event.pressed();
         self.modifiers
             .on_key_event(event.physical_key, &event.logical_key, pressed);
         let mods = self.modifiers.modifiers();
@@ -170,7 +181,7 @@ impl StageApp {
     pub(super) fn build_key_view(
         &self,
         output_id: OutputId,
-        event: &KeyEvent,
+        event: &KeyParts,
         code: Option<KeyCode>,
         pressed: bool,
         mods: Modifiers,
@@ -261,7 +272,7 @@ impl StageApp {
                 }
             }
             KeyRoute::ContextMenu => {
-                let input = key_event_to_surface_input(event, mods);
+                let input = event.to_surface_input(mods);
                 self.context_menu_key(output_id, &input);
             }
             KeyRoute::UiTextEdit(chord) => {
@@ -320,7 +331,7 @@ impl StageApp {
             | KeyRoute::IgnoreSwallowedRepeat => {}
             KeyRoute::Palette => {
                 if pressed {
-                    let input = key_event_to_surface_input(event, mods);
+                    let input = event.to_surface_input(mods);
                     let outcome = self.palette.handle_key(&input);
                     self.apply_palette_outcome(event_loop, output_id, outcome);
                 }
@@ -366,14 +377,14 @@ impl StageApp {
                     }
                     _ => {}
                 }
-                let input = key_event_to_surface_input(event, mods);
+                let input = event.to_surface_input(mods);
                 self.route_focused_key_input(output_id, input);
             }
         }
     }
 
     /// Hand a key press to the floating File Viewer modal.
-    fn viewer_key(&mut self, output_id: OutputId, event: &KeyEvent) {
+    fn viewer_key(&mut self, output_id: OutputId, event: &KeyParts) {
         let code = physical_key_code(event.physical_key);
         let viewport = self
             .screens
@@ -391,7 +402,7 @@ impl StageApp {
     }
 
     /// Hand a key press to the floating Guide window.
-    fn guide_key(&mut self, output_id: OutputId, event: &KeyEvent) {
+    fn guide_key(&mut self, output_id: OutputId, event: &KeyParts) {
         let code = physical_key_code(event.physical_key);
         let viewport = self
             .screens
@@ -409,7 +420,7 @@ impl StageApp {
     }
 
     /// Hand a key to the Settings window as a press (`pressed`) or release.
-    fn settings_key(&mut self, event: &KeyEvent, pressed: bool) {
+    fn settings_key(&mut self, event: &KeyParts, pressed: bool) {
         let code = physical_key_code(event.physical_key);
         let outcome = self.settings.handle_key_event(
             code,

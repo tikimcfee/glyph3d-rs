@@ -168,6 +168,9 @@ pub struct StageOptions {
     pub ui_plugin: Option<PathBuf>,
     /// Start in perspective 3D mode instead of orthographic WM mode.
     pub initial_perspective: bool,
+    /// Take synthetic input over the control socket (`--stage-allow-input-injection`). Off, an
+    /// `input` command is refused: a synthetic key reaches the focused terminal as a typed one.
+    pub allow_input_injection: bool,
     /// Initial logical window size.
     pub window_size: (u32, u32),
 }
@@ -193,6 +196,7 @@ impl Default for StageOptions {
             plugin_dir: None,
             ui_plugin: None,
             initial_perspective: false,
+            allow_input_injection: false,
             window_size: (1600, 1000),
         }
     }

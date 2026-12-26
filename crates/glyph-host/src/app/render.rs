@@ -9,7 +9,6 @@ mod prepare;
 mod tests;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Instant;
 
 use glyph_compose::{ComposeFrame, HudLayerDraw, StageTarget};
@@ -17,7 +16,6 @@ use glyph_wm::{OutputId, WindowId};
 
 use super::templates::consume_probe_redraw_gate;
 use super::StageApp;
-use crate::input::HudHitRegion;
 use crate::live_config::reject_symlink_leaf;
 use crate::metrics::FramePhases;
 use crate::providers::HostProvider;
@@ -222,21 +220,7 @@ impl StageApp {
         self.sync_text_render_config();
         let (prepared, world_active, built_huds) = self.run_presentation_forward_pass(output_id);
         let elapsed = self.start_time.elapsed().as_secs_f32();
-        // Exclude modal overlays, `perf_hud_layer`, live `UiTemplate` layers, and sandboxed live
-        // guest HUD cards (`LIVE_HUD_LAYER_BASE`) from WM `hit_regions` so clicks on guest cards
-        // can never reach `parse_hud_hit_action` (e.g. a guest emitting `close:7`).
-        let hit_regions: Vec<HudHitRegion> = built_huds
-            .iter()
-            .filter(|(layer_id, _, _)| self.is_wm_hud_hit_layer(*layer_id))
-            .map(|(layer_id, rect, dl)| HudHitRegion {
-                layer_id: *layer_id,
-                rect: *rect,
-                draw_list: Arc::clone(dl),
-            })
-            .collect();
-        if let Some(out) = self.outputs.get_mut(&output_id) {
-            out.hit_regions = hit_regions;
-        }
+        self.store_frame_tables(output_id, &prepared, &built_huds);
         let hud_build_ms = hud_t0.elapsed().as_secs_f64() * 1000.0;
         Some(PreparedOutputFrame {
             prepared,
@@ -574,6 +558,8 @@ impl StageApp {
 
 #[cfg(test)]
 mod terminal_color_tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::app::links::rgba_f32_to_u32;
     use term_cells::{Cell, Screen};

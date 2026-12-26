@@ -231,7 +231,7 @@ impl StageApp {
 
     pub(in crate::app) fn apply_dock_actions(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: Option<&ActiveEventLoop>,
         output_id: OutputId,
         actions: Vec<DockAction>,
         config_mutated: bool,

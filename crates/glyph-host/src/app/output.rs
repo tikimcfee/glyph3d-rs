@@ -96,6 +96,11 @@ pub(super) struct OutputState {
     pub(super) outer_position: Option<(i32, i32)>,
     /// HUD layers drawn last frame, for pointer hit-testing ahead of the 3D scene.
     pub(super) hit_regions: Vec<HudHitRegion>,
+    /// Every HUD layer of the newest frame in draw order (the last is on top), modal overlays
+    /// and cards included: the element table (`app/elements.rs`), never pointer routing.
+    pub(super) frame_layers: Vec<HudHitRegion>,
+    /// The title bars of the windows the newest frame drew, in draw order.
+    pub(super) frame_title_bars: Vec<super::elements::FrameTitleBar>,
     /// The perf HUD card drawn last frame, when it is shown here.
     pub(super) perf_hud: Option<Arc<UiDrawList>>,
     /// The calm empty-viewport visual cue drawn last frame, when the active viewport is empty.
@@ -147,6 +152,8 @@ impl OutputState {
             dock_customized: false,
             outer_position: None,
             hit_regions: Vec::new(),
+            frame_layers: Vec::new(),
+            frame_title_bars: Vec::new(),
             perf_hud: None,
             empty_viewport_cue: None,
             cached_dock: None,
@@ -274,6 +281,15 @@ mod tests {
                 rect: Rect2D::new(0.0, 0.0, 10.0, 10.0),
                 draw_list: Arc::clone(&draws),
             }],
+            frame_layers: vec![HudHitRegion {
+                layer_id: hud.dock,
+                rect: Rect2D::new(0.0, 0.0, 10.0, 10.0),
+                draw_list: Arc::clone(&draws),
+            }],
+            frame_title_bars: vec![crate::app::elements::FrameTitleBar {
+                window: glyph_wm::WindowId(3),
+                draw_list: Arc::clone(&draws),
+            }],
             perf_hud: Some(Arc::clone(&draws)),
             empty_viewport_cue: None,
             cached_dock: None,
@@ -346,6 +362,8 @@ mod tests {
         let fresh = &app.outputs[&next];
         assert!(
             fresh.hit_regions.is_empty()
+                && fresh.frame_layers.is_empty()
+                && fresh.frame_title_bars.is_empty()
                 && fresh.template_cards.is_empty()
                 && fresh.live_hud_cards.is_empty()
         );

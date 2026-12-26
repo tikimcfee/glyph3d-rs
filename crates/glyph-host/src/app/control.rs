@@ -10,6 +10,7 @@ use glyph_port::{
 };
 use glyph_wm::{OutputId, SplitPlacement, SurfaceId, WindowId};
 use serde::Serialize;
+use winit::event_loop::ActiveEventLoop;
 
 use super::input::{ZoomAction, ZoomResult, ZoomTargetKind};
 use super::terminals::{group_key, term_zoom_key};
@@ -37,6 +38,7 @@ fn command_mutates(command: &ControlCommand) -> bool {
             | ControlCommand::PluginStatus
             | ControlCommand::ListTemplates
             | ControlCommand::ListProbes
+            | ControlCommand::ListElements { .. }
             | ControlCommand::ZoomContent {
                 op: ContentZoomOp::Get,
                 ..
@@ -70,7 +72,10 @@ pub(super) fn json_reply(id: u64, what: &str, value: impl Serialize) -> ControlR
 
 impl StageApp {
     /// Drain pending control requests, returning `(handled_any, mutated_any)`.
-    pub(super) fn drain_control_requests(&mut self) -> (bool, bool) {
+    pub(super) fn drain_control_requests(
+        &mut self,
+        event_loop: Option<&ActiveEventLoop>,
+    ) -> (bool, bool) {
         let pending = match self.control_server.as_ref() {
             Some(server) => server.drain_requests(),
             None => return (false, false),
@@ -80,7 +85,7 @@ impl StageApp {
         }
         let mut mutated = false;
         for item in pending {
-            let (resp, changed) = self.handle_control_request(&item.request);
+            let (resp, changed) = self.handle_control_request_on(event_loop, &item.request);
             mutated |= changed;
             item.respond(resp);
         }
@@ -91,9 +96,22 @@ impl StageApp {
         (true, mutated)
     }
 
-    /// Answer one request. The flag is `true` when it changed state that needs a redraw.
+    /// [`Self::handle_control_request_on`] without winit's event loop, as a headless test
+    /// calls it.
+    #[cfg(test)]
     pub(super) fn handle_control_request(
         &mut self,
+        request: &ControlRequest,
+    ) -> (ControlResponse, bool) {
+        self.handle_control_request_on(None, request)
+    }
+
+    /// Answer one request. The flag is `true` when it changed state that needs a redraw.
+    /// `event_loop` is what synthetic input is delivered with: a real window event arrives
+    /// with it, and a command it reaches may open a window.
+    pub(super) fn handle_control_request_on(
+        &mut self,
+        event_loop: Option<&ActiveEventLoop>,
         request: &ControlRequest,
     ) -> (ControlResponse, bool) {
         let id = request.id;
@@ -253,6 +271,20 @@ impl StageApp {
                 (self.zoom_content_reply(id, op, target), false)
             }
             ControlCommand::Live { command } => self.live_reply(id, command),
+            ControlCommand::Input { event, output_id } => {
+                let resp = match self.inject_input(event_loop, &event, output_id) {
+                    Ok(val) => ControlResponse::ok(id, val),
+                    Err(e) => ControlResponse::err(id, e),
+                };
+                (resp, false)
+            }
+            ControlCommand::ListElements { output_id } => {
+                let resp = match self.elements_reply(output_id) {
+                    Ok(val) => ControlResponse::ok(id, val),
+                    Err(e) => ControlResponse::err(id, e),
+                };
+                (resp, false)
+            }
             _ => (
                 ControlResponse::err(id, "unsupported control command"),
                 false,

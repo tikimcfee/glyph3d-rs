@@ -23,7 +23,7 @@ mod recorder;
 #[cfg(test)]
 mod tests;
 
-pub use chord::{is_modifier_keycode, keycode_display_name, KeyChord};
+pub use chord::{is_modifier_keycode, keycode_display_name, parse_keycode_name, KeyChord};
 pub use recorder::{LiveKeyRecorder, RecorderStep};
 
 /// Step size (logical px) for keyboard-driven coupled split resizing (`Mod+Ctrl+Arrows/HJKL`).

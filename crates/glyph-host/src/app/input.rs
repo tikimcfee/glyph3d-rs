@@ -9,6 +9,7 @@
 
 mod clipboard;
 mod commands;
+mod inject;
 mod keyboard;
 mod pointer;
 mod route;
@@ -16,6 +17,8 @@ mod route;
 mod tests_clipboard;
 #[cfg(test)]
 mod tests_events;
+#[cfg(test)]
+mod tests_inject;
 #[cfg(test)]
 mod tests_zoom;
 mod zoom;
@@ -306,11 +309,7 @@ impl StageApp {
             WindowEvent::Focused(true) => self.on_focus_gained(output_id),
             WindowEvent::Focused(false) => self.on_focus_lost(output_id),
             WindowEvent::Occluded(occluded) => self.on_output_occluded(output_id, occluded),
-            WindowEvent::Ime(Ime::Commit(text)) => {
-                if let Some(el) = event_loop {
-                    self.on_ime_commit(el, output_id, text);
-                }
-            }
+            WindowEvent::Ime(Ime::Commit(text)) => self.on_ime_commit(event_loop, output_id, text),
             WindowEvent::Resized(new_size) => {
                 if let Some(wid) = window_id {
                     self.on_output_resized(wid, new_size, None);
@@ -367,9 +366,7 @@ impl StageApp {
                 self.refresh_hovered_terminal_link_from_cursor();
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                if let Some(el) = event_loop {
-                    self.on_key(el, output_id, &event);
-                }
+                self.on_key(event_loop, output_id, &event);
             }
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some(wid) = window_id {
@@ -382,10 +379,10 @@ impl StageApp {
                 self.leave_hover();
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if let (Some(el), Some(wid)) = (event_loop, window_id) {
+                if let Some(wid) = window_id {
                     let pressed = state == ElementState::Pressed;
                     let btn = mouse_button_from_winit(button);
-                    self.on_mouse_button(el, output_id, wid, pressed, btn);
+                    self.on_mouse_button(event_loop, output_id, wid, pressed, btn);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {

@@ -7,6 +7,7 @@ mod boot;
 mod config;
 mod context;
 mod control;
+mod elements;
 mod frame;
 #[cfg(test)]
 mod frame_pace_tests;

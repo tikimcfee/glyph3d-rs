@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use glyph_compose::StageCompositor;
 
+use super::elements::hit_boxes_json;
 use super::templates::RegisteredProbe;
 use glyph_wm::{Output, WindowId};
 
@@ -34,6 +35,7 @@ impl StageApp {
             "state_path": self.state_path.display().to_string(),
             "termd_ns": self.opts.termd_ns,
             "isolated": self.opts.isolated,
+            "input_injection": self.opts.allow_input_injection,
             "config_path": self.config_path.as_ref().map(|p| p.display().to_string()),
             "live_dir": self.live_store.as_ref().map(|s| s.dir().display().to_string()),
             "providers": ProviderCounts::count(self.providers.values()),
@@ -235,30 +237,13 @@ impl StageApp {
     /// The HUD layers drawn last frame on `out`, as `tree` reports them.
     fn hud_layers_json(&self, out: &Output) -> Vec<serde_json::Value> {
         let state = self.outputs.get(&out.id);
-        let hud_ids = state.map(|o| o.hud);
         let mut hud_layers: Vec<serde_json::Value> = output::hit_regions(&self.outputs, out.id)
             .iter()
             .map(|hr| {
-                let kind = if hud_ids.is_some_and(|ids| ids.dock == hr.layer_id) {
-                    "dock"
-                } else if hud_ids.is_some_and(|ids| ids.minimap == hr.layer_id) {
-                    "minimap"
-                } else if hr.layer_id == self.palette_layer {
-                    "palette"
-                } else {
-                    "hud"
-                };
-                let hit_boxes: Vec<serde_json::Value> = hr
-                    .draw_list
-                    .hit_boxes
-                    .iter()
-                    .map(|hb| {
-                        serde_json::json!({
-                            "id": hb.id,
-                            "rect": hb.rect,
-                        })
-                    })
-                    .collect();
+                let kind = self.layer_kind(out.id, hr.layer_id);
+                let hit_boxes = hit_boxes_json(&hr.draw_list, |r| {
+                    Some([hr.rect.x + r[0], hr.rect.y + r[1], r[2], r[3]])
+                });
                 let mut entry = serde_json::json!({
                     "layer_id": hr.layer_id.0,
                     "kind": kind,
@@ -286,11 +271,7 @@ impl StageApp {
                 .map_or([0.0, 0.0, out.logical_size.0, out.logical_size.1], |r| {
                     r.rect
                 });
-            let hit_boxes: Vec<serde_json::Value> = perf_dl
-                .hit_boxes
-                .iter()
-                .map(|hb| serde_json::json!({ "id": hb.id, "rect": hb.rect }))
-                .collect();
+            let hit_boxes = hit_boxes_json(perf_dl, Some);
             hud_layers.push(serde_json::json!({
                 "layer_id": self.perf_hud_layer.0,
                 "kind": "perf_hud",
@@ -302,12 +283,9 @@ impl StageApp {
         }
         if let Some(tpl_draws) = state.map(|o| &o.template_cards) {
             for rt in tpl_draws {
-                let hit_boxes: Vec<serde_json::Value> = rt
-                    .draw_list
-                    .hit_boxes
-                    .iter()
-                    .map(|hb| serde_json::json!({ "id": hb.id, "rect": hb.rect }))
-                    .collect();
+                let hit_boxes = hit_boxes_json(&rt.draw_list, |r| {
+                    Some([rt.rect.x + r[0], rt.rect.y + r[1], r[2], r[3]])
+                });
                 hud_layers.push(serde_json::json!({
                     "layer_id": rt.layer_id.0,
                     "kind": "template",
@@ -324,6 +302,7 @@ impl StageApp {
             hud_layers.push(serde_json::json!({
                 "layer_id": self.settings_layer.0,
                 "kind": "settings",
+                "hit_boxes": self.layer_hit_boxes_json(out.id, self.settings_layer),
                 "tab": self.settings.active_tab().id(),
                 "recording": self.settings.is_recording(),
                 "rect": [srect.x, srect.y, srect.width, srect.height],
@@ -334,6 +313,7 @@ impl StageApp {
             hud_layers.push(serde_json::json!({
                 "layer_id": self.guide_layer.0,
                 "kind": "guide",
+                "hit_boxes": self.layer_hit_boxes_json(out.id, self.guide_layer),
                 "section": self.guide.active_section_id().unwrap_or(""),
                 "font_px": self.guide.effective_font_px(self.live_config.theme.font_px),
                 "text_scale": self.live_config.viewer.text_scale,
@@ -346,6 +326,7 @@ impl StageApp {
             hud_layers.push(serde_json::json!({
                 "layer_id": self.viewer_layer.0,
                 "kind": "viewer",
+                "hit_boxes": self.layer_hit_boxes_json(out.id, self.viewer_layer),
                 "path": self.viewer.active_path().map(|p| p.display().to_string()).unwrap_or_default(),
                 "mode": self.viewer.active_mode_str().unwrap_or(""),
                 "line": self.viewer.focus_line(),
@@ -360,6 +341,7 @@ impl StageApp {
             hud_layers.push(serde_json::json!({
                 "layer_id": self.spawn_modal_layer.0,
                 "kind": "spawn_modal",
+                "hit_boxes": self.layer_hit_boxes_json(out.id, self.spawn_modal_layer),
                 "mode": self.spawn_modal.mode().as_str(),
                 "host": self.spawn_modal.selected_host_name().unwrap_or(""),
                 "rect": [0.0, 0.0, out.logical_size.0, out.logical_size.1],
@@ -429,6 +411,7 @@ impl StageApp {
             "app_id": w.app_id,
             "visible": w.visible,
             "floating": self.wm.is_floating_window(wid),
+            "title_bar_hit_boxes": self.title_bar_hit_boxes_json(wid),
             "focused": w.flags.focused,
             "urgent": w.flags.urgent,
             "fullscreen": w.flags.fullscreen,

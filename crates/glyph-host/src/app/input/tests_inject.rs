@@ -1,0 +1,912 @@
+//! Synthetic input against a headless `StageApp` (no GPU, no display, no termd): the events
+//! travel `handle_window_event_for_output` and the key route, and what they reach is read off
+//! the palette, the dock and the spawn modal. Nothing here calls an action.
+
+use glam::Vec2;
+use glyph_port::{
+    ControlCommand, ControlRequest, ControlResponse, InputButton, InputEvent, KeyAction, Modifiers,
+    ScrollUnit, INPUT_INJECTION_FLAG, INPUT_MOD_CTRL, INPUT_MOD_SHIFT,
+};
+use glyph_ui::{DockTab, SpawnMode};
+use glyph_wm::{OutputId, SplitPlacement};
+use winit::event::ElementState;
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+
+use super::inject::{key_parts_for, key_strokes, parse_input_chord, InputChord, Stroke};
+use crate::app::control::tests::{private_dir, test_app};
+use crate::app::tests::ScratchDir;
+use crate::app::StageApp;
+use crate::context_menu::MenuTarget;
+use crate::fleet_bridge::{FleetBridge, FleetHostInfo};
+use crate::StageModKey;
+
+/// A headless Stage that takes synthetic input, with its one output's HUD installed.
+fn injecting_app(tag: &str) -> (ScratchDir, StageApp, OutputId) {
+    let dir = private_dir(tag);
+    let mut app = test_app(&dir.0);
+    app.opts.allow_input_injection = true;
+    app.live_config.anim.enabled = false;
+    let out = *app
+        .wm
+        .outputs
+        .keys()
+        .next()
+        .expect("test_app has an output");
+    app.install_output_hud_layers(out);
+    (dir, app, out)
+}
+
+fn send(app: &mut StageApp, command: ControlCommand) -> (ControlResponse, bool) {
+    app.handle_control_request(&ControlRequest { id: 9, command })
+}
+
+/// Run `event` and return its reply, or the error Stage answered with.
+fn input(app: &mut StageApp, event: InputEvent) -> Result<serde_json::Value, String> {
+    let (resp, mutated) = send(
+        app,
+        ControlCommand::Input {
+            event,
+            output_id: None,
+        },
+    );
+    assert_eq!(resp.ok, mutated, "a delivered event asks for a redraw");
+    match (resp.ok, resp.result, resp.error) {
+        (true, Some(result), None) => Ok(result),
+        (false, None, Some(error)) => Err(error),
+        other => panic!("malformed reply {other:?}"),
+    }
+}
+
+fn delivered(reply: &serde_json::Value) -> Vec<&str> {
+    reply["delivered"]
+        .as_array()
+        .expect("delivered")
+        .iter()
+        .map(|v| v.as_str().expect("a name"))
+        .collect()
+}
+
+fn elements(app: &mut StageApp) -> Vec<serde_json::Value> {
+    let (resp, mutated) = send(app, ControlCommand::ListElements { output_id: None });
+    assert!(resp.ok && !mutated, "{:?}", resp.error);
+    resp.result.expect("a table")["elements"]
+        .as_array()
+        .expect("elements")
+        .clone()
+}
+
+fn element<'a>(table: &'a [serde_json::Value], id: &str) -> &'a serde_json::Value {
+    table
+        .iter()
+        .find(|e| e["id"] == id)
+        .unwrap_or_else(|| panic!("no element {id} in {table:#?}"))
+}
+
+fn rect_of(el: &serde_json::Value) -> [f32; 4] {
+    let r = el["rect"].as_array().expect("rect");
+    std::array::from_fn(|i| r[i].as_f64().expect("number") as f32)
+}
+
+fn contains(rect: [f32; 4], x: f32, y: f32) -> bool {
+    x >= rect[0] && x <= rect[0] + rect[2] && y >= rect[1] && y <= rect[1] + rect[3]
+}
+
+fn at_of(reply: &serde_json::Value) -> (f32, f32) {
+    let at = reply["at"].as_array().expect("at");
+    (
+        at[0].as_f64().expect("x") as f32,
+        at[1].as_f64().expect("y") as f32,
+    )
+}
+
+/// A fleet with one local host, so the dock offers its new-agent control.
+fn with_fleet(app: &mut StageApp) {
+    app.fleet = FleetBridge::with_fixed_hosts(
+        Some("workstation".to_owned()),
+        vec![FleetHostInfo {
+            name: "workstation".to_owned(),
+            is_local: true,
+            up: true,
+            termd_namespaces: vec!["default".into()],
+        }],
+        Vec::new(),
+    );
+}
+
+#[test]
+fn every_input_is_refused_until_stage_is_started_with_the_flag() {
+    let dir = private_dir("inject-off");
+    let mut app = test_app(&dir.0);
+    let out = *app.wm.outputs.keys().next().unwrap();
+    app.install_output_hud_layers(out);
+    assert!(!app.opts.allow_input_injection, "off by default");
+
+    let events = [
+        InputEvent::key("Mod+K"),
+        InputEvent::text("x"),
+        InputEvent::move_to(10.0, 10.0),
+        InputEvent::click_at(10.0, 10.0),
+        InputEvent::click_id("dock:tab:apps"),
+        InputEvent::PointerDown {
+            x: None,
+            y: None,
+            id: None,
+            button: InputButton::Left,
+        },
+        InputEvent::Scroll {
+            x: Some(10.0),
+            y: Some(10.0),
+            id: None,
+            dx: 0.0,
+            dy: -1.0,
+            unit: ScrollUnit::Lines,
+        },
+    ];
+    for event in events {
+        let kind = event.kind();
+        let (resp, mutated) = send(
+            &mut app,
+            ControlCommand::Input {
+                event,
+                output_id: None,
+            },
+        );
+        assert!(!resp.ok && !mutated, "{kind} must be refused");
+        let err = resp.error.expect("a reason");
+        assert!(err.contains(INPUT_INJECTION_FLAG), "{kind}: {err}");
+    }
+    // Nothing arrived: no palette, no tab change, no pointer.
+    assert!(!app.palette_open_on(out));
+    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Workspace);
+    assert_eq!(app.pointer_position(out), None);
+    assert_eq!(app.modifiers.modifiers(), Modifiers::default());
+    // Reading the element table moves nothing, so it needs no opt-in.
+    assert!(elements(&mut app)
+        .iter()
+        .any(|e| e["id"] == "dock:tab:apps"));
+    let ports = app.list_ports();
+    assert_eq!(ports["input_injection"], false);
+
+    // The same request on the same Stage, opted in, is delivered.
+    app.opts.allow_input_injection = true;
+    input(&mut app, InputEvent::key("Mod+K")).expect("delivered once allowed");
+    assert!(app.palette_open_on(out));
+    assert_eq!(app.list_ports()["input_injection"], true);
+}
+
+#[test]
+fn keys_and_text_reach_the_palette_through_the_key_route() {
+    let (_dir, mut app, out) = injecting_app("inject-palette");
+    assert!(!app.palette_open_on(out));
+
+    // The palette's own keybinding, pressed as a hand presses it.
+    let reply = input(&mut app, InputEvent::key("Mod+K")).unwrap();
+    assert_eq!(reply["output"], out.0);
+    assert_eq!(reply["kind"], "key");
+    assert_eq!(
+        delivered(&reply),
+        [
+            "key_down:SuperLeft",
+            "modifiers",
+            "key_down:KeyK",
+            "key_up:KeyK",
+            "key_up:SuperLeft",
+            "modifiers",
+        ]
+    );
+    assert!(app.palette_open_on(out), "Mod+K opens the palette");
+    assert_eq!(
+        app.modifiers.modifiers(),
+        Modifiers::default(),
+        "a tap leaves no modifier held"
+    );
+    assert!(
+        app.swallowed_keys.is_empty(),
+        "the release of a swallowed key is delivered too"
+    );
+
+    // Committed text lands in the query.
+    let reply = input(&mut app, InputEvent::text("s")).unwrap();
+    assert_eq!(delivered(&reply), ["ime_commit"]);
+    assert_eq!(app.palette.query_text(), "s");
+    // A typed key lands there too, with the letter Shift makes of it.
+    input(&mut app, InputEvent::key("P")).unwrap();
+    assert_eq!(app.palette.query_text(), "sp");
+    input(&mut app, InputEvent::key("Shift+A")).unwrap();
+    assert_eq!(app.palette.query_text(), "spA");
+    input(&mut app, InputEvent::key("Backspace")).unwrap();
+    input(&mut app, InputEvent::key("Backspace")).unwrap();
+    assert_eq!(app.palette.query_text(), "s");
+
+    // Arrows move the selection.
+    assert!(
+        app.palette.filtered().len() >= 3,
+        "the query leaves rows to move through"
+    );
+    assert_eq!(app.palette.selected(), 0);
+    input(&mut app, InputEvent::key("Down")).unwrap();
+    input(&mut app, InputEvent::key("Down")).unwrap();
+    assert_eq!(app.palette.selected(), 2);
+    input(&mut app, InputEvent::key("Up")).unwrap();
+    assert_eq!(app.palette.selected(), 1);
+
+    // Escape closes it, and the next text goes nowhere near it.
+    input(&mut app, InputEvent::key("Escape")).unwrap();
+    assert!(!app.palette_open_on(out));
+    assert!(!app.palette.is_open());
+}
+
+#[test]
+fn a_held_modifier_stays_held_until_it_is_released() {
+    let (_dir, mut app, out) = injecting_app("inject-held");
+    let press = InputEvent::Key {
+        key: "Shift".to_owned(),
+        mods: 0,
+        action: KeyAction::Press,
+    };
+    let reply = input(&mut app, press).unwrap();
+    assert_eq!(delivered(&reply), ["key_down:ShiftLeft", "modifiers"]);
+    assert!(app.modifiers.modifiers().shift);
+    assert!(!app.palette_open_on(out));
+
+    // `mods` bits add to the chord: Super arrives with the K.
+    let reply = input(
+        &mut app,
+        InputEvent::Key {
+            key: "K".to_owned(),
+            mods: glyph_port::INPUT_MOD_SUPER,
+            action: KeyAction::Tap,
+        },
+    )
+    .unwrap();
+    assert_eq!(delivered(&reply).len(), 6);
+
+    let release = InputEvent::Key {
+        key: "Shift".to_owned(),
+        mods: 0,
+        action: KeyAction::Release,
+    };
+    let reply = input(&mut app, release).unwrap();
+    assert_eq!(delivered(&reply), ["key_up:ShiftLeft", "modifiers"]);
+    assert_eq!(app.modifiers.modifiers(), Modifiers::default());
+}
+
+#[test]
+fn a_chord_stage_cannot_type_is_refused_before_anything_is_delivered() {
+    let (_dir, mut app, out) = injecting_app("inject-bad-chord");
+    for (chord, why) in [
+        ("Hyper+K", "unknown modifier 'Hyper'"),
+        ("Ctrl+Nope", "unknown key 'Nope'"),
+        ("Ctrl+", "malformed key chord"),
+        ("+K", "malformed key chord"),
+    ] {
+        let err = input(&mut app, InputEvent::key(chord)).unwrap_err();
+        assert!(err.contains(why), "{chord}: {err}");
+    }
+    assert_eq!(app.modifiers.modifiers(), Modifiers::default());
+    assert!(!app.palette_open_on(out));
+    let err = send(
+        &mut app,
+        ControlCommand::Input {
+            event: InputEvent::key("K"),
+            output_id: Some(OutputId(9999)),
+        },
+    )
+    .0
+    .error
+    .unwrap();
+    assert!(err.contains("no output 9999"), "{err}");
+}
+
+#[test]
+fn clicks_by_element_id_reach_the_dock_through_the_pointer_route() {
+    let (_dir, mut app, out) = injecting_app("inject-dock");
+    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Workspace);
+
+    let reply = input(&mut app, InputEvent::click_id("dock:tab:apps")).unwrap();
+    assert_eq!(reply["kind"], "click");
+    assert_eq!(
+        delivered(&reply),
+        ["cursor_moved", "mouse_down:left", "mouse_up:left"]
+    );
+    // The reply says what was hit: the layer, the id, where, and what it reads.
+    let hit = &reply["hit"];
+    assert_eq!(hit["layer"], "dock");
+    assert_eq!(hit["id"], "dock:tab:apps");
+    assert_eq!(hit["layer_id"], app.outputs[&out].hud.dock.0);
+    let label = hit["label"].as_str().expect("the tab has a label");
+    assert!(label.to_lowercase().contains("apps"), "label {label:?}");
+    let (x, y) = at_of(&reply);
+    assert!(contains(rect_of(hit), x, y), "{x},{y} in {hit}");
+    assert_eq!(app.pointer_position(out), Some(Vec2::new(x, y)));
+    // And the click did what a click there does.
+    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Apps);
+    assert!(
+        !app.dock_for(out).unwrap().is_pointer_active(),
+        "the release ended the press"
+    );
+
+    input(&mut app, InputEvent::click_id("dock:tab:workspace")).unwrap();
+    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Workspace);
+}
+
+#[test]
+fn the_new_agent_control_opens_the_spawn_modal_and_takes_a_typed_name() {
+    let (_dir, mut app, out) = injecting_app("inject-spawn");
+    // Without a fleet the dock offers a terminal instead, and the id does not resolve.
+    let err = input(&mut app, InputEvent::click_id("dock:spawn_agent")).unwrap_err();
+    assert!(err.contains("no element 'dock:spawn_agent'"), "{err}");
+    assert!(!app.spawn_modal_open_on(out));
+
+    with_fleet(&mut app);
+    let reply = input(&mut app, InputEvent::click_id("dock:spawn_agent")).unwrap();
+    assert_eq!(reply["hit"]["id"], "dock:spawn_agent");
+    assert_eq!(reply["hit"]["layer"], "dock");
+    assert!(app.spawn_modal_open_on(out), "the modal opened");
+    assert_eq!(app.spawn_modal.mode(), SpawnMode::Agent);
+
+    // The modal is in the table now, with absolute rects inside the output.
+    let table = elements(&mut app);
+    let modal: Vec<_> = table
+        .iter()
+        .filter(|e| e["layer"] == "spawn_modal")
+        .collect();
+    assert!(!modal.is_empty(), "spawn modal elements: {table:#?}");
+    for el in &modal {
+        let [x, y, w, h] = rect_of(el);
+        assert!(
+            x >= 0.0 && y >= 0.0 && x + w <= 1280.5 && y + h <= 800.5,
+            "{el}"
+        );
+    }
+
+    let before = app.spawn_modal.active_text().to_owned();
+    input(&mut app, InputEvent::text("scout")).unwrap();
+    assert_eq!(
+        app.spawn_modal.active_text(),
+        format!("{before}scout"),
+        "typed text goes to the modal's active field"
+    );
+    input(&mut app, InputEvent::key("Escape")).unwrap();
+    assert!(!app.spawn_modal_open_on(out), "Escape closed the modal");
+}
+
+#[test]
+fn an_element_under_a_modal_is_reported_covered_and_not_clicked() {
+    let (_dir, mut app, out) = injecting_app("inject-covered");
+    input(&mut app, InputEvent::key("Mod+K")).unwrap();
+    assert!(app.palette_open_on(out));
+
+    let err = input(&mut app, InputEvent::click_id("dock:tab:apps")).unwrap_err();
+    assert!(
+        err.contains("'dock dock:tab:apps' is covered") && err.contains("by palette"),
+        "{err}"
+    );
+    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Workspace);
+    assert!(app.palette_open_on(out), "nothing was clicked");
+
+    let err = input(&mut app, InputEvent::click_id("no:such:thing")).unwrap_err();
+    assert!(
+        err.contains("no element 'no:such:thing' on output"),
+        "{err}"
+    );
+
+    // The backdrop's centre is under the card: the click lands on a part of it that shows.
+    let reply = input(&mut app, InputEvent::move_to_id("palette:backdrop")).unwrap();
+    assert_eq!(reply["hit"]["id"], "palette:backdrop");
+    assert_eq!(reply["hit"]["layer"], "palette");
+    assert_eq!(delivered(&reply), ["cursor_moved"]);
+    let (x, y) = at_of(&reply);
+    let card = rect_of(element(&elements(&mut app), "palette:card"));
+    assert!(!contains(card, x, y), "{x},{y} is off the card {card:?}");
+}
+
+#[test]
+fn points_and_separate_presses_take_the_same_route_as_a_click() {
+    let (_dir, mut app, out) = injecting_app("inject-points");
+    // No pointer yet: a press with no place has nowhere to go.
+    let down = |x: Option<f32>, y: Option<f32>| InputEvent::PointerDown {
+        x,
+        y,
+        id: None,
+        button: InputButton::Left,
+    };
+    let up = InputEvent::PointerUp {
+        x: None,
+        y: None,
+        id: None,
+        button: InputButton::Left,
+    };
+    let err = input(&mut app, down(None, None)).unwrap_err();
+    assert!(err.contains("has not been on output"), "{err}");
+    let err = input(&mut app, InputEvent::click_at(5000.0, 10.0)).unwrap_err();
+    assert!(err.contains("outside output"), "{err}");
+    let err = input(&mut app, InputEvent::click_at(10.0, -1.0)).unwrap_err();
+    assert!(err.contains("outside output"), "{err}");
+
+    // A click at the tab's coordinates, read from the table.
+    let [x, y, w, h] = rect_of(element(&elements(&mut app), "dock:tab:apps"));
+    let reply = input(&mut app, InputEvent::click_at(x + w * 0.5, y + h * 0.5)).unwrap();
+    assert_eq!(reply["hit"]["id"], "dock:tab:apps");
+    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Apps);
+
+    // Move, press and release as three events: the press is held in between.
+    let reply = input(&mut app, InputEvent::move_to_id("dock:tab:workspace")).unwrap();
+    assert_eq!(delivered(&reply), ["cursor_moved"]);
+    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Apps);
+    let reply = input(&mut app, down(None, None)).unwrap();
+    assert_eq!(delivered(&reply), ["mouse_down:left"]);
+    assert_eq!(reply["hit"]["id"], "dock:tab:workspace");
+    assert!(app.left_mouse_down);
+    let reply = input(&mut app, up).unwrap();
+    assert_eq!(delivered(&reply), ["mouse_up:left"]);
+    assert!(!app.left_mouse_down);
+    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Workspace);
+
+    // A point on nothing says so.
+    let reply = input(&mut app, InputEvent::move_to(900.0, 400.0)).unwrap();
+    assert!(
+        reply["hit"].is_null() || reply["hit"]["layer"] == "empty_cue",
+        "{reply}"
+    );
+}
+
+#[test]
+fn the_wheel_scrolls_the_palette_list_under_the_pointer() {
+    let (_dir, mut app, _out) = injecting_app("inject-wheel");
+    input(&mut app, InputEvent::key("Mod+K")).unwrap();
+    assert!(app.palette.scroll_px().abs() < f32::EPSILON);
+    let reply = input(
+        &mut app,
+        InputEvent::Scroll {
+            x: None,
+            y: None,
+            id: Some("palette:scroll_area".to_owned()),
+            dx: 0.0,
+            dy: -120.0,
+            unit: ScrollUnit::Pixels,
+        },
+    )
+    .unwrap();
+    assert_eq!(delivered(&reply), ["cursor_moved", "wheel"]);
+    assert_eq!(reply["hit"]["layer"], "palette");
+    assert!(
+        app.palette.scroll_px() > 0.0,
+        "the list moved: {}",
+        app.palette.scroll_px()
+    );
+}
+
+#[test]
+fn the_table_lists_modal_layers_the_context_menu_and_title_bars_in_output_pixels() {
+    let (_dir, mut app, out) = injecting_app("inject-table");
+    app.screens.register_test_camera(out, (1280.0, 800.0));
+    let local = app.terms.local.clone();
+    let (win, _) = app
+        .open_terminal_window(
+            local,
+            "t1".into(),
+            None,
+            "ready",
+            SplitPlacement::Default,
+            true,
+        )
+        .expect("a terminal window");
+    app.animator.snap_output(&app.wm, out);
+    app.sync_and_snap_camera(out);
+
+    // Title bars: the bar and its close button, where the window is on screen.
+    let table = elements(&mut app);
+    let bar = element(&table, &format!("titlebar:{}", win.0));
+    let close = element(&table, &format!("close:{}", win.0));
+    assert_eq!(bar["layer"], "titlebar");
+    assert_eq!(bar["window"], win.0);
+    assert_eq!(close["window"], win.0);
+    let bar_rect = rect_of(bar);
+    let close_rect = rect_of(close);
+    let wm_win = &app.wm.windows[&win];
+    assert!(
+        (bar_rect[2] - wm_win.local_rect.width).abs() < 1.0,
+        "the bar is as wide as its window: {bar_rect:?} vs {:?}",
+        wm_win.local_rect
+    );
+    assert!(
+        (bar_rect[3] - app.live_config.theme.titlebar_height).abs() < 1.0,
+        "{bar_rect:?}"
+    );
+    assert!(
+        contains(
+            bar_rect,
+            close_rect[0] + close_rect[2] * 0.5,
+            close_rect[1] + close_rect[3] * 0.5
+        ),
+        "the close button is on the bar"
+    );
+    // The dock is on the left: the window, and so its bar, starts to its right.
+    let dock = app.outputs[&out].dock_region().expect("dock drawn").rect;
+    assert!(bar_rect[0] >= dock.x + dock.width - 0.5, "{bar_rect:?}");
+    // The table's rect and the camera's ray agree: the point resolves to that element.
+    let (pt, found) = app
+        .point_on_element(out, &format!("close:{}", win.0))
+        .expect("the close button shows");
+    assert!(contains(close_rect, pt.x, pt.y));
+    assert_eq!(found.layer, "titlebar");
+    let body = app
+        .element_at(
+            out,
+            Vec2::new(bar_rect[0] + 40.0, bar_rect[1] + bar_rect[3] + 60.0),
+        )
+        .expect("the window body");
+    assert_eq!(
+        (body.layer, body.window, body.id),
+        ("window", Some(win.0), None)
+    );
+
+    // Settings: a floating modal layer, listed with its tabs.
+    let (resp, _) = send(
+        &mut app,
+        ControlCommand::SetSettingsWindow {
+            open: true,
+            tab: None,
+        },
+    );
+    assert!(resp.ok);
+    let table = elements(&mut app);
+    let settings: Vec<_> = table.iter().filter(|e| e["layer"] == "settings").collect();
+    assert!(
+        settings
+            .iter()
+            .filter(|e| e["id"].as_str().unwrap().starts_with("settings:tab:"))
+            .count()
+            >= 3,
+        "settings tabs: {settings:#?}"
+    );
+    let srect = app.settings.rect((1280.0, 800.0));
+    for el in &settings {
+        let [x, y, w, h] = rect_of(el);
+        assert!(
+            x >= srect.x - 0.5
+                && y >= srect.y - 0.5
+                && x + w <= srect.x + srect.width + 0.5
+                && y + h <= srect.y + srect.height + 0.5,
+            "{el} inside {srect:?}"
+        );
+    }
+    assert!(
+        settings.iter().any(|e| e["label"].is_string()),
+        "settings elements carry labels"
+    );
+    // The same boxes are on the tree's settings layer now.
+    let tree = app.build_surface_tree();
+    let layers = tree["outputs"][0]["hud_layers"].as_array().unwrap();
+    let tree_settings = layers.iter().find(|l| l["kind"] == "settings").unwrap();
+    assert_eq!(
+        tree_settings["hit_boxes"].as_array().unwrap().len(),
+        settings.len()
+    );
+    let tree_dock = layers.iter().find(|l| l["kind"] == "dock").unwrap();
+    let tab = tree_dock["hit_boxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == "dock:tab:apps")
+        .unwrap();
+    assert_eq!(
+        tab["abs_rect"],
+        element(&table, "dock:tab:apps")["rect"],
+        "tree and elements agree on where the tab is"
+    );
+    assert!(tab["label"].is_string());
+    let tree_win = &tree["outputs"][0]["workspaces"][0]["windows"][0];
+    assert_eq!(
+        tree_win["title_bar_hit_boxes"].as_array().unwrap().len(),
+        table.iter().filter(|e| e["layer"] == "titlebar").count()
+    );
+    let (resp, _) = send(
+        &mut app,
+        ControlCommand::SetSettingsWindow {
+            open: false,
+            tab: None,
+        },
+    );
+    assert!(resp.ok);
+
+    // The context menu: topmost, its rows labelled with what they say.
+    app.open_context_menu(out, Vec2::new(600.0, 300.0), MenuTarget::Window(win));
+    let table = elements(&mut app);
+    assert_eq!(table[0]["layer"], "context_menu", "topmost first");
+    let rows: Vec<_> = table
+        .iter()
+        .filter(|e| e["layer"] == "context_menu")
+        .collect();
+    let labels: Vec<&str> = rows.iter().filter_map(|e| e["label"].as_str()).collect();
+    // A disabled row has no hit box, so it is no element.
+    let model = app.context_menu.model();
+    let want: Vec<String> = model
+        .items
+        .iter()
+        .filter(|it| it.enabled)
+        .map(|it| it.label.clone())
+        .collect();
+    assert!(want.len() >= 3, "enabled rows: {want:?}");
+    assert_eq!(rows.len(), want.len(), "one element per enabled row");
+    for label in &want {
+        assert!(
+            labels.iter().any(|l| l.contains(label.as_str())),
+            "row {label:?} in {labels:?}"
+        );
+    }
+    assert!(!table.iter().any(|e| e["layer"] == "settings"));
+}
+
+#[test]
+fn a_ui_tape_event_is_an_input_event_as_serialized() {
+    let mut tape = glyph_ui::UiTape::new();
+    tape.move_to(12.0, 34.0)
+        .click(56.0, 78.0)
+        .scroll(1.0, 2.0, 0.0, -3.0)
+        .type_text("hello")
+        .key("Escape", 0)
+        .key("P", INPUT_MOD_CTRL | INPUT_MOD_SHIFT);
+    let got: Vec<InputEvent> = tape
+        .events
+        .iter()
+        .map(|ev| {
+            let json = serde_json::to_string(ev).unwrap();
+            let parsed: InputEvent =
+                serde_json::from_str(&json).unwrap_or_else(|e| panic!("{json}: {e}"));
+            assert_eq!(parsed.validate(), Ok(()), "{json}");
+            parsed
+        })
+        .collect();
+    let left = InputButton::Left;
+    assert_eq!(
+        got,
+        vec![
+            InputEvent::move_to(12.0, 34.0),
+            InputEvent::PointerDown {
+                x: Some(56.0),
+                y: Some(78.0),
+                id: None,
+                button: left,
+            },
+            InputEvent::PointerUp {
+                x: Some(56.0),
+                y: Some(78.0),
+                id: None,
+                button: left,
+            },
+            InputEvent::Scroll {
+                x: Some(1.0),
+                y: Some(2.0),
+                id: None,
+                dx: 0.0,
+                dy: -3.0,
+                unit: ScrollUnit::Lines,
+            },
+            InputEvent::text("hello"),
+            InputEvent::key("Escape"),
+            InputEvent::Key {
+                key: "P".to_owned(),
+                mods: INPUT_MOD_CTRL | INPUT_MOD_SHIFT,
+                action: KeyAction::Tap,
+            },
+        ]
+    );
+    // The kinds a live Stage has no use for do not parse, rather than being dropped.
+    for ev in [
+        glyph_ui::UiEvent::Resize {
+            width: 1.0,
+            height: 1.0,
+        },
+        glyph_ui::UiEvent::Tick { dt_secs: 0.1 },
+    ] {
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(serde_json::from_str::<InputEvent>(&json).is_err(), "{json}");
+    }
+}
+
+#[test]
+fn chords_parse_as_keybindings_do_with_mod_and_bare_modifiers() {
+    let none = Modifiers::default();
+    let chord = |raw: &str, wm| parse_input_chord(raw, 0, wm).unwrap();
+    let sup = StageModKey::Super;
+    assert_eq!(
+        chord("k", sup),
+        InputChord {
+            mods: none,
+            code: Some(KeyCode::KeyK)
+        }
+    );
+    assert_eq!(
+        chord("Mod+K", sup),
+        InputChord {
+            mods: Modifiers {
+                super_key: true,
+                ..none
+            },
+            code: Some(KeyCode::KeyK)
+        }
+    );
+    assert_eq!(
+        chord("mod+shift+k", StageModKey::CtrlAlt),
+        InputChord {
+            mods: Modifiers {
+                ctrl: true,
+                alt: true,
+                shift: true,
+                super_key: false
+            },
+            code: Some(KeyCode::KeyK)
+        }
+    );
+    assert_eq!(
+        chord("Ctrl + Alt", sup),
+        InputChord {
+            mods: Modifiers {
+                ctrl: true,
+                alt: true,
+                ..none
+            },
+            code: None
+        }
+    );
+    for (raw, code) in [
+        ("Down", KeyCode::ArrowDown),
+        ("esc", KeyCode::Escape),
+        ("Enter", KeyCode::Enter),
+        ("+", KeyCode::NumpadAdd),
+        ("-", KeyCode::Minus),
+        ("F5", KeyCode::F5),
+    ] {
+        assert_eq!(chord(raw, sup).code, Some(code), "{raw}");
+        assert_eq!(chord(raw, sup).mods, none, "{raw}");
+    }
+    assert_eq!(
+        chord("Ctrl++", sup),
+        InputChord {
+            mods: Modifiers { ctrl: true, ..none },
+            code: Some(KeyCode::NumpadAdd)
+        }
+    );
+    assert_eq!(
+        parse_input_chord("K", INPUT_MOD_CTRL | INPUT_MOD_SHIFT, sup).unwrap(),
+        InputChord {
+            mods: Modifiers {
+                ctrl: true,
+                shift: true,
+                ..none
+            },
+            code: Some(KeyCode::KeyK)
+        }
+    );
+    for bad in [
+        "",
+        " ",
+        "Ctrl+",
+        "+K",
+        "Ctrl++K",
+        "Hyper+K",
+        "Ctrl+Nope",
+        "K+Ctrl+X+",
+    ] {
+        assert!(parse_input_chord(bad, 0, sup).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn a_tap_is_modifiers_down_key_down_key_up_modifiers_up_with_reports_between() {
+    let chord = InputChord {
+        mods: Modifiers {
+            ctrl: true,
+            shift: true,
+            alt: false,
+            super_key: false,
+        },
+        code: Some(KeyCode::KeyP),
+    };
+    let describe = |strokes: Vec<Stroke>| -> Vec<String> {
+        strokes
+            .into_iter()
+            .map(|s| match s {
+                Stroke::Key(p) => {
+                    let PhysicalKey::Code(code) = p.physical_key else {
+                        panic!("unidentified key");
+                    };
+                    assert!(!p.repeat);
+                    format!(
+                        "{}{code:?}",
+                        if p.state == ElementState::Pressed {
+                            "+"
+                        } else {
+                            "-"
+                        }
+                    )
+                }
+                Stroke::Modifiers(m) => {
+                    let mut names = Vec::new();
+                    if m.contains(ModifiersState::CONTROL) {
+                        names.push("ctrl");
+                    }
+                    if m.contains(ModifiersState::SHIFT) {
+                        names.push("shift");
+                    }
+                    format!("mods[{}]", names.join(","))
+                }
+            })
+            .collect()
+    };
+    let press = [
+        "+ControlLeft",
+        "mods[ctrl]",
+        "+ShiftLeft",
+        "mods[ctrl,shift]",
+        "+KeyP",
+    ];
+    let release = [
+        "-KeyP",
+        "-ShiftLeft",
+        "mods[ctrl]",
+        "-ControlLeft",
+        "mods[]",
+    ];
+    assert_eq!(describe(key_strokes(chord, KeyAction::Press)), press);
+    assert_eq!(describe(key_strokes(chord, KeyAction::Release)), release);
+    assert_eq!(
+        describe(key_strokes(chord, KeyAction::Tap)),
+        [press.as_slice(), release.as_slice()].concat()
+    );
+}
+
+#[test]
+fn a_key_reports_what_a_us_keyboard_types_for_it() {
+    let none = Modifiers::default();
+    let shift = Modifiers {
+        shift: true,
+        ..none
+    };
+    let ctrl = Modifiers { ctrl: true, ..none };
+    let typed = |code, mods| {
+        let p = key_parts_for(code, mods, true);
+        (p.logical_key.clone(), p.text.map(|t| t.to_string()))
+    };
+    let ch = |s: &str| Key::Character(s.into());
+    assert_eq!(typed(KeyCode::KeyK, none), (ch("k"), Some("k".into())));
+    assert_eq!(typed(KeyCode::KeyK, shift), (ch("K"), Some("K".into())));
+    assert_eq!(typed(KeyCode::Digit1, shift), (ch("!"), Some("!".into())));
+    assert_eq!(typed(KeyCode::Slash, shift), (ch("?"), Some("?".into())));
+    assert_eq!(typed(KeyCode::Minus, none), (ch("-"), Some("-".into())));
+    assert_eq!(typed(KeyCode::Numpad7, shift), (ch("7"), Some("7".into())));
+    // Under Ctrl a letter's text is its control character, as xkb reports it.
+    assert_eq!(typed(KeyCode::KeyC, ctrl), (ch("c"), Some("\u{3}".into())));
+    assert_eq!(typed(KeyCode::Digit1, ctrl), (ch("1"), None));
+    assert_eq!(
+        typed(KeyCode::Enter, none),
+        (Key::Named(NamedKey::Enter), Some("\r".into()))
+    );
+    assert_eq!(
+        typed(KeyCode::Space, none),
+        (Key::Named(NamedKey::Space), Some(" ".into()))
+    );
+    assert_eq!(
+        typed(KeyCode::ArrowDown, none),
+        (Key::Named(NamedKey::ArrowDown), None)
+    );
+    assert_eq!(typed(KeyCode::F12, none), (Key::Named(NamedKey::F12), None));
+    // A release types nothing.
+    let up = key_parts_for(KeyCode::KeyK, none, false);
+    assert_eq!(up.state, ElementState::Released);
+    assert_eq!(up.text, None);
+    assert_eq!(up.logical_key, ch("k"));
+    // Stage's own reading of the parts: the W3C key and what the press typed.
+    let glyph_port::SurfaceInput::Key {
+        key, code, text, ..
+    } = key_parts_for(KeyCode::KeyC, ctrl, true).to_surface_input(ctrl)
+    else {
+        panic!("a key");
+    };
+    assert_eq!(
+        (key.as_str(), code.as_deref(), text.as_deref()),
+        ("c", Some("KeyC"), Some("c"))
+    );
+}

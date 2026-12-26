@@ -62,6 +62,9 @@ struct Args {
     /// Start in the 3D perspective camera instead of the orthographic one
     #[arg(long)]
     stage_perspective: bool,
+    /// Take synthetic pointer, key and text input over the control socket (`stagectl input`; for UI tests on a private Stage)
+    #[arg(long)]
+    stage_allow_input_injection: bool,
 }
 
 impl Args {
@@ -88,6 +91,7 @@ impl Args {
             plugin_dir: self.stage_plugin_dir,
             ui_plugin: self.stage_ui_plugin,
             initial_perspective: self.stage_perspective,
+            allow_input_injection: self.stage_allow_input_injection,
             ..StageOptions::default()
         }
     }
@@ -179,6 +183,18 @@ mod tests {
         );
         assert!(o.dev_plugins);
         assert_eq!(o.ui_plugin, Some("/flag/ui.so".into()));
+    }
+
+    /// Synthetic input is opt-in by flag only: apps Stage launches inherit its environment.
+    #[test]
+    fn the_environment_cannot_enable_input_injection() {
+        let env = [
+            ("GLYPH_STAGE_ALLOW_INPUT_INJECTION", "1"),
+            ("STAGE_ALLOW_INPUT_INJECTION", "1"),
+        ];
+        assert!(!options(&[], &env).allow_input_injection);
+        assert!(!options(&[], &[]).allow_input_injection);
+        assert!(options(&["--stage-allow-input-injection"], &[]).allow_input_injection);
     }
 
     #[test]

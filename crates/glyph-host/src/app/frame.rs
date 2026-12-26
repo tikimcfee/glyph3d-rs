@@ -163,7 +163,7 @@ impl StageApp {
         // Run `drain_control_requests` BEFORE recording this turn's wake so read-only `Inspect`
         // queries on an idle compositor honestly observe `wake_hz == 0.0` rather than counting
         // their own probe wakeup.
-        let (ctrl_handled, ctrl_mutated) = self.drain_control_requests();
+        let (ctrl_handled, ctrl_mutated) = self.drain_control_requests(event_loop);
         if ctrl_mutated {
             self.sync_macos_option_as_alt();
         }

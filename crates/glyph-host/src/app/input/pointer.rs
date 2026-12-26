@@ -33,13 +33,10 @@ impl StageApp {
         window_id: WinitWindowId,
         position: (f64, f64),
     ) {
-        let Some(screen) = self.screens.get(output_id) else {
+        let Some(scale) = self.pointer_scale_factor(output_id) else {
             return;
         };
-        let pt = Vec2::new(
-            position.0 as f32 / screen.scale_factor,
-            position.1 as f32 / screen.scale_factor,
-        );
+        let pt = Vec2::new(position.0 as f32 / scale, position.1 as f32 / scale);
         self.cursor_pos.insert(window_id, pt);
         self.pointer_output = Some(output_id);
 
@@ -442,7 +439,7 @@ impl StageApp {
 
     pub(super) fn on_mouse_button(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: Option<&ActiveEventLoop>,
         output_id: OutputId,
         window_id: WinitWindowId,
         pressed: bool,
@@ -616,7 +613,7 @@ impl StageApp {
     /// Offer a button event to one receiver; `true` when it took it.
     fn apply_button_stage(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: Option<&ActiveEventLoop>,
         output_id: OutputId,
         pt: Vec2,
         pressed: bool,
@@ -782,7 +779,7 @@ impl StageApp {
     /// palette card (or, outside it, closes the palette).
     fn palette_button(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: Option<&ActiveEventLoop>,
         output_id: OutputId,
         pt: Vec2,
         left_press: bool,
@@ -970,7 +967,7 @@ impl StageApp {
     /// Offer a press to the dock; `true` when it took it.
     fn dock_press(
         &mut self,
-        event_loop: &ActiveEventLoop,
+        event_loop: Option<&ActiveEventLoop>,
         output_id: OutputId,
         pt: Vec2,
         btn: MouseButton,
