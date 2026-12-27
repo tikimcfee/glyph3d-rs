@@ -1653,3 +1653,49 @@ fn ui_drive_starts_nothing_without_a_display_named_on_its_command_line() {
         "the named display is set, and its socket's directory is needed to reach it"
     );
 }
+
+#[test]
+fn ui_drive_sends_no_input_until_it_saw_the_boot_shell_appear_and_go() {
+    use ui_drive_plan::{BootTerminalStep as Step, BootTerminalWatch};
+
+    // The usual run: not there yet, there (stop it), still there, gone.
+    let mut watch = BootTerminalWatch::default();
+    assert_eq!(watch.step(false, false), Step::Wait);
+    assert_eq!(watch.step(false, false), Step::Wait);
+    assert_eq!(watch.step(true, false), Step::Stop);
+    assert_eq!(watch.step(true, false), Step::Wait);
+    assert_eq!(watch.step(false, false), Step::Done);
+
+    // It never appears: that is a failure, not "nothing to stop". It may open a moment later.
+    let mut watch = BootTerminalWatch::default();
+    assert_eq!(watch.step(false, false), Step::Wait);
+    let Step::Fail(why) = watch.step(false, true) else {
+        panic!("a boot shell that was never seen must fail the run");
+    };
+    assert!(
+        why.contains("did not appear") && why.contains("no input was sent"),
+        "{why}"
+    );
+
+    // It appears at the last moment: still stopped, on a fresh clock.
+    let mut watch = BootTerminalWatch::default();
+    assert_eq!(watch.step(true, true), Step::Stop);
+    assert_eq!(watch.step(false, false), Step::Done);
+
+    // It does not go: a failure too.
+    let mut watch = BootTerminalWatch::default();
+    assert_eq!(watch.step(true, false), Step::Stop);
+    assert_eq!(watch.step(true, false), Step::Wait);
+    let Step::Fail(why) = watch.step(true, true) else {
+        panic!("a boot shell that does not stop must fail the run");
+    };
+    assert!(
+        why.contains("did not stop") && why.contains("no input was sent"),
+        "{why}"
+    );
+
+    // Gone the very next look after the stop, even with the time up: done.
+    let mut watch = BootTerminalWatch::default();
+    assert_eq!(watch.step(true, false), Step::Stop);
+    assert_eq!(watch.step(false, true), Step::Done);
+}

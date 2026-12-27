@@ -74,7 +74,7 @@ mod drive {
     use serde_json::{json, Value};
     use termd_client::{ConnectOptions, Target, Termd};
 
-    use crate::plan::{Args, Plan, STAGE_ENV_REMOVED};
+    use crate::plan::{Args, BootTerminalStep, BootTerminalWatch, Plan, STAGE_ENV_REMOVED};
     use crate::script::{Expect, Script, Shot, Step};
 
     /// How long Stage gets to answer its first request.
@@ -547,31 +547,30 @@ mod drive {
 
     /// Stop the shell Stage opens at boot: a real login shell, which a stray key would type
     /// into. It is this run's own terminal, in its own group and daemon; the group is stopped
-    /// through Stage, as `stagectl stop-group` twice.
+    /// through Stage, as `stagectl stop-group` twice. An error means the shell was not seen to
+    /// appear, or to go, and the caller must send no input.
     fn stop_boot_terminal(stage: &mut PrivateStage) -> Result<String, String> {
         let ns = stage.ns.clone();
-        let appears_until = Instant::now() + BOOT_TERMINAL_WITHIN;
+        let mut watch = BootTerminalWatch::default();
+        let mut until = Instant::now() + BOOT_TERMINAL_WITHIN;
         loop {
             let tree = stage.ask(ControlCommand::SurfaceTree)?;
-            if windows_and_terminals(&tree, &ns) != (0, 0) {
-                break;
+            let present = windows_and_terminals(&tree, &ns) != (0, 0);
+            match watch.step(present, Instant::now() >= until) {
+                BootTerminalStep::Wait => {
+                    stage.alive()?;
+                    std::thread::sleep(LOOK_EVERY);
+                }
+                BootTerminalStep::Stop => {
+                    // The first call arms the stop, the second within 3 s stops the group.
+                    for _ in 0..2 {
+                        stage.ask(ControlCommand::StopGroup { group: ns.clone() })?;
+                    }
+                    until = Instant::now() + BOOT_TERMINAL_WITHIN;
+                }
+                BootTerminalStep::Done => return Ok("stopped".to_owned()),
+                BootTerminalStep::Fail(why) => return Err(why.to_owned()),
             }
-            if stage.pause(appears_until, "the boot terminal").is_err() {
-                stage.alive()?;
-                return Ok("none appeared".to_owned());
-            }
-        }
-        // The first call arms the stop, the second within 3 s stops the group.
-        for _ in 0..2 {
-            stage.ask(ControlCommand::StopGroup { group: ns.clone() })?;
-        }
-        let gone_until = Instant::now() + BOOT_TERMINAL_WITHIN;
-        loop {
-            let tree = stage.ask(ControlCommand::SurfaceTree)?;
-            if windows_and_terminals(&tree, &ns) == (0, 0) {
-                return Ok("stopped".to_owned());
-            }
-            stage.pause(gone_until, "the boot terminal to stop")?;
         }
     }
 

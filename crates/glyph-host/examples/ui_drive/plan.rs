@@ -1,5 +1,6 @@
 //! What a `ui_drive` invocation is allowed to do, decided before anything is started: its
-//! arguments and the display Stage will be given. Plain decisions over plain data, so
+//! arguments, the display Stage will be given, and what to do about the shell Stage opens at
+//! boot. Plain decisions over plain data, so
 //! `crates/glyph-host/src/app/input/tests_inject.rs` holds them without starting a Stage.
 
 use std::path::{Path, PathBuf};
@@ -139,3 +140,46 @@ pub const STAGE_ENV_REMOVED: [&str; 11] = [
     "GLYPH_STAGE_NO_FLEET",
     "GLYPH_BUS_CONTROL_SOCKET",
 ];
+
+/// What to do next about the shell Stage opens at boot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootTerminalStep {
+    /// Look again in a moment.
+    Wait,
+    /// It is there: stop its group now (the run's own), and give it time to go.
+    Stop,
+    /// It was there and is gone: input may be sent.
+    Done,
+    /// Give up, and send no input.
+    Fail(&'static str),
+}
+
+/// Follows the boot terminal from not yet there, to there, to stopped. The run sends no input
+/// before [`BootTerminalStep::Done`]: Stage opens that shell once, a moment after it first
+/// answers, and a run that did not see it cannot know a key will not be typed into it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BootTerminalWatch {
+    appeared: bool,
+}
+
+impl BootTerminalWatch {
+    /// `present`: Stage shows a window or lists a terminal in the run's group. `time_up`: the
+    /// time for it to appear (before [`BootTerminalStep::Stop`]) or to go (after) has passed.
+    pub fn step(&mut self, present: bool, time_up: bool) -> BootTerminalStep {
+        match (self.appeared, present) {
+            (false, true) => {
+                self.appeared = true;
+                BootTerminalStep::Stop
+            }
+            (false, false) if time_up => BootTerminalStep::Fail(
+                "the shell Stage opens at boot did not appear in time, so it could not be \
+                 stopped, and it may still open: no input was sent",
+            ),
+            (true, true) if time_up => BootTerminalStep::Fail(
+                "the shell Stage opened at boot did not stop in time: no input was sent",
+            ),
+            (false, false) | (true, true) => BootTerminalStep::Wait,
+            (true, false) => BootTerminalStep::Done,
+        }
+    }
+}

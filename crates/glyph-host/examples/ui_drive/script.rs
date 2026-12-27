@@ -30,10 +30,11 @@ pub struct Script {
     /// `GLYPH_NO_FLEET=1`.
     #[serde(default)]
     pub fleet: bool,
-    /// Keep the shell Stage opens in its first window. Off, the run stops it before the first
-    /// step: `g3d-termd` starts it as the user's own login shell, in the user's own home, and a
-    /// key or text the script sends while no modal has the keyboard is typed into it. A script
-    /// that wants a terminal on screen can open a harmless one with a `control` step
+    /// Keep the shell Stage opens in its first window. Off, the run waits for it and stops it
+    /// before the first step, and fails without sending anything if it does not see it appear
+    /// and go: `g3d-termd` starts it as the user's own login shell, in the user's own home, and
+    /// a key or text the script sends while no modal has the keyboard is typed into it. A
+    /// script that wants a terminal on screen can open a harmless one with a `control` step
     /// (`{"type": "spawn_terminal", "command": ["cat"]}`).
     #[serde(default)]
     pub keep_boot_terminal: bool,
