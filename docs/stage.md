@@ -431,7 +431,28 @@ stops what it started: Stage by PID, the terminal daemon of its own directory, t
 directory. KWin's exit status is KWin's: read `report.json`. The shell of the window Stage opens
 at boot is the user's login shell in the user's home, whatever `HOME` Stage was given, so the run
 stops that terminal before its first step unless the script keeps it. `tools/ui-drive/` holds a
-palette tour and a dock tour. Measured 2026-12-26 on a Linux workstation (Vulkan, a 1600x1000
+palette tour and a dock tour.
+
+`--hold SECS` instead of `--script` boots the same private Stage and keeps it up for an outside
+client: it writes `<out>/hold.json` (the control socket, this program's PID, Stage's PID) once
+Stage answers, and tears down when the time is up or on SIGINT or SIGTERM to that PID.
+`--no-input-injection` starts that Stage without the flag, to see it refuse; `--fleet` and
+`--keep-boot-terminal` are a script's `"fleet"` and `"keep_boot_terminal"`.
+
+```sh
+cargo build -p glyph-host --bin glyph3d-stage --example ui_drive && cargo build -p glyph-port --bin stagectl
+cargo glyph gpu-run dbus-run-session kwin_wayland --virtual --no-lockscreen --width 1600 \
+  --height 1000 --socket ui-hold-1 --exit-with-session \
+  "'$PWD/target/debug/examples/ui_drive' --hold 600 --out $PWD/target/ui-drive/hold" &
+# once target/ui-drive/hold/hold.json is there:
+S="target/debug/stagectl --socket $(sed -E 's/.*"socket":"([^"]+)".*/\1/' target/ui-drive/hold/hold.json)"
+$S elements
+$S input click --id dock:tab:apps
+$S input key Mod+K; $S input text term; $S --json tree; $S input key Escape
+kill -INT "$(sed -E 's/.*"driver_pid":([0-9]+).*/\1/' target/ui-drive/hold/hold.json)"   # end it
+```
+
+Measured 2026-12-26 on a Linux workstation (Vulkan, a 1600x1000
 virtual output, debug build): a tour takes 5 to 6 s, Stage reports about 216 MiB of GPU memory
 in use (`stagectl inspect`, `vram_usage_bytes`), and the GPU's free memory drops by about 360 MiB
 while the session is up, KWin's share included.

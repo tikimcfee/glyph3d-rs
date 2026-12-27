@@ -24,6 +24,12 @@
 //! script types while no palette or modal has the keyboard is typed into it. So the run stops
 //! that terminal before the first step, unless the script says `"keep_boot_terminal": true`.
 //!
+//! `--hold SECS` instead of `--script` keeps that Stage up for an outside client, with no steps:
+//! once Stage answers it writes `<out>/hold.json` (`socket`, `driver_pid`, `stage_pid`), so
+//! `stagectl --socket <socket> ...` can be typed at it from another shell, and it tears down
+//! when the time is up or on SIGINT or SIGTERM to `driver_pid`. `--no-input-injection` starts
+//! it without the flag, to see `stagectl input` refused.
+//!
 //! `<out>/<name>.png` is one picture per `shot` step, `<out>/report.json` every step with what
 //! Stage answered (for a pointer event: the point and the element that was hit), the pictures,
 //! Stage's own memory figures, and what the teardown stopped. `<out>/stage.log` is the Stage's
@@ -91,8 +97,23 @@ mod drive {
     )]
     struct Args {
         /// The script: JSON, see `tools/ui-drive/`.
-        #[arg(long, value_name = "PATH")]
-        script: PathBuf,
+        #[arg(long, value_name = "PATH", required_unless_present = "hold")]
+        script: Option<PathBuf>,
+        /// Instead of a script: boot the private Stage, write `<out>/hold.json` (its socket and
+        /// this program's PID), keep it up for SECS for an outside `stagectl --socket`, then tear
+        /// down. SIGINT or SIGTERM to this program ends the hold sooner, with the same teardown.
+        #[arg(long, value_name = "SECS", conflicts_with_all = ["script", "check"],
+              value_parser = clap::value_parser!(u64).range(1..=3600))]
+        hold: Option<u64>,
+        /// With --hold: the fixture fleet a script asks for with `"fleet": true`.
+        #[arg(long)]
+        fleet: bool,
+        /// With --hold: keep the shell Stage opens at boot (a real login shell: see above).
+        #[arg(long)]
+        keep_boot_terminal: bool,
+        /// With --hold: start Stage without `--stage-allow-input-injection`, to see it refuse.
+        #[arg(long)]
+        no_input_injection: bool,
         /// Where the pictures and report.json go (default `target/ui-drive/<script name>`).
         #[arg(long, value_name = "DIR")]
         out: Option<PathBuf>,
@@ -153,6 +174,13 @@ mod drive {
     struct Report {
         script: String,
         description: String,
+        /// `script`, or `hold` for a Stage kept up for an outside client.
+        mode: &'static str,
+        /// Whether Stage was started with `--stage-allow-input-injection`.
+        input_injection: bool,
+        /// How a hold ended: its time was up, or a signal.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hold_ended: Option<String>,
         ok: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         failure: Option<String>,
@@ -245,8 +273,23 @@ mod drive {
         }
     }
 
+    /// The last lines of Stage's log, without its colour escapes.
     fn log_tail(path: &Path) -> String {
-        let text = fs::read_to_string(path).unwrap_or_default();
+        let raw = fs::read_to_string(path).unwrap_or_default();
+        let mut text = String::with_capacity(raw.len());
+        let mut chars = raw.chars();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' {
+                // An escape sequence ends at its first letter.
+                for e in chars.by_ref() {
+                    if e.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                text.push(c);
+            }
+        }
         let lines: Vec<&str> = text.lines().collect();
         lines[lines.len().saturating_sub(30)..].join("\n")
     }
@@ -305,25 +348,45 @@ mod drive {
             Ok(())
         }
 
-        fn start(script: &Script, stage_bin: &Path, deadline: Instant) -> Result<Self, String> {
+        /// Boot the private Stage. A boot that fails is torn down here, and says what that
+        /// stopped.
+        fn start(
+            script: &Script,
+            allow_input: bool,
+            stage_bin: &Path,
+            deadline: Instant,
+        ) -> Result<Self, (String, TeardownReport)> {
             let id = std::process::id();
-            let dir = PathBuf::from(format!("/tmp/ui-drive-{id}"));
-            let ns = format!("ui-drive-{id}");
-            let err = |what: &str, e: std::io::Error| format!("{what}: {e}");
-            if dir.exists() {
-                return Err(format!("{} is in the way", dir.display()));
-            }
-            local_sock::ensure_private_dir(&dir, "scratch")?;
-            // From here on `stage` owns the directory: an error below still removes it.
             let mut stage = Self {
-                dir,
-                ns,
+                dir: PathBuf::from(format!("/tmp/ui-drive-{id}")),
+                ns: format!("ui-drive-{id}"),
                 process: None,
                 bus: None,
                 args: Vec::new(),
                 deadline,
                 done: None,
             };
+            if stage.dir.exists() {
+                // Not ours: nothing to tear down, and nothing of it is touched.
+                let in_the_way = format!("{} is in the way", stage.dir.display());
+                stage.done = Some(TeardownReport::default());
+                return Err((in_the_way, TeardownReport::default()));
+            }
+            match stage.boot(script, allow_input, stage_bin) {
+                Ok(()) => Ok(stage),
+                Err(e) => Err((e, stage.teardown())),
+            }
+        }
+
+        fn boot(
+            &mut self,
+            script: &Script,
+            allow_input: bool,
+            stage_bin: &Path,
+        ) -> Result<(), String> {
+            let stage = self;
+            let err = |what: &str, e: std::io::Error| format!("{what}: {e}");
+            local_sock::ensure_private_dir(&stage.dir, "scratch")?;
             for name in ["td", "cache", "state", "config", "data", "home"] {
                 local_sock::ensure_private_dir(&stage.dir.join(name), "scratch")?;
             }
@@ -340,8 +403,10 @@ mod drive {
                 stage.ns.clone(),
                 "--stage-wayland".to_owned(),
                 "none".to_owned(),
-                INPUT_INJECTION_FLAG.to_owned(),
             ];
+            if allow_input {
+                args.push(INPUT_INJECTION_FLAG.to_owned());
+            }
             args.extend(flag("--stage-socket", d.join("ctl.sock")));
             args.extend(flag("--stage-surface-socket", d.join("surf.sock")));
             args.extend(flag("--stage-state", d.join("state.json")));
@@ -420,13 +485,15 @@ mod drive {
                 return Err(format!("Stage refused the run's stage.json: {refused}"));
             }
             let ports = stage.ask(ControlCommand::ListPorts)?;
-            if ports["input_injection"] != true {
+            if ports["input_injection"] != allow_input {
                 return Err(format!(
-                    "the Stage at {} does not take input ({INPUT_INJECTION_FLAG})",
-                    stage_bin.display()
+                    "the Stage at {} says input_injection {}, started {} {INPUT_INJECTION_FLAG}",
+                    stage_bin.display(),
+                    ports["input_injection"],
+                    if allow_input { "with" } else { "without" }
                 ));
             }
-            Ok(stage)
+            Ok(())
         }
 
         /// Stop exactly what this run started. Safe to call twice.
@@ -723,6 +790,48 @@ mod drive {
             .max()
     }
 
+    /// Keep the Stage up for an outside client: write where it listens to `<out>/hold.json`,
+    /// then wait for the hold's time to be up or for a signal. Says which ended it.
+    fn hold(
+        stage: &mut PrivateStage,
+        secs: u64,
+        out: &Path,
+        allow_input: bool,
+    ) -> Result<String, String> {
+        let ready = out.join("hold.json");
+        let info = json!({
+            "socket": stage.socket(),
+            "driver_pid": std::process::id(),
+            "stage_pid": stage.pid(),
+            "group": stage.ns,
+            "input_injection": allow_input,
+            "hold_secs": secs,
+        });
+        // Whole or absent: a client waiting on the file never reads half of it.
+        local_sock::write_atomic(&ready, format!("{info}\n").as_bytes())
+            .map_err(|e| format!("{}: {e}", ready.display()))?;
+        println!(
+            "  holding {secs} s: stagectl --socket {} <command>   (end it: kill -INT {})",
+            stage.socket().display(),
+            std::process::id()
+        );
+        let until = Instant::now() + Duration::from_secs(secs);
+        let ended = loop {
+            if INTERRUPTED.load(Ordering::SeqCst) {
+                break Ok("a signal".to_owned());
+            }
+            if Instant::now() >= until {
+                break Ok("its time was up".to_owned());
+            }
+            if let Err(e) = stage.alive() {
+                break Err(format!("during the hold: {e}"));
+            }
+            std::thread::sleep(LOOK_EVERY);
+        };
+        let _ = fs::remove_file(&ready);
+        ended
+    }
+
     fn run_steps(
         stage: &mut PrivateStage,
         script: &Script,
@@ -802,17 +911,42 @@ mod drive {
 
     pub fn main() -> ExitCode {
         let args = Args::parse();
-        let text = match fs::read_to_string(&args.script) {
-            Ok(text) => text,
-            Err(e) => {
-                eprintln!("error: {}: {e}", args.script.display());
-                return ExitCode::from(2);
+        let allow_input = !args.no_input_injection;
+        // clap lets a conflict (--script with --hold) waive a requirement, so this is said here.
+        if args.hold.is_none() && (args.fleet || args.keep_boot_terminal || args.no_input_injection)
+        {
+            eprintln!(
+                "error: --fleet, --keep-boot-terminal and --no-input-injection go with --hold"
+            );
+            return ExitCode::from(2);
+        }
+        let script = match (&args.script, args.hold) {
+            (Some(path), _) => {
+                let parsed = fs::read_to_string(path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|text| Script::parse(&text));
+                match parsed {
+                    Ok(script) => script,
+                    Err(e) => {
+                        eprintln!("error: {}: {e}", path.display());
+                        return ExitCode::from(2);
+                    }
+                }
             }
-        };
-        let script = match Script::parse(&text) {
-            Ok(script) => script,
-            Err(e) => {
-                eprintln!("error: {}: {e}", args.script.display());
+            // A hold is a script with no steps, then the wait.
+            (None, Some(secs)) => Script {
+                name: "hold".to_owned(),
+                description: format!(
+                    "A private Stage kept up for {secs} s for an outside stagectl, {} input.",
+                    if allow_input { "taking" } else { "refusing" }
+                ),
+                fleet: args.fleet,
+                keep_boot_terminal: args.keep_boot_terminal,
+                config: Value::Null,
+                steps: Vec::new(),
+            },
+            (None, None) => {
+                eprintln!("error: give --script or --hold");
                 return ExitCode::from(2);
             }
         };
@@ -864,8 +998,13 @@ mod drive {
         }
 
         let started = Instant::now();
-        // Teardown has its own five seconds: the script's deadline leaves room for it.
-        let deadline = started + Duration::from_secs(args.deadline_secs.saturating_sub(10).max(5));
+        // Teardown has its own five seconds: the script's deadline leaves room for it. A hold
+        // is its own budget, on top of the time Stage gets to boot.
+        let deadline = started
+            + match args.hold {
+                Some(secs) => BOOT_WITHIN + Duration::from_secs(secs + 30),
+                None => Duration::from_secs(args.deadline_secs.saturating_sub(10).max(5)),
+            };
         println!("{}: {}", script.name, script.description);
         let mut steps = Vec::new();
         let mut shots = Vec::new();
@@ -874,8 +1013,9 @@ mod drive {
         let mut boot_ms = 0;
         let mut boot_terminal = "Stage did not start".to_owned();
         let mut stage_args = Vec::new();
-        let mut teardown = TeardownReport::default();
-        let outcome = match PrivateStage::start(&script, &stage_bin, deadline) {
+        let teardown;
+        let mut hold_ended = None;
+        let outcome = match PrivateStage::start(&script, allow_input, &stage_bin, deadline) {
             Ok(mut stage) => {
                 boot_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 stage_args.clone_from(&stage.args);
@@ -896,19 +1036,39 @@ mod drive {
                         Err(format!("the boot terminal could not be stopped: {e}"))
                     }
                 };
+                // Stage's figures are read before a hold: a signal that ends one ends the asking.
                 if let Ok(value) = stage.ask(ControlCommand::Inspect) {
                     inspect = value;
                 }
                 nvidia = nvidia_smi_used_mib(stage.pid());
+                let outcome = match (outcome, args.hold) {
+                    (Ok(()), Some(secs)) => {
+                        hold(&mut stage, secs, &out, allow_input).map(|ended| {
+                            println!("  hold ended: {ended}");
+                            hold_ended = Some(ended);
+                        })
+                    }
+                    (outcome, _) => outcome,
+                };
                 let _ = fs::copy(stage.log(), out.join("stage.log"));
                 teardown = stage.teardown();
                 outcome
             }
-            Err(e) => Err(format!("Stage did not start: {e}")),
+            Err((e, stopped)) => {
+                teardown = stopped;
+                Err(format!("Stage did not start: {e}"))
+            }
         };
         let report = Report {
             script: script.name.clone(),
             description: script.description.clone(),
+            mode: if args.hold.is_some() {
+                "hold"
+            } else {
+                "script"
+            },
+            input_injection: allow_input,
+            hold_ended,
             ok: outcome.is_ok(),
             failure: outcome.as_ref().err().cloned(),
             stage_args,

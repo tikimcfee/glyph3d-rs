@@ -637,6 +637,19 @@ fn the_table_lists_modal_layers_the_context_menu_and_title_bars_in_output_pixels
         );
     }
     assert!(!table.iter().any(|e| e["layer"] == "settings"));
+    // The tree names the menu's layer too (it was a plain `hud` before the table existed), with
+    // the same boxes.
+    let tree = app.build_surface_tree();
+    let layers = tree["outputs"][0]["hud_layers"].as_array().unwrap();
+    let menu = layers
+        .iter()
+        .find(|l| l["kind"] == "context_menu")
+        .expect("the context menu's layer in the tree");
+    assert_eq!(menu["hit_boxes"].as_array().unwrap().len(), rows.len());
+    assert!(
+        !layers.iter().any(|l| l["kind"] == "hud"),
+        "no layer of this frame is left unnamed: {layers:#?}"
+    );
 }
 
 #[test]
