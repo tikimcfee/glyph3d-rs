@@ -705,3 +705,144 @@ fn test_agent_carrel_page_aware_continuous_navigation() {
     let comp = scene.world.get::<AgentCarrel>(carrel).unwrap();
     assert_eq!(comp.slot_to_beat, vec![23, 22, 21, 20]);
 }
+
+/// Promise: static ticks (`!mesh_changed`) leave `cached_mesh_draws` untouched in place
+/// (no heap clone/reallocation of `quads` or `cubes` buffers), while mesh transform,
+/// material, and visibility mutations still refresh draws and bump `revision`.
+///
+/// Method: populate a scene with a quad, a cube, and a non-mesh file card; run initial
+/// `update_transforms` + `sync_to_group_rows` to clear change trackers; assert buffer
+/// pointer stability (`as_ptr()`) and identical `MeshInstance` contents across both a
+/// fully static tick and a non-mesh move tick; then mutate quad transform, cube material,
+/// and cube visibility and verify `revision` and extracted draw outputs update.
+#[test]
+fn test_static_tick_preserves_mesh_draw_buffers_without_cloning() {
+    fn instance_rows(m: &MeshInstance) -> [[f32; 4]; 5] {
+        [
+            m.world_col0,
+            m.world_col1,
+            m.world_col2,
+            m.color,
+            m.material_params,
+        ]
+    }
+
+    let mut scene = SpatialScene::new();
+    let root = scene.spawn_root("root");
+
+    let quad = scene
+        .world
+        .spawn((
+            Transform::from_xyz(10.0, 20.0, -1.0),
+            SceneMeshKind::Quad {
+                size: [50.0, 30.0],
+                origin: [0.0, -30.0],
+            },
+            SceneMeshMaterial {
+                color: [0.2, 0.3, 0.4, 1.0],
+                params: [0.1, 0.5, 0.0, 0.0],
+            },
+        ))
+        .id();
+
+    let cube = scene
+        .world
+        .spawn((
+            Transform::from_xyz(-5.0, 4.0, 2.0),
+            SceneMeshKind::Box {
+                extents: [2.0, 4.0, 6.0],
+            },
+            SceneMeshMaterial {
+                color: [0.8, 0.6, 0.2, 1.0],
+                params: [0.0, 0.25, 0.0, 0.0],
+            },
+        ))
+        .id();
+
+    let card = scene.spawn_file_card(
+        root,
+        "static.rs",
+        "src",
+        0,
+        Transform::from_xyz(1.0, 2.0, 3.0),
+        ([0.0; 3], [10.0, 10.0, 1.0]),
+        [1.0, 1.0, 1.0],
+    );
+
+    // Initial tick extracts both meshes and bumps revision to 1.
+    scene.update_transforms();
+    let mut groups = vec![GroupRow::identity([0.0; 3]); 1];
+    let _ = scene.sync_to_group_rows(&mut groups);
+
+    let rev_initial = scene.mesh_draws().revision;
+    assert_eq!(rev_initial, 1);
+    assert_eq!(scene.mesh_draws().quads.len(), 1);
+    assert_eq!(scene.mesh_draws().cubes.len(), 1);
+
+    let quads_ptr_before = scene.mesh_draws().quads.as_ptr();
+    let cubes_ptr_before = scene.mesh_draws().cubes.as_ptr();
+    let quad_before = instance_rows(&scene.mesh_draws().quads[0]);
+    let cube_before = instance_rows(&scene.mesh_draws().cubes[0]);
+
+    // Fully static tick: buffers must not be cloned or reallocated.
+    scene.update_transforms();
+    assert_eq!(scene.mesh_draws().revision, rev_initial);
+    assert_eq!(
+        scene.mesh_draws().quads.as_ptr(),
+        quads_ptr_before,
+        "static tick reallocated/cloned cached quads buffer"
+    );
+    assert_eq!(
+        scene.mesh_draws().cubes.as_ptr(),
+        cubes_ptr_before,
+        "static tick reallocated/cloned cached cubes buffer"
+    );
+    assert_eq!(instance_rows(&scene.mesh_draws().quads[0]), quad_before);
+    assert_eq!(instance_rows(&scene.mesh_draws().cubes[0]), cube_before);
+
+    // Moving a non-mesh entity on an animated tick still leaves mesh draws untouched.
+    scene
+        .world
+        .get_mut::<Transform>(card)
+        .unwrap()
+        .translation
+        .x += 5.0;
+    scene.update_transforms_animated(Some(0.016));
+    assert_eq!(scene.mesh_draws().revision, rev_initial);
+    assert_eq!(scene.mesh_draws().quads.as_ptr(), quads_ptr_before);
+    assert_eq!(scene.mesh_draws().cubes.as_ptr(), cubes_ptr_before);
+    assert_eq!(instance_rows(&scene.mesh_draws().quads[0]), quad_before);
+    assert_eq!(instance_rows(&scene.mesh_draws().cubes[0]), cube_before);
+
+    // Public `extract_mesh_instances` still returns matching draws on a static tick.
+    let extracted_static = scene.extract_mesh_instances();
+    assert_eq!(extracted_static.revision, rev_initial);
+    assert_eq!(instance_rows(&extracted_static.quads[0]), quad_before);
+    assert_eq!(instance_rows(&extracted_static.cubes[0]), cube_before);
+
+    // Changed tick: moving the quad and recoloring the cube updates draws and bumps revision.
+    scene.world.get_mut::<Transform>(quad).unwrap().translation = Vec3::new(100.0, 200.0, -5.0);
+    scene
+        .world
+        .get_mut::<SceneMeshMaterial>(cube)
+        .unwrap()
+        .color = [0.1, 0.9, 0.3, 1.0];
+    scene.update_transforms();
+
+    assert_eq!(scene.mesh_draws().revision, rev_initial + 1);
+    assert_eq!(scene.mesh_draws().quads.len(), 1);
+    assert_eq!(scene.mesh_draws().cubes.len(), 1);
+    // Quad center = entity translation + (origin + size * 0.5) = (100+25, 200-15, -5).
+    assert_eq!(scene.mesh_draws().quads[0].world_col0[3], 125.0);
+    assert_eq!(scene.mesh_draws().quads[0].world_col1[3], 185.0);
+    assert_eq!(scene.mesh_draws().quads[0].world_col2[3], -5.0);
+    assert_eq!(scene.mesh_draws().cubes[0].color, [0.1, 0.9, 0.3, 1.0]);
+
+    // Visibility mutation: hiding the cube removes it on the next tick.
+    let _ = scene.sync_to_group_rows(&mut groups);
+    scene.world.entity_mut(cube).insert(Visible(false));
+    scene.update_transforms();
+    assert_eq!(scene.mesh_draws().revision, rev_initial + 2);
+    assert_eq!(scene.mesh_draws().quads.len(), 1);
+    assert_eq!(scene.mesh_draws().cubes.len(), 0);
+}

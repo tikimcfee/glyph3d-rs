@@ -17,9 +17,11 @@ impl SpatialScene {
         &self.cached_mesh_draws
     }
 
-    /// Extract all visible mesh instances (`Quad` and `Box`) into GPU-ready draw buffers.
-    pub fn extract_mesh_instances(&mut self) -> SceneMeshDraws {
-        let mut mesh_changed = false;
+    /// Refresh `cached_mesh_draws` in place when any mesh entity changed.
+    ///
+    /// Leaves the cached draw buffers untouched (no clones or allocations) on
+    /// static ticks where no mesh transform, material, or visibility changed.
+    pub(super) fn refresh_mesh_draws(&mut self) {
         let mut change_query = self.world.query_filtered::<(), (
             With<SceneMeshKind>,
             Or<(
@@ -28,18 +30,13 @@ impl SpatialScene {
                 Changed<Visible>,
             )>,
         )>();
-        if change_query.iter(&self.world).next().is_some() {
-            mesh_changed = true;
+        if change_query.iter(&self.world).next().is_none() {
+            return;
         }
 
-        if !mesh_changed {
-            return self.cached_mesh_draws.clone();
-        }
-
-        let mut draws = SceneMeshDraws {
-            revision: self.cached_mesh_draws.revision + 1,
-            ..Default::default()
-        };
+        self.cached_mesh_draws.revision += 1;
+        self.cached_mesh_draws.quads.clear();
+        self.cached_mesh_draws.cubes.clear();
 
         let mut query = self.world.query::<(
             &GlobalTransform,
@@ -71,7 +68,7 @@ impl SpatialScene {
                         Vec3::new(origin[0] + size[0] * 0.5, origin[1] + size[1] * 0.5, 0.0),
                     );
                     let world_affine = parent_affine * local_affine;
-                    draws.quads.push(MeshInstance::from_affine(
+                    self.cached_mesh_draws.quads.push(MeshInstance::from_affine(
                         world_affine,
                         mat.color,
                         mat.params,
@@ -81,7 +78,7 @@ impl SpatialScene {
                     let local_affine =
                         Affine3A::from_scale(Vec3::new(extents[0], extents[1], extents[2]));
                     let world_affine = parent_affine * local_affine;
-                    draws.cubes.push(MeshInstance::from_affine(
+                    self.cached_mesh_draws.cubes.push(MeshInstance::from_affine(
                         world_affine,
                         mat.color,
                         mat.params,
@@ -89,8 +86,13 @@ impl SpatialScene {
                 }
             }
         }
+    }
 
-        draws
+    /// Refresh cached mesh draws if needed and return an owned copy of all visible
+    /// mesh instances (`Quad` and `Box`) into GPU-ready draw buffers.
+    pub fn extract_mesh_instances(&mut self) -> SceneMeshDraws {
+        self.refresh_mesh_draws();
+        self.cached_mesh_draws.clone()
     }
 
     /// Synchronize all entities with a `GlyphGroupBinding` into the GPU `GroupRow` buffer.

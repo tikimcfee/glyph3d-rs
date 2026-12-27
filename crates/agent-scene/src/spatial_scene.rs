@@ -160,7 +160,7 @@ impl SpatialScene {
         let t1 = std::time::Instant::now();
         self.transform_schedule.run(&mut self.world);
         let t2 = std::time::Instant::now();
-        self.cached_mesh_draws = self.extract_mesh_instances();
+        self.refresh_mesh_draws();
         self.last_update = UpdateTimes {
             layouts_ms: (t1 - t0).as_secs_f64() * 1e3,
             propagate_ms: (t2 - t1).as_secs_f64() * 1e3,
