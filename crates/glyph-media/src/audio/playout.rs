@@ -44,9 +44,14 @@ const MAX_PLC_FRAMES: usize = 8;
 const MAX_LATE_US: f64 = 40_000.0;
 /// Cap on cumulative one-way transit excess tracked for post-stall burst-drain detection (`100 ms`).
 const MAX_TRANSIT_EXCESS_US: f64 = 100_000.0;
-/// Slow upward baseline bleed (`500 us/s` = `500 ppm`) to absorb crystal clock skew and permanent
-/// route latency shifts without masking real Wi-Fi stalls.
-const BASELINE_BLEED_PPM: f64 = 0.000_5;
+/// Arrival gap above nominal (`250 ms`) treated as a stream pause (e.g. mute/unmute or PipeWire
+/// idle-suspend where `seq` stops advancing, yielding `delta == 0` on resume) rather than a
+/// network jitter stall: re-anchors transit delay without polluting the jitter envelope.
+const PAUSE_REANCHOR_US: u64 = 250_000;
+/// Upward baseline bleed (`5 ms/s` = `0.5%`, capped at `500 us` per packet) to absorb crystal
+/// clock skew and clear permanent route latency shifts within seconds without masking real
+/// single- or multi-step Wi-Fi stalls.
+const BASELINE_BLEED_RATE: f64 = 0.005;
 /// Peak-lateness hold window (`30 s`) so periodic Wi-Fi stalls spaced 10-30 s apart do not
 /// collapse back to the 7 ms baseline between bursts.
 const PEAK_HOLD_US: f64 = 30_000_000.0;
@@ -563,70 +568,84 @@ impl AudioJitterFeeder {
             if self.rx_count > 16 {
                 let expected_us = (u64::from((delta + 1) as u32)) * AUDIO_FRAME_US;
                 let actual_us = now.saturating_duration_since(prev_at).as_micros() as u64;
-                let actual_f = actual_us as f64;
-                let expected_f = expected_us as f64;
-
-                // Track cumulative one-way transit excess above the rolling minimum-delay
-                // baseline so both single-packet stalls and multi-step stalls are captured,
-                // while a 500 ppm upward baseline bleed absorbs clock skew and route shifts.
-                let prev_excess = self.transit_excess_us;
-                let delta_delay_us = actual_f - expected_f;
-                let baseline_bleed_us = (actual_f * BASELINE_BLEED_PPM).min(500.0);
-                self.transit_excess_us = (prev_excess + delta_delay_us - baseline_bleed_us)
-                    .clamp(0.0, MAX_TRANSIT_EXCESS_US);
-
-                // Back-to-back burst drain right after a stall (`actual_us ~ 0`, or catching up
-                // an existing positive transit backlog) is NOT fresh jitter and must neither
-                // inflate `jitter_us_ewma` nor prematurely decay the peak envelope.
-                let is_burst_drain = actual_us < expected_us / 2
-                    || (actual_us < expected_us && prev_excess > expected_f);
-
-                if !is_burst_drain {
-                    let diff_us = actual_us.abs_diff(expected_us).min(MAX_LATE_US as u64) as f64;
-                    self.jitter_us_ewma += (diff_us - self.jitter_us_ewma) / 16.0;
-                }
-
-                let instant_late_us = actual_us.saturating_sub(expected_us) as f64;
-                let observed_late_us = if is_burst_drain {
-                    0.0
+                if actual_us.saturating_sub(expected_us) >= PAUSE_REANCHOR_US {
+                    // Stream pause (e.g. mute/unmute or PipeWire idle-suspend with `delta == 0`):
+                    // re-anchor transit baseline without mistaking silence for a 40 ms stall.
+                    self.transit_excess_us = 0.0;
                 } else {
-                    instant_late_us.max(self.transit_excess_us)
-                }
-                .min(MAX_LATE_US);
+                    let actual_f = actual_us as f64;
+                    let expected_f = expected_us as f64;
 
-                if observed_late_us > self.peak_late_us {
-                    // Fast attack on real late bursts (up to 40 ms).
-                    self.peak_late_us = observed_late_us;
-                    self.peak_hold_rem_us = PEAK_HOLD_US;
-                } else if observed_late_us >= PEAK_REFRESH_MIN_US
-                    && observed_late_us >= self.peak_late_us * 0.75
-                {
-                    // Repeat burst near current peak: refresh hold window so periodic Wi-Fi
-                    // stalls spaced 10-30 s apart never collapse back toward 7 ms.
-                    self.peak_hold_rem_us = PEAK_HOLD_US;
-                } else if !is_burst_drain {
-                    // Wall-time driven hold + slow exponential decay (20 s half-life after 30 s
-                    // hold) so clean LAN stays tight near 7 ms while periodic Wi-Fi stays stable.
-                    let dt_us = actual_f.min(1_000_000.0);
-                    if self.peak_hold_rem_us > 0.0 {
-                        self.peak_hold_rem_us = (self.peak_hold_rem_us - dt_us).max(0.0);
-                    } else if self.peak_late_us > 0.0 {
-                        let decay =
-                            (-dt_us * std::f64::consts::LN_2 / PEAK_DECAY_HALF_LIFE_US).exp();
-                        self.peak_late_us *= decay;
-                        if self.peak_late_us < 1.0 {
-                            self.peak_late_us = 0.0;
+                    // Track cumulative one-way transit excess above the rolling minimum-delay
+                    // baseline so both single-packet stalls and multi-step stalls are captured,
+                    // while a 0.5% upward baseline bleed absorbs clock skew and route shifts.
+                    let prev_excess = self.transit_excess_us;
+                    let delta_delay_us = actual_f - expected_f;
+                    let baseline_bleed_us = (actual_f * BASELINE_BLEED_RATE).min(500.0);
+                    self.transit_excess_us = (prev_excess + delta_delay_us - baseline_bleed_us)
+                        .clamp(0.0, MAX_TRANSIT_EXCESS_US);
+
+                    // Back-to-back burst drain right after a stall (`actual_us ~ 0`, or catching
+                    // up an existing positive transit backlog) is NOT fresh jitter and must
+                    // neither inflate `jitter_us_ewma` nor prematurely decay the peak envelope.
+                    let is_burst_drain = actual_us < expected_us / 2
+                        || (actual_us < expected_us && prev_excess > expected_f);
+
+                    if !is_burst_drain {
+                        let diff_us =
+                            actual_us.abs_diff(expected_us).min(MAX_LATE_US as u64) as f64;
+                        self.jitter_us_ewma += (diff_us - self.jitter_us_ewma) / 16.0;
+                    }
+
+                    // Only incorporate cumulative `transit_excess_us` on genuinely late packets
+                    // (`instant_late_us >= PEAK_REFRESH_MIN_US`) so multi-step stalls still
+                    // accumulate while normal packets after a permanent route latency shift do
+                    // not spuriously re-trigger the 30 s peak-hold window.
+                    let instant_late_us = actual_us.saturating_sub(expected_us) as f64;
+                    let observed_late_us = if is_burst_drain {
+                        0.0
+                    } else if instant_late_us >= PEAK_REFRESH_MIN_US {
+                        instant_late_us.max(self.transit_excess_us)
+                    } else {
+                        instant_late_us
+                    }
+                    .min(MAX_LATE_US);
+
+                    if observed_late_us > self.peak_late_us {
+                        // Fast attack on real late bursts (up to 40 ms).
+                        self.peak_late_us = observed_late_us;
+                        self.peak_hold_rem_us = PEAK_HOLD_US;
+                    } else if observed_late_us >= PEAK_REFRESH_MIN_US
+                        && observed_late_us >= self.peak_late_us * 0.75
+                    {
+                        // Repeat burst near current peak: refresh hold window so periodic Wi-Fi
+                        // stalls spaced 10-30 s apart never collapse back toward 7 ms.
+                        self.peak_hold_rem_us = PEAK_HOLD_US;
+                    } else if !is_burst_drain {
+                        // Wall-time driven hold + slow exponential decay (20 s half-life after
+                        // 30 s hold) so clean LAN stays tight near 7 ms while periodic Wi-Fi
+                        // stays stable.
+                        let dt_us = actual_f.min(1_000_000.0);
+                        if self.peak_hold_rem_us > 0.0 {
+                            self.peak_hold_rem_us = (self.peak_hold_rem_us - dt_us).max(0.0);
+                        } else if self.peak_late_us > 0.0 {
+                            let decay =
+                                (-dt_us * std::f64::consts::LN_2 / PEAK_DECAY_HALF_LIFE_US).exp();
+                            self.peak_late_us *= decay;
+                            if self.peak_late_us < 1.0 {
+                                self.peak_late_us = 0.0;
+                            }
                         }
                     }
-                }
 
-                let margin_us = (self.jitter_us_ewma * 2.5).max(self.peak_late_us * 1.15);
-                let jitter_frames =
-                    (margin_us * f64::from(AUDIO_SAMPLE_RATE) / 1_000_000.0).ceil() as u32;
-                let base_cushion = (128 + AUDIO_FRAME_SAMPLES) as u32;
-                let floor = (base_cushion + jitter_frames)
-                    .clamp(DEFAULT_TARGET_FILL_FRAMES, MAX_TARGET_FILL_FRAMES);
-                self.playout.set_jitter_floor_frames(floor);
+                    let margin_us = (self.jitter_us_ewma * 2.5).max(self.peak_late_us * 1.15);
+                    let jitter_frames =
+                        (margin_us * f64::from(AUDIO_SAMPLE_RATE) / 1_000_000.0).ceil() as u32;
+                    let base_cushion = (128 + AUDIO_FRAME_SAMPLES) as u32;
+                    let floor = (base_cushion + jitter_frames)
+                        .clamp(DEFAULT_TARGET_FILL_FRAMES, MAX_TARGET_FILL_FRAMES);
+                    self.playout.set_jitter_floor_frames(floor);
+                }
             }
         }
         self.last_arrival = Some(now);
@@ -1368,6 +1387,151 @@ mod tests {
             rbuf.stats().target_frames,
             DEFAULT_TARGET_FILL_FRAMES + UNDERRUN_RATCHET_FRAMES - TARGET_RELAX_STEP_FRAMES,
             "ratchet should relax by -60 frames after 12 s of clean callbacks"
+        );
+    }
+
+    /// Counterfactual test for verifier review #7:
+    /// (a) A `delta == 0` 2 s mute/unmute or PipeWire idle-suspend pause on a clean LAN must
+    ///     re-anchor transit delay instead of slamming `target_frames` to 50 ms;
+    /// (b) A permanent +20 ms route latency shift followed by steady `±400 us` clean packets must
+    ///     let `peak_hold_rem_us` expire cleanly in ~30 s (not endlessly refreshed by stale
+    ///     `transit_excess_us`) and decay back to baseline;
+    /// (c) Consecutive multi-step late packets (`+12 ms` then `+13 ms`) still accumulate via
+    ///     `transit_excess_us` to capture the full ~25 ms stall.
+    #[test]
+    fn pause_reanchor_and_route_shift_do_not_lock_latency_high() {
+        let mut enc = OpusLowDelayEncoder::new(AUDIO_DEFAULT_BITRATE_BPS).expect("enc");
+        let mut pcm_in = vec![0.0f32; AUDIO_FRAME_FLOATS];
+        let mut pkt = vec![0u8; 256];
+        let mut sample_idx = 0usize;
+        let pkt_len = encode_sine_frame(&mut enc, &mut sample_idx, &mut pcm_in, &mut pkt);
+
+        // (a) Clean LAN + 2 s `delta == 0` mute/unmute pause keeps target at baseline (336 frames).
+        let playout_a = AudioPlayoutBuffer::new();
+        let mut feeder_a = AudioJitterFeeder::new(Arc::clone(&playout_a)).expect("feeder_a");
+        let t0 = Instant::now();
+        let mut seq = 0u32;
+        let mut now_us = 0u64;
+        for _ in 0..40 {
+            feeder_a.on_opus_packet_at(seq, &pkt[..pkt_len], t0 + Duration::from_micros(now_us));
+            seq += 1;
+            now_us += AUDIO_FRAME_US;
+        }
+        // 2.0 s idle pause with `seq` NOT advancing (`delta == 0` on resume).
+        now_us += 2_000_000;
+        for _ in 0..40 {
+            feeder_a.on_opus_packet_at(seq, &pkt[..pkt_len], t0 + Duration::from_micros(now_us));
+            seq += 1;
+            now_us += AUDIO_FRAME_US;
+        }
+        assert_eq!(
+            playout_a.stats().target_frames,
+            DEFAULT_TARGET_FILL_FRAMES,
+            "2 s delta==0 pause slammed clean-LAN target to {} frames (peak_late_us={})",
+            playout_a.stats().target_frames,
+            feeder_a.peak_late_us
+        );
+        assert!(
+            feeder_a.peak_late_us < 1_000.0,
+            "2 s delta==0 pause polluted peak_late_us={}",
+            feeder_a.peak_late_us
+        );
+
+        // (b) Permanent +20 ms route latency shift followed by steady ±400 us clean packets must
+        // let the 30 s hold expire right on schedule and decay cleanly back to baseline.
+        let playout_b = AudioPlayoutBuffer::new();
+        let mut feeder_b = AudioJitterFeeder::new(Arc::clone(&playout_b)).expect("feeder_b");
+        let mut rng = 0x7777_abcd_1234_ef01u64;
+        seq = 0;
+        for _ in 0..40 {
+            let arr = u64::from(seq) * AUDIO_FRAME_US;
+            feeder_b.on_opus_packet_at(seq, &pkt[..pkt_len], t0 + Duration::from_micros(arr));
+            seq += 1;
+        }
+        // Permanent +20 ms shift: every packet from here on arrives at `nominal + 20_000 ± 400 us`.
+        let shift_us = 20_000u64;
+        // First shifted packet attacks peak_late_us to ~20 ms and sets hold = 30 s.
+        let first_shift_arr = u64::from(seq) * AUDIO_FRAME_US + shift_us;
+        feeder_b.on_opus_packet_at(
+            seq,
+            &pkt[..pkt_len],
+            t0 + Duration::from_micros(first_shift_arr),
+        );
+        let mut prev_arr_us = first_shift_arr;
+        seq += 1;
+        assert!(
+            (feeder_b.peak_late_us - 20_000.0).abs() < 100.0,
+            "expected ~20 ms initial attack on route shift, got {}",
+            feeder_b.peak_late_us
+        );
+
+        // Feed 15 s (6,000 packets) of steady ±400 us jitter on the shifted baseline:
+        // `peak_hold_rem_us` must have counted down by ~15 s (NOT stayed pinned near 30 s!).
+        for _ in 0..6_000 {
+            let nominal = u64::from(seq) * AUDIO_FRAME_US + shift_us;
+            let jitter = (next_u64(&mut rng) % 801) as i64 - 400;
+            let arr = nominal.saturating_add_signed(jitter).max(prev_arr_us);
+            feeder_b.on_opus_packet_at(seq, &pkt[..pkt_len], t0 + Duration::from_micros(arr));
+            prev_arr_us = arr;
+            seq += 1;
+        }
+        assert!(
+            feeder_b.peak_hold_rem_us < 17_000_000.0,
+            "stale transit_excess_us spuriously refreshed peak_hold_rem_us={:.0} us after 15 s",
+            feeder_b.peak_hold_rem_us
+        );
+
+        // Feed another 25 s (total 40 s = 10 s past 30 s hold): peak must have decayed noticeably
+        // (by ~2^(-10/20) = 0.707 -> ~14 ms) instead of staying locked at 20 ms!
+        for _ in 0..10_000 {
+            let nominal = u64::from(seq) * AUDIO_FRAME_US + shift_us;
+            let jitter = (next_u64(&mut rng) % 801) as i64 - 400;
+            let arr = nominal.saturating_add_signed(jitter).max(prev_arr_us);
+            feeder_b.on_opus_packet_at(seq, &pkt[..pkt_len], t0 + Duration::from_micros(arr));
+            prev_arr_us = arr;
+            seq += 1;
+        }
+        assert!(
+            feeder_b.peak_late_us < 16_000.0,
+            "route-shifted peak failed to decay after 40 s (peak_late_us={})",
+            feeder_b.peak_late_us
+        );
+
+        // Feed another 80 s (total 120 s): must relax all the way back to clean-LAN baseline!
+        for _ in 0..32_000 {
+            let nominal = u64::from(seq) * AUDIO_FRAME_US + shift_us;
+            let jitter = (next_u64(&mut rng) % 801) as i64 - 400;
+            let arr = nominal.saturating_add_signed(jitter).max(prev_arr_us);
+            feeder_b.on_opus_packet_at(seq, &pkt[..pkt_len], t0 + Duration::from_micros(arr));
+            prev_arr_us = arr;
+            seq += 1;
+        }
+        assert_eq!(
+            playout_b.stats().target_frames,
+            DEFAULT_TARGET_FILL_FRAMES,
+            "route-shifted target failed to return to baseline after 120 s: peak={}",
+            feeder_b.peak_late_us
+        );
+
+        // (c) Multi-step stall (+12 ms followed immediately by +13 ms) still accumulates to ~25 ms.
+        let playout_c = AudioPlayoutBuffer::new();
+        let mut feeder_c = AudioJitterFeeder::new(Arc::clone(&playout_c)).expect("feeder_c");
+        seq = 0;
+        now_us = 0;
+        for _ in 0..24 {
+            feeder_c.on_opus_packet_at(seq, &pkt[..pkt_len], t0 + Duration::from_micros(now_us));
+            seq += 1;
+            now_us += AUDIO_FRAME_US;
+        }
+        now_us += 12_000;
+        feeder_c.on_opus_packet_at(seq, &pkt[..pkt_len], t0 + Duration::from_micros(now_us));
+        seq += 1;
+        now_us += AUDIO_FRAME_US + 13_000;
+        feeder_c.on_opus_packet_at(seq, &pkt[..pkt_len], t0 + Duration::from_micros(now_us));
+        assert!(
+            feeder_c.peak_late_us >= 24_500.0,
+            "multi-step stall failed to accumulate full ~25 ms excess: peak={}",
+            feeder_c.peak_late_us
         );
     }
 }
