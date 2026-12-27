@@ -23,6 +23,7 @@ pub mod macos_vt;
 mod nvenc_abi;
 #[cfg(target_os = "linux")]
 mod nvenc_ffi;
+pub mod patch_sim;
 pub mod pixel_convert;
 #[cfg(target_os = "linux")]
 pub mod pw_audio_common;
