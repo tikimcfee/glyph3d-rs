@@ -27,6 +27,8 @@ use crate::theme::{Color, ThemePresetSpec, ThemeTokens};
 pub const DOCK_DEFAULT_WIDTH: f32 = 240.0;
 /// The narrowest a dock gets (`glyph-host`'s `DOCK_MIN_WIDTH`).
 pub const DOCK_MIN_WIDTH: f32 = 180.0;
+/// The widest a dock gets (`glyph-host`'s `DOCK_MAX_WIDTH`).
+pub const DOCK_MAX_WIDTH: f32 = 480.0;
 /// The share of a viewport's width a dock may take (`glyph-host`'s `DOCK_MAX_VIEWPORT_FRACTION`).
 pub const DOCK_MAX_VIEWPORT_FRACTION: f32 = 0.45;
 /// The window manager's default gap between windows and padding around them (`glyph-wm`'s
@@ -160,11 +162,22 @@ pub struct GalleryFrame {
     pub crop: [f32; 4],
 }
 
-/// The width Stage gives a dock of the default width on a viewport `viewport_width` wide.
+/// The width Stage gives a dock of the default width on a viewport `viewport_width` wide:
+/// `glyph-host`'s `effective_dock_width(DOCK_DEFAULT_WIDTH, viewport_width)`, written again
+/// here because this crate cannot depend on that one. `glyph-host`'s
+/// `examples_tests::the_gallery_gives_the_dock_the_width_stage_gives_it` holds the two, and the
+/// four constants above, equal.
 #[must_use]
 pub fn dock_width_for(viewport_width: f32) -> f32 {
-    let cap = (viewport_width * DOCK_MAX_VIEWPORT_FRACTION).max(DOCK_MIN_WIDTH);
-    DOCK_DEFAULT_WIDTH.min(cap).min(viewport_width.max(0.0))
+    let widest = if !viewport_width.is_finite() || viewport_width <= 0.0 {
+        DOCK_MAX_WIDTH
+    } else if viewport_width * 0.8 < DOCK_MIN_WIDTH {
+        // Too narrow for the narrowest dock: four fifths of what there is.
+        (viewport_width * 0.8).max(1.0)
+    } else {
+        (viewport_width * DOCK_MAX_VIEWPORT_FRACTION).clamp(DOCK_MIN_WIDTH, DOCK_MAX_WIDTH)
+    };
+    DOCK_DEFAULT_WIDTH.clamp(DOCK_MIN_WIDTH.min(widest), widest)
 }
 
 fn dock_layer(

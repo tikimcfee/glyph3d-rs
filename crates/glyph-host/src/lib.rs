@@ -12,6 +12,8 @@ mod context_menu;
 mod control_server;
 mod dock;
 mod drag;
+#[cfg(test)]
+mod examples_tests;
 mod fleet_bridge;
 mod fleet_spawn;
 mod fuzzy;

@@ -269,6 +269,9 @@ fn the_dock_is_a_full_height_rail_of_its_default_width_at_the_left_edge() {
     assert_eq!(dock_width_for(480.0), 216.0);
     assert_eq!(dock_width_for(300.0), DOCK_MIN_WIDTH);
     assert_eq!(dock_width_for(1024.0), DOCK_DEFAULT_WIDTH);
+    // Narrower than the narrowest dock allows: four fifths of the viewport, as Stage gives.
+    assert_eq!(dock_width_for(200.0), 160.0);
+    assert_eq!(dock_width_for(1.0), 1.0);
 }
 
 #[test]
