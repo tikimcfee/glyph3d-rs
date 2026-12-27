@@ -67,7 +67,10 @@ fn a_gallery_helper_that_prints_more_than_a_pipe_holds_is_read_and_not_waited_ou
     );
 }
 
-use gallery_manifest::{entry_name, Manifest, Recorded, Variant, DEFAULT_SIZE};
+use gallery_manifest::{
+    check_picture_size, entry_name, picture_bytes, Manifest, Recorded, Variant, DEFAULT_SIZE,
+    MAX_PICTURE_BYTES,
+};
 
 fn plain() -> Variant<'static> {
     Variant {
@@ -288,6 +291,26 @@ fn a_gallery_manifest_is_replaced_whole_on_disk() {
         "no temporary file is left beside it"
     );
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_gallery_picture_over_the_cap_needs_to_be_asked_for() {
+    // What a run draws by default, and a 4K viewport at 2x, pass unasked.
+    assert_eq!(picture_bytes((1440, 900), 2), 2880 * 1800 * 4);
+    for (size, scale) in [((1440, 900), 1), ((1440, 900), 2), ((3840, 2160), 2)] {
+        assert!(picture_bytes(size, scale) <= MAX_PICTURE_BYTES);
+        assert_eq!(check_picture_size(size, scale, false), Ok(()));
+    }
+    // The largest viewport at 2x is a gibibyte of pixels: refused, with the way to ask.
+    assert_eq!(picture_bytes((8192, 8192), 2), 1 << 30);
+    let err = check_picture_size((8192, 8192), 2, false).unwrap_err();
+    assert!(
+        err.contains("1024 MiB") && err.contains("--allow-large-pictures"),
+        "{err}"
+    );
+    assert!(check_picture_size((8192, 8192), 1, false).is_err());
+    assert!(check_picture_size((4096, 4096), 2, false).is_err());
+    assert_eq!(check_picture_size((8192, 8192), 2, true), Ok(()));
 }
 
 #[test]

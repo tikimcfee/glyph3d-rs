@@ -400,9 +400,15 @@ cargo glyph gpu-run cargo run -p glyph-host --example ui_gallery -- \
 It writes `<scene>__<theme>__<scale>x[__<label>].png` (with `--crop`, the scene's subject alone
 as `…__crop.png`) and one `manifest.json` with each picture's scene, theme, size, scale, font,
 audits and element table; a later run into the same directory adds to it. `--label` names a
-variant, `--font-family`, `--font-weight` and `--font-px` change the type, so two looks of the
-same scene land side by side. The scenes show fixture data: what a painter draws for it, not
-what a live Stage's state would make of it.
+variant, `--font-family`, `--font-weight` and `--font-px` change the type, and those and
+`--size`, where they differ from the defaults, go into the name too
+(`…__2x__800x600__13px__<label>`), so two looks of the same scene land side by side and no run
+writes over another's pictures. The manifest is replaced whole, under a lock, also when a run
+fails half way (its line in `runs` then carries the error); a run with `--no-render` never
+replaces an entry that has a picture. One picture is at most 128 MiB of pixels (a 3840x2160
+viewport at 2x) unless `--allow-large-pictures` is given: the largest viewport at 2x is a
+gibibyte, on a GPU other work shares. The scenes show fixture data: what a painter draws for
+it, not what a live Stage's state would make of it.
 
 **The UI driven from outside.** `stagectl input` (`ControlCommand::Input`, `glyph-port/src/input.rs`)
 sends a pointer move, a button, the wheel, a key chord or committed text, by point or by the id

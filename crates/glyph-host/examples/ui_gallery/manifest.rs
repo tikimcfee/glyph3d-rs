@@ -1,5 +1,5 @@
-//! `ui_gallery`'s bookkeeping, apart from its drawing: what a picture is called, and what the
-//! manifest says after a run, a run that drew nothing, and a run that
+//! `ui_gallery`'s bookkeeping, apart from its drawing: what a picture is called, how large one
+//! may be, and what the manifest says after a run, a run that drew nothing, and a run that
 //! failed half way. No device and no file but the manifest's own, so
 //! `crates/glyph-host/src/examples_tests.rs` holds it without a GPU.
 
@@ -10,6 +10,11 @@ use serde_json::{json, Value};
 
 /// The viewport a run draws when `--size` is not given.
 pub const DEFAULT_SIZE: (u32, u32) = (1440, 900);
+/// The most bytes of RGBA one picture may be without `--allow-large-pictures`: enough for a
+/// 3840x2160 viewport at 2x (about 127 MiB), far under the gibibyte the largest viewport at 2x
+/// would take, on a GPU that other work shares.
+pub const MAX_PICTURE_BYTES: u64 = 128 * 1024 * 1024;
+
 /// What tells one look of a scene from another, beyond its theme and scale.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Variant<'a> {
@@ -45,6 +50,27 @@ pub fn entry_name(scene: &str, theme: &str, scale: u32, variant: &Variant<'_>) -
         name.push_str(&format!("__{label}"));
     }
     name
+}
+
+/// The bytes of RGBA a picture of `size` logical pixels at `scale` is.
+pub fn picture_bytes(size: (u32, u32), scale: u32) -> u64 {
+    u64::from(size.0) * u64::from(scale) * u64::from(size.1) * u64::from(scale) * 4
+}
+
+/// Refuses a picture over [`MAX_PICTURE_BYTES`] unless `allow_large` says it is meant.
+pub fn check_picture_size(size: (u32, u32), scale: u32, allow_large: bool) -> Result<(), String> {
+    let bytes = picture_bytes(size, scale);
+    if bytes > MAX_PICTURE_BYTES && !allow_large {
+        return Err(format!(
+            "a {}x{} picture at {scale}x is {} MiB of pixels, over the {} MiB a run takes \
+             unasked: pass --allow-large-pictures if it is meant",
+            size.0,
+            size.1,
+            bytes / (1024 * 1024),
+            MAX_PICTURE_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(())
 }
 
 /// What became of an entry a run offered.

@@ -27,7 +27,8 @@
 //! (`--no-render`) never replaces an entry that has a picture.
 //!
 //! `--no-render` writes the manifest alone and never touches a GPU. A render makes a device:
-//! on a host that shares its GPU, go through `cargo glyph gpu-run`.
+//! on a host that shares its GPU, go through `cargo glyph gpu-run`. One picture is at most
+//! 128 MiB of pixels (a 3840x2160 viewport at 2x) unless `--allow-large-pictures` is given.
 //! Exit status: 0 done, 1 a failure (no GPU adapter, a blank or unwritable picture), 2 usage.
 
 #[path = "ui_gallery/manifest.rs"]
@@ -60,7 +61,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use term_cells::{Cell, Screen};
 
-use crate::manifest::{entry_name, Manifest, Recorded, Variant};
+use crate::manifest::{check_picture_size, entry_name, Manifest, Recorded, Variant};
 use crate::process::output_within;
 
 /// The family Stage's settings start with (`compose.font_family`).
@@ -118,6 +119,10 @@ struct Args {
     /// After the first picture, ask `nvidia-smi` what this process holds and record it.
     #[arg(long)]
     report_vram: bool,
+    /// Let one picture be more than 128 MiB of pixels (up to an 8192x8192 viewport at 2x,
+    /// about a gibibyte of GPU memory for the one picture).
+    #[arg(long)]
+    allow_large_pictures: bool,
 }
 
 /// One picture's entry in the manifest.
@@ -250,6 +255,11 @@ fn plan(args: &Args) -> Result<Plan, String> {
         }
     }
     let size = parse_size(&args.size)?;
+    if !args.no_render {
+        for &scale in &scales {
+            check_picture_size(size, scale, args.allow_large_pictures)?;
+        }
+    }
     Ok(Plan {
         scenes,
         themes,
