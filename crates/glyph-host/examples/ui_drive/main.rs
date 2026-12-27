@@ -39,6 +39,8 @@
 //! usage.
 
 #[cfg(unix)]
+mod plan;
+#[cfg(unix)]
 mod script;
 
 #[cfg(not(unix))]
@@ -72,6 +74,7 @@ mod drive {
     use serde_json::{json, Value};
     use termd_client::{ConnectOptions, Target, Termd};
 
+    use crate::plan::{Args, Plan, STAGE_ENV_REMOVED};
     use crate::script::{Expect, Script, Shot, Step};
 
     /// How long Stage gets to answer its first request.
@@ -90,44 +93,6 @@ mod drive {
 
     extern "C" fn on_signal(_: libc::c_int) {
         INTERRUPTED.store(true, Ordering::SeqCst);
-    }
-
-    #[derive(Parser, Debug)]
-    #[command(
-        name = "ui_drive",
-        about = "Run a UI script against a private Stage, with real synthetic input"
-    )]
-    struct Args {
-        /// The script: JSON, see `tools/ui-drive/`.
-        #[arg(long, value_name = "PATH", required_unless_present = "hold")]
-        script: Option<PathBuf>,
-        /// Instead of a script: boot the private Stage, write `<out>/hold.json` (its socket and
-        /// this program's PID), keep it up for SECS for an outside `stagectl --socket`, then tear
-        /// down. SIGINT or SIGTERM to this program ends the hold sooner, with the same teardown.
-        #[arg(long, value_name = "SECS", conflicts_with_all = ["script", "check"],
-              value_parser = clap::value_parser!(u64).range(1..=3600))]
-        hold: Option<u64>,
-        /// With --hold: the fixture fleet a script asks for with `"fleet": true`.
-        #[arg(long)]
-        fleet: bool,
-        /// With --hold: keep the shell Stage opens at boot (a real login shell: see above).
-        #[arg(long)]
-        keep_boot_terminal: bool,
-        /// With --hold: start Stage without `--stage-allow-input-injection`, to see it refuse.
-        #[arg(long)]
-        no_input_injection: bool,
-        /// Where the pictures and report.json go (default `target/ui-drive/<script name>`).
-        #[arg(long, value_name = "DIR")]
-        out: Option<PathBuf>,
-        /// The Stage to start (default: `glyph3d-stage` of this example's own build).
-        #[arg(long, value_name = "PATH")]
-        stage_bin: Option<PathBuf>,
-        /// The whole run's budget in seconds, boot and teardown included.
-        #[arg(long, default_value_t = 150)]
-        deadline_secs: u64,
-        /// Parse and check the script, print its steps, and exit: no Stage, no GPU.
-        #[arg(long)]
-        check: bool,
     }
 
     /// A step's line in the report.
@@ -207,6 +172,8 @@ mod drive {
     struct PrivateStage {
         dir: PathBuf,
         ns: String,
+        /// The one display Stage is given.
+        wayland_display: String,
         process: Option<Child>,
         bus: Option<FakeBus>,
         args: Vec<String>,
@@ -355,13 +322,15 @@ mod drive {
         fn start(
             script: &Script,
             allow_input: bool,
+            wayland_display: &str,
             stage_bin: &Path,
             deadline: Instant,
-        ) -> Result<Self, (String, TeardownReport)> {
+        ) -> Result<Self, Box<(String, TeardownReport)>> {
             let id = std::process::id();
             let mut stage = Self {
                 dir: PathBuf::from(format!("/tmp/ui-drive-{id}")),
                 ns: format!("ui-drive-{id}"),
+                wayland_display: wayland_display.to_owned(),
                 process: None,
                 bus: None,
                 args: Vec::new(),
@@ -372,11 +341,11 @@ mod drive {
                 // Not ours: nothing to tear down, and nothing of it is touched.
                 let in_the_way = format!("{} is in the way", stage.dir.display());
                 stage.done = Some(TeardownReport::default());
-                return Err((in_the_way, TeardownReport::default()));
+                return Err(Box::new((in_the_way, TeardownReport::default())));
             }
             match stage.boot(script, allow_input, stage_bin) {
                 Ok(()) => Ok(stage),
-                Err(e) => Err((e, stage.teardown())),
+                Err(e) => Err(Box::new((e, stage.teardown()))),
             }
         }
 
@@ -425,21 +394,13 @@ mod drive {
                 .env("XDG_CONFIG_HOME", d.join("config"))
                 .env("XDG_STATE_HOME", d.join("state"))
                 .env("XDG_DATA_HOME", d.join("data"))
+                // The display named on the command line, and no other.
+                .env("WAYLAND_DISPLAY", &stage.wayland_display)
                 .stdin(Stdio::null())
                 .stdout(log.try_clone().map_err(|e| err("stage.log", e))?)
                 .stderr(log);
-            // Nothing of the caller's Stage reaches this one.
-            for name in [
-                "GLYPH_STAGE_SOCKET",
-                "GLYPH_STAGE_CONFIG",
-                "GLYPH_STAGE_SHADER_DIR",
-                "GLYPH_STAGE_LIVE_DIR",
-                "GLYPH_STAGE_LOG",
-                "GLYPH_PROFILE",
-                "GLYPH_NO_FLEET",
-                "GLYPH_STAGE_NO_FLEET",
-                "GLYPH_BUS_CONTROL_SOCKET",
-            ] {
+            // No other display, and nothing of the caller's own Stage, reaches this one.
+            for name in STAGE_ENV_REMOVED {
                 command.env_remove(name);
             }
             if script.fleet {
@@ -914,14 +875,16 @@ mod drive {
     pub fn main() -> ExitCode {
         let args = Args::parse();
         let allow_input = !args.no_input_injection;
-        // clap lets a conflict (--script with --hold) waive a requirement, so this is said here.
-        if args.hold.is_none() && (args.fleet || args.keep_boot_terminal || args.no_input_injection)
-        {
-            eprintln!(
-                "error: --fleet, --keep-boot-terminal and --no-input-injection go with --hold"
-            );
-            return ExitCode::from(2);
-        }
+        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        // Decided before anything is read or started: which display, if any Stage at all.
+        let wayland_display = match args.plan(runtime_dir.as_deref(), |p| p.exists()) {
+            Ok(Plan::Check) => None,
+            Ok(Plan::Start { wayland_display }) => Some(wayland_display),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        };
         let script = match (&args.script, args.hold) {
             (Some(path), _) => {
                 let parsed = fs::read_to_string(path)
@@ -952,7 +915,7 @@ mod drive {
                 return ExitCode::from(2);
             }
         };
-        if args.check {
+        let Some(wayland_display) = wayland_display else {
             println!(
                 "{}: {} steps, shots {:?}, fleet {}",
                 script.name,
@@ -965,7 +928,7 @@ mod drive {
                 println!("  {:>2}. {kind:<10} {what}", idx + 1);
             }
             return ExitCode::SUCCESS;
-        }
+        };
         let stage_bin = match args.stage_bin.map_or_else(default_stage_bin, Ok) {
             Ok(bin) => bin,
             Err(e) => {
@@ -1017,7 +980,9 @@ mod drive {
         let mut stage_args = Vec::new();
         let teardown;
         let mut hold_ended = None;
-        let outcome = match PrivateStage::start(&script, allow_input, &stage_bin, deadline) {
+        let booted =
+            PrivateStage::start(&script, allow_input, &wayland_display, &stage_bin, deadline);
+        let outcome = match booted {
             Ok(mut stage) => {
                 boot_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 stage_args.clone_from(&stage.args);
@@ -1056,7 +1021,8 @@ mod drive {
                 teardown = stage.teardown();
                 outcome
             }
-            Err((e, stopped)) => {
+            Err(failed) => {
+                let (e, stopped) = *failed;
                 teardown = stopped;
                 Err(format!("Stage did not start: {e}"))
             }

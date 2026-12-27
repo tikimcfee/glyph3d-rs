@@ -1,0 +1,141 @@
+//! What a `ui_drive` invocation is allowed to do, decided before anything is started: its
+//! arguments and the display Stage will be given. Plain decisions over plain data, so
+//! `crates/glyph-host/src/app/input/tests_inject.rs` holds them without starting a Stage.
+
+use std::path::{Path, PathBuf};
+
+use clap::Parser;
+
+#[derive(Parser, Debug, Clone)]
+#[command(
+    name = "ui_drive",
+    about = "Run a UI script against a private Stage, with real synthetic input"
+)]
+pub struct Args {
+    /// The script: JSON, see `tools/ui-drive/`.
+    #[arg(long, value_name = "PATH", required_unless_present = "hold")]
+    pub script: Option<PathBuf>,
+    /// Instead of a script: boot the private Stage, write `<out>/hold.json` (its socket and
+    /// this program's PID), keep it up for SECS for an outside `stagectl --socket`, then tear
+    /// down. SIGINT or SIGTERM to this program ends the hold sooner, with the same teardown.
+    #[arg(long, value_name = "SECS", conflicts_with_all = ["script", "check"],
+          value_parser = clap::value_parser!(u64).range(1..=3600))]
+    pub hold: Option<u64>,
+    /// The Wayland socket Stage opens its window on: the NAME given to
+    /// `kwin_wayland --virtual --socket NAME`. Required to start a Stage; Stage gets this
+    /// display and no other.
+    #[arg(long, value_name = "NAME")]
+    pub wayland_display: Option<String>,
+    /// With --hold: the fixture fleet a script asks for with `"fleet": true`.
+    #[arg(long)]
+    pub fleet: bool,
+    /// With --hold: keep the shell Stage opens at boot (a real login shell).
+    #[arg(long)]
+    pub keep_boot_terminal: bool,
+    /// With --hold: start Stage without `--stage-allow-input-injection`, to see it refuse.
+    #[arg(long)]
+    pub no_input_injection: bool,
+    /// Where the pictures and report.json go (default `target/ui-drive/<script name>`).
+    #[arg(long, value_name = "DIR")]
+    pub out: Option<PathBuf>,
+    /// The Stage to start (default: `glyph3d-stage` of this example's own build).
+    #[arg(long, value_name = "PATH")]
+    pub stage_bin: Option<PathBuf>,
+    /// The whole run's budget in seconds, boot and teardown included.
+    #[arg(long, default_value_t = 150)]
+    pub deadline_secs: u64,
+    /// Parse and check the script, print its steps, and exit: no Stage, no GPU.
+    #[arg(long)]
+    pub check: bool,
+}
+
+/// What the arguments come to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Plan {
+    /// Read the script, print it, start nothing.
+    Check,
+    /// Start a Stage on `wayland_display`.
+    Start {
+        /// The value of Stage's `WAYLAND_DISPLAY`, and its only display.
+        wayland_display: String,
+    },
+}
+
+impl Args {
+    /// Whether these arguments may start a Stage, and on which display. `socket_exists` says
+    /// whether a path is there (the display's socket).
+    ///
+    /// A Stage is started only on a display named here. The caller's own `WAYLAND_DISPLAY` and
+    /// `DISPLAY` are never a default: a shell that carries a desktop's display would get a
+    /// Stage window on that desktop.
+    pub fn plan(
+        &self,
+        runtime_dir: Option<&Path>,
+        socket_exists: impl Fn(&Path) -> bool,
+    ) -> Result<Plan, String> {
+        // clap lets a conflict (--script with --hold) waive a requirement, so this is said here.
+        if self.hold.is_none() && (self.fleet || self.keep_boot_terminal || self.no_input_injection)
+        {
+            return Err(
+                "--fleet, --keep-boot-terminal and --no-input-injection go with --hold".to_owned(),
+            );
+        }
+        if self.check {
+            return Ok(Plan::Check);
+        }
+        let Some(name) = self
+            .wayland_display
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        else {
+            return Err(
+                "--wayland-display NAME is required to start a Stage: the socket given to \
+                 `kwin_wayland --virtual --socket NAME`. Nothing was started: without it a \
+                 Stage would open its window on whatever display this shell carries"
+                    .to_owned(),
+            );
+        };
+        let socket = if Path::new(name).is_absolute() {
+            PathBuf::from(name)
+        } else if name.contains('/') {
+            return Err(format!(
+                "--wayland-display '{name}' is neither a socket name nor an absolute path"
+            ));
+        } else {
+            match runtime_dir.filter(|d| d.is_absolute()) {
+                Some(dir) => dir.join(name),
+                None => {
+                    return Err(format!(
+                        "XDG_RUNTIME_DIR is not set, so the socket '{name}' cannot be found"
+                    ));
+                }
+            }
+        };
+        if !socket_exists(&socket) {
+            return Err(format!(
+                "no Wayland socket at {}: start `kwin_wayland --virtual --socket {name}` first \
+                 (nothing was started)",
+                socket.display()
+            ));
+        }
+        Ok(Plan::Start {
+            wayland_display: name.to_owned(),
+        })
+    }
+}
+
+/// The variables Stage must not inherit: another display, and a caller's own Stage.
+pub const STAGE_ENV_REMOVED: [&str; 11] = [
+    "DISPLAY",
+    "WAYLAND_SOCKET",
+    "GLYPH_STAGE_SOCKET",
+    "GLYPH_STAGE_CONFIG",
+    "GLYPH_STAGE_SHADER_DIR",
+    "GLYPH_STAGE_LIVE_DIR",
+    "GLYPH_STAGE_LOG",
+    "GLYPH_PROFILE",
+    "GLYPH_NO_FLEET",
+    "GLYPH_STAGE_NO_FLEET",
+    "GLYPH_BUS_CONTROL_SOCKET",
+];

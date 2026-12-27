@@ -1536,3 +1536,120 @@ fn an_expectation_names_each_condition_that_does_not_hold() {
     assert!(has("no label of layer 'palette' contains \"x\""));
     assert!(has("layer 'dock' has no active_tab == \"apps\""));
 }
+
+/// What `ui_drive` decides before it starts anything, shared with it by path.
+#[path = "../../../examples/ui_drive/plan.rs"]
+mod ui_drive_plan;
+
+#[test]
+fn ui_drive_starts_nothing_without_a_display_named_on_its_command_line() {
+    use std::path::Path;
+
+    use clap::Parser as _;
+    use ui_drive_plan::{Args, Plan, STAGE_ENV_REMOVED};
+
+    let runtime = Path::new("/run/user/1234");
+    let there =
+        |p: &Path| p == Path::new("/run/user/1234/ui-drive-1") || p == Path::new("/abs/sock");
+    let parse = |argv: &[&str]| {
+        Args::try_parse_from(std::iter::once("ui_drive").chain(argv.iter().copied()))
+            .unwrap_or_else(|e| panic!("{argv:?}: {e}"))
+    };
+    let plan = |argv: &[&str]| parse(argv).plan(Some(runtime), there);
+
+    // A script or a hold with no display: refused, and the message says nothing was started.
+    for argv in [
+        &["--script", "tour.json"][..],
+        &["--hold", "30"],
+        &["--hold", "30", "--no-input-injection", "--fleet"],
+        &["--script", "tour.json", "--wayland-display", ""],
+        &["--script", "tour.json", "--wayland-display", "  "],
+    ] {
+        let err = plan(argv).expect_err("no display, no Stage");
+        assert!(
+            err.contains("--wayland-display") && err.contains("Nothing was started"),
+            "{argv:?}: {err}"
+        );
+    }
+    // The decision takes the command line and where sockets are, and no environment: the
+    // display a shell carries is not something it can fall back to.
+    let named = ["--script", "tour.json", "--wayland-display"];
+    assert_eq!(
+        plan(&[named[0], named[1], named[2], "ui-drive-1"]),
+        Ok(Plan::Start {
+            wayland_display: "ui-drive-1".to_owned()
+        })
+    );
+    assert_eq!(
+        plan(&["--hold", "5", "--wayland-display", "/abs/sock"]),
+        Ok(Plan::Start {
+            wayland_display: "/abs/sock".to_owned()
+        })
+    );
+    // A display that is not there (a typo, or the wrapper was forgotten): refused.
+    let err = plan(&[named[0], named[1], named[2], "wayland-9"]).unwrap_err();
+    assert!(
+        err.contains("no Wayland socket at /run/user/1234/wayland-9")
+            && err.contains("nothing was started"),
+        "{err}"
+    );
+    let err = plan(&[named[0], named[1], named[2], "../x/sock"]).unwrap_err();
+    assert!(
+        err.contains("neither a socket name nor an absolute path"),
+        "{err}"
+    );
+    let err = parse(&[named[0], named[1], named[2], "ui-drive-1"])
+        .plan(None, there)
+        .unwrap_err();
+    assert!(err.contains("XDG_RUNTIME_DIR is not set"), "{err}");
+    // Reading a script needs no display and starts nothing.
+    assert_eq!(plan(&["--script", "tour.json", "--check"]), Ok(Plan::Check));
+
+    // Flags that belong to a hold are refused elsewhere, check or not.
+    for flag in ["--fleet", "--keep-boot-terminal", "--no-input-injection"] {
+        for rest in [&["--wayland-display", "ui-drive-1"][..], &["--check"]] {
+            let argv: Vec<&str> = ["--script", "tour.json", flag]
+                .into_iter()
+                .chain(rest.iter().copied())
+                .collect();
+            let err = plan(&argv).expect_err(flag);
+            assert!(err.contains("go with --hold"), "{argv:?}: {err}");
+        }
+    }
+    // What clap itself refuses.
+    for argv in [
+        &[][..],
+        &["--hold", "0"],
+        &["--hold", "3601"],
+        &["--hold", "5", "--script", "tour.json"],
+        &["--hold", "5", "--check"],
+        &["--script"],
+    ] {
+        assert!(
+            Args::try_parse_from(std::iter::once("ui_drive").chain(argv.iter().copied())).is_err(),
+            "{argv:?}"
+        );
+    }
+    // The defaults, and that nothing here reads a display from anywhere else.
+    let args = parse(&["--script", "tour.json", "--wayland-display", "ui-drive-1"]);
+    assert_eq!(args.script.as_deref(), Some(Path::new("tour.json")));
+    assert_eq!(
+        (args.hold, args.deadline_secs, args.check),
+        (None, 150, false)
+    );
+    assert!(args.out.is_none() && args.stage_bin.is_none());
+    assert!(!args.fleet && !args.keep_boot_terminal && !args.no_input_injection);
+    assert_eq!(args.wayland_display.as_deref(), Some("ui-drive-1"));
+    // Stage is given that display and loses every other way to one.
+    for var in ["DISPLAY", "WAYLAND_SOCKET"] {
+        assert!(
+            STAGE_ENV_REMOVED.contains(&var),
+            "{var} must not reach Stage"
+        );
+    }
+    assert!(
+        !STAGE_ENV_REMOVED.contains(&"WAYLAND_DISPLAY")
+            && !STAGE_ENV_REMOVED.contains(&"XDG_RUNTIME_DIR"),
+        "the named display is set, and its socket's directory is needed to reach it"
+    );
+}
