@@ -126,9 +126,8 @@ impl StageApp {
     pub(in crate::app) fn install_output_hud_layers_with_dock(
         &mut self,
         output_id: OutputId,
-        mut dock_ctrl: DockController,
+        dock_ctrl: DockController,
     ) {
-        dock_ctrl.set_row_style(crate::dock::dock_row_style_from_env());
         let dock_surface = self.alloc_surface_id();
         let minimap_surface = self.alloc_surface_id();
         let viewport_w = self
@@ -310,6 +309,7 @@ impl StageApp {
                 | DockAction::ToggleMinimap
                 | DockAction::ToggleHiddenTerminals
                 | DockAction::CycleGroupSort
+                | DockAction::CycleRowStyle
                 | DockAction::ContextMenu(_) => {}
                 DockAction::ToggleLiveApp(_)
                 | DockAction::ToggleKeepLiveApp(_)
@@ -535,7 +535,7 @@ impl StageApp {
             minimap_visible: dock_cfg.minimap_visible,
             show_hidden_terminals: dock_cfg.show_hidden_terminals,
             group_sort: dock_cfg.group_sort,
-            row_style: dock.map_or_else(Default::default, DockController::row_style),
+            row_style: dock_cfg.row_style,
             hovered: dock.and_then(DockController::hovered).map(str::to_owned),
             active_tab: dock.map_or(DockTab::Workspace, DockController::active_tab),
             moving: dock.is_some_and(DockController::is_moving),
@@ -685,7 +685,7 @@ impl StageApp {
             show_hidden_terminals: dock_cfg.show_hidden_terminals,
             hidden_terminal_count,
             group_sort_label: dock_cfg.group_sort.label().to_owned(),
-            row_style: dock.map_or_else(Default::default, DockController::row_style),
+            row_style: dock_cfg.row_style,
             hovered: dock.and_then(DockController::hovered).map(str::to_owned),
             traffic_light_inset: self.dock_traffic_light_inset(output_id, dock_cfg),
             moving: dock.is_some_and(DockController::is_moving),

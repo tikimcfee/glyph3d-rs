@@ -76,7 +76,8 @@ fn full_file() -> Value {
             "collapsed": true,
             "minimap_visible": false,
             "show_hidden_terminals": true,
-            "group_sort": "active"
+            "group_sort": "active",
+            "row_style": "two-line"
         },
         "palette": {
             "width": 620.0,
@@ -170,6 +171,7 @@ fn full_expected() -> StageLiveConfig {
     d.minimap_visible = false;
     d.show_hidden_terminals = true;
     d.group_sort = crate::dock::DockGroupSort::Active;
+    d.row_style = glyph_ui::DockRowStyle::TwoLine;
     c.palette.width = 620.0;
     c.palette.height = 640.0;
     c.terminal.macos_option_as_alt = MacosOptionAsAlt::Left;

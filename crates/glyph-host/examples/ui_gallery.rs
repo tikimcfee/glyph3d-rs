@@ -106,8 +106,8 @@ struct Args {
     /// The theme's font size in logical pixels (`theme.font_px`); the preset's own when absent.
     #[arg(long)]
     font_px: Option<f32>,
-    /// How the dock draws its rows: classic, compact, two-line or adaptive.
-    #[arg(long, default_value = "classic")]
+    /// How the dock draws its rows: cards, two-line, adaptive, compact or classic.
+    #[arg(long, default_value = "cards")]
     dock_rows: String,
     /// A name for this variant, appended to file names (letters, digits, `.`, `_`, `-`).
     #[arg(long)]

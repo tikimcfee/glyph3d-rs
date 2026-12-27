@@ -480,3 +480,84 @@ fn dock_and_minimap_caches_reuse_arc_when_unchanged_and_invalidate_on_mutation()
     let b6 = app.build_hud_for_output(out_id, None);
     assert!(!Arc::ptr_eq(&m3, &find_layer(&b6, ids.minimap)));
 }
+
+#[test]
+fn dock_cycle_row_style_persists_to_stage_json_and_invalidates_dock_cache() {
+    use glyph_port::MouseButton;
+    use glyph_ui::DockRowStyle;
+
+    let dir = private_dir("dock-cycle-row-style");
+    let config_path = dir.0.join("stage.json");
+    std::fs::write(&config_path, br#"{"wm":{"gap":6.0}}"#).unwrap();
+    let mut app = test_app(&dir.0);
+    let out_id = *app.wm.outputs.keys().next().expect("output");
+    app.install_output_hud_layers(out_id);
+    app.booted = true;
+    app.apply_watched_config_text(br#"{"wm":{"gap":6.0}}"#, true);
+
+    // Seed a group so the `GROUPS` header (with `dock:cycle_row_style`) renders.
+    let local = app.terms.local.clone();
+    app.terms.set_snapshot_for_test(Snapshot {
+        version: 1,
+        namespaces: [(local, NsState::Live(vec![fake_term("t1")]))]
+            .into_iter()
+            .collect(),
+    });
+    assert_eq!(app.dock_config_for(out_id).row_style, DockRowStyle::Cards);
+
+    let dock_id = app.outputs[&out_id].hud.dock;
+    let get_dock_layer = |app: &mut StageApp| {
+        app.build_hud_for_output(out_id, None)
+            .into_iter()
+            .find(|(id, _, _)| *id == dock_id)
+            .expect("dock layer")
+    };
+
+    let (_, dock_rect, dl_before) = get_dock_layer(&mut app);
+    assert!(all_texts(&dl_before).any(|t| t.text == "Cards"));
+    let hb = dl_before
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:cycle_row_style")
+        .expect("missing dock:cycle_row_style");
+    let pt = Vec2::new(
+        dock_rect.x + hb.rect[0] + hb.rect[2] * 0.5,
+        dock_rect.y + hb.rect[1] + hb.rect[3] * 0.5,
+    );
+
+    let ev = app.dock_for_mut(out_id).unwrap().on_mouse_press(
+        out_id,
+        pt,
+        (1440.0, 900.0),
+        Some(dock_rect),
+        Some(&dl_before),
+        MouseButton::Left,
+    );
+    let _ = app
+        .dock_for_mut(out_id)
+        .unwrap()
+        .on_mouse_release(MouseButton::Left);
+    assert!(ev.consumed && ev.config_mutated && ev.config_committed);
+    assert_eq!(ev.actions, vec![DockAction::CycleRowStyle]);
+
+    app.apply_dock_actions(
+        None,
+        out_id,
+        ev.actions,
+        ev.config_mutated,
+        ev.config_committed,
+    );
+    assert_eq!(app.dock_config_for(out_id).row_style, DockRowStyle::TwoLine);
+    assert_eq!(app.live_config.dock.row_style, DockRowStyle::TwoLine);
+
+    // Persisted cleanly in `stage.json` under `dock.row_style` without clobbering `wm.gap`.
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(saved["dock"]["row_style"], "two-line");
+    assert_eq!(saved["wm"]["gap"], 6.0);
+
+    // Dock cache invalidates and the header pill reflects the new style label `"2-line"`.
+    let (_, _, dl_after) = get_dock_layer(&mut app);
+    assert!(!Arc::ptr_eq(&dl_before, &dl_after));
+    assert!(all_texts(&dl_after).any(|t| t.text == "2-line"));
+}

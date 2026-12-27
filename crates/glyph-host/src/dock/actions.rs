@@ -28,6 +28,9 @@ pub enum DockAction {
     ToggleHiddenTerminals,
     /// Cycle the `GROUPS` tree sort mode (`Host -> Active -> Name`, `dock:cycle_group_sort`).
     CycleGroupSort,
+    /// Cycle the dock row style (`Cards -> 2-line -> Adapt -> Compact -> Classic`,
+    /// `dock:cycle_row_style`).
+    CycleRowStyle,
     /// Two-step stop of a whole group.
     StopGroup(String),
     ToggleCollapse,
@@ -71,6 +74,7 @@ pub fn parse_dock_hit_action(hit_id: &str) -> Option<DockAction> {
         "dock:toggle_settings" => return Some(DockAction::Host(HostKeyCommand::ToggleSettings)),
         "dock:toggle_hidden_terminals" => return Some(DockAction::ToggleHiddenTerminals),
         "dock:cycle_group_sort" => return Some(DockAction::CycleGroupSort),
+        "dock:cycle_row_style" => return Some(DockAction::CycleRowStyle),
         "dock:spawn_terminal" => return Some(DockAction::Host(HostKeyCommand::SpawnTerminal)),
         "dock:spawn_agent" => {
             return Some(DockAction::Host(HostKeyCommand::OpenSpawnModal {

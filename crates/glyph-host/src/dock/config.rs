@@ -15,31 +15,6 @@ pub const DOCK_MAX_VIEWPORT_FRACTION: f32 = 0.45;
 /// Pointer drag distance (logical px) before a header press becomes a Left <-> Right move drag.
 pub const DOCK_MOVE_DEADZONE_PX: f32 = 6.0;
 
-/// The environment variable that picks the dock's row style for a Stage process:
-/// `classic` (the default), `compact`, `two-line` or `adaptive`.
-pub const DOCK_ROWS_ENV: &str = "GLYPH_STAGE_DOCK_ROWS";
-
-/// The row style [`DOCK_ROWS_ENV`] names, read once; the classic rows when it is unset or
-/// names none. Not a stage.json key yet: the quiet styles are being compared, and a key
-/// brings a Settings row with it.
-#[must_use]
-pub fn dock_row_style_from_env() -> DockRowStyle {
-    static STYLE: std::sync::OnceLock<DockRowStyle> = std::sync::OnceLock::new();
-    *STYLE.get_or_init(|| {
-        let raw = std::env::var(DOCK_ROWS_ENV).unwrap_or_default();
-        if raw.trim().is_empty() {
-            return DockRowStyle::default();
-        }
-        DockRowStyle::parse(&raw).unwrap_or_else(|| {
-            tracing::warn!(
-                target: "glyph_host::dock",
-                "{DOCK_ROWS_ENV}={raw:?} names no row style; using the classic rows"
-            );
-            DockRowStyle::default()
-        })
-    })
-}
-
 /// Sorting mode for the Stage dock sidebar's Machine -> Group -> Terminal tree.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DockGroupSort {
@@ -132,6 +107,10 @@ pub struct DockConfig {
     /// Ordering mode for machines, groups, and terminals in the dock `GROUPS` tree.
     #[serde(default)]
     pub group_sort: DockGroupSort,
+    /// Visual row style for the dock sidebar lists (`cards`, `two-line`, `adaptive`, `compact`,
+    /// `classic`).
+    #[serde(default)]
+    pub row_style: DockRowStyle,
 }
 
 impl Default for DockConfig {
@@ -143,6 +122,7 @@ impl Default for DockConfig {
             minimap_visible: true,
             show_hidden_terminals: false,
             group_sort: DockGroupSort::Host,
+            row_style: DockRowStyle::default(),
         }
     }
 }

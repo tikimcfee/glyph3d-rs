@@ -2,7 +2,7 @@
 //! a cursor that moves down it.
 
 use super::{DockSide, DockSidebarModel, DockTab, DOCK_RESIZE_EDGE_PX};
-use crate::draw::{text_y_centered, UiCanvas};
+use crate::draw::{intersect_rects, text_y_centered, UiCanvas};
 use crate::layout::clean_non_neg;
 use crate::theme::{Color, ThemeTokens};
 
@@ -70,6 +70,8 @@ pub(super) struct Painter<'a> {
     pub small_px: f32,
     pub caption_px: f32,
     pub caption_h: f32,
+    /// Active hardware-clipped scroll viewport, used to cull off-viewport child draws cleanly.
+    clip_vp: Option<[f32; 4]>,
 }
 
 impl<'a> Painter<'a> {
@@ -125,28 +127,38 @@ impl<'a> Painter<'a> {
             small_px: (font_px - 1.5).max(8.0),
             caption_px,
             caption_h: caption_px + 4.0,
+            clip_vp: None,
         }
     }
 
     /// Open a hardware-clipped scroll viewport so subsequent boxes/texts route into `UiClipRegion`
     /// and hit boxes are clipped strictly to `rect`.
     pub fn begin_clip(&mut self, rect: [f32; 4], est_rows: usize) {
+        self.clip_vp = Some(rect);
         self.canvas.begin_clip(rect, est_rows * 4, est_rows * 4);
     }
 
     /// Finish the active scroll viewport and push it to `dl.clips` when non-empty.
     pub fn end_clip(&mut self) {
+        self.clip_vp = None;
         self.canvas.end_clip();
     }
 
     /// Clip `rect` against canvas bounds when unclipped, or preserve full widget geometry inside
-    /// an active [`UiClipRegion`] so GPU scissor clips rounded borders cleanly.
+    /// an active [`UiClipRegion`] while culling rects completely outside the clip viewport.
     pub fn clip_rect(&self, rect: [f32; 4]) -> Option<[f32; 4]> {
-        self.canvas.clip(rect)
+        let r = self.canvas.clip(rect)?;
+        if let Some(vp) = self.clip_vp {
+            intersect_rects(r, vp)?;
+        }
+        Some(r)
     }
 
     /// Draw a box and return its rect, or `None` when empty/out of bounds.
     pub fn boxed(&mut self, rect: [f32; 4], style: BoxStyle) -> Option<[f32; 4]> {
+        if let Some(vp) = self.clip_vp {
+            intersect_rects(rect, vp)?;
+        }
         self.canvas.boxed(
             rect,
             style.fill,
@@ -167,6 +179,22 @@ impl<'a> Painter<'a> {
         max_width: f32,
         style: TextStyle,
     ) {
+        let text: String = text.into();
+        if text.is_empty() {
+            return;
+        }
+        if let Some(vp) = self.clip_vp {
+            let adv = self.theme.text_width(&text, style.px);
+            let box_w = if max_width > 0.0 {
+                adv.min(max_width)
+            } else {
+                adv
+            };
+            let text_rect = [pos[0], pos[1], box_w.max(1e-3), style.px];
+            if intersect_rects(text_rect, vp).is_none() {
+                return;
+            }
+        }
         self.canvas
             .text(pos, text, style.color, style.px, max_width, style.z);
     }

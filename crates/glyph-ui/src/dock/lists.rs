@@ -324,7 +324,8 @@ impl Painter<'_> {
         }
     }
 
-    /// `GROUPS` heading on the left with compact borderless Sort + Hidden toggle pills on the right.
+    /// `GROUPS` heading on the left with compact borderless Row Style + Sort + Hidden toggle pills
+    /// on the right.
     fn groups_header(&mut self) {
         let t = self.theme;
         let model = self.model;
@@ -344,6 +345,7 @@ impl Painter<'_> {
             } else {
                 sort_raw
             };
+            let style_label = model.row_style.short_label();
             let active = model.show_hidden_terminals;
             let hidden_pad = if active { (8.0, 5.0) } else { (5.0, 5.0) };
             let hidden_pad_sum = hidden_pad.0 + hidden_pad.1;
@@ -352,12 +354,26 @@ impl Painter<'_> {
             } else {
                 6
             };
+            let compact_hidden_cols = if model.hidden_terminal_count > 0 {
+                4 + decimal_digits(model.hidden_terminal_count)
+            } else {
+                3
+            };
             let full_hidden_w =
                 self.theme.cols_width(full_hidden_cols, self.caption_px) + hidden_pad_sum;
+            let compact_hidden_w =
+                self.theme.cols_width(compact_hidden_cols, self.caption_px) + hidden_pad_sum;
             let sort_w_ideal = self.theme.text_width(sort_label, self.caption_px) + 10.0;
+            let style_w_ideal = self.theme.text_width(style_label, self.caption_px) + 10.0;
             let pill_gap = 4.0;
 
-            let use_full_hidden = full_hidden_w + pill_gap + sort_w_ideal <= avail;
+            let all_three_full =
+                full_hidden_w + pill_gap + sort_w_ideal + pill_gap + style_w_ideal <= avail;
+            let all_three_compact =
+                compact_hidden_w + pill_gap + sort_w_ideal + pill_gap + style_w_ideal <= avail;
+            let two_full = full_hidden_w + pill_gap + sort_w_ideal <= avail;
+
+            let use_full_hidden = all_three_full || (!all_three_compact && two_full);
             let hidden_owned = if model.hidden_terminal_count > 0 {
                 let prefix = if use_full_hidden { "Hidden " } else { "Hid " };
                 Some(join_prefix_u64(prefix, model.hidden_terminal_count as u64))
@@ -371,20 +387,12 @@ impl Painter<'_> {
             let (mut hidden_w, mut sort_w) = if use_full_hidden {
                 (full_hidden_w, sort_w_ideal)
             } else {
-                let compact_cols = if model.hidden_terminal_count > 0 {
-                    4 + decimal_digits(model.hidden_terminal_count)
-                } else {
-                    3
-                };
-                (
-                    self.theme.cols_width(compact_cols, self.caption_px) + hidden_pad_sum,
-                    sort_w_ideal,
-                )
+                (compact_hidden_w, sort_w_ideal)
             };
 
-            let combined = hidden_w + pill_gap + sort_w;
-            if combined > avail && avail > pill_gap + 24.0 {
-                let scale = (avail - pill_gap) / (hidden_w + sort_w);
+            let combined_two = hidden_w + pill_gap + sort_w;
+            if combined_two > avail && avail > pill_gap + 24.0 {
+                let scale = (avail - pill_gap) / combined_two;
                 hidden_w = (hidden_w * scale).max(20.0);
                 sort_w = (avail - pill_gap - hidden_w).max(16.0);
             } else {
@@ -427,7 +435,7 @@ impl Painter<'_> {
             if sort_right - min_left >= 18.0 {
                 let sw = sort_w.min(sort_right - min_left);
                 let sort_x = sort_right - sw;
-                let sort_look = (
+                let quiet_pill_look = (
                     Ink {
                         fill: t.bg_raised.with_alpha(0.50),
                         border: Color([0.0; 4]),
@@ -440,8 +448,25 @@ impl Painter<'_> {
                     "dock:cycle_group_sort",
                     (sort_label, self.caption_px),
                     (4.0, 4.0),
-                    sort_look,
+                    quiet_pill_look,
                 );
+
+                // Compact 1-click row-style toggle pill (`Cards` / `2-line` / `Adapt` /
+                // `Compact` / `Classic`) sits left of `Host` and omits cleanly on ultra-narrow
+                // docks so neither text nor pills collide.
+                let style_right = sort_x - pill_gap;
+                let style_avail = style_right - min_left;
+                if style_avail >= 28.0 {
+                    let stw = style_w_ideal.min(style_avail);
+                    let style_x = style_right - stw;
+                    self.pill(
+                        [style_x, self.y, stw, GROUPS_HEADER_H],
+                        "dock:cycle_row_style",
+                        (style_label, self.caption_px),
+                        (4.0, 4.0),
+                        quiet_pill_look,
+                    );
+                }
             }
         }
 
@@ -1066,15 +1091,26 @@ impl Painter<'_> {
     pub(super) fn row_box(
         &mut self,
         rect: [f32; 4],
+        look: (Color, Color, f32),
+        armed: f32,
+    ) -> Option<[f32; 4]> {
+        self.row_box_with_radius(rect, look, armed, self.theme.radius_sm)
+    }
+
+    /// Like [`Self::row_box`], using an explicit corner `radius` (e.g. raised `Cards` rows).
+    pub(super) fn row_box_with_radius(
+        &mut self,
+        rect: [f32; 4],
         (fill, border, border_width): (Color, Color, f32),
         armed: f32,
+        radius: f32,
     ) -> Option<[f32; 4]> {
         let r = if fill.0[3] > 0.0 || (border_width > 0.0 && border.0[3] > 0.0) {
             let style = BoxStyle {
                 fill,
                 border,
                 border_width,
-                radius: self.theme.radius_sm,
+                radius,
                 z: 0.1,
             };
             self.boxed(rect, style)?

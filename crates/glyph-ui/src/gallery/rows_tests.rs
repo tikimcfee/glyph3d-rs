@@ -50,6 +50,17 @@ fn hex(color: Color) -> String {
 
 #[test]
 fn row_style_names_parse_back_and_serialize_as_they_are_named() {
+    assert_eq!(DockRowStyle::default(), DockRowStyle::Cards);
+    assert_eq!(
+        DockRowStyle::ALL,
+        [
+            DockRowStyle::Cards,
+            DockRowStyle::TwoLine,
+            DockRowStyle::Adaptive,
+            DockRowStyle::Compact,
+            DockRowStyle::Classic,
+        ]
+    );
     for style in DockRowStyle::ALL {
         assert_eq!(DockRowStyle::parse(style.as_str()), Some(style));
         let json = serde_json::to_string(&style).expect("serializes");
@@ -58,19 +69,47 @@ fn row_style_names_parse_back_and_serialize_as_they_are_named() {
             serde_json::from_str::<DockRowStyle>(&json).ok(),
             Some(style)
         );
+        assert!(!style.short_label().is_empty());
     }
+    assert_eq!(DockRowStyle::parse("CARDS"), Some(DockRowStyle::Cards));
     assert_eq!(
         DockRowStyle::parse(" Two_Line "),
         Some(DockRowStyle::TwoLine)
     );
     assert_eq!(DockRowStyle::parse("ledger"), None);
-    assert_eq!(DockRowStyle::default(), DockRowStyle::Classic);
+
+    // 1-click density cycle visits every style in order and wraps back to `Cards`.
+    let mut cur = DockRowStyle::Cards;
+    let mut visited = Vec::new();
+    for _ in 0..DockRowStyle::ALL.len() {
+        visited.push((cur, cur.short_label()));
+        cur = cur.next();
+    }
+    assert_eq!(cur, DockRowStyle::Cards);
+    assert_eq!(
+        visited,
+        [
+            (DockRowStyle::Cards, "Cards"),
+            (DockRowStyle::TwoLine, "2-line"),
+            (DockRowStyle::Adaptive, "Adapt"),
+            (DockRowStyle::Compact, "Compact"),
+            (DockRowStyle::Classic, "Classic"),
+        ]
+    );
 }
 
 #[test]
 fn rows_are_as_tall_as_their_style_says() {
     let heights = |style| {
-        let rep = rows(style, GalleryScene::DockWorkspace);
+        // Tall viewport so even 48 px `Cards` show all 8 fixture terminals without scrolling.
+        let rep = report(
+            &build_scene(
+                GalleryScene::DockWorkspace,
+                (1440.0, 1400.0),
+                &dark().with_dock_rows(style),
+            ),
+            &AuditConfig::strict(),
+        );
         let h = |id: &str| rep.hit_rect("dock", id).expect("a row")[3];
         (
             AGENTS.map(|k| row_rect(&rep, k)[3]),
@@ -79,6 +118,10 @@ fn rows_are_as_tall_as_their_style_says() {
             h("dock:machine:workstation"),
         )
     };
+    assert_eq!(
+        heights(DockRowStyle::Cards),
+        ([48.0; 4], [48.0; 4], 24.0, 26.0)
+    );
     assert_eq!(
         heights(DockRowStyle::Compact),
         ([26.0; 4], [26.0; 4], 24.0, 26.0)
@@ -96,6 +139,10 @@ fn rows_are_as_tall_as_their_style_says() {
         heights(DockRowStyle::Classic),
         ([24.0; 4], [24.0; 4], 24.0, 24.0)
     );
+    // `OTHER WINDOWS` rows are also 48 px cards in `Cards` mode.
+    let cards_rep = rows(DockRowStyle::Cards, GalleryScene::DockWorkspace);
+    assert_eq!(cards_rep.hit_rect("dock", "dock:win:41").unwrap()[3], 48.0);
+    assert_eq!(cards_rep.hit_rect("dock", "dock:win:42").unwrap()[3], 48.0);
 }
 
 #[test]
@@ -290,7 +337,12 @@ fn a_rows_button_is_there_only_while_it_is_hovered_or_selected() {
 
 #[test]
 fn hovering_a_row_changes_that_row_and_no_title() {
-    for style in QUIET {
+    for style in [
+        DockRowStyle::Cards,
+        DockRowStyle::Compact,
+        DockRowStyle::TwoLine,
+        DockRowStyle::Adaptive,
+    ] {
         let still = rows(style, GalleryScene::DockWorkspace);
         let hover = rows(style, GalleryScene::DockWorkspaceHover);
         let (a, b) = (layer(&still, "dock"), layer(&hover, "dock"));
@@ -325,7 +377,13 @@ fn hovering_a_row_changes_that_row_and_no_title() {
         assert!(!texts_on(a, row).iter().any(|t| t.text == "×"));
     }
     // The classic rows do not draw hover: the two scenes are one picture.
-    let frame = |scene| build_scene(scene, SIZES[1], &dark());
+    let frame = |scene| {
+        build_scene(
+            scene,
+            SIZES[1],
+            &dark().with_dock_rows(DockRowStyle::Classic),
+        )
+    };
     assert_eq!(
         frame(GalleryScene::DockWorkspace).layers[0].draw_list,
         frame(GalleryScene::DockWorkspaceHover).layers[0].draw_list
@@ -533,4 +591,198 @@ fn a_meta_line_keeps_the_state_and_gives_up_the_cwd_then_the_harness() {
         meta_words(480.0, long),
         ["running", long, "…/services/api-gateway"]
     );
+}
+
+#[test]
+fn cards_render_raised_boxes_kind_tiles_inline_status_chips_and_no_rail_or_pills() {
+    let theme = dark().theme;
+    // Use a tall viewport so every fixture card (including buildbox) is visible unclipped.
+    let frame = build_scene(
+        GalleryScene::DockWorkspaceHover,
+        (1440.0, 1400.0),
+        &dark().with_dock_rows(DockRowStyle::Cards),
+    );
+    let rep = report(&frame, &AuditConfig::strict());
+    assert_eq!(rep.audit.total, 0, "{:#?}", rep.audit.findings);
+    let dock = layer(&rep, "dock");
+
+    // Zero legacy status pills anywhere in `Cards` mode.
+    for pill in ["RUN", "WAIT", "IDLE", "ERROR", "cedar: IDLE"] {
+        assert!(
+            !dock.texts.iter().any(|t| t.text == pill),
+            "unexpected pill {pill}"
+        );
+    }
+
+    // Check 6 px card gap in `OTHER WINDOWS` and `GROUPS`.
+    let w1 = rep.hit_rect("dock", "dock:win:41").expect("app card");
+    let w2 = rep.hit_rect("dock", "dock:win:42").expect("repo card");
+    assert!((w2[1] - (w1[1] + w1[3]) - 6.0).abs() < 0.01);
+
+    let mut list: Vec<[f32; 4]> = dock
+        .hit_boxes
+        .iter()
+        .filter(|h| {
+            ["dock:machine:", "dock:group:", "dock:attach:"]
+                .iter()
+                .any(|p| h.id.starts_with(p))
+        })
+        .map(|h| h.rect)
+        .collect();
+    list.sort_by(|a, b| a[1].total_cmp(&b[1]));
+    let machines: BTreeSet<u32> = dock
+        .hit_boxes
+        .iter()
+        .filter(|h| h.id.starts_with("dock:machine:"))
+        .map(|h| h.rect[1] as u32)
+        .collect();
+    for pair in list.windows(2) {
+        let gap = pair[1][1] - (pair[0][1] + pair[0][3]);
+        let wanted = if machines.contains(&(pair[1][1] as u32)) {
+            15.0
+        } else {
+            6.0
+        };
+        assert!((gap - wanted).abs() < 0.01, "cards gap {gap} != {wanted}");
+    }
+
+    // Every card has a 26×26 left kind tile with the right glyph and ZERO 2 px left rail.
+    for (id, expected_glyph) in [
+        ("dock:win:41", "▣"),
+        ("dock:win:42", "⑂"),
+        ("dock:attach:default/1", ">_"),
+        ("dock:attach:default/2", ">_"),
+        ("dock:attach:agents/4", "◆"),
+        ("dock:attach:agents/5", "◆"),
+        ("dock:attach:agents/6", "◆"),
+        ("dock:attach:agents/7", "◆"),
+    ] {
+        let card = rep
+            .hit_rect("dock", id)
+            .unwrap_or_else(|| panic!("missing {id}"));
+        let on = boxes_on(dock, card);
+        assert!(
+            !on.iter().any(|b| (b.rect[2] - 2.0).abs() < 0.01),
+            "{id} must not have a left rail in Cards mode"
+        );
+        let tile = on
+            .iter()
+            .find(|b| (b.rect[2] - 26.0).abs() < 0.01 && (b.rect[3] - 26.0).abs() < 0.01)
+            .unwrap_or_else(|| panic!("{id} missing 26x26 kind tile"));
+        assert!((tile.rect[0] - (card[0] + 8.0)).abs() < 0.01, "{id} tile x");
+        assert!(
+            texts_on(dock, card)
+                .iter()
+                .any(|t| t.text == expected_glyph),
+            "{id} missing glyph {expected_glyph}"
+        );
+    }
+
+    // Card fill states: default (`bg_raised @ 0.42`), hovered (`bg_raised @ 0.75`),
+    // selected (`bg_selected @ 0.60`), urgent (`border_urgent` tint).
+    let card_fill = |id: &str| {
+        let r = rep.hit_rect("dock", id).unwrap();
+        boxes_on(dock, r)
+            .into_iter()
+            .find(|b| b.rect == r)
+            .expect("card box")
+            .fill
+            .clone()
+    };
+    assert_eq!(
+        card_fill("dock:attach:default/2"),
+        hex(theme.bg_raised.with_alpha(0.42))
+    );
+    assert_eq!(
+        card_fill("dock:attach:agents/6"),
+        hex(theme.bg_raised.with_alpha(0.75))
+    );
+    assert_eq!(
+        card_fill("dock:attach:default/1"),
+        hex(theme.bg_selected.with_alpha(0.60))
+    );
+    assert!(
+        card_fill("dock:attach:agents/5").starts_with(&hex(theme.border_urgent.with_alpha(1.0)))
+    );
+
+    // Agent cards render an inline tinted status chip (`running`, `waiting`, `idle`, `error`).
+    for (key, state) in AGENTS.into_iter().zip([
+        DockAgentState::Running,
+        DockAgentState::Waiting,
+        DockAgentState::Idle,
+        DockAgentState::Error,
+    ]) {
+        let card = row_rect(&rep, key);
+        let word = texts_on(dock, card)
+            .into_iter()
+            .find(|t| t.text == state.word())
+            .unwrap_or_else(|| panic!("{key} missing inline status chip {}", state.word()));
+        assert_eq!(word.color, hex(state.color(&theme)), "{key} chip color");
+        let chip_bg = hex(state.color(&theme).with_alpha(0.18));
+        assert!(
+            boxes_on(dock, card).iter().any(|b| b.fill == chip_bg),
+            "{key} missing tinted chip background {chip_bg}"
+        );
+    }
+}
+
+#[test]
+fn cards_pass_strict_audit_across_all_theme_presets_sizes_and_dock_widths() {
+    for preset in &THEME_PRESETS {
+        let look = GalleryLook::from_preset(preset).with_dock_rows(DockRowStyle::Cards);
+        for viewport in SIZES {
+            for scene in [
+                GalleryScene::DockWorkspace,
+                GalleryScene::DockWorkspaceHover,
+                GalleryScene::DockApps,
+            ] {
+                let frame = build_scene(scene, viewport, &look);
+                let found = audit(&frame, &AuditConfig::strict());
+                assert_eq!(
+                    found.total,
+                    0,
+                    "{} {} {viewport:?}: {:#?}",
+                    scene.name(),
+                    preset.name,
+                    found.findings
+                );
+            }
+        }
+        // Sweep dock widths from minimum (180 px) to maximum (480 px) for all 5 row styles.
+        let theme = (preset.build_tokens)();
+        let cfg = AuditConfig::strict().for_theme(&theme);
+        let mut warnings = Vec::new();
+        for style in DockRowStyle::ALL {
+            let model = DockSidebarModel {
+                row_style: style,
+                ..fixtures::dock_workspace_hover_model()
+            };
+            for width in [180.0, 200.0, 240.0, 320.0, 480.0] {
+                let dl = build_dock_sidebar(&model, (width, 640.0), &theme);
+                warnings.clear();
+                crate::audit::audit_draw_list(&dl, &cfg, &mut warnings);
+                assert!(
+                    warnings.is_empty(),
+                    "{} {} width {width}: {warnings:#?}",
+                    preset.name,
+                    style.as_str()
+                );
+                if width >= 240.0 {
+                    assert!(
+                        dl.hit_boxes.iter().any(|h| h.id == "dock:cycle_row_style"),
+                        "{} {} width {width}: missing dock:cycle_row_style",
+                        preset.name,
+                        style.as_str()
+                    );
+                    assert!(
+                        dl.texts.iter().any(|t| t.text == style.short_label()),
+                        "{} {} width {width}: missing label {}",
+                        preset.name,
+                        style.as_str(),
+                        style.short_label()
+                    );
+                }
+            }
+        }
+    }
 }

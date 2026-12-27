@@ -89,36 +89,71 @@ pub struct DockSurfaceEntry {
 
 /// How the dock draws the rows of its lists.
 ///
-/// `Classic` is the boxed one-line row with status pills. The other three are the quiet rows:
-/// no box around a row (a fill only when it is hovered, selected, urgent or armed), a left rail
-/// only for a state worth seeing or the selected row, close and kill buttons only on the
-/// hovered or selected row, and no pills.
+/// `Cards` (the default) draws each row as a raised 48 px card with a left kind tile and inline
+/// status chip. `TwoLine`, `Adaptive` and `Compact` are the quiet borderless rows (no box around
+/// a resting row, a left rail for a state worth seeing or selection, hover-revealed buttons, and
+/// no pills). `Classic` is the legacy boxed one-line row with right-side status pills.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DockRowStyle {
+    /// Raised 48 px cards with a 26×26 state-tinted kind tile and inline status chip.
     #[default]
-    Classic,
-    /// One line: a state dot in its own column, the title, and at the right the state word
-    /// while the row is busy, else its cwd.
-    Compact,
+    Cards,
     /// Two lines: the title, and under it `state · harness · cwd` in the caption size.
     TwoLine,
     /// Agents get the two-line row, plain terminals the compact one.
     Adaptive,
+    /// One line: a state dot in its own column, the title, and at the right the state word
+    /// while the row is busy, else its cwd.
+    Compact,
+    /// Legacy boxed one-line rows with right-side status pills.
+    Classic,
 }
 
 impl DockRowStyle {
-    /// Every style, the default first.
-    pub const ALL: [Self; 4] = [Self::Classic, Self::Compact, Self::TwoLine, Self::Adaptive];
+    /// Every style, the default first, in cycle order.
+    pub const ALL: [Self; 5] = [
+        Self::Cards,
+        Self::TwoLine,
+        Self::Adaptive,
+        Self::Compact,
+        Self::Classic,
+    ];
 
-    /// Canonical name (`classic`, `compact`, `two-line`, `adaptive`).
+    /// Canonical name (`cards`, `two-line`, `adaptive`, `compact`, `classic`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Classic => "classic",
-            Self::Compact => "compact",
+            Self::Cards => "cards",
             Self::TwoLine => "two-line",
             Self::Adaptive => "adaptive",
+            Self::Compact => "compact",
+            Self::Classic => "classic",
+        }
+    }
+
+    /// Next style in the 1-click collapse/density cycle
+    /// (`Cards -> TwoLine -> Adaptive -> Compact -> Classic -> Cards`).
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Cards => Self::TwoLine,
+            Self::TwoLine => Self::Adaptive,
+            Self::Adaptive => Self::Compact,
+            Self::Compact => Self::Classic,
+            Self::Classic => Self::Cards,
+        }
+    }
+
+    /// Compact display label shown on the `GROUPS` header toggle pill and in Settings.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Cards => "Cards",
+            Self::TwoLine => "2-line",
+            Self::Adaptive => "Adapt",
+            Self::Compact => "Compact",
+            Self::Classic => "Classic",
         }
     }
 
@@ -126,6 +161,7 @@ impl DockRowStyle {
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "cards" => Some(Self::Cards),
             "classic" => Some(Self::Classic),
             "compact" => Some(Self::Compact),
             "two-line" | "twoline" => Some(Self::TwoLine),
@@ -402,7 +438,7 @@ pub struct DockSidebarModel {
     /// Active `GROUPS` sort pill label (`"Host"`, `"Active"`, or `"Name"`; defaults to `"Host"`).
     #[serde(default)]
     pub group_sort_label: String,
-    /// How the lists' rows are drawn ([`DockRowStyle::Classic`] unless set).
+    /// How the lists' rows are drawn ([`DockRowStyle::Cards`] unless set).
     #[serde(default)]
     pub row_style: DockRowStyle,
     /// The hit id under the pointer (`dock:attach:agents/4`, `dock:close:21`...), when it is
@@ -424,9 +460,9 @@ pub struct DockSidebarModel {
 /// - Utility row (`dock:spawn_agent` when `fleet_enabled` else `dock:spawn_terminal`,
 ///   `dock:toggle_palette`, `dock:toggle_settings`)
 /// - Scrollable `OTHER WINDOWS` (auto-hidden when empty) and `GROUPS` lists (`dock:surface_list`,
-///   `dock:win:<id>`, `dock:close:<id>`, `dock:cycle_group_sort`, `dock:toggle_hidden_terminals`,
-///   `dock:machine:<host>`, `dock:spawn_host:<host>`, `dock:group:<group>`,
-///   `dock:spawn_group:<group>`, `dock:stop_group:<group>`)
+///   `dock:win:<id>`, `dock:close:<id>`, `dock:cycle_row_style`, `dock:cycle_group_sort`,
+///   `dock:toggle_hidden_terminals`, `dock:machine:<host>`, `dock:spawn_host:<host>`,
+///   `dock:group:<group>`, `dock:spawn_group:<group>`, `dock:stop_group:<group>`)
 /// - Full-height inner resize edge (`dock:resize_edge`)
 #[must_use]
 pub fn build_dock_sidebar(

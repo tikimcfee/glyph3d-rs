@@ -14,24 +14,26 @@ fn scroll_to_hit(
     theme: &ThemeTokens,
 ) {
     let now = std::time::Instant::now();
-    for _ in 0..32 {
-        let (rect, dl) = win.build_draw_list(viewport, cfg, reg, theme, None);
-        if dl
-            .hit_boxes
-            .iter()
-            .any(|h| h.id == hit_id && h.rect[3] >= 8.0)
-        {
-            return;
+    for delta in [80.0_f32, -80.0_f32] {
+        for _ in 0..32 {
+            let (rect, dl) = win.build_draw_list(viewport, cfg, reg, theme, None);
+            if dl
+                .hit_boxes
+                .iter()
+                .any(|h| h.id == hit_id && h.rect[3] >= 8.0)
+            {
+                return;
+            }
+            let _ = win.handle_scroll(
+                Vec2::new(rect.x + rect.width * 0.65, rect.y + rect.height * 0.5),
+                viewport,
+                VerticalWheel::Pixels(delta),
+                now,
+                cfg,
+                reg,
+                theme,
+            );
         }
-        let _ = win.handle_scroll(
-            Vec2::new(rect.x + rect.width * 0.65, rect.y + rect.height * 0.5),
-            viewport,
-            VerticalWheel::Pixels(80.0),
-            now,
-            cfg,
-            reg,
-            theme,
-        );
     }
 }
 
@@ -575,12 +577,54 @@ fn dock_properties_edit_validate_and_reset_through_settings() {
     cfg = *next;
     assert!(!cfg.dock.minimap_visible);
 
+    // 5. Enum cycle dock.row_style (`Cards -> TwoLine -> Cards`).
+    assert_eq!(cfg.dock.row_style, glyph_ui::DockRowStyle::Cards);
+    let (_, row_next) = click_hit(
+        &mut win,
+        "settings:prop:next:dock.row_style",
+        viewport,
+        &cfg,
+        &reg,
+        &theme,
+    );
+    let SettingsOutcome::ApplyConfig { next, .. } = row_next else {
+        panic!("expected ApplyConfig for dock.row_style next");
+    };
+    cfg = *next;
+    assert_eq!(cfg.dock.row_style, glyph_ui::DockRowStyle::TwoLine);
+    let (_, row_prev) = click_hit(
+        &mut win,
+        "settings:prop:prev:dock.row_style",
+        viewport,
+        &cfg,
+        &reg,
+        &theme,
+    );
+    let SettingsOutcome::ApplyConfig { next, .. } = row_prev else {
+        panic!("expected ApplyConfig for dock.row_style prev");
+    };
+    cfg = *next;
+    assert_eq!(cfg.dock.row_style, glyph_ui::DockRowStyle::Cards);
+    let (_, row_next2) = click_hit(
+        &mut win,
+        "settings:prop:next:dock.row_style",
+        viewport,
+        &cfg,
+        &reg,
+        &theme,
+    );
+    let SettingsOutcome::ApplyConfig { next, .. } = row_next2 else {
+        panic!("expected ApplyConfig for dock.row_style next");
+    };
+    cfg = *next;
+    assert_eq!(cfg.dock.row_style, glyph_ui::DockRowStyle::TwoLine);
+
     // DockController accepts the edited DockConfig verbatim.
     let mut dock = crate::dock::DockController::new(crate::dock::DockConfig::default());
     dock.set_config(cfg.dock.clone());
     assert_eq!(dock.config(), &cfg.dock);
 
-    // Reset Tab restores all 4 DockConfig properties to defaults.
+    // Reset Tab restores all DockConfig properties to defaults (including `Cards`).
     let (_, reset_tab) = click_hit(&mut win, "settings:reset_tab", viewport, &cfg, &reg, &theme);
     let SettingsOutcome::ApplyConfig { next, .. } = reset_tab else {
         panic!("expected ApplyConfig on Behavior reset_tab");
@@ -729,6 +773,7 @@ fn settings_and_dock_roundtrip_stage_config_keybinds_and_palette_shortcuts() {
             minimap_visible: false,
             show_hidden_terminals: true,
             group_sort: crate::dock::DockGroupSort::Active,
+            row_style: glyph_ui::DockRowStyle::TwoLine,
         },
         ..StageLiveConfig::default()
     };
@@ -1019,6 +1064,14 @@ fn primary_modifier_switches_live_persists_and_resets_in_settings() {
 
     // Unrelated setting edit & Save preserve active CLI `--stage-mod` override.
     win.open_tab(SettingsTab::Behavior);
+    scroll_to_hit(
+        &mut win,
+        "settings:prop:inc:dock.width",
+        viewport,
+        &cli_cfg,
+        &cli_reg,
+        &theme,
+    );
     let (_, dock_inc) = click_hit(
         &mut win,
         "settings:prop:inc:dock.width",
@@ -1332,6 +1385,14 @@ fn search_escape_cascade_scroll_reset_utf8_and_blur_work() {
 
     // 4-step Escape cascade:
     // (1) Recording active -> Esc cancels recording only.
+    scroll_to_hit(
+        &mut win,
+        "settings:kb:rec:toggle_dock",
+        viewport,
+        &cfg,
+        &reg,
+        &theme,
+    );
     let _ = click_hit(
         &mut win,
         "settings:kb:rec:toggle_dock",
@@ -1358,6 +1419,14 @@ fn search_escape_cascade_scroll_reset_utf8_and_blur_work() {
     assert!(win.is_open());
 
     // (2) Property text edit active -> Esc cancels edit only.
+    scroll_to_hit(
+        &mut win,
+        "settings:prop:edit:dock.width",
+        viewport,
+        &cfg,
+        &reg,
+        &theme,
+    );
     let _ = click_hit(
         &mut win,
         "settings:prop:edit:dock.width",
@@ -1457,15 +1526,15 @@ fn search_precision_and_transient_recorder_editor_cleanup_regressions() {
     assert!(!win.is_recording());
     assert!(!win.is_editing_text());
 
-    // 3. `"dock"` matches only actual dock items (1 keybind + 6 dock properties = 7),
+    // 3. `"dock"` matches only actual dock items (1 keybind + 7 dock properties = 8),
     // never matching all 38 keybindings or all Behavior properties.
     win.handle_text("dock");
     let m_dock = win.model(&cfg, &reg, None);
     let kb_dock = m_dock.tabs.iter().find(|t| t.id == "keybindings").unwrap();
     let behav_dock = m_dock.tabs.iter().find(|t| t.id == "behavior").unwrap();
     assert_eq!(kb_dock.count, 1);
-    assert_eq!(behav_dock.count, 6);
-    assert_eq!(m_dock.search.match_count, 7);
+    assert_eq!(behav_dock.count, 7);
+    assert_eq!(m_dock.search.match_count, 8);
 
     // Category prefix queries still match their whole category cleanly.
     win.open_tab(SettingsTab::Colors);
@@ -1526,6 +1595,14 @@ fn search_precision_and_transient_recorder_editor_cleanup_regressions() {
         "settings:prop:inc:dock.width",
         "settings:prop:reset:dock.width",
     ] {
+        scroll_to_hit(
+            &mut win,
+            "settings:kb:rec:toggle_dock",
+            viewport,
+            &cfg,
+            &reg,
+            &theme,
+        );
         let _ = click_hit(
             &mut win,
             "settings:kb:rec:toggle_dock",
@@ -1535,6 +1612,7 @@ fn search_precision_and_transient_recorder_editor_cleanup_regressions() {
             &theme,
         );
         assert!(win.is_recording(), "recorder active before {hit_id}");
+        scroll_to_hit(&mut win, hit_id, viewport, &cfg, &reg, &theme);
         let (_, out) = click_hit(&mut win, hit_id, viewport, &cfg, &reg, &theme);
         if let SettingsOutcome::ApplyConfig { next, .. } = out {
             cfg = *next;
@@ -1549,6 +1627,14 @@ fn search_precision_and_transient_recorder_editor_cleanup_regressions() {
         StageModKey::Super,
     );
     reg.set_wm_mod_and_config(reg.wm_mod(), cfg.keybinds.clone());
+    scroll_to_hit(
+        &mut win,
+        "settings:prop:edit:dock.width",
+        viewport,
+        &cfg,
+        &reg,
+        &theme,
+    );
     let _ = click_hit(
         &mut win,
         "settings:prop:edit:dock.width",
@@ -1558,6 +1644,14 @@ fn search_precision_and_transient_recorder_editor_cleanup_regressions() {
         &theme,
     );
     assert!(win.is_editing_text());
+    scroll_to_hit(
+        &mut win,
+        "settings:kb:reset:toggle_dock",
+        viewport,
+        &cfg,
+        &reg,
+        &theme,
+    );
     let _ = click_hit(
         &mut win,
         "settings:kb:reset:toggle_dock",

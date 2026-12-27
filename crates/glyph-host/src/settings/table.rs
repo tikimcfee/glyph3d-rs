@@ -3,7 +3,7 @@
 //! [`Cfg::validate`] and the Settings window both read [`SETTINGS`], so adding a
 //! setting means its config field plus one entry here.
 
-use glyph_ui::{Color, SettingsPropertyValue, ThemeTokens};
+use glyph_ui::{Color, DockRowStyle, SettingsPropertyValue, ThemeTokens};
 use glyph_wm::{Centering, NavigationMode};
 
 use super::SettingsTab::{self, Behavior, Colors, Fonts, Geometry};
@@ -962,6 +962,47 @@ pub static SETTINGS: &[Setting] = &[
                     DockGroupSort::Active,
                     DockGroupSort::Name,
                 ][i];
+            },
+            reset: None,
+        },
+    },
+    Setting {
+        key: "dock.row_style",
+        label: "Dock Row Style",
+        description: "Visual layout and density of rows in the dock sidebar lists",
+        tab: Behavior,
+        section: "Dock Sidebar",
+        kind: Kind::Enum {
+            choices: &[
+                Choice {
+                    label: "Cards",
+                    search: "Cards cards",
+                },
+                Choice {
+                    label: "2-line",
+                    search: "2-line two-line twoline ledger",
+                },
+                Choice {
+                    label: "Adapt",
+                    search: "Adapt adaptive",
+                },
+                Choice {
+                    label: "Compact",
+                    search: "Compact compact grid dense",
+                },
+                Choice {
+                    label: "Classic",
+                    search: "Classic classic",
+                },
+            ],
+            get: |c| {
+                DockRowStyle::ALL
+                    .iter()
+                    .position(|&s| s == c.dock.row_style)
+                    .unwrap_or(0)
+            },
+            set: |c, i| {
+                c.dock.row_style = DockRowStyle::ALL[i];
             },
             reset: None,
         },

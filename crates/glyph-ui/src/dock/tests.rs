@@ -91,11 +91,13 @@ fn sample_model(side: DockSide) -> DockSidebarModel {
 fn dock_sidebar_left_and_right_pass_validation_and_expose_all_hit_boxes() {
     let theme = ThemeTokens::dark();
     for side in [DockSide::Left, DockSide::Right] {
+        // Default (`Cards`) shows `dock:close` only on focused/hovered rows; `Classic` shows all.
         let model = sample_model(side);
+        assert_eq!(model.row_style, DockRowStyle::Cards);
         let dl = build_dock_sidebar(&model, (240.0, 900.0), &theme);
-        validate_draw_list(&dl).expect("dock draw list valid");
+        validate_draw_list(&dl).expect("cards dock draw list valid");
 
-        let expected_ids = [
+        let expected_cards = [
             "dock:drag_move",
             "dock:flip_side",
             "dock:toggle_collapse",
@@ -111,12 +113,10 @@ fn dock_sidebar_left_and_right_pass_validation_and_expose_all_hit_boxes() {
             "dock:win:10",
             "dock:close:10",
             "dock:win:11",
-            "dock:close:11",
             "dock:win:12",
-            "dock:close:12",
             "dock:resize_edge",
         ];
-        for id in expected_ids {
+        for id in expected_cards {
             let hb = dl
                 .hit_boxes
                 .iter()
@@ -130,6 +130,24 @@ fn dock_sidebar_left_and_right_pass_validation_and_expose_all_hit_boxes() {
                     "button {id} shadowed on {side:?}"
                 );
             }
+        }
+        assert!(!dl.hit_boxes.iter().any(|h| h.id == "dock:close:11"));
+        assert!(!dl.hit_boxes.iter().any(|h| h.id == "dock:close:12"));
+
+        // Hovering unfocused window 11 reveals its `×` without shifting others.
+        let mut hovered = model.clone();
+        hovered.hovered = Some("dock:win:11".into());
+        let dl_hov = build_dock_sidebar(&hovered, (240.0, 900.0), &theme);
+        assert!(dl_hov.hit_boxes.iter().any(|h| h.id == "dock:close:11"));
+        assert!(!dl_hov.hit_boxes.iter().any(|h| h.id == "dock:close:12"));
+
+        // Classic exposes close buttons on every window row.
+        let mut classic = model.clone();
+        classic.row_style = DockRowStyle::Classic;
+        let dl_classic = build_dock_sidebar(&classic, (240.0, 900.0), &theme);
+        validate_draw_list(&dl_classic).expect("classic dock draw list valid");
+        for id in ["dock:close:10", "dock:close:11", "dock:close:12"] {
+            assert!(dl_classic.hit_boxes.iter().any(|h| h.id == id));
         }
 
         // Clicking left side of a surface row hits `dock:win:10`, while close button hits `dock:close:10`.
@@ -439,10 +457,16 @@ fn groups_header_renders_sort_and_hidden_toggle_pills_and_auto_hides_empty_other
     assert!(!dl_off.texts.iter().any(|t| t.text == "OTHER WINDOWS"));
     assert!(!dl_off.hit_boxes.iter().any(|h| h.id == "dock:surface_list"));
     assert!(dl_off.texts.iter().any(|t| t.text == "GROUPS"));
+    assert!(dl_off.texts.iter().any(|t| t.text == "Cards"));
     assert!(dl_off.texts.iter().any(|t| t.text == "Host"));
     assert!(dl_off.texts.iter().any(|t| t.text == "Hidden 4"));
 
-    // Both header pills are clickable and non-overlapping.
+    // All three header pills are clickable and non-overlapping (`Cards` < `Host` < `Hidden 4`).
+    let style_hb = dl_off
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:cycle_row_style")
+        .expect("row style cycle hit box");
     let sort_hb = dl_off
         .hit_boxes
         .iter()
@@ -454,11 +478,17 @@ fn groups_header_renders_sort_and_hidden_toggle_pills_and_auto_hides_empty_other
         .find(|h| h.id == "dock:toggle_hidden_terminals")
         .expect("hidden toggle hit box");
     assert!(
+        style_hb.rect[0] + style_hb.rect[2] < sort_hb.rect[0],
+        "row style pill must sit left of sort pill"
+    );
+    assert!(
         sort_hb.rect[0] + sort_hb.rect[2] < hidden_hb.rect[0],
         "sort pill must sit left of hidden toggle pill"
     );
+    let (stx, sty) = center_of(style_hb.rect);
     let (sx, sy) = center_of(sort_hb.rect);
     let (hx, hy) = center_of(hidden_hb.rect);
+    assert_eq!(dl_off.hit_test(stx, sty), Some("dock:cycle_row_style"));
     assert_eq!(dl_off.hit_test(sx, sy), Some("dock:cycle_group_sort"));
     assert_eq!(
         dl_off.hit_test(hx, hy),
@@ -520,9 +550,10 @@ fn groups_header_renders_sort_and_hidden_toggle_pills_and_auto_hides_empty_other
 
 #[test]
 fn a_terminals_name_comes_before_its_path() {
-    // The name's width allowance and the path beside it, on a dock `width` wide.
+    // Classic one-line layout: the name's width allowance and the path beside it, on a dock `width` wide.
     let row = |width| {
         let mut model = sample_model(DockSide::Left);
+        model.row_style = DockRowStyle::Classic;
         model.hidden_terminals = group_rows("g", 1);
         model.hidden_terminals[1].title = "outside1".into();
         model.hidden_terminals[1].subtitle = "~/dev/a-project/rmuxai".into();
@@ -557,12 +588,42 @@ fn an_open_terminals_cross_hides_its_window_and_a_hidden_ones_kills() {
     });
     let ids =
         |dl: &UiDrawList| -> Vec<String> { dl.hit_boxes.iter().map(|h| h.id.clone()).collect() };
-    let dl = build_dock_sidebar(&model, (240.0, 900.0), &theme);
+
+    // Default (`Cards`): focused open terminal exposes `dock:close:77`; hovering hidden `g/1`
+    // reveals `dock:kill_hidden:g/1`; focused card gets a 1 px `border_focused` border.
+    let dl_cards = build_dock_sidebar(&model, (240.0, 900.0), &theme);
+    let cards_ids = ids(&dl_cards);
+    assert!(
+        cards_ids.contains(&"dock:close:77".to_owned()),
+        "{cards_ids:?}"
+    );
+    assert!(!cards_ids.contains(&"dock:kill_hidden:g/0".to_owned()));
+    assert!(!cards_ids.contains(&"dock:kill_hidden:g/1".to_owned()));
+    let card_row = dl_cards
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:attach:g/0")
+        .unwrap();
+    let card_box = all_rects(&dl_cards)
+        .find(|r| r.rect == card_row.rect)
+        .expect("focused card box");
+    assert_eq!(card_box.border_width, 1.0);
+    assert_eq!(card_box.border, theme.border_focused.0);
+    assert_eq!(card_box.fill[..3], theme.bg_selected.0[..3]);
+
+    let mut cards_hover = model.clone();
+    cards_hover.hovered = Some("dock:attach:g/1".into());
+    let dl_cards_hover = build_dock_sidebar(&cards_hover, (240.0, 900.0), &theme);
+    assert!(ids(&dl_cards_hover).contains(&"dock:kill_hidden:g/1".to_owned()));
+
+    // Classic: unfocused rows also show kill `×`, and focused row is borderless tonal fill.
+    let mut classic = model.clone();
+    classic.row_style = DockRowStyle::Classic;
+    let dl = build_dock_sidebar(&classic, (240.0, 900.0), &theme);
     let shown = ids(&dl);
     assert!(shown.contains(&"dock:close:77".to_owned()), "{shown:?}");
     assert!(!shown.contains(&"dock:kill_hidden:g/0".to_owned()));
     assert!(shown.contains(&"dock:kill_hidden:g/1".to_owned()));
-    // Focused, it uses the calm borderless tonal fill + left accent indicator like OTHER WINDOWS.
     let group_hdr = dl
         .hit_boxes
         .iter()
@@ -582,7 +643,6 @@ fn an_open_terminals_cross_hides_its_window_and_a_hidden_ones_kills() {
         .expect("its box");
     assert_eq!(boxed.border_width, 0.0);
     assert_eq!(boxed.fill[..3], theme.bg_selected.0[..3]);
-    // Group header is a borderless tonal strip, and neither list container draws a border box.
     let hdr_box = all_rects(&dl)
         .find(|r| r.rect == group_hdr.rect)
         .expect("group header strip");
@@ -594,21 +654,27 @@ fn an_open_terminals_cross_hides_its_window_and_a_hidden_ones_kills() {
             "{list_id} container must not draw an enclosing border"
         );
     }
-    // Armed from its window (Mod+X), the row offers the KILL that confirms it and gets a warning border.
-    model.hidden_terminals[1].kill_armed_progress = 0.5;
-    let dl_armed = build_dock_sidebar(&model, (240.0, 900.0), &theme);
-    let shown = ids(&dl_armed);
-    assert!(shown.contains(&"dock:kill_hidden:g/0".to_owned()));
-    assert!(!shown.contains(&"dock:close:77".to_owned()));
-    let armed_row = dl_armed
-        .hit_boxes
-        .iter()
-        .find(|h| h.id == "dock:attach:g/0")
-        .unwrap();
-    let armed_box = all_rects(&dl_armed)
-        .find(|r| r.rect == armed_row.rect)
-        .expect("armed row box");
-    assert!(armed_box.border_width > 0.0);
+
+    // Armed from its window (Mod+X), the row offers the KILL that confirms it and gets a warning
+    // border in both `Cards` and `Classic`.
+    for style in [DockRowStyle::Cards, DockRowStyle::Classic] {
+        let mut armed_model = model.clone();
+        armed_model.row_style = style;
+        armed_model.hidden_terminals[1].kill_armed_progress = 0.5;
+        let dl_armed = build_dock_sidebar(&armed_model, (240.0, 900.0), &theme);
+        let shown = ids(&dl_armed);
+        assert!(shown.contains(&"dock:kill_hidden:g/0".to_owned()));
+        assert!(!shown.contains(&"dock:close:77".to_owned()));
+        let armed_row = dl_armed
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "dock:attach:g/0")
+            .unwrap();
+        let armed_box = all_rects(&dl_armed)
+            .find(|r| r.rect == armed_row.rect)
+            .expect("armed row box");
+        assert!(armed_box.border_width > 0.0);
+    }
 }
 
 #[test]
@@ -991,34 +1057,45 @@ fn dock_machine_headers_indented_groups_and_dimmed_hidden_only_rows_render_clean
     let (sx, sy) = center_of(m_spawn.rect);
     assert_eq!(dl.hit_test(sx, sy), Some("dock:spawn_host:workstation"));
 
-    // Indentation hierarchy: Machine < Group < Child terminal.
-    let grp_hb = dl
+    // Indentation hierarchy: in Classic, Machine < Group < Child terminal; hidden-only group
+    // (`rmux-bus`) gets softer dimmed background than active `default`, while keeping `+` and `stop`.
+    let mut classic = model.clone();
+    classic.row_style = DockRowStyle::Classic;
+    let dl_classic = build_dock_sidebar(&classic, (240.0, 800.0), &theme);
+    let cm_hb = dl_classic
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:machine:workstation")
+        .expect("classic machine hit box");
+    let grp_hb = dl_classic
         .hit_boxes
         .iter()
         .find(|h| h.id == "dock:group:default")
         .expect("indented default group");
-    let child_hb = dl
+    let child_hb = dl_classic
         .hit_boxes
         .iter()
         .find(|h| h.id == "dock:attach:default/shell-0")
         .expect("indented child terminal");
     assert!(
-        m_hb.rect[0] < grp_hb.rect[0] && grp_hb.rect[0] < child_hb.rect[0],
+        cm_hb.rect[0] < grp_hb.rect[0] && grp_hb.rect[0] < child_hb.rect[0],
         "expected machine ({}) < group ({}) < child ({})",
-        m_hb.rect[0],
+        cm_hb.rect[0],
         grp_hb.rect[0],
         child_hb.rect[0]
     );
 
-    // Hidden-only group (`rmux-bus`) gets softer dimmed background than active `default`, while
-    // keeping its `+` (`dock:spawn_group:rmux-bus`) and `stop` (`dock:stop_group:rmux-bus`) live.
-    let bus_hb = dl
+    let bus_hb = dl_classic
         .hit_boxes
         .iter()
         .find(|h| h.id == "dock:group:rmux-bus")
         .expect("rmux-bus header");
-    let active_box = all_rects(&dl).find(|r| r.rect == grp_hb.rect).unwrap();
-    let dimmed_box = all_rects(&dl).find(|r| r.rect == bus_hb.rect).unwrap();
+    let active_box = all_rects(&dl_classic)
+        .find(|r| r.rect == grp_hb.rect)
+        .unwrap();
+    let dimmed_box = all_rects(&dl_classic)
+        .find(|r| r.rect == bus_hb.rect)
+        .unwrap();
     assert!(
         dimmed_box.fill[3] < active_box.fill[3],
         "hidden-only group fill alpha ({}) should be dimmer than active group ({})",

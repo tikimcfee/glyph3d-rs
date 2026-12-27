@@ -246,6 +246,10 @@ impl DockController {
                 self.config.group_sort = self.config.group_sort.next();
                 true
             }
+            DockAction::CycleRowStyle => {
+                self.set_row_style(self.config.row_style.next());
+                true
+            }
             DockAction::ToggleMachine(host) => {
                 self.toggle_machine_collapsed(host);
                 false
