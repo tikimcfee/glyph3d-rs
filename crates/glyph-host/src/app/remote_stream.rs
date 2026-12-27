@@ -22,8 +22,9 @@ pub(crate) const RF_CANARY_BASELINE_KBPS: u32 = DEFAULT_MEDIA_MAX_KBPS;
 pub(crate) const RF_CANARY_FLOOR_KBPS: u32 = 4_000;
 /// One-way audio RF queuing excess (`12.0 ms`) at or above which Wi-Fi AP bufferbloat is flagged.
 pub(crate) const RF_CANARY_HIGH_QUEUE_MS: f32 = 12.0;
-/// Clean one-way audio RF queuing threshold (`< 6.0 ms`) required before stepping video back up.
-pub(crate) const RF_CANARY_CLEAN_QUEUE_MS: f32 = 6.0;
+/// Clean one-way audio RF queuing ceiling (`< 8.0 ms`) above routine double-Wi-Fi `p95` noise
+/// (`5-8 ms`), leaving `[8.0, 12.0)` ms as the hysteresis deadband.
+pub(crate) const RF_CANARY_CLEAN_QUEUE_MS: f32 = 8.0;
 /// Evaluation bucket width (`250 ms`): aggregates 60 Hz frame samples so a single isolated
 /// `awdl0`/Wi-Fi off-channel sweep lands in one check window (anti-flap), while sustained or
 /// periodic video-burst AP queuing across consecutive windows is reliably caught.
@@ -34,9 +35,16 @@ pub(crate) const RF_CANARY_CONFIRM_CHECKS: u32 = 2;
 /// Minimum cooldown (`1.0 s`) between consecutive `-20%` backoff steps so `g3d-desk` and the
 /// Wi-Fi AP queue have time to drain before stepping lower.
 pub(crate) const RF_CANARY_BACKOFF_COOLDOWN: Duration = Duration::from_secs(1);
-/// Continuous clean-RF duration (`4.0 s`, with zero new audio underruns) required before recovery
-/// begins stepping the video cap back toward baseline.
-pub(crate) const RF_CANARY_CLEAN_HOLD: Duration = Duration::from_secs(4);
+/// Clean-RF credit threshold (`3.0 s` of net clean 250 ms windows) required before stepping the
+/// video cap back toward baseline.
+pub(crate) const RF_CANARY_CLEAN_HOLD: Duration = Duration::from_secs(3);
+/// Gentle leaky credit decay (`-250 ms`) applied on a deadband window (`[8.0, 12.0)` ms), an
+/// unconfirmed single-window RF spike, or a burst underrun (`delta_underruns > 1`) without
+/// wiping accumulated recovery credit back to zero.
+pub(crate) const RF_CANARY_CREDIT_DECAY: Duration = Duration::from_millis(250);
+/// Maximum new audio underruns tolerated inside one `250 ms` evaluation window before treating
+/// the window as an underrun burst (tolerates isolated 1-frame OS audio scheduling jitter).
+pub(crate) const RF_CANARY_CLEAN_UNDERRUN_TOLERANCE: u64 = 1;
 /// Cadence (`2.0 s`) between consecutive upward recovery steps once [`RF_CANARY_CLEAN_HOLD`] holds.
 pub(crate) const RF_CANARY_RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
 /// Upward recovery step (`+2_000 kbps`) per [`RF_CANARY_RECOVERY_INTERVAL`].
@@ -62,7 +70,8 @@ pub(crate) struct RfCanarySample {
 /// `RemoteMediaProvider`'s `PairedControlMsg::Configure { max_kbps }` proactively whenever
 /// sustained Wi-Fi AP RF bufferbloat threatens low-latency audio — with zero timers, zero
 /// sleeps, anti-flap confirmation across consecutive check windows, rate-limited `-20%` backoff
-/// down to [`RF_CANARY_FLOOR_KBPS`], and slow clean-RF recovery back to baseline.
+/// down to [`RF_CANARY_FLOOR_KBPS`], and leaky clean-credit recovery back to baseline so routine
+/// double-Wi-Fi `p95` noise or isolated off-channel scans never pin video at the floor.
 #[derive(Clone, Debug)]
 pub(crate) struct RfCanaryAbrController {
     baseline_kbps: u32,
@@ -70,12 +79,12 @@ pub(crate) struct RfCanaryAbrController {
     current_cap_kbps: u32,
     last_eval_at: Option<Instant>,
     window_max_rf_ms: f32,
-    window_had_underrun: bool,
+    window_underrun_delta: u64,
     last_underruns: Option<u64>,
     last_eval_rf_queue_ms: f32,
     consecutive_high: u32,
     last_backoff_at: Option<Instant>,
-    clean_since: Option<Instant>,
+    clean_credit: Duration,
     last_recovery_at: Option<Instant>,
 }
 
@@ -91,12 +100,12 @@ impl RfCanaryAbrController {
             current_cap_kbps: baseline,
             last_eval_at: None,
             window_max_rf_ms: 0.0,
-            window_had_underrun: false,
+            window_underrun_delta: 0,
             last_underruns: None,
             last_eval_rf_queue_ms: 0.0,
             consecutive_high: 0,
             last_backoff_at: None,
-            clean_since: None,
+            clean_credit: Duration::ZERO,
             last_recovery_at: None,
         }
     }
@@ -119,15 +128,22 @@ impl RfCanaryAbrController {
         self.last_eval_rf_queue_ms
     }
 
+    /// Accumulated leaky clean-RF recovery credit (`0..=RF_CANARY_CLEAN_HOLD`).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn clean_credit(&self) -> Duration {
+        self.clean_credit
+    }
+
     fn reset_tracking(&mut self) {
         self.last_eval_at = None;
         self.window_max_rf_ms = 0.0;
-        self.window_had_underrun = false;
+        self.window_underrun_delta = 0;
         self.last_underruns = None;
         self.last_eval_rf_queue_ms = 0.0;
         self.consecutive_high = 0;
         self.last_backoff_at = None;
-        self.clean_since = None;
+        self.clean_credit = Duration::ZERO;
         self.last_recovery_at = None;
     }
 
@@ -153,9 +169,9 @@ impl RfCanaryAbrController {
         self.window_max_rf_ms = self.window_max_rf_ms.max(rf_ms);
 
         if let Some(prev_u) = self.last_underruns {
-            if sample.underruns > prev_u {
-                self.window_had_underrun = true;
-            }
+            self.window_underrun_delta = self
+                .window_underrun_delta
+                .saturating_add(sample.underruns.saturating_sub(prev_u));
         }
         self.last_underruns = Some(sample.underruns);
 
@@ -166,17 +182,19 @@ impl RfCanaryAbrController {
         }
 
         let peak_ms = self.window_max_rf_ms;
-        let had_underrun = self.window_had_underrun;
+        let delta_underruns = self.window_underrun_delta;
         self.window_max_rf_ms = 0.0;
-        self.window_had_underrun = false;
+        self.window_underrun_delta = 0;
         self.last_eval_at = Some(now);
         self.last_eval_rf_queue_ms = peak_ms;
 
         if peak_ms >= RF_CANARY_HIGH_QUEUE_MS {
-            self.clean_since = None;
-            self.last_recovery_at = None;
             self.consecutive_high = self.consecutive_high.saturating_add(1);
             if self.consecutive_high >= RF_CANARY_CONFIRM_CHECKS {
+                // Confirmed sustained AP RF bufferbloat: reset recovery credit and step down `-20%`
+                // per cooldown toward `floor_kbps`.
+                self.clean_credit = Duration::ZERO;
+                self.last_recovery_at = None;
                 let cooldown_ok = self.last_backoff_at.is_none_or(|prev| {
                     now.saturating_duration_since(prev) >= RF_CANARY_BACKOFF_COOLDOWN
                 });
@@ -190,37 +208,50 @@ impl RfCanaryAbrController {
                         return Some(next);
                     }
                 }
+            } else {
+                // Unconfirmed single-window RF spike (e.g. periodic off-channel Wi-Fi scan):
+                // decay credit gently instead of wiping recovery progress to zero.
+                self.clean_credit = self.clean_credit.saturating_sub(RF_CANARY_CREDIT_DECAY);
             }
             return None;
         }
 
         self.consecutive_high = 0;
 
-        if peak_ms < RF_CANARY_CLEAN_QUEUE_MS && !had_underrun {
-            let clean_start = *self.clean_since.get_or_insert(now);
-            if self.current_cap_kbps < self.baseline_kbps
-                && now.saturating_duration_since(clean_start) >= RF_CANARY_CLEAN_HOLD
-            {
-                let step_ok = self.last_recovery_at.is_none_or(|prev| {
-                    now.saturating_duration_since(prev) >= RF_CANARY_RECOVERY_INTERVAL
-                });
-                if step_ok {
-                    let next = self
-                        .current_cap_kbps
-                        .saturating_add(RF_CANARY_RECOVERY_STEP_KBPS)
-                        .min(self.baseline_kbps);
-                    if next > self.current_cap_kbps {
-                        self.current_cap_kbps = next;
-                        self.last_recovery_at = Some(now);
-                        return Some(next);
+        if peak_ms < RF_CANARY_CLEAN_QUEUE_MS
+            && delta_underruns <= RF_CANARY_CLEAN_UNDERRUN_TOLERANCE
+        {
+            if self.current_cap_kbps < self.baseline_kbps {
+                self.clean_credit = self
+                    .clean_credit
+                    .saturating_add(RF_CANARY_EVAL_INTERVAL)
+                    .min(RF_CANARY_CLEAN_HOLD);
+                if self.clean_credit >= RF_CANARY_CLEAN_HOLD {
+                    let step_ok = self.last_recovery_at.is_none_or(|prev| {
+                        now.saturating_duration_since(prev) >= RF_CANARY_RECOVERY_INTERVAL
+                    });
+                    if step_ok {
+                        let next = self
+                            .current_cap_kbps
+                            .saturating_add(RF_CANARY_RECOVERY_STEP_KBPS)
+                            .min(self.baseline_kbps);
+                        if next > self.current_cap_kbps {
+                            self.current_cap_kbps = next;
+                            self.last_recovery_at = Some(now);
+                            if self.current_cap_kbps >= self.baseline_kbps {
+                                self.clean_credit = Duration::ZERO;
+                            }
+                            return Some(next);
+                        }
                     }
                 }
+            } else {
+                self.clean_credit = Duration::ZERO;
             }
         } else {
-            // Hysteresis deadband (`6.0 <= peak_ms < 12.0`) or fresh audio underrun: hold steady
-            // and restart the clean-hold timer.
-            self.clean_since = None;
-            self.last_recovery_at = None;
+            // Hysteresis deadband (`[8.0, 12.0)` ms) or burst audio underrun (`delta_underruns > 1`):
+            // hold bitrate steady and decay clean credit gently without wiping progress to zero.
+            self.clean_credit = self.clean_credit.saturating_sub(RF_CANARY_CREDIT_DECAY);
         }
 
         None
@@ -834,9 +865,11 @@ mod rf_canary_abr_tests {
         );
     }
 
-    /// Counterfactual test #3: clean RF (`< 6 ms` continuously for `>= 4.0 s` with zero new audio
-    /// underruns) recovers smoothly (`+2_000 kbps` every `2.0 s`) back to baseline `20_000` kbps,
-    /// while the `6..12 ms` deadband and new audio underruns hold recovery cleanly.
+    /// Counterfactual test #3: clean RF (`< 8 ms` accumulating `>= 3.0 s` leaky credit with
+    /// `delta_underruns <= 1`) recovers smoothly (`+2_000 kbps` every `2.0 s`) back to baseline
+    /// `20_000` kbps, while sustained `[8.0, 12.0)` ms deadband or burst underruns
+    /// (`delta_underruns > 1`) decay credit gently (`-250 ms`) and hold recovery without
+    /// permanently pinning video at a lowered cap.
     #[test]
     fn clean_rf_recovers_slowly_to_baseline_and_deadband_or_underrun_pauses_recovery() {
         let mut ctrl = RfCanaryAbrController::default_desk();
@@ -852,46 +885,148 @@ mod rf_canary_abr_tests {
             ctrl.observe(active_sample(15.0, 0), t0 + Duration::from_millis(1_250)),
             Some(12_800)
         );
+        assert_eq!(ctrl.clean_credit(), Duration::ZERO);
 
-        // Moderate deadband (`8.0 ms`, between 6 ms and 12 ms) for 6 s: neither backs off nor recovers.
+        // Sustained deadband (`8.0 ms`, inside `[8.0, 12.0)` ms) for 6 s: neither backs off nor recovers.
         let mut t = t0 + Duration::from_millis(1_500);
         for _ in 0..24 {
             assert_eq!(ctrl.observe(active_sample(8.0, 0), t), None);
             t += Duration::from_millis(250);
         }
         assert_eq!(ctrl.current_cap_kbps(), 12_800);
+        assert_eq!(ctrl.clean_credit(), Duration::ZERO);
 
-        // 3.5 s of clean RF (`3.0 ms`), then 1 new audio underrun: must reset the 4.0 s clean hold!
-        let clean_start_1 = t;
-        while t < clean_start_1 + Duration::from_millis(3_500) {
-            assert_eq!(ctrl.observe(active_sample(3.0, 0), t), None);
+        // 2.75 s of clean RF (`3.0 ms`, 11 ticks -> 2.75 s credit), then a burst of 3 underruns in
+        // one window: decays credit gently (`2.75 s -> 2.50 s`), NOT wiped to zero!
+        let mut underruns = 0u64;
+        for _ in 0..11 {
+            assert_eq!(ctrl.observe(active_sample(3.0, underruns), t), None);
             t += Duration::from_millis(250);
         }
-        assert_eq!(ctrl.observe(active_sample(3.0, 1), t), None);
+        assert_eq!(ctrl.clean_credit(), Duration::from_millis(2_750));
+
+        underruns += 3;
+        assert_eq!(ctrl.observe(active_sample(3.0, underruns), t), None);
+        t += Duration::from_millis(250);
+        assert_eq!(
+            ctrl.clean_credit(),
+            Duration::from_millis(2_500),
+            "burst underrun without sustained backoff must decay credit gently, not wipe to 0"
+        );
+
+        // Next clean tick brings credit to 2.75 s (still below 3.0 s -> no step yet); the tick
+        // after reaches 3.0 s and steps up smoothly every 2.0 s (`+2_000 kbps`) to baseline!
+        assert_eq!(ctrl.observe(active_sample(3.0, underruns), t), None);
         t += Duration::from_millis(250);
 
-        // Next 3.75 s clean (total > 7 s since clean_start_1, but < 4.0 s since underrun!):
-        // MUST NOT recover early!
-        let clean_start_2 = t;
-        while t < clean_start_2 + Duration::from_millis(4_000) {
-            assert_eq!(
-                ctrl.observe(active_sample(3.0, 1), t),
-                None,
-                "recovery started before 4.0 s clean hold elapsed after underrun"
-            );
-            t += Duration::from_millis(250);
-        }
-
-        // At exact 4.0 s clean hold, recovery steps smoothly every 2.0 s (`+2_000 kbps`) to baseline.
         let mut recovered = Vec::new();
-        for _ in 0..48 {
-            if let Some(cap) = ctrl.observe(active_sample(3.0, 1), t) {
+        for _ in 0..40 {
+            if let Some(cap) = ctrl.observe(active_sample(3.0, underruns), t) {
                 recovered.push(cap);
             }
             t += Duration::from_millis(250);
         }
         assert_eq!(recovered, vec![14_800, 16_800, 18_800, 20_000]);
         assert_eq!(ctrl.current_cap_kbps(), RF_CANARY_BASELINE_KBPS);
+    }
+
+    /// Counterfactual test #6: replays a realistic post-burst double-Wi-Fi trace (backed off to
+    /// `4_000 kbps` after a `100 ms` burst with `1_689` underruns, followed by routine `7.5 ms`
+    /// Wi-Fi `p95` blips every `2 s`, occasional isolated `+1` audio underruns, and an isolated
+    /// `30 ms` off-channel Wi-Fi scan every `15 s`) and proves `RfCanaryAbrController` recovers
+    /// smoothly all the way back to `20_000 kbps` within `<= 25 s` instead of staying pinned at
+    /// `4_000 kbps`, while STILL backing off decisively on sustained `>= 12 ms` RF bufferbloat.
+    #[test]
+    fn double_wifi_trace_recovers_from_floor_to_baseline_and_still_backs_off_on_sustained_bloat() {
+        let mut ctrl = RfCanaryAbrController::default_desk();
+        let t0 = Instant::now();
+        let mut t = t0;
+        let mut underruns = 0u64;
+
+        // Phase 1: severe launch burst (`rf_queue_ms = 100.0`, `1_689` underruns) drives cap down
+        // to the `4_000 kbps` floor.
+        for tick in 0..40u64 {
+            underruns = (tick * 1_689) / 39;
+            let _ = ctrl.observe(active_sample(100.0, underruns), t);
+            t += Duration::from_millis(250);
+        }
+        assert_eq!(ctrl.current_cap_kbps(), RF_CANARY_FLOOR_KBPS);
+        assert_eq!(ctrl.clean_credit(), Duration::ZERO);
+
+        // Phase 2: congestion clears into realistic double-Wi-Fi conditions:
+        // - baseline `3.5 ms`
+        // - `7.5 ms` `p95` blip every `2.0 s` (every 8th 250 ms tick)
+        // - `9.5 ms` deadband blip every `6.0 s` (every 24th tick)
+        // - isolated `+1` audio underrun every `5.0 s` (every 20th tick)
+        // - isolated single-window `30.0 ms` off-channel scan every `15.0 s` (every 60th tick)
+        let recovery_start = t;
+        let mut reached_baseline_at: Option<Duration> = None;
+        let mut recovery_steps = Vec::new();
+        for tick in 0..120u64 {
+            let rf_ms = if tick > 0 && tick % 60 == 0 {
+                30.0
+            } else if tick > 0 && tick % 24 == 0 {
+                9.5
+            } else if tick % 8 == 0 {
+                7.5
+            } else {
+                3.5
+            };
+            if tick > 0 && tick % 20 == 0 {
+                underruns += 1;
+            }
+            if let Some(cap) = ctrl.observe(active_sample(rf_ms, underruns), t) {
+                assert!(
+                    cap > recovery_steps
+                        .last()
+                        .copied()
+                        .unwrap_or(RF_CANARY_FLOOR_KBPS),
+                    "isolated scans / routine Wi-Fi noise must never trigger backoff (got {cap})"
+                );
+                recovery_steps.push(cap);
+                if cap == RF_CANARY_BASELINE_KBPS && reached_baseline_at.is_none() {
+                    reached_baseline_at = Some(t.saturating_duration_since(recovery_start));
+                }
+            }
+            t += Duration::from_millis(250);
+        }
+
+        assert_eq!(
+            ctrl.current_cap_kbps(),
+            RF_CANARY_BASELINE_KBPS,
+            "double-Wi-Fi link must recover from 4_000 kbps floor back to 20_000 kbps"
+        );
+        assert_eq!(
+            recovery_steps,
+            vec![6_000, 8_000, 10_000, 12_000, 14_000, 16_000, 18_000, 20_000]
+        );
+        let elapsed = reached_baseline_at.expect("reached baseline");
+        assert!(
+            elapsed <= Duration::from_secs(25),
+            "expected recovery within 25 s on double-Wi-Fi trace, took {elapsed:?}"
+        );
+
+        // Phase 3: sustained `>= 12 ms` (`14.0 ms`) AP RF bufferbloat STILL triggers decisive `-20%`
+        // backoff per `1.0 s` cooldown and wipes recovery credit to zero!
+        let mut backoffs = Vec::new();
+        for _ in 0..16 {
+            if let Some(cap) = ctrl.observe(active_sample(14.0, underruns), t) {
+                backoffs.push(cap);
+            }
+            t += Duration::from_millis(250);
+        }
+        assert_eq!(backoffs, vec![16_000, 12_800, 10_240, 8_192]);
+        assert_eq!(ctrl.clean_credit(), Duration::ZERO);
+
+        // Phase 4: sustained burst underruns (`+2` per 250 ms) hold bitrate without recovering.
+        let cap_before_burst = ctrl.current_cap_kbps();
+        for _ in 0..24 {
+            underruns += 2;
+            assert_eq!(ctrl.observe(active_sample(3.0, underruns), t), None);
+            t += Duration::from_millis(250);
+        }
+        assert_eq!(ctrl.current_cap_kbps(), cap_before_burst);
+        assert_eq!(ctrl.clean_credit(), Duration::ZERO);
     }
 
     /// Counterfactual test #4: muted or closed audio client leaves video cap untouched at baseline
