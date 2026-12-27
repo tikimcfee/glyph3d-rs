@@ -20,6 +20,7 @@ use agent_dp_wire::{DataFrame, PathTelemetry, ResetDirection};
 use glyph_port::{SurfaceInput, SurfaceMeta};
 use serde::{Deserialize, Serialize};
 
+use super::audio::AUDIO_MAX_PACKET_BYTES;
 use super::transport::{read_json_ctrl, write_json_ctrl};
 use super::{
     CodecId, DecodedSurface, EncodedUnit, MediaColorInfo, MediaDecoder, MediaDecoderConfig,
@@ -408,9 +409,84 @@ pub const RT_TAG_CURSOR_POS: u8 = 0x02;
 pub const RT_TAG_INPUT_REL_MOTION: u8 = 0x03;
 pub const RT_TAG_CLOCK_PING: u8 = 0x04;
 pub const RT_TAG_CLOCK_PONG: u8 = 0x05;
+/// Primary 2.5 ms Opus frame plus up to [`MAX_AUDIO_RED_FRAMES`] prior frames piggybacked in one
+/// datagram for zero-latency lossless packet-loss recovery.
+pub const RT_TAG_AUDIO_OPUS_RED: u8 = 0x06;
+
+/// Maximum number of piggybacked prior Opus frames carried in [`DeskRtDatagram::AudioOpusRed`].
+pub const MAX_AUDIO_RED_FRAMES: usize = 3;
+/// Fixed header size for [`DeskRtDatagram::AudioOpusRed`] before length-prefixed Opus slices:
+/// `[tag: u8][seq: u32][timestamp_48k: u32][capture_mono_us: u64][red_count: u8]`.
+pub const AUDIO_OPUS_RED_HEADER_LEN: usize = 18;
 
 /// Hard cap on a single `stage.desk.rt/v1` datagram payload (fits one UDP/QUIC MTU cleanly).
 pub const MAX_DESK_RT_DATAGRAM_BYTES: usize = 1100;
+
+/// Read the host's shared OS monotonic clock in microseconds.
+///
+/// Uses `CLOCK_MONOTONIC` on Linux / other Unix targets and `CLOCK_UPTIME_RAW` on macOS
+/// (matching `mach_absolute_time` / `std::time::Instant` without sleep jumps), so separate
+/// `g3d-desk` worker processes (`screen` and `rt`) share one calibrated clock domain.
+#[must_use]
+pub fn monotonic_clock_us() -> u64 {
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "macos")]
+        const CLOCK_ID: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
+        #[cfg(not(target_os = "macos"))]
+        const CLOCK_ID: libc::clockid_t = libc::CLOCK_MONOTONIC;
+
+        let mut ts = std::mem::MaybeUninit::<libc::timespec>::zeroed();
+        // SAFETY: `ts` points to a valid writable `libc::timespec`; `clock_gettime` initializes
+        // all fields when it returns 0.
+        let rc = unsafe { libc::clock_gettime(CLOCK_ID, ts.as_mut_ptr()) };
+        if rc == 0 {
+            // SAFETY: `clock_gettime` returned 0, confirming `ts` is initialized.
+            let ts = unsafe { ts.assume_init() };
+            if ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+                return (ts.tv_sec as u64)
+                    .saturating_mul(1_000_000)
+                    .saturating_add((ts.tv_nsec as u64) / 1_000);
+            }
+        }
+        0
+    }
+    #[cfg(not(unix))]
+    {
+        use std::sync::OnceLock;
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
+    }
+}
+
+fn read_red_opus_slice<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a [u8], String> {
+    if bytes.len().saturating_sub(*pos) < 2 {
+        return Err(format!(
+            "truncated AudioOpusRed slice length at offset {}",
+            *pos
+        ));
+    }
+    let len = u16::from_le_bytes(bytes[*pos..*pos + 2].try_into().expect("2")) as usize;
+    *pos += 2;
+    if len == 0 {
+        return Err("AudioOpusRed payload slice must not be empty".to_owned());
+    }
+    if len > AUDIO_MAX_PACKET_BYTES {
+        return Err(format!(
+            "AudioOpusRed slice {len} B exceeds {AUDIO_MAX_PACKET_BYTES} B Opus cap"
+        ));
+    }
+    if bytes.len().saturating_sub(*pos) < len {
+        return Err(format!(
+            "truncated AudioOpusRed slice payload: need {len} B at offset {}, have {}",
+            *pos,
+            bytes.len().saturating_sub(*pos)
+        ));
+    }
+    let slice = &bytes[*pos..*pos + len];
+    *pos += len;
+    Ok(slice)
+}
 
 /// Ultra-low-latency binary datagram carried on `stage.desk.rt/v1`.
 #[derive(Clone, Debug, PartialEq)]
@@ -421,6 +497,16 @@ pub enum DeskRtDatagram {
         timestamp_48k: u32,
         capture_mono_us: u64,
         payload: Vec<u8>,
+    },
+    /// 2.5 ms (`120`-sample) 48 kHz stereo Opus frame plus up to [`MAX_AUDIO_RED_FRAMES`] prior
+    /// encoded frames ordered newest-first (`[seq-1, seq-2, ..., seq-k]`) for zero-latency
+    /// lossless packet-loss recovery.
+    AudioOpusRed {
+        seq: u32,
+        timestamp_48k: u32,
+        capture_mono_us: u64,
+        primary: Vec<u8>,
+        redundant: Vec<Vec<u8>>,
     },
     /// Separate hardware cursor position (`18 B` total on the wire).
     CursorPos {
@@ -450,7 +536,8 @@ impl DeskRtDatagram {
     /// Encode to compact binary datagram bytes.
     ///
     /// # Errors
-    /// Returns an error if the encoded datagram would exceed [`MAX_DESK_RT_DATAGRAM_BYTES`].
+    /// Returns an error if the encoded datagram would exceed [`MAX_DESK_RT_DATAGRAM_BYTES`] or
+    /// violates per-variant framing constraints.
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
         let out = match self {
             Self::AudioOpus {
@@ -474,6 +561,62 @@ impl DeskRtDatagram {
                 v.extend_from_slice(&timestamp_48k.to_le_bytes());
                 v.extend_from_slice(&capture_mono_us.to_le_bytes());
                 v.extend_from_slice(payload);
+                v
+            }
+            Self::AudioOpusRed {
+                seq,
+                timestamp_48k,
+                capture_mono_us,
+                primary,
+                redundant,
+            } => {
+                if primary.is_empty() {
+                    return Err("AudioOpusRed primary payload must not be empty".to_owned());
+                }
+                if primary.len() > AUDIO_MAX_PACKET_BYTES {
+                    return Err(format!(
+                        "AudioOpusRed primary payload {} B exceeds {AUDIO_MAX_PACKET_BYTES} B cap",
+                        primary.len()
+                    ));
+                }
+                if redundant.len() > MAX_AUDIO_RED_FRAMES {
+                    return Err(format!(
+                        "AudioOpusRed redundant count {} exceeds {MAX_AUDIO_RED_FRAMES}",
+                        redundant.len()
+                    ));
+                }
+                let mut total = AUDIO_OPUS_RED_HEADER_LEN + 2 + primary.len();
+                for (idx, frame) in redundant.iter().enumerate() {
+                    if frame.is_empty() {
+                        return Err(format!(
+                            "AudioOpusRed redundant payload[{idx}] must not be empty"
+                        ));
+                    }
+                    if frame.len() > AUDIO_MAX_PACKET_BYTES {
+                        return Err(format!(
+                            "AudioOpusRed redundant payload[{idx}] {} B exceeds {AUDIO_MAX_PACKET_BYTES} B cap",
+                            frame.len()
+                        ));
+                    }
+                    total = total.saturating_add(2 + frame.len());
+                }
+                if total > MAX_DESK_RT_DATAGRAM_BYTES {
+                    return Err(format!(
+                        "AudioOpusRed datagram {total} B exceeds {MAX_DESK_RT_DATAGRAM_BYTES} B cap"
+                    ));
+                }
+                let mut v = Vec::with_capacity(total);
+                v.push(RT_TAG_AUDIO_OPUS_RED);
+                v.extend_from_slice(&seq.to_le_bytes());
+                v.extend_from_slice(&timestamp_48k.to_le_bytes());
+                v.extend_from_slice(&capture_mono_us.to_le_bytes());
+                v.push(redundant.len() as u8);
+                v.extend_from_slice(&(primary.len() as u16).to_le_bytes());
+                v.extend_from_slice(primary);
+                for frame in redundant {
+                    v.extend_from_slice(&(frame.len() as u16).to_le_bytes());
+                    v.extend_from_slice(frame);
+                }
                 v
             }
             Self::CursorPos {
@@ -531,7 +674,7 @@ impl DeskRtDatagram {
     /// Decode a binary `stage.desk.rt/v1` datagram.
     ///
     /// # Errors
-    /// Returns an error on empty, truncated, oversized, or unknown-tag payloads.
+    /// Returns an error on empty, truncated, oversized, malformed, or unknown-tag payloads.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         if bytes.is_empty() || bytes.len() > MAX_DESK_RT_DATAGRAM_BYTES {
             return Err(format!("invalid DeskRtDatagram length {}", bytes.len()));
@@ -546,6 +689,42 @@ impl DeskRtDatagram {
                     timestamp_48k: u32::from_le_bytes(bytes[5..9].try_into().expect("4")),
                     capture_mono_us: u64::from_le_bytes(bytes[9..17].try_into().expect("8")),
                     payload: bytes[17..].to_vec(),
+                })
+            }
+            RT_TAG_AUDIO_OPUS_RED => {
+                if bytes.len() < AUDIO_OPUS_RED_HEADER_LEN {
+                    return Err(format!(
+                        "truncated AudioOpusRed datagram ({} B)",
+                        bytes.len()
+                    ));
+                }
+                let seq = u32::from_le_bytes(bytes[1..5].try_into().expect("4"));
+                let timestamp_48k = u32::from_le_bytes(bytes[5..9].try_into().expect("4"));
+                let capture_mono_us = u64::from_le_bytes(bytes[9..17].try_into().expect("8"));
+                let red_count = bytes[17] as usize;
+                if red_count > MAX_AUDIO_RED_FRAMES {
+                    return Err(format!(
+                        "AudioOpusRed redundant count {red_count} exceeds {MAX_AUDIO_RED_FRAMES}"
+                    ));
+                }
+                let mut pos = AUDIO_OPUS_RED_HEADER_LEN;
+                let primary = read_red_opus_slice(bytes, &mut pos)?.to_vec();
+                let mut redundant = Vec::with_capacity(red_count);
+                for _ in 0..red_count {
+                    redundant.push(read_red_opus_slice(bytes, &mut pos)?.to_vec());
+                }
+                if pos != bytes.len() {
+                    return Err(format!(
+                        "AudioOpusRed has {} trailing byte(s)",
+                        bytes.len() - pos
+                    ));
+                }
+                Ok(Self::AudioOpusRed {
+                    seq,
+                    timestamp_48k,
+                    capture_mono_us,
+                    primary,
+                    redundant,
                 })
             }
             RT_TAG_CURSOR_POS => {
@@ -1694,6 +1873,177 @@ mod tests {
         };
         let nan_bytes = nan_rel.to_bytes().expect("encode nan");
         assert!(DeskRtDatagram::from_bytes(&nan_bytes).is_err());
+    }
+
+    #[test]
+    fn monotonic_clock_us_is_monotonic_and_advances() {
+        let t0 = monotonic_clock_us();
+        let t1 = monotonic_clock_us();
+        assert!(
+            t1 >= t0,
+            "monotonic_clock_us moved backwards: t0={t0} t1={t1}"
+        );
+        #[cfg(unix)]
+        assert!(t0 > 0, "Unix OS monotonic clock should be non-zero");
+        std::thread::sleep(Duration::from_millis(2));
+        let t2 = monotonic_clock_us();
+        assert!(
+            t2 > t0,
+            "monotonic_clock_us failed to advance after 2 ms sleep: t0={t0} t2={t2}"
+        );
+    }
+
+    #[test]
+    fn audio_opus_red_roundtrips_and_rejects_malformed_inputs() {
+        // Round-trip 0, 1, 2, and 3 redundant frames with exact wire layout verification.
+        let red_cases = [
+            vec![],
+            vec![vec![0x11, 0x22, 0x33]],
+            vec![vec![0x11, 0x22], vec![0x33, 0x44, 0x55]],
+            vec![vec![0x01], vec![0x02, 0x03], vec![0x04, 0x05, 0x06]],
+        ];
+        for (idx, redundant) in red_cases.into_iter().enumerate() {
+            let primary = vec![0xaa, 0xbb, 0xcc, idx as u8];
+            let dgram = DeskRtDatagram::AudioOpusRed {
+                seq: u32::MAX.wrapping_sub(idx as u32),
+                timestamp_48k: 120 * (idx as u32 + 1),
+                capture_mono_us: 987_654_321 + idx as u64,
+                primary: primary.clone(),
+                redundant: redundant.clone(),
+            };
+            let wire = dgram.to_bytes().expect("encode AudioOpusRed");
+            let expected_len = AUDIO_OPUS_RED_HEADER_LEN
+                + 2
+                + primary.len()
+                + redundant.iter().map(|r| 2 + r.len()).sum::<usize>();
+            assert_eq!(wire.len(), expected_len);
+            assert_eq!(wire[0], RT_TAG_AUDIO_OPUS_RED);
+            assert_eq!(wire[17] as usize, redundant.len());
+            assert_eq!(DeskRtDatagram::from_bytes(&wire), Ok(dgram));
+
+            // Every truncation prefix MUST be rejected without panicking.
+            for cut in 0..wire.len() {
+                assert!(
+                    DeskRtDatagram::from_bytes(&wire[..cut]).is_err(),
+                    "truncation at {cut}/{} was accepted",
+                    wire.len()
+                );
+            }
+            // Any trailing garbage byte MUST be rejected.
+            let mut trailing = wire.clone();
+            trailing.push(0x00);
+            assert!(DeskRtDatagram::from_bytes(&trailing).is_err());
+        }
+
+        // Exact AUDIO_MAX_PACKET_BYTES primary with 0 redundant fits under 1100 B cap.
+        let max_primary = DeskRtDatagram::AudioOpusRed {
+            seq: 1,
+            timestamp_48k: 120,
+            capture_mono_us: 1000,
+            primary: vec![0x5a; AUDIO_MAX_PACKET_BYTES],
+            redundant: Vec::new(),
+        };
+        let max_primary_wire = max_primary.to_bytes().expect("1024 B primary fits");
+        assert_eq!(
+            DeskRtDatagram::from_bytes(&max_primary_wire),
+            Ok(max_primary)
+        );
+
+        // Primary exceeding AUDIO_MAX_PACKET_BYTES (1025 B) rejected on encode AND decode.
+        assert!(DeskRtDatagram::AudioOpusRed {
+            seq: 1,
+            timestamp_48k: 120,
+            capture_mono_us: 1000,
+            primary: vec![0x5a; AUDIO_MAX_PACKET_BYTES + 1],
+            redundant: Vec::new(),
+        }
+        .to_bytes()
+        .is_err());
+        let mut oversized_primary_wire = Vec::new();
+        oversized_primary_wire.push(RT_TAG_AUDIO_OPUS_RED);
+        oversized_primary_wire.extend_from_slice(&1u32.to_le_bytes());
+        oversized_primary_wire.extend_from_slice(&120u32.to_le_bytes());
+        oversized_primary_wire.extend_from_slice(&1000u64.to_le_bytes());
+        oversized_primary_wire.push(0); // red_count = 0
+        oversized_primary_wire
+            .extend_from_slice(&((AUDIO_MAX_PACKET_BYTES + 1) as u16).to_le_bytes());
+        oversized_primary_wire.extend_from_slice(&[0x5a; AUDIO_MAX_PACKET_BYTES + 1]);
+        assert!(oversized_primary_wire.len() <= MAX_DESK_RT_DATAGRAM_BYTES);
+        assert!(DeskRtDatagram::from_bytes(&oversized_primary_wire).is_err());
+
+        // Exact MAX_DESK_RT_DATAGRAM_BYTES (1100 B = 18 + (2+539) + (2+539)) succeeds;
+        // 1101 B fails on encode and decode.
+        let at_mtu = DeskRtDatagram::AudioOpusRed {
+            seq: 2,
+            timestamp_48k: 240,
+            capture_mono_us: 2000,
+            primary: vec![0x11; 539],
+            redundant: vec![vec![0x22; 539]],
+        };
+        let at_mtu_wire = at_mtu.to_bytes().expect("exact 1100 B MTU fits");
+        assert_eq!(at_mtu_wire.len(), MAX_DESK_RT_DATAGRAM_BYTES);
+        assert_eq!(DeskRtDatagram::from_bytes(&at_mtu_wire), Ok(at_mtu));
+        assert!(DeskRtDatagram::AudioOpusRed {
+            seq: 2,
+            timestamp_48k: 240,
+            capture_mono_us: 2000,
+            primary: vec![0x11; 540],
+            redundant: vec![vec![0x22; 539]],
+        }
+        .to_bytes()
+        .is_err());
+
+        // Empty primary, empty redundant slice, and count > 3 rejected on encode AND decode.
+        assert!(DeskRtDatagram::AudioOpusRed {
+            seq: 3,
+            timestamp_48k: 360,
+            capture_mono_us: 3000,
+            primary: Vec::new(),
+            redundant: vec![vec![0x11]],
+        }
+        .to_bytes()
+        .is_err());
+        assert!(DeskRtDatagram::AudioOpusRed {
+            seq: 3,
+            timestamp_48k: 360,
+            capture_mono_us: 3000,
+            primary: vec![0x11],
+            redundant: vec![vec![0x22], Vec::new()],
+        }
+        .to_bytes()
+        .is_err());
+        assert!(DeskRtDatagram::AudioOpusRed {
+            seq: 3,
+            timestamp_48k: 360,
+            capture_mono_us: 3000,
+            primary: vec![0x11],
+            redundant: vec![vec![1], vec![2], vec![3], vec![4]],
+        }
+        .to_bytes()
+        .is_err());
+
+        // Hand-crafted wire buffers with empty primary, empty redundant, count == 4, huge len.
+        let make_raw = |count: u8, lens_and_payloads: &[(u16, &[u8])]| -> Vec<u8> {
+            let mut v = Vec::new();
+            v.push(RT_TAG_AUDIO_OPUS_RED);
+            v.extend_from_slice(&7u32.to_le_bytes());
+            v.extend_from_slice(&840u32.to_le_bytes());
+            v.extend_from_slice(&9999u64.to_le_bytes());
+            v.push(count);
+            for (len, data) in lens_and_payloads {
+                v.extend_from_slice(&len.to_le_bytes());
+                v.extend_from_slice(data);
+            }
+            v
+        };
+        assert!(DeskRtDatagram::from_bytes(&make_raw(0, &[(0, &[])])).is_err());
+        assert!(DeskRtDatagram::from_bytes(&make_raw(1, &[(2, &[1, 2]), (0, &[])])).is_err());
+        assert!(DeskRtDatagram::from_bytes(&make_raw(
+            4,
+            &[(1, &[1]), (1, &[2]), (1, &[3]), (1, &[4]), (1, &[5])]
+        ))
+        .is_err());
+        assert!(DeskRtDatagram::from_bytes(&make_raw(0, &[(u16::MAX, &[1, 2])])).is_err());
     }
 
     #[test]

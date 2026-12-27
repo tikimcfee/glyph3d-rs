@@ -18,7 +18,7 @@ use crate::audio::{
 };
 use crate::audio_out::AudioOutputStream;
 use crate::transport::SplitStreamCtl;
-use crate::wire::{write_ctrl_msg, DeskRtDatagram, PairedControlMsg};
+use crate::wire::{write_ctrl_msg, DeskRtDatagram, PairedControlMsg, MAX_AUDIO_RED_FRAMES};
 
 const AUDIO_CTRL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const PLAYOUT_DIAG_INTERVAL: Duration = Duration::from_secs(10);
@@ -32,17 +32,18 @@ fn format_playout_close_summary(host: &str, stats: &AudioPlayoutStats) -> String
     let mean_ring_ms = frames_to_ms(stats.mean_queued_frames);
     let target_ms = frames_to_ms(stats.target_frames);
     format!(
-        "glyph-media: desk audio closed for '{host}' (frames_played={} underruns={} plc_frames={} overflow_trims={} packets_dropped={} mean_ring_ms={mean_ring_ms:.1} target_ms={target_ms:.1})",
+        "glyph-media: desk audio closed for '{host}' (frames_played={} underruns={} plc_frames={} red_recovered={} overflow_trims={} packets_dropped={} mean_ring_ms={mean_ring_ms:.1} target_ms={target_ms:.1})",
         stats.frames_played,
         stats.underruns,
         stats.plc_frames,
+        stats.red_recovered,
         stats.overflow_trims,
         stats.packets_dropped,
     )
 }
 
-/// Format a periodic playout glitch delta line, returning `None` when none of the glitch counters
-/// increased so clean sessions emit zero extra log noise.
+/// Format a periodic playout glitch delta line, returning `None` when none of the glitch/recovery
+/// counters increased so clean sessions emit zero extra log noise.
 fn format_playout_glitch_delta(
     host: &str,
     elapsed_s: f64,
@@ -51,10 +52,12 @@ fn format_playout_glitch_delta(
 ) -> Option<String> {
     let delta_underruns = current.underruns.saturating_sub(prev.underruns);
     let delta_plc_frames = current.plc_frames.saturating_sub(prev.plc_frames);
+    let delta_red_recovered = current.red_recovered.saturating_sub(prev.red_recovered);
     let delta_overflow_trims = current.overflow_trims.saturating_sub(prev.overflow_trims);
     let delta_packets_dropped = current.packets_dropped.saturating_sub(prev.packets_dropped);
     if delta_underruns == 0
         && delta_plc_frames == 0
+        && delta_red_recovered == 0
         && delta_overflow_trims == 0
         && delta_packets_dropped == 0
     {
@@ -63,9 +66,10 @@ fn format_playout_glitch_delta(
     let mean_ring_ms = frames_to_ms(current.mean_queued_frames);
     let target_ms = frames_to_ms(current.target_frames);
     Some(format!(
-        "glyph-media: desk audio '{host}' ({elapsed_s:.1}s delta): underruns=+{delta_underruns} ({}) plc_frames=+{delta_plc_frames} ({}) overflow_trims=+{delta_overflow_trims} ({}) packets_dropped=+{delta_packets_dropped} ({}) mean_ring_ms={mean_ring_ms:.1} target_ms={target_ms:.1}",
+        "glyph-media: desk audio '{host}' ({elapsed_s:.1}s delta): underruns=+{delta_underruns} ({}) plc_frames=+{delta_plc_frames} ({}) red_recovered=+{delta_red_recovered} ({}) overflow_trims=+{delta_overflow_trims} ({}) packets_dropped=+{delta_packets_dropped} ({}) mean_ring_ms={mean_ring_ms:.1} target_ms={target_ms:.1}",
         current.underruns,
         current.plc_frames,
+        current.red_recovered,
         current.overflow_trims,
         current.packets_dropped,
     ))
@@ -249,11 +253,38 @@ impl DeskAudioClient {
                 while !bg_ctl.is_shutdown() {
                     match read_data_frame(&mut data_reader) {
                         Ok(DataFrame::Datagram(bytes)) => {
-                            if let Ok(DeskRtDatagram::AudioOpus { seq, payload, .. }) =
-                                DeskRtDatagram::from_bytes(&bytes)
-                            {
-                                let now = Instant::now();
-                                feeder.on_opus_packet_at(seq, &payload, now);
+                            let handled_at = match DeskRtDatagram::from_bytes(&bytes) {
+                                Ok(DeskRtDatagram::AudioOpus { seq, payload, .. }) => {
+                                    let now = Instant::now();
+                                    feeder.on_opus_packet_at(seq, &payload, now);
+                                    Some(now)
+                                }
+                                Ok(DeskRtDatagram::AudioOpusRed {
+                                    seq,
+                                    primary,
+                                    redundant,
+                                    ..
+                                }) => {
+                                    let now = Instant::now();
+                                    let mut red_slices: [&[u8]; MAX_AUDIO_RED_FRAMES] =
+                                        [&[]; MAX_AUDIO_RED_FRAMES];
+                                    let red_len = redundant.len().min(MAX_AUDIO_RED_FRAMES);
+                                    for (slot, frame) in
+                                        red_slices.iter_mut().zip(redundant.iter()).take(red_len)
+                                    {
+                                        *slot = frame.as_slice();
+                                    }
+                                    feeder.on_opus_packet_with_red_at(
+                                        seq,
+                                        &primary,
+                                        &red_slices[..red_len],
+                                        now,
+                                    );
+                                    Some(now)
+                                }
+                                _ => None,
+                            };
+                            if let Some(now) = handled_at {
                                 if diag_tracker.is_due(now) {
                                     if let Some(line) =
                                         diag_tracker.poll(&bg_host, now, bg_playout.stats())
@@ -373,6 +404,10 @@ mod tests {
         );
         assert!(line.contains("plc_frames=+3 (3)"), "missing plc: {line}");
         assert!(
+            line.contains("red_recovered=+0 (0)"),
+            "missing red_recovered: {line}"
+        );
+        assert!(
             line.contains("overflow_trims=+0 (0)"),
             "missing trims: {line}"
         );
@@ -389,9 +424,24 @@ mod tests {
         let t30 = t20 + Duration::from_secs(10);
         assert!(tracker.poll("host-a", t30, stats).is_none());
 
+        // RED lossless recovery alone triggers a delta line so silent packet loss stays visible.
+        stats.red_recovered = 7;
+        let t35 = t30 + Duration::from_secs(10);
+        let red_line = tracker
+            .poll("host-a", t35, stats)
+            .expect("expected delta line on red_recovered increase");
+        assert!(
+            red_line.contains("red_recovered=+7 (7)"),
+            "unexpected red line: {red_line}"
+        );
+        assert!(
+            red_line.contains("plc_frames=+0 (3)"),
+            "old plc_frames should report +0 delta: {red_line}"
+        );
+
         // Overflow trim alone triggers a delta line.
         stats.overflow_trims = 1;
-        let t40 = t30 + Duration::from_secs(10);
+        let t40 = t35 + Duration::from_secs(10);
         let trim_line = tracker
             .poll("host-a", t40, stats)
             .expect("expected delta line on overflow_trims increase");
@@ -427,6 +477,7 @@ mod tests {
             underruns: 2,
             overflow_trims: 1,
             plc_frames: 5,
+            red_recovered: 9,
             packets_dropped: 3,
         };
         let summary = format_playout_close_summary("host-b", &stats);
@@ -437,6 +488,7 @@ mod tests {
         assert!(summary.contains("frames_played=960000"), "{summary}");
         assert!(summary.contains("underruns=2"), "{summary}");
         assert!(summary.contains("plc_frames=5"), "{summary}");
+        assert!(summary.contains("red_recovered=9"), "{summary}");
         assert!(summary.contains("overflow_trims=1"), "{summary}");
         assert!(summary.contains("packets_dropped=3"), "{summary}");
         assert!(summary.contains("mean_ring_ms=7.5"), "{summary}");

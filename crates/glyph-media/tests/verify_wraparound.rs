@@ -2517,8 +2517,8 @@ fn wire_codecs_round_trip_across_extreme_boundaries_and_reject_malformed_bytes_w
                     && masked_ok,
             );
 
-            // 3. DeskRtDatagram round-trip across all 5 variants + exact lengths + truncation/extra.
-            let dgram = match tape.pick(5) {
+            // 3. DeskRtDatagram round-trip across all 6 variants + exact lengths + truncation/extra.
+            let dgram = match tape.pick(6) {
                 0 => {
                     let mut p = tape.bytes(32);
                     if p.is_empty() {
@@ -2548,16 +2548,47 @@ fn wire_codecs_round_trip_across_extreme_boundaries_and_reject_malformed_bytes_w
                     t0_us: pick_extreme_u64(tape),
                     t1_us: pick_extreme_u64(tape),
                 },
-                _ => DeskRtDatagram::ClockPong {
+                4 => DeskRtDatagram::ClockPong {
                     ping_id: pick_extreme_u32(tape),
                     t0_us: pick_extreme_u64(tape),
                     t1_us: pick_extreme_u64(tape),
                 },
+                _ => {
+                    let mut primary = tape.bytes(32);
+                    if primary.is_empty() {
+                        primary.push(0xaa);
+                    }
+                    let red_count = tape.pick(4) as usize;
+                    let mut redundant = Vec::with_capacity(red_count);
+                    for _ in 0..red_count {
+                        let mut r = tape.bytes(32);
+                        if r.is_empty() {
+                            r.push(0x55);
+                        }
+                        redundant.push(r);
+                    }
+                    DeskRtDatagram::AudioOpusRed {
+                        seq: pick_extreme_u32(tape),
+                        timestamp_48k: pick_extreme_u32(tape),
+                        capture_mono_us: pick_extreme_u64(tape),
+                        primary,
+                        redundant,
+                    }
+                }
             };
             let dg_wire = dgram.to_bytes().expect("dgram to_bytes");
             let dg_decoded = DeskRtDatagram::from_bytes(&dg_wire).expect("dgram from_bytes");
             let expected_len_ok = match &dgram {
                 DeskRtDatagram::AudioOpus { payload, .. } => dg_wire.len() == 17 + payload.len(),
+                DeskRtDatagram::AudioOpusRed {
+                    primary, redundant, ..
+                } => {
+                    dg_wire.len()
+                        == glyph_media::wire::AUDIO_OPUS_RED_HEADER_LEN
+                            + 2
+                            + primary.len()
+                            + redundant.iter().map(|r| 2 + r.len()).sum::<usize>()
+                }
                 DeskRtDatagram::CursorPos { .. } => dg_wire.len() == 18,
                 DeskRtDatagram::InputRelMotion { .. } => dg_wire.len() == 13,
                 DeskRtDatagram::ClockPing { .. } | DeskRtDatagram::ClockPong { .. } => {
@@ -2573,7 +2604,7 @@ fn wire_codecs_round_trip_across_extreme_boundaries_and_reject_malformed_bytes_w
             let mut dg_extra = dg_wire.clone();
             dg_extra.push(0x00);
             let mut dg_bad_tag = dg_wire.clone();
-            dg_bad_tag[0] = tape.uint_span(6, 255) as u8;
+            dg_bad_tag[0] = tape.uint_span(7, 255) as u8;
             let bounds_ok = expected_len_ok
                 && dg_decoded == dgram
                 && DeskRtDatagram::from_bytes(&dg_wire[..dg_cut]).is_err()

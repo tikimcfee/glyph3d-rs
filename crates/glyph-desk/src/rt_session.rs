@@ -17,6 +17,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use agent_dp_wire::{read_data_frame, write_data_frame, DataFrame};
+use glyph_media::wire::{
+    monotonic_clock_us, AUDIO_OPUS_RED_HEADER_LEN, MAX_AUDIO_RED_FRAMES, MAX_DESK_RT_DATAGRAM_BYTES,
+};
 use glyph_media::{
     boost_audio_thread_qos, read_ctrl_msg, write_ctrl_msg, AudioJitterFeeder, AudioOutputStream,
     AudioPlayoutBuffer, DeskRtDatagram, OpusLowDelayEncoder, PairedControlMsg, AUDIO_CHANNELS,
@@ -25,6 +28,103 @@ use glyph_media::{
 };
 
 use crate::data_sock::open_split_stream;
+
+/// Default piggybacked redundancy depth (`K = 2` prior frames `[seq-1, seq-2]`): recovers both
+/// 1- and 2-packet Wi-Fi bursts with 0 PLC at ~170 B/pkt (15% of MTU), and keeps a 6-packet drop
+/// strictly below Apple AudioToolbox's PLC `#6` cliff (`4` PLC + `2` lossless recoveries).
+const DEFAULT_AUDIO_RED_DEPTH: usize = 2;
+
+/// Bounded 3-slot ring of the last encoded Opus payloads for zero-extra-CPU piggybacked redundancy
+/// (`DeskRtDatagram::AudioOpusRed`), cleared across mute/unmute so stale pre-mute payloads are
+/// never piggybacked onto post-unmute packets.
+struct AudioRedHistory {
+    slots: [Vec<u8>; MAX_AUDIO_RED_FRAMES],
+    /// Index of the most recently recorded payload (`0..MAX_AUDIO_RED_FRAMES`).
+    head: usize,
+    /// Number of valid contiguous prior frames currently stored (`0..=MAX_AUDIO_RED_FRAMES`).
+    len: usize,
+    /// Sequence number of `slots[head]`, enforcing exact `[seq-1, seq-2, ...]` contiguity.
+    last_seq: Option<u32>,
+    /// Target number of prior frames to piggyback (`0..=MAX_AUDIO_RED_FRAMES`).
+    depth: usize,
+}
+
+impl AudioRedHistory {
+    fn new(depth: usize) -> Self {
+        Self {
+            slots: std::array::from_fn(|_| Vec::new()),
+            head: 0,
+            len: 0,
+            last_seq: None,
+            depth: depth.min(MAX_AUDIO_RED_FRAMES),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.last_seq = None;
+    }
+
+    fn get_newest(&self, offset: usize) -> &[u8] {
+        debug_assert!(offset < self.len);
+        let idx = (self.head + MAX_AUDIO_RED_FRAMES - offset) % MAX_AUDIO_RED_FRAMES;
+        &self.slots[idx]
+    }
+
+    fn record(&mut self, seq: u32, payload: &[u8]) {
+        if self.len == 0 {
+            self.head = 0;
+            self.len = 1;
+        } else {
+            self.head = (self.head + 1) % MAX_AUDIO_RED_FRAMES;
+            self.len = (self.len + 1).min(MAX_AUDIO_RED_FRAMES);
+        }
+        let slot = &mut self.slots[self.head];
+        slot.clear();
+        slot.extend_from_slice(payload);
+        self.last_seq = Some(seq);
+    }
+
+    /// Build an MTU-bounded [`DeskRtDatagram::AudioOpusRed`] carrying `primary` plus up to
+    /// `self.depth` prior frames ordered newest-first (`[seq-1, seq-2, ...]`), trimming older
+    /// redundant frames dynamically if needed so a large primary frame never drops, and record
+    /// `primary` into the history ring.
+    fn build_and_record(
+        &mut self,
+        seq: u32,
+        timestamp_48k: u32,
+        capture_mono_us: u64,
+        primary: &[u8],
+    ) -> DeskRtDatagram {
+        if self
+            .last_seq
+            .is_some_and(|prev| seq != prev.wrapping_add(1))
+        {
+            self.clear();
+        }
+        let max_red = self.depth.min(self.len);
+        let mut redundant = Vec::with_capacity(max_red);
+        let mut budget = AUDIO_OPUS_RED_HEADER_LEN + 2 + primary.len();
+        for offset in 0..max_red {
+            let prior = self.get_newest(offset);
+            let needed = 2 + prior.len();
+            if budget.saturating_add(needed) > MAX_DESK_RT_DATAGRAM_BYTES {
+                // Stop immediately rather than skipping an offset, preserving exact `[seq-1, seq-2, ...]`.
+                break;
+            }
+            redundant.push(prior.to_vec());
+            budget += needed;
+        }
+        self.record(seq, primary);
+        DeskRtDatagram::AudioOpusRed {
+            seq,
+            timestamp_48k,
+            capture_mono_us,
+            primary: primary.to_vec(),
+            redundant,
+        }
+    }
+}
 
 /// Platform-neutral active audio capture handle stopped cleanly on worker exit.
 pub trait AudioCaptureHandle: Send {
@@ -114,18 +214,22 @@ pub fn run_rt_audio_worker(
 
     let stop = Arc::new(AtomicBool::new(false));
     let audio_enabled = Arc::new(AtomicBool::new(true));
-    let start = Instant::now();
+    let red_reset = Arc::new(AtomicBool::new(false));
 
     // `ctrl_fd` reader: handles mute/unmute (`AudioConfig`) and clean disconnect (`Close`/EOF).
     let cr_stop = Arc::clone(&stop);
     let cr_enabled = Arc::clone(&audio_enabled);
+    let cr_red_reset = Arc::clone(&red_reset);
     let cr_data_ctl = data_reader.try_clone().ok();
     let ctrl_join = thread::Builder::new()
         .name("g3d-desk-rt-ctrl".to_owned())
         .spawn(move || loop {
             match read_ctrl_msg(&mut ctrl_reader) {
                 Ok(PairedControlMsg::AudioConfig { enabled, .. }) => {
-                    cr_enabled.store(enabled, Ordering::Release);
+                    let prev = cr_enabled.swap(enabled, Ordering::AcqRel);
+                    if prev != enabled || !enabled {
+                        cr_red_reset.store(true, Ordering::Release);
+                    }
                     log::info!("g3d-desk rt: AudioConfig enabled={enabled}");
                 }
                 Ok(PairedControlMsg::Close) | Err(_) => {
@@ -155,7 +259,7 @@ pub fn run_rt_audio_worker(
                         let pong = DeskRtDatagram::ClockPong {
                             ping_id,
                             t0_us,
-                            t1_us: start.elapsed().as_micros() as u64,
+                            t1_us: monotonic_clock_us(),
                         };
                         if let Ok(raw) = pong.to_bytes() {
                             let mut w = dr_writer.lock().unwrap_or_else(|e| e.into_inner());
@@ -188,10 +292,11 @@ pub fn run_rt_audio_worker(
     };
 
     log::info!(
-        "g3d-desk rt: streaming 2.5 ms 48 kHz stereo Opus to caller={caller} (test_tone={test_tone})"
+        "g3d-desk rt: streaming 2.5 ms 48 kHz stereo Opus (red_depth={DEFAULT_AUDIO_RED_DEPTH}) to caller={caller} (test_tone={test_tone})"
     );
 
     let mut opus_buf = vec![0u8; AUDIO_MAX_PACKET_BYTES];
+    let mut red_history = AudioRedHistory::new(DEFAULT_AUDIO_RED_DEPTH);
     let mut seq: u32 = 0;
     let mut timestamp_48k: u32 = 0;
     let mut packets_sent: u64 = 0;
@@ -203,8 +308,13 @@ pub fn run_rt_audio_worker(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         if !audio_enabled.load(Ordering::Acquire) {
+            red_history.clear();
+            red_reset.store(false, Ordering::Release);
             timestamp_48k = timestamp_48k.wrapping_add(AUDIO_FRAME_SAMPLES as u32);
             continue;
+        }
+        if red_reset.swap(false, Ordering::AcqRel) {
+            red_history.clear();
         }
         let nbytes = match encoder.encode_frame(&pcm, &mut opus_buf) {
             Ok(n) if n > 0 => n,
@@ -214,12 +324,12 @@ pub fn run_rt_audio_worker(
                 continue;
             }
         };
-        let dgram = DeskRtDatagram::AudioOpus {
+        let dgram = red_history.build_and_record(
             seq,
             timestamp_48k,
-            capture_mono_us: start.elapsed().as_micros() as u64,
-            payload: opus_buf[..nbytes].to_vec(),
-        };
+            monotonic_clock_us(),
+            &opus_buf[..nbytes],
+        );
         seq = seq.wrapping_add(1);
         timestamp_48k = timestamp_48k.wrapping_add(AUDIO_FRAME_SAMPLES as u32);
         let Ok(wire) = dgram.to_bytes() else {
@@ -475,55 +585,69 @@ pub fn run_audio_test_client(
                 let Ok(dgram) = DeskRtDatagram::from_bytes(&bytes) else {
                     continue;
                 };
-                match dgram {
+                let audio_pkt = match dgram {
                     DeskRtDatagram::AudioOpus {
                         seq,
                         capture_mono_us,
                         payload,
                         ..
-                    } => {
-                        rx_packets += 1;
-                        rx_bytes += payload.len() as u64;
-                        if let Some(prev) = last_seq {
-                            let delta = seq.wrapping_sub(prev) as i32;
-                            if delta > 1 {
-                                seq_gaps += (delta - 1) as u64;
-                            } else if delta <= 0 {
-                                out_of_order += 1;
-                            }
-                        }
-                        last_seq = Some(seq);
-
-                        let arrival_u64 = start.elapsed().as_micros() as u64;
-                        if rx_packets > 16 {
-                            if let Some(pc) = prev_capture_us {
-                                tx_gaps_us.push(capture_mono_us.saturating_sub(pc));
-                            }
-                            if let Some(pa) = prev_arrival_us {
-                                rx_gaps_us.push(arrival_u64.saturating_sub(pa));
-                            }
-                        }
-                        prev_capture_us = Some(capture_mono_us);
-                        prev_arrival_us = Some(arrival_u64);
-
-                        let arrival_us = arrival_u64 as i64;
-                        let transit = arrival_us - (capture_mono_us as i64);
-                        if let Some(prev_t) = prev_transit_us {
-                            let d = (transit - prev_t).abs() as f64;
-                            jitter_us += (d - jitter_us) / 16.0;
-                        }
-                        prev_transit_us = Some(transit);
-
-                        feeder.on_opus_packet(seq, &payload);
-                        if let Some(ref mut drain) = silent_drain {
-                            drain.notify_first_packet();
-                        }
-                    }
+                    } => Some((seq, capture_mono_us, payload, Vec::new())),
+                    DeskRtDatagram::AudioOpusRed {
+                        seq,
+                        capture_mono_us,
+                        primary,
+                        redundant,
+                        ..
+                    } => Some((seq, capture_mono_us, primary, redundant)),
                     DeskRtDatagram::ClockPong { t0_us, .. } => {
                         let now_us = start.elapsed().as_micros() as u64;
                         rtts_us.push(now_us.saturating_sub(t0_us));
+                        None
                     }
-                    _ => {}
+                    _ => None,
+                };
+                if let Some((seq, capture_mono_us, primary, redundant)) = audio_pkt {
+                    rx_packets += 1;
+                    rx_bytes += bytes.len().saturating_sub(17) as u64;
+                    if let Some(prev) = last_seq {
+                        let delta = seq.wrapping_sub(prev) as i32;
+                        if delta > 1 {
+                            seq_gaps += (delta - 1) as u64;
+                        } else if delta <= 0 {
+                            out_of_order += 1;
+                        }
+                    }
+                    last_seq = Some(seq);
+
+                    let arrival_u64 = start.elapsed().as_micros() as u64;
+                    if rx_packets > 16 {
+                        if let Some(pc) = prev_capture_us {
+                            tx_gaps_us.push(capture_mono_us.saturating_sub(pc));
+                        }
+                        if let Some(pa) = prev_arrival_us {
+                            rx_gaps_us.push(arrival_u64.saturating_sub(pa));
+                        }
+                    }
+                    prev_capture_us = Some(capture_mono_us);
+                    prev_arrival_us = Some(arrival_u64);
+
+                    let arrival_us = arrival_u64 as i64;
+                    let transit = arrival_us.wrapping_sub(capture_mono_us as i64);
+                    if let Some(prev_t) = prev_transit_us {
+                        let d = transit.wrapping_sub(prev_t).unsigned_abs() as f64;
+                        jitter_us += (d - jitter_us) / 16.0;
+                    }
+                    prev_transit_us = Some(transit);
+
+                    let mut red_slices: [&[u8]; MAX_AUDIO_RED_FRAMES] = [&[]; MAX_AUDIO_RED_FRAMES];
+                    let red_len = redundant.len().min(MAX_AUDIO_RED_FRAMES);
+                    for (slot, frame) in red_slices.iter_mut().zip(redundant.iter()).take(red_len) {
+                        *slot = frame.as_slice();
+                    }
+                    feeder.on_opus_packet_with_red(seq, &primary, &red_slices[..red_len]);
+                    if let Some(ref mut drain) = silent_drain {
+                        drain.notify_first_packet();
+                    }
                 }
             }
             Ok(_) => {}
@@ -595,8 +719,9 @@ pub fn run_audio_test_client(
         "g3d-desk audio-test {host} ({elapsed_s:.1} s, 2.5 ms stereo 48 kHz Opus, play={play_audio}):"
     );
     println!(
-        "  packets: {rx_packets} rx (gaps={seq_gaps}, plc={}, ooo={out_of_order}, dropped={}, avg={avg_bytes:.1} B, {kbps:.1} kbps)",
+        "  packets: {rx_packets} rx (gaps={seq_gaps}, plc={}, red={}, ooo={out_of_order}, dropped={}, avg={avg_bytes:.1} B, {kbps:.1} kbps)",
         stats.plc_frames,
+        stats.red_recovered,
         stats.packets_dropped,
     );
     println!(
@@ -705,5 +830,286 @@ mod tests {
             peak_abs > 0.4,
             "expected drained peak_abs > 0.4 from 0.5 amplitude block, got {peak_abs}"
         );
+    }
+
+    #[test]
+    fn audio_red_history_piggybacks_newest_first_trims_mtu_and_clears_on_mute() {
+        let mut hist = AudioRedHistory::new(DEFAULT_AUDIO_RED_DEPTH);
+
+        // Seq 0..=3: newest-first `[seq-1, seq-2]` up to K=2.
+        let d0 = hist.build_and_record(0, 0, 1000, &[0x10]);
+        assert_eq!(
+            d0,
+            DeskRtDatagram::AudioOpusRed {
+                seq: 0,
+                timestamp_48k: 0,
+                capture_mono_us: 1000,
+                primary: vec![0x10],
+                redundant: vec![],
+            }
+        );
+        let d1 = hist.build_and_record(1, 120, 3500, &[0x20, 0x21]);
+        assert_eq!(
+            d1,
+            DeskRtDatagram::AudioOpusRed {
+                seq: 1,
+                timestamp_48k: 120,
+                capture_mono_us: 3500,
+                primary: vec![0x20, 0x21],
+                redundant: vec![vec![0x10]],
+            }
+        );
+        let d2 = hist.build_and_record(2, 240, 6000, &[0x30, 0x31, 0x32]);
+        assert_eq!(
+            d2,
+            DeskRtDatagram::AudioOpusRed {
+                seq: 2,
+                timestamp_48k: 240,
+                capture_mono_us: 6000,
+                primary: vec![0x30, 0x31, 0x32],
+                redundant: vec![vec![0x20, 0x21], vec![0x10]],
+            }
+        );
+        let d3 = hist.build_and_record(3, 360, 8500, &[0x40]);
+        assert_eq!(
+            d3,
+            DeskRtDatagram::AudioOpusRed {
+                seq: 3,
+                timestamp_48k: 360,
+                capture_mono_us: 8500,
+                primary: vec![0x40],
+                redundant: vec![vec![0x30, 0x31, 0x32], vec![0x20, 0x21]],
+            }
+        );
+        // Round-trip emitted datagram cleanly.
+        let wire = d3.to_bytes().expect("encode d3");
+        assert_eq!(DeskRtDatagram::from_bytes(&wire), Ok(d3));
+
+        // Mute/unmute clears history so stale pre-mute frames are NEVER piggybacked!
+        hist.clear();
+        let post0 = hist.build_and_record(4, 9600, 500_000, &[0x50]);
+        assert_eq!(
+            post0,
+            DeskRtDatagram::AudioOpusRed {
+                seq: 4,
+                timestamp_48k: 9600,
+                capture_mono_us: 500_000,
+                primary: vec![0x50],
+                redundant: vec![],
+            }
+        );
+        let post1 = hist.build_and_record(5, 9720, 502_500, &[0x60]);
+        assert_eq!(
+            post1,
+            DeskRtDatagram::AudioOpusRed {
+                seq: 5,
+                timestamp_48k: 9720,
+                capture_mono_us: 502_500,
+                primary: vec![0x60],
+                redundant: vec![vec![0x50]],
+            }
+        );
+
+        // Dynamic MTU trimming: 18 + (2+800) + (2+200) = 1022 <= 1100, adding (2+150) = 1174 > 1100
+        // -> trims K=2 down to K=1 cleanly without dropping primary.
+        let mut mtu_hist = AudioRedHistory::new(2);
+        let _ = mtu_hist.build_and_record(10, 0, 1000, &[0xaa; 150]);
+        let _ = mtu_hist.build_and_record(11, 120, 3500, &[0xbb; 200]);
+        let trimmed = mtu_hist.build_and_record(12, 240, 6000, &[0xcc; 800]);
+        match &trimmed {
+            DeskRtDatagram::AudioOpusRed {
+                primary, redundant, ..
+            } => {
+                assert_eq!(primary.len(), 800);
+                assert_eq!(redundant.len(), 1, "expected MTU trim from K=2 to K=1");
+                assert_eq!(redundant[0].len(), 200);
+            }
+            other => panic!("unexpected datagram: {other:?}"),
+        }
+        let trimmed_wire = trimmed.to_bytes().expect("trimmed datagram must fit MTU");
+        assert!(trimmed_wire.len() <= MAX_DESK_RT_DATAGRAM_BYTES);
+
+        // Max-size primary (1024 B) trims K all the way to 0 (1044 B <= 1100 B) without dropping.
+        let max_primary = mtu_hist.build_and_record(13, 360, 8500, &[0xdd; AUDIO_MAX_PACKET_BYTES]);
+        match &max_primary {
+            DeskRtDatagram::AudioOpusRed {
+                primary, redundant, ..
+            } => {
+                assert_eq!(primary.len(), AUDIO_MAX_PACKET_BYTES);
+                assert!(redundant.is_empty(), "expected MTU trim to K=0");
+            }
+            other => panic!("unexpected datagram: {other:?}"),
+        }
+        assert!(
+            max_primary.to_bytes().expect("max primary fits MTU").len()
+                <= MAX_DESK_RT_DATAGRAM_BYTES
+        );
+    }
+
+    #[test]
+    fn rt_audio_worker_emits_monotonic_opus_red_and_clears_history_across_mute() {
+        let (server_ctrl, mut client_ctrl) = UnixStream::pair().expect("ctrl pair");
+        let (server_data, mut client_data) = UnixStream::pair().expect("data pair");
+        client_ctrl
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("ctrl read timeout");
+        client_data
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("data read timeout");
+
+        let worker = thread::spawn(move || {
+            run_rt_audio_worker(server_ctrl, server_data, "test-red-mute", true)
+        });
+
+        let cfg = read_ctrl_msg(&mut client_ctrl).expect("initial AudioConfig");
+        assert!(matches!(
+            cfg,
+            PairedControlMsg::AudioConfig { enabled: true, .. }
+        ));
+
+        // Collect 4 pre-mute packets and verify monotonic clock + newest-first K=2 redundancy.
+        let mut pre_primaries: Vec<Vec<u8>> = Vec::new();
+        let mut last_mono_us: u64 = 0;
+        for expected_seq in 0..4u32 {
+            let DataFrame::Datagram(raw) =
+                read_data_frame(&mut client_data).expect("read pre-mute datagram")
+            else {
+                panic!("expected DataFrame::Datagram");
+            };
+            let DeskRtDatagram::AudioOpusRed {
+                seq,
+                capture_mono_us,
+                primary,
+                redundant,
+                ..
+            } = DeskRtDatagram::from_bytes(&raw).expect("decode AudioOpusRed")
+            else {
+                panic!("expected AudioOpusRed");
+            };
+            assert_eq!(seq, expected_seq);
+            assert!(capture_mono_us >= last_mono_us);
+            #[cfg(unix)]
+            assert!(capture_mono_us > 0);
+            last_mono_us = capture_mono_us;
+
+            let expected_red = (expected_seq as usize).min(DEFAULT_AUDIO_RED_DEPTH);
+            assert_eq!(redundant.len(), expected_red);
+            for (offset, red_frame) in redundant.iter().enumerate() {
+                assert_eq!(red_frame, &pre_primaries[pre_primaries.len() - 1 - offset]);
+            }
+            pre_primaries.push(primary);
+        }
+
+        // Mute the worker and drain until the socket goes quiet (proving mute took effect).
+        write_ctrl_msg(
+            &mut client_ctrl,
+            &PairedControlMsg::AudioConfig {
+                enabled: false,
+                sample_rate: AUDIO_SAMPLE_RATE,
+                channels: AUDIO_CHANNELS,
+                frame_ms: AUDIO_FRAME_MS,
+                frame_samples: AUDIO_FRAME_SAMPLES as u16,
+                mute_local: false,
+            },
+        )
+        .expect("send mute");
+        client_data
+            .set_read_timeout(Some(Duration::from_millis(40)))
+            .expect("short quiet timeout");
+        let quiet_deadline = Instant::now() + Duration::from_secs(5);
+        let mut last_pre_mute_ts: u32 = 0;
+        loop {
+            assert!(
+                Instant::now() < quiet_deadline,
+                "worker did not stop emitting packets after mute"
+            );
+            match read_data_frame(&mut client_data) {
+                Ok(DataFrame::Datagram(raw)) => {
+                    if let Ok(DeskRtDatagram::AudioOpusRed {
+                        timestamp_48k,
+                        primary,
+                        ..
+                    }) = DeskRtDatagram::from_bytes(&raw)
+                    {
+                        last_pre_mute_ts = timestamp_48k;
+                        pre_primaries.push(primary);
+                    }
+                }
+                Ok(_) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(err) => panic!("unexpected data_fd error during mute: {err}"),
+            }
+        }
+
+        // Unmute and confirm the first 3 post-unmute packets carry 0, 1, 2 post-unmute frames
+        // (ZERO stale pre-mute payloads piggybacked!).
+        client_data
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("restore read timeout");
+        write_ctrl_msg(
+            &mut client_ctrl,
+            &PairedControlMsg::AudioConfig {
+                enabled: true,
+                sample_rate: AUDIO_SAMPLE_RATE,
+                channels: AUDIO_CHANNELS,
+                frame_ms: AUDIO_FRAME_MS,
+                frame_samples: AUDIO_FRAME_SAMPLES as u16,
+                mute_local: false,
+            },
+        )
+        .expect("send unmute");
+
+        let mut post_primaries: Vec<Vec<u8>> = Vec::new();
+        for idx in 0..3usize {
+            let DataFrame::Datagram(raw) =
+                read_data_frame(&mut client_data).expect("read post-unmute datagram")
+            else {
+                panic!("expected DataFrame::Datagram");
+            };
+            let DeskRtDatagram::AudioOpusRed {
+                timestamp_48k,
+                primary,
+                redundant,
+                ..
+            } = DeskRtDatagram::from_bytes(&raw).expect("decode post-unmute AudioOpusRed")
+            else {
+                panic!("expected AudioOpusRed");
+            };
+            if idx == 0 {
+                assert!(
+                    timestamp_48k.wrapping_sub(last_pre_mute_ts) > AUDIO_FRAME_SAMPLES as u32,
+                    "expected timestamp_48k to advance across mute silence"
+                );
+            }
+            assert_eq!(
+                redundant.len(),
+                idx.min(DEFAULT_AUDIO_RED_DEPTH),
+                "post-unmute pkt {idx} piggybacked stale pre-mute frames! len={}",
+                redundant.len()
+            );
+            for (offset, red_frame) in redundant.iter().enumerate() {
+                assert_eq!(
+                    red_frame,
+                    &post_primaries[post_primaries.len() - 1 - offset]
+                );
+            }
+            post_primaries.push(primary);
+        }
+
+        // Clean shutdown.
+        let _ = write_ctrl_msg(&mut client_ctrl, &PairedControlMsg::Close);
+        let _ = client_ctrl.shutdown(Shutdown::Both);
+        let _ = client_data.shutdown(Shutdown::Both);
+        worker
+            .join()
+            .expect("worker thread panicked")
+            .expect("worker returned error");
     }
 }

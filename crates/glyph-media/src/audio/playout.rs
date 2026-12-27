@@ -84,6 +84,7 @@ pub struct AudioPlayoutStats {
     pub underruns: u64,
     pub overflow_trims: u64,
     pub plc_frames: u64,
+    pub red_recovered: u64,
     pub packets_dropped: u64,
 }
 
@@ -138,6 +139,7 @@ pub struct AudioPlayoutBuffer {
     underruns: AtomicU64,
     overflow_trims: AtomicU64,
     plc_frames: AtomicU64,
+    red_recovered: AtomicU64,
     packets_dropped: AtomicU64,
 }
 
@@ -184,6 +186,7 @@ impl AudioPlayoutBuffer {
             underruns: AtomicU64::new(0),
             overflow_trims: AtomicU64::new(0),
             plc_frames: AtomicU64::new(0),
+            red_recovered: AtomicU64::new(0),
             packets_dropped: AtomicU64::new(0),
         })
     }
@@ -236,6 +239,7 @@ impl AudioPlayoutBuffer {
             underruns: self.underruns.load(Ordering::Relaxed),
             overflow_trims: self.overflow_trims.load(Ordering::Relaxed),
             plc_frames: self.plc_frames.load(Ordering::Relaxed),
+            red_recovered: self.red_recovered.load(Ordering::Relaxed),
             packets_dropped: self.packets_dropped.load(Ordering::Relaxed),
         }
     }
@@ -692,6 +696,10 @@ impl AudioPlayoutBuffer {
     pub(crate) fn record_plc_frame(&self) {
         self.plc_frames.fetch_add(1, Ordering::Relaxed);
     }
+
+    pub(crate) fn record_red_recovered(&self) {
+        self.red_recovered.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// 4-point Catmull-Rom cubic Hermite interpolation at `t in [0, 1]` between `y0` and `y1`.
@@ -747,11 +755,32 @@ impl AudioJitterFeeder {
     /// concealing any short sequence gap (`1..=8`, bounded at `5` PLC frames / `12.5 ms`)
     /// immediately via Opus PLC, and pushing decoded stereo PCM into the lock-free playout ring.
     pub fn on_opus_packet(&mut self, seq: u32, payload: &[u8]) {
-        self.on_opus_packet_at(seq, payload, Instant::now());
+        self.on_opus_packet_with_red_at(seq, payload, &[], Instant::now());
     }
 
     /// Deterministic timestamped variant (also used by simulated-time tests).
     pub fn on_opus_packet_at(&mut self, seq: u32, payload: &[u8], now: Instant) {
+        self.on_opus_packet_with_red_at(seq, payload, &[], now);
+    }
+
+    /// Feed one incoming `DeskRtDatagram::AudioOpusRed` packet with up to `3` piggybacked prior
+    /// Opus frames ordered newest-first (`[seq-1, seq-2, ..., seq-k]`). On clean arrivals
+    /// (`delta == 0`) redundant frames are ignored at zero latency and zero extra decode CPU; on
+    /// short gaps (`1..=8`) missing frames covered by `redundant` are decoded losslessly instead
+    /// of invoking Opus PLC.
+    pub fn on_opus_packet_with_red(&mut self, seq: u32, payload: &[u8], redundant: &[&[u8]]) {
+        self.on_opus_packet_with_red_at(seq, payload, redundant, Instant::now());
+    }
+
+    /// Deterministic timestamped variant of [`Self::on_opus_packet_with_red`] (also used by
+    /// simulated-time tests).
+    pub fn on_opus_packet_with_red_at(
+        &mut self,
+        seq: u32,
+        payload: &[u8],
+        redundant: &[&[u8]],
+        now: Instant,
+    ) {
         if payload.is_empty() || payload.len() > AUDIO_MAX_PACKET_BYTES {
             return;
         }
@@ -874,24 +903,49 @@ impl AudioJitterFeeder {
             return;
         }
 
-        // Short loss (`1..=8` packets = up to 20 ms): conceal missing frames IMMEDIATELY with
-        // bounded Opus PLC (capped at `5` frames = 12.5 ms to avoid macOS AudioToolbox's
-        // `loss_count == 5` MDCT noise-fill cliff).
-        let plc_count = (delta as usize).min(MAX_PLC_FRAMES);
-        for _ in 0..plc_count {
-            self.conceal_and_push();
+        // Short loss (`1..=8` packets = up to 20 ms): walk missing sequence numbers oldest-to-newest.
+        // Any missing frame present in `redundant` (`back = seq - m`, `1`-indexed) is decoded
+        // losslessly (restoring exact MDCT state with 0 PLC); uncovered gaps fall back to bounded
+        // Opus PLC (capped at `MAX_PLC_FRAMES = 5` consecutive calls so macOS AudioToolbox's
+        // `loss_count == 5` MDCT noise-fill cliff is never hit).
+        let missing = delta as u32;
+        let mut consecutive_plc = 0usize;
+        for step in 0..missing {
+            let m = expected.wrapping_add(step);
+            let back = seq.wrapping_sub(m) as usize;
+            let recovered = if back >= 1 && back <= redundant.len() {
+                self.try_decode_and_push(redundant[back - 1])
+            } else {
+                false
+            };
+            if recovered {
+                self.playout.record_red_recovered();
+                consecutive_plc = 0;
+            } else if consecutive_plc < MAX_PLC_FRAMES {
+                self.conceal_and_push();
+                consecutive_plc += 1;
+            }
         }
         self.decode_and_push(payload);
         self.next_seq = Some(seq.wrapping_add(1));
     }
 
-    fn decode_and_push(&mut self, payload: &[u8]) {
+    fn try_decode_and_push(&mut self, payload: &[u8]) -> bool {
+        if payload.is_empty() || payload.len() > AUDIO_MAX_PACKET_BYTES {
+            return false;
+        }
         if let Ok(frames) = self.decoder.decode_frame(payload, &mut self.pcm_scratch) {
             if frames > 0 {
                 self.playout
                     .push_interleaved(&self.pcm_scratch[..frames * 2]);
+                return true;
             }
         }
+        false
+    }
+
+    fn decode_and_push(&mut self, payload: &[u8]) {
+        let _ = self.try_decode_and_push(payload);
     }
 
     fn conceal_and_push(&mut self) {
@@ -2012,5 +2066,399 @@ mod tests {
             min_cb_peak >= 0.93,
             "active 10 kHz resampling peak dropped to {min_cb_peak:.4} (expected >= 0.93 with Catmull-Rom)"
         );
+    }
+
+    /// Counterfactual Phase 2.5 test: with `K = 2` piggybacked redundancy, both 1-packet drops
+    /// (at clean-LAN 7 ms baseline) and 2-packet burst drops (at 10 ms cushion) recover losslessly
+    /// with `plc_frames == 0`, exact `red_recovered` counts, `underruns == 0`, and smooth 440 Hz
+    /// waveform continuity (`max_step < 0.05`) — plus wraparound across `u32::MAX -> 0`.
+    #[test]
+    fn opus_red_recovers_one_and_two_packet_drops_losslessly_with_zero_plc() {
+        // Pre-encode 1,400 contiguous 2.5 ms frames (3.5 s) of a 440 Hz stereo sine wave.
+        let mut enc = OpusLowDelayEncoder::new(AUDIO_DEFAULT_BITRATE_BPS).expect("enc");
+        let mut pcm_in = vec![0.0f32; AUDIO_FRAME_FLOATS];
+        let mut pkt_buf = vec![0u8; 256];
+        let mut sample_idx = 0usize;
+        let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(1_400);
+        for _ in 0..1_400 {
+            let n = encode_sine_frame(&mut enc, &mut sample_idx, &mut pcm_in, &mut pkt_buf);
+            encoded.push(pkt_buf[..n].to_vec());
+        }
+
+        // Helper driving simulated time with `K = 2` redundant slices `[seq-1, seq-2]`.
+        // `warmup_jitter_us` optionally injects a realistic sub-buffer Wi-Fi arrival jitter bump
+        // early in the run so `AudioJitterFeeder` naturally adapts and refills to a ~11 ms Wi-Fi
+        // floor before a 2-packet burst (whose 7.5 ms inter-arrival gap physically exceeds the
+        // 7.0 ms clean-LAN baseline buffer).
+        let run_case = |drop_range: std::ops::Range<u32>,
+                        record_window: std::ops::Range<u32>,
+                        warmup_jitter_us: u64,
+                        use_red: bool|
+         -> (AudioPlayoutStats, f32, Vec<f32>) {
+            let playout = AudioPlayoutBuffer::new();
+            let mut feeder = AudioJitterFeeder::new(Arc::clone(&playout)).expect("feeder");
+            let t0 = Instant::now();
+            let mut out_cb = vec![0.0f32; 128 * 2];
+            let mut next_cb_sample: u64 = 128;
+            let mut seq: u32 = 0;
+            let mut prev_l: f32 = 0.0;
+            let mut max_step_after_warmup: f32 = 0.0;
+            let mut recorded_left = Vec::new();
+
+            while (seq as usize) < encoded.len() {
+                let nominal_us = u64::from(seq) * AUDIO_FRAME_US;
+                // A single early Wi-Fi arrival stall at seq 40..42 (released at
+                // `40 * 2.5 ms + warmup_jitter_us`) adapts the jitter floor cleanly with 0 underruns.
+                let pkt_us = if warmup_jitter_us > 0 && (40..43).contains(&seq) {
+                    (40 * AUDIO_FRAME_US + warmup_jitter_us).max(nominal_us)
+                } else {
+                    nominal_us
+                };
+                let cb_us = next_cb_sample * 1_000_000 / u64::from(AUDIO_SAMPLE_RATE);
+                if pkt_us <= cb_us {
+                    let now = t0 + Duration::from_micros(pkt_us);
+                    if !drop_range.contains(&seq) {
+                        let s = seq as usize;
+                        if use_red {
+                            let mut red_buf: [&[u8]; 2] = [&[], &[]];
+                            let mut red_len = 0;
+                            if s >= 1 {
+                                red_buf[red_len] = &encoded[s - 1];
+                                red_len += 1;
+                            }
+                            if s >= 2 {
+                                red_buf[red_len] = &encoded[s - 2];
+                                red_len += 1;
+                            }
+                            feeder.on_opus_packet_with_red_at(
+                                seq,
+                                &encoded[s],
+                                &red_buf[..red_len],
+                                now,
+                            );
+                        } else {
+                            feeder.on_opus_packet_at(seq, &encoded[s], now);
+                        }
+                    }
+                    seq += 1;
+                } else {
+                    playout.read_interleaved_rt(&mut out_cb);
+                    for f in 0..128 {
+                        let l = out_cb[f * 2];
+                        if seq > 60 {
+                            max_step_after_warmup = max_step_after_warmup.max((l - prev_l).abs());
+                        }
+                        if record_window.contains(&seq) {
+                            recorded_left.push(l);
+                        }
+                        prev_l = l;
+                    }
+                    next_cb_sample += 128;
+                }
+            }
+            (playout.stats(), max_step_after_warmup, recorded_left)
+        };
+
+        // 1-packet drop at clean-LAN 7 ms baseline: 0 PLC, 1 RED recovery, 0 underruns, < 0.05 step.
+        let (st_1pkt, step_1pkt, _) = run_case(300..301, 290..320, 0, true);
+        assert_eq!(
+            st_1pkt.plc_frames, 0,
+            "1-pkt drop with K=2 used PLC: {st_1pkt:?}"
+        );
+        assert_eq!(
+            st_1pkt.red_recovered, 1,
+            "expected 1 RED recovery: {st_1pkt:?}"
+        );
+        assert_eq!(
+            st_1pkt.underruns, 0,
+            "1-pkt drop caused underrun: {st_1pkt:?}"
+        );
+        assert!(
+            step_1pkt < 0.05,
+            "1-pkt RED recovery waveform step {step_1pkt:.4} exceeded 0.05"
+        );
+
+        // 2-packet drop on a light-jitter Wi-Fi link (natural ~9.2 ms floor refilled by t = 3.0 s):
+        // 0 PLC, 2 RED recoveries, 0 underruns, < 0.05 step, and decoded PCM matches 0-loss!
+        let (st_ref, _, pcm_ref) = run_case(0..0, 1_190..1_220, 3_500, true);
+        assert_eq!(st_ref.red_recovered, 0);
+        assert_eq!(st_ref.underruns, 0);
+        let (st_2pkt, step_2pkt, pcm_2pkt) = run_case(1_200..1_202, 1_190..1_220, 3_500, true);
+        assert_eq!(
+            st_2pkt.plc_frames, 0,
+            "2-pkt drop with K=2 used PLC: {st_2pkt:?}"
+        );
+        assert_eq!(
+            st_2pkt.red_recovered, 2,
+            "expected 2 RED recoveries: {st_2pkt:?}"
+        );
+        assert_eq!(
+            st_2pkt.underruns, 0,
+            "2-pkt drop caused underrun: {st_2pkt:?}"
+        );
+        assert!(
+            step_2pkt < 0.05,
+            "2-pkt RED recovery waveform step {step_2pkt:.4} exceeded 0.05"
+        );
+        // Exact Opus packet sequence was decoded -> waveform matches 0-loss reference bit-for-bit!
+        assert_eq!(pcm_2pkt.len(), pcm_ref.len());
+        let max_pcm_diff = pcm_2pkt
+            .iter()
+            .zip(pcm_ref.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_pcm_diff < 1e-5,
+            "2-pkt RED recovery diverged from 0-loss reference by {max_pcm_diff}"
+        );
+
+        // Counterfactual: same 2-packet drop WITHOUT RED triggers 2 PLC frames and 0 RED.
+        let (st_no_red, _, _) = run_case(1_200..1_202, 1_190..1_220, 3_500, false);
+        assert_eq!(st_no_red.plc_frames, 2);
+        assert_eq!(st_no_red.red_recovered, 0);
+
+        // Sequence wraparound across `u32::MAX -> 0` with a 2-packet drop (`u32::MAX`, `0`).
+        let wrap_playout = AudioPlayoutBuffer::new();
+        let mut wrap_feeder = AudioJitterFeeder::new(Arc::clone(&wrap_playout)).expect("wrap");
+        let t0 = Instant::now();
+        let base = u32::MAX.wrapping_sub(2);
+        wrap_feeder.on_opus_packet_with_red_at(base, &encoded[0], &[], t0);
+        wrap_feeder.on_opus_packet_with_red_at(
+            base.wrapping_add(1),
+            &encoded[1],
+            &[&encoded[0]],
+            t0 + Duration::from_micros(AUDIO_FRAME_US),
+        );
+        // Drop `base + 2` (`u32::MAX`) and `base + 3` (`0`); deliver `base + 4` (`1`) with `[0, u32::MAX]`.
+        wrap_feeder.on_opus_packet_with_red_at(
+            base.wrapping_add(4),
+            &encoded[4],
+            &[&encoded[3], &encoded[2]],
+            t0 + Duration::from_micros(4 * AUDIO_FRAME_US),
+        );
+        let wst = wrap_playout.stats();
+        assert_eq!(wst.plc_frames, 0, "wraparound 2-pkt drop used PLC: {wst:?}");
+        assert_eq!(
+            wst.red_recovered, 2,
+            "wraparound 2-pkt drop failed to recover both frames: {wst:?}"
+        );
+        assert_eq!(wst.frames_pushed, (5 * AUDIO_FRAME_SAMPLES) as u64);
+    }
+
+    /// Counterfactual Phase 2.5 test: a 6-packet drop burst with `K = 2` recovers the last 2
+    /// missing frames losslessly (`red_recovered == 2`) and synthesizes only 4 PLC frames
+    /// (`<= 4`, strictly below Apple AudioToolbox's PLC `#6` cliff), while an 8-packet burst
+    /// stays capped at 5 PLC + 2 RED and a 9-packet jump resyncs cleanly.
+    #[test]
+    fn opus_red_six_packet_burst_recovers_last_two_and_stays_below_plc_cliff() {
+        let playout = AudioPlayoutBuffer::new();
+        let mut feeder = AudioJitterFeeder::new(Arc::clone(&playout)).expect("feeder");
+        let mut enc = OpusLowDelayEncoder::new(AUDIO_DEFAULT_BITRATE_BPS).expect("enc");
+
+        let t0 = Instant::now();
+        let mut pcm_in = vec![0.0f32; AUDIO_FRAME_FLOATS];
+        let mut pkt = vec![0u8; 256];
+        let mut out_cb = vec![0.0f32; 128 * 2];
+
+        const TOTAL_PKTS: u32 = 3_400;
+        let mut arrival_times_us = Vec::with_capacity(TOTAL_PKTS as usize);
+        let mut prev_arr_us = 0u64;
+        for seq in 0..TOTAL_PKTS {
+            let nominal_us = u64::from(seq) * AUDIO_FRAME_US;
+            let mut arr_us = if (250_000..275_000).contains(&nominal_us) {
+                275_000
+            } else {
+                nominal_us
+            };
+            if seq > 0 && arr_us < prev_arr_us + 50 {
+                arr_us = prev_arr_us + 50;
+            }
+            prev_arr_us = arr_us;
+            arrival_times_us.push(arr_us);
+        }
+
+        let mut seq: u32 = 0;
+        let mut cb_idx: u64 = 1;
+        let mut sample_idx: usize = 0;
+        let mut prev_l: f32 = 0.0;
+        let mut max_step_around_burst: f32 = 0.0;
+        let mut prev_pkt_1: Vec<u8> = Vec::new();
+        let mut prev_pkt_2: Vec<u8> = Vec::new();
+        let mut underruns_before_loss: Option<u64> = None;
+        let mut stats_after_d6: Option<AudioPlayoutStats> = None;
+        let mut stats_after_d8: Option<AudioPlayoutStats> = None;
+
+        while seq < TOTAL_PKTS {
+            let next_pkt_us = arrival_times_us[seq as usize];
+            let next_cb_us = (cb_idx * 128 * 1_000_000) / u64::from(AUDIO_SAMPLE_RATE);
+            if next_pkt_us <= next_cb_us {
+                let n = encode_sine_frame(&mut enc, &mut sample_idx, &mut pcm_in, &mut pkt);
+                let cur = pkt[..n].to_vec();
+                if seq == 2_350 {
+                    underruns_before_loss = Some(playout.stats().underruns);
+                }
+                let dropped_d6 = (2_400..2_406).contains(&seq);
+                let dropped_d8 = (2_800..2_808).contains(&seq);
+                let dropped_d9 = (3_200..3_209).contains(&seq);
+                if !dropped_d6 && !dropped_d8 && !dropped_d9 {
+                    let mut red_buf: [&[u8]; 2] = [&[], &[]];
+                    let mut red_len = 0;
+                    if !prev_pkt_1.is_empty() {
+                        red_buf[red_len] = &prev_pkt_1;
+                        red_len += 1;
+                    }
+                    if !prev_pkt_2.is_empty() {
+                        red_buf[red_len] = &prev_pkt_2;
+                        red_len += 1;
+                    }
+                    feeder.on_opus_packet_with_red_at(
+                        seq,
+                        &cur,
+                        &red_buf[..red_len],
+                        t0 + Duration::from_micros(next_pkt_us),
+                    );
+                }
+                prev_pkt_2 = prev_pkt_1;
+                prev_pkt_1 = cur;
+
+                if seq == 2_410 {
+                    stats_after_d6 = Some(playout.stats());
+                } else if seq == 2_812 {
+                    stats_after_d8 = Some(playout.stats());
+                }
+                seq += 1;
+            } else {
+                playout.read_interleaved_rt(&mut out_cb);
+                for f in 0..128 {
+                    let l = out_cb[f * 2];
+                    if (2_350..2_750).contains(&seq) {
+                        max_step_around_burst = max_step_around_burst.max((l - prev_l).abs());
+                    }
+                    prev_l = l;
+                }
+                cb_idx += 1;
+            }
+        }
+
+        let u_before = underruns_before_loss.expect("pre-loss checkpoint reached");
+        let st6 = stats_after_d6.expect("d6 checkpoint");
+        assert_eq!(
+            st6.red_recovered, 2,
+            "6-pkt burst with K=2 must recover last 2 packets losslessly: {st6:?}"
+        );
+        assert_eq!(
+            st6.plc_frames, 4,
+            "6-pkt burst with K=2 must use exactly 4 PLC frames (<= 4, below Apple PLC #6 cliff): {st6:?}"
+        );
+
+        let st8 = stats_after_d8.expect("d8 checkpoint");
+        assert_eq!(
+            st8.red_recovered, 4,
+            "8-pkt burst with K=2 must recover last 2 packets (+2 -> 4): {st8:?}"
+        );
+        assert_eq!(
+            st8.plc_frames,
+            4 + MAX_PLC_FRAMES as u64,
+            "8-pkt burst with K=2 must cap PLC at MAX_PLC_FRAMES={MAX_PLC_FRAMES}: {st8:?}"
+        );
+
+        let st = playout.stats();
+        assert_eq!(
+            st.plc_frames, st8.plc_frames,
+            "9-pkt jump (> MAX_PLC_GAP) must resync with 0 extra PLC: {st:?}"
+        );
+        assert_eq!(
+            st.red_recovered, st8.red_recovered,
+            "9-pkt jump (> MAX_PLC_GAP) must resync with 0 extra RED: {st:?}"
+        );
+        assert_eq!(
+            st.underruns, u_before,
+            "adapted Wi-Fi ring should ride through 6- and 8-pkt RED+PLC bursts with 0 new underruns: {st:?}"
+        );
+        assert!(
+            max_step_around_burst < 0.06,
+            "6-packet RED+PLC burst produced click step {max_step_around_burst:.4}"
+        );
+    }
+
+    /// Counterfactual Phase 2.5 test: on a clean (0% loss) stream, `K = 2` piggybacked redundancy
+    /// adds exact `0.0 ms` extra latency (`mean_queued_frames`, `target_frames`, `frames_pushed`,
+    /// and `frames_played` identical to `K = 0`, with `red_recovered == 0`).
+    #[test]
+    fn opus_red_clean_stream_adds_zero_latency_identical_to_k0() {
+        let mut enc = OpusLowDelayEncoder::new(AUDIO_DEFAULT_BITRATE_BPS).expect("enc");
+        let mut pcm_in = vec![0.0f32; AUDIO_FRAME_FLOATS];
+        let mut pkt = vec![0u8; 256];
+        let mut sample_idx = 0usize;
+        const TOTAL_PKTS: usize = 2_000; // 5 seconds
+        let mut encoded = Vec::with_capacity(TOTAL_PKTS);
+        for _ in 0..TOTAL_PKTS {
+            let n = encode_sine_frame(&mut enc, &mut sample_idx, &mut pcm_in, &mut pkt);
+            encoded.push(pkt[..n].to_vec());
+        }
+
+        let mut rng: u64 = 0x1a00_beef_4242_9999;
+        let mut arrivals_us = Vec::with_capacity(TOTAL_PKTS);
+        let mut prev_arr = 0u64;
+        for seq in 0..TOTAL_PKTS {
+            let nominal = (seq as u64) * AUDIO_FRAME_US;
+            let jitter = (next_u64(&mut rng) % 801) as i64 - 400;
+            let arr = nominal.saturating_add_signed(jitter).max(prev_arr);
+            prev_arr = arr;
+            arrivals_us.push(arr);
+        }
+
+        let run_clean = |with_red: bool| -> AudioPlayoutStats {
+            let playout = AudioPlayoutBuffer::new();
+            let mut feeder = AudioJitterFeeder::new(Arc::clone(&playout)).expect("feeder");
+            let t0 = Instant::now();
+            let mut out_cb = vec![0.0f32; 128 * 2];
+            let mut seq = 0usize;
+            let mut cb_idx = 1u64;
+            while seq < TOTAL_PKTS {
+                let next_cb_us = (cb_idx * 128 * 1_000_000) / u64::from(AUDIO_SAMPLE_RATE);
+                if arrivals_us[seq] <= next_cb_us {
+                    let now = t0 + Duration::from_micros(arrivals_us[seq]);
+                    if with_red {
+                        let mut red_buf: [&[u8]; 2] = [&[], &[]];
+                        let mut red_len = 0;
+                        if seq >= 1 {
+                            red_buf[red_len] = &encoded[seq - 1];
+                            red_len += 1;
+                        }
+                        if seq >= 2 {
+                            red_buf[red_len] = &encoded[seq - 2];
+                            red_len += 1;
+                        }
+                        feeder.on_opus_packet_with_red_at(
+                            seq as u32,
+                            &encoded[seq],
+                            &red_buf[..red_len],
+                            now,
+                        );
+                    } else {
+                        feeder.on_opus_packet_at(seq as u32, &encoded[seq], now);
+                    }
+                    seq += 1;
+                } else {
+                    playout.read_interleaved_rt(&mut out_cb);
+                    cb_idx += 1;
+                }
+            }
+            playout.stats()
+        };
+
+        let st_k0 = run_clean(false);
+        let st_k2 = run_clean(true);
+        assert_eq!(st_k2.red_recovered, 0);
+        assert_eq!(st_k2.plc_frames, 0);
+        assert_eq!(st_k2.underruns, 0);
+        assert_eq!(
+            st_k2.mean_queued_frames, st_k0.mean_queued_frames,
+            "K=2 clean stream must add 0.0 ms latency vs K=0 (k0={st_k0:?}, k2={st_k2:?})"
+        );
+        assert_eq!(st_k2.target_frames, st_k0.target_frames);
+        assert_eq!(st_k2.frames_pushed, st_k0.frames_pushed);
+        assert_eq!(st_k2.frames_played, st_k0.frames_played);
     }
 }
