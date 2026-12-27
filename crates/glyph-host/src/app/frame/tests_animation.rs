@@ -367,6 +367,11 @@ fn render_time_animation_stepping_uses_real_vsync_dt_and_never_double_steps_mixe
     app.animator.snap_all(&app.wm);
     app.sync_and_snap_camera(out_fast);
     app.sync_and_snap_camera(out_slow);
+    for out_id in [out_fast, out_slow] {
+        if let Some(dock) = app.dock_for_mut(out_id) {
+            let _ = dock.snap_all_animations();
+        }
+    }
     let t_prep_scroll = t1 + Duration::from_millis(25);
     assert!(app
         .present_output_at_for_test(out_fast, t_prep_scroll)

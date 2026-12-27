@@ -247,8 +247,10 @@ impl DockController {
         }
         if config.collapsed != self.config.collapsed {
             self.anim.set_collapsed(config.collapsed);
-        } else if config.side != self.config.side && config.collapsed {
-            let _ = self.anim.snap_drawer(true);
+        }
+        if config.side != self.config.side && (config.collapsed || self.anim.is_drawer_animating())
+        {
+            let _ = self.anim.snap_drawer(config.collapsed);
         }
         if config.group_sort != self.config.group_sort {
             let _ = self.anim.snap_lists();
@@ -375,12 +377,15 @@ impl DockController {
     /// Advance all active dock animations (drawer slide, list reveals, and smooth scroll) by
     /// `dt_secs`, returning `(changed, still_animating)`.
     pub fn step_animations(&mut self, dt_secs: f32) -> (bool, bool) {
-        let (a_changed, a_anim) = self.anim.step(dt_secs);
+        let (mut a_changed, a_anim) = self.anim.step(dt_secs);
         let (s_changed, s_anim) = if !self.config.collapsed
             || self.anim.drawer_open_progress() > super::anim::DRAWER_TAB_HANDOFF
         {
             self.scroll.step(dt_secs)
         } else {
+            // Once collapsed past the pull-tab handoff, snap any lingering scroll ease so
+            // `is_animating()` settles cleanly to false and the collapsed pull-tab hits cache.
+            a_changed |= self.scroll.snap();
             (false, false)
         };
         (a_changed || s_changed, a_anim || s_anim)

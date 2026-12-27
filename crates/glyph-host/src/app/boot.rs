@@ -719,6 +719,7 @@ impl StageApp {
             };
             out_state.dock.set_group_folds(folds);
             out_state.dock.set_collapsed_machines(machine_folds);
+            let _ = out_state.dock.snap_all_animations();
         }
         self.sync_dock_layer_for_output(output_id);
     }

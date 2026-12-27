@@ -776,7 +776,7 @@ fn stage_app_dock_collapse_slides_drawer_emits_single_relayout_and_settles_to_ze
     app.install_output_hud_layers(out_id);
     app.screens.register_test_output(out_id, (1440, 900));
     let s1 = app.alloc_surface_id();
-    let _w1 = app
+    let w1 = app
         .wm
         .open_window(glyph_wm::WindowSpec {
             surface: s1,
@@ -810,25 +810,55 @@ fn stage_app_dock_collapse_slides_drawer_emits_single_relayout_and_settles_to_ze
     assert!(!app.output_has_pending_animation(out_id, std::time::Instant::now()));
     assert!(Arc::ptr_eq(&dl0, &dock_entry(&mut app).2));
 
-    // ToggleDock collapses: WM exclusive_zone snaps to 0 immediately on Frame 0 (single layout
-    // transition), while the visual drawer glides smoothly off the left edge and settles to idle.
+    // Drain any boot/spawn WM effects and record `w1`'s expanded-dock width.
+    let _ = app.wm.drain_effects();
+    let w1_width_before = app.wm.windows[&w1].bounds.width;
+
+    // ToggleDock collapses: WM exclusive_zone snaps to 0 immediately on Frame 0 (updating `w1`
+    // once and draining its single ConfigureWindow inside `dispatch_host_key_command`, with 0
+    // further ConfigureWindow effects across the entire drawer slide).
     let out_w = app.wm.outputs[&out_id].logical_size.0;
     app.dispatch_host_key_command(None, out_id, HostKeyCommand::ToggleDock);
+    let w1_width_after = app.wm.windows[&w1].bounds.width;
+    assert!(
+        w1_width_after > w1_width_before + 40.0,
+        "ToggleDock must relayout w1 to reclaimed working area on Frame 0 ({w1_width_before} -> {w1_width_after})"
+    );
     assert!(app.dock_config_for(out_id).collapsed);
     assert_eq!(app.wm.working_area(out_id).x, 0.0);
     assert_eq!(app.wm.working_area(out_id).width, out_w);
-    assert!(app.output_has_pending_animation(out_id, std::time::Instant::now()));
 
+    // H7: snap window/camera/WM animations right after ToggleDock so ONLY the dock drawer spring
+    // remains active, proving `output_has_pending_animation` observes `is_drawer_animating()`.
+    let _ = app.wm.snap_views();
+    app.animator.snap_all(&app.wm);
+    app.sync_and_snap_camera(out_id);
+    assert!(
+        app.output_has_pending_animation(out_id, std::time::Instant::now()),
+        "H7: drawer slide alone must keep output_has_pending_animation true"
+    );
+
+    let mut now = std::time::Instant::now();
+    let step_dt = std::time::Duration::from_millis(16);
     let mut saw_sliding_off_left = false;
     for _ in 0..80 {
-        let still = app.step_animations(1.0 / 60.0);
+        now += step_dt;
+        app.step_animations_for_output(out_id, now);
         let (_, r, _) = dock_entry(&mut app);
         if r.x < -1.0 {
             saw_sliding_off_left = true;
         }
-        // Working area never jitters during the drawer slide.
+        // Zero additional ConfigureWindow / working-area jitter during the drawer slide.
+        assert!(
+            app.wm
+                .drain_effects()
+                .into_iter()
+                .all(|e| !matches!(e, glyph_wm::WmEffect::ConfigureWindow { .. })),
+            "drawer slide must emit 0 ConfigureWindow effects after Frame 0"
+        );
         assert_eq!(app.wm.working_area(out_id).width, out_w);
-        if !still {
+        assert_eq!(app.wm.windows[&w1].bounds.width, w1_width_after);
+        if !app.output_has_pending_animation(out_id, now) {
             break;
         }
     }
@@ -836,7 +866,7 @@ fn stage_app_dock_collapse_slides_drawer_emits_single_relayout_and_settles_to_ze
         saw_sliding_off_left,
         "drawer must slide smoothly off left edge"
     );
-    assert!(!app.output_has_pending_animation(out_id, std::time::Instant::now()));
+    assert!(!app.output_has_pending_animation(out_id, now));
     let (_, r_collapsed, dl_c1) = dock_entry(&mut app);
     assert_eq!(r_collapsed.x, 0.0);
     assert_eq!(r_collapsed.width, glyph_ui::DOCK_COLLAPSED_TAB_SIZE.0);
@@ -848,24 +878,52 @@ fn stage_app_dock_collapse_slides_drawer_emits_single_relayout_and_settles_to_ze
     // Expanding back slides smoothly in from the left and settles cleanly to cache.
     app.dispatch_host_key_command(None, out_id, HostKeyCommand::ToggleDock);
     assert!(!app.dock_config_for(out_id).collapsed);
-    assert!(app.output_has_pending_animation(out_id, std::time::Instant::now()));
+    assert!(app.output_has_pending_animation(out_id, now));
     for _ in 0..80 {
-        if !app.step_animations(1.0 / 60.0) {
+        now += step_dt;
+        app.step_animations_for_output(out_id, now);
+        if !app.output_has_pending_animation(out_id, now) {
             break;
         }
     }
-    assert!(!app.output_has_pending_animation(out_id, std::time::Instant::now()));
+    assert!(!app.output_has_pending_animation(out_id, now));
     let (_, r_expanded, dl_e1) = dock_entry(&mut app);
     assert_eq!(r_expanded.x, 0.0);
     assert!(r_expanded.width >= 180.0);
     assert!(Arc::ptr_eq(&dl_e1, &dock_entry(&mut app).2));
 
-    // With anim.enabled = false, ToggleDock snaps immediately on Frame 0 with zero animation.
-    app.live_config.anim.enabled = false;
+    // H14 + H15: disabling anim via live config reload snaps an in-flight drawer slide immediately.
+    app.booted = true;
     app.dispatch_host_key_command(None, out_id, HostKeyCommand::ToggleDock);
+    assert!(app.dock_for(out_id).unwrap().is_drawer_animating());
+    app.apply_watched_config_text(
+        br#"{"anim":{"enabled":false},"dock":{"collapsed":true}}"#,
+        true,
+    );
+    assert!(
+        !app.dock_for(out_id).unwrap().is_drawer_animating(),
+        "H15: disabling anim via config reload must snap dock animations"
+    );
     let (_, r_snap, _) = dock_entry(&mut app);
     assert_eq!(r_snap.width, glyph_ui::DOCK_COLLAPSED_TAB_SIZE.0);
-    assert!(!app.output_has_pending_animation(out_id, std::time::Instant::now()));
+    assert!(!app.output_has_pending_animation(out_id, now));
+
+    // D5: pre-boot config load with `dock.collapsed: true` snaps cleanly without sliding shut.
+    let dir_boot = private_dir("dock-boot-collapsed");
+    let mut app_boot = test_app(&dir_boot.0);
+    app_boot.live_config.anim.enabled = true;
+    let boot_out = *app_boot.wm.outputs.keys().next().expect("output");
+    app_boot.install_output_hud_layers(boot_out);
+    app_boot.booted = false;
+    app_boot.apply_watched_config_text(br#"{"dock":{"collapsed":true}}"#, true);
+    assert!(
+        !app_boot.dock_for(boot_out).unwrap().is_drawer_animating(),
+        "D5: pre-boot collapsed dock must start at rest, not slide shut"
+    );
+    assert_eq!(
+        app_boot.dock_for(boot_out).unwrap().drawer_open_progress(),
+        0.0
+    );
 }
 
 #[test]

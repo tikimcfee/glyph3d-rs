@@ -1505,6 +1505,26 @@ fn clipped_drawer_reveal_interpolates_height_alpha_and_suppresses_exiting_hits_a
             "{style:?}: expected separate clipped drawer region between headers"
         );
         let drawer_clip = &dl_half.clips[1];
+        // U3: drawer clip rect must match half of the animating run's span (strictly < viewport).
+        let expected_span =
+            b_full.hidden_terminals.content_height - b_folded.hidden_terminals.content_height;
+        assert!(
+            (drawer_clip.rect[3] - expected_span * 0.5).abs() < 0.5,
+            "{style:?}: drawer clip height {} must match half span {}",
+            drawer_clip.rect[3],
+            expected_span * 0.5
+        );
+        // U9: rows inside the drawer clip slide up behind the header above (bottom row `term-2`
+        // stays visible inside the half-open drawer while top row `term-0` is clipped above it,
+        // rather than top-anchoring where `term-0` would stay visible and `term-2` would clip).
+        assert!(
+            drawer_clip.texts.iter().any(|t| t.text == "term-2"),
+            "{style:?}: bottom child term-2 must remain visible inside sliding half-open drawer"
+        );
+        assert!(
+            !drawer_clip.texts.iter().any(|t| t.text == "term-0"),
+            "{style:?}: top child term-0 must slide up behind the clip top at progress=0.5"
+        );
         assert!(
             drawer_clip.texts.iter().all(|t| t.color[3] <= 0.55),
             "{style:?}: text inside half-revealed drawer must fade alpha"
@@ -1526,6 +1546,26 @@ fn clipped_drawer_reveal_interpolates_height_alpha_and_suppresses_exiting_hits_a
                 .iter()
                 .any(|h| h.id.starts_with("dock:attach:default/")),
             "{style:?}: exiting drawer rows must suppress click hit boxes"
+        );
+
+        // U5: entering rows below REVEAL_HIT_THRESHOLD (0.35) also suppress click hit boxes.
+        let mut model_enter_early = model_full.clone();
+        model_enter_early.hidden_terminals = make_entries(
+            Some(DockRowReveal {
+                progress: 0.2,
+                group: 7,
+                exiting: false,
+            }),
+            true,
+        );
+        let (dl_enter_early, _) =
+            build_dock_sidebar_with_bounds(&model_enter_early, (260.0, 900.0), &theme);
+        assert!(
+            !dl_enter_early
+                .hit_boxes
+                .iter()
+                .any(|h| h.id.starts_with("dock:attach:default/")),
+            "{style:?}: nearly-closed entering rows must suppress click hit boxes"
         );
 
         // progress = 0.6 (entering, !exiting): child hit boxes are active and clipped inside drawer.
@@ -1622,4 +1662,77 @@ fn single_surface_exiting_collapses_other_windows_and_top_row_leaves_zero_gap() 
         dl_half.texts.iter().any(|t| t.text == "0"),
         "OTHER WINDOWS count badge drops immediately to live_count=0 while exiting"
     );
+
+    // 3. D2 + U10: first surface ENTERING OTHER WINDOWS glides GROUPS down smoothly (no Frame-0
+    //    pop) across Cards and Classic, and OTHER WINDOWS list viewport shrinks below 1 full row.
+    for style in [DockRowStyle::Cards, DockRowStyle::Classic] {
+        let mut empty = model.clone();
+        empty.row_style = style;
+        empty.surfaces.clear();
+        let (dl_e, _) = build_dock_sidebar_with_bounds(&empty, (260.0, 900.0), &theme);
+        let y_empty = dl_e
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "dock:hidden_list")
+            .expect("hidden_list empty")
+            .rect[1];
+
+        let mut rest = empty.clone();
+        rest.surfaces = vec![model.surfaces[0].clone()];
+        let (dl_r, _) = build_dock_sidebar_with_bounds(&rest, (260.0, 900.0), &theme);
+        let y_rest = dl_r
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "dock:hidden_list")
+            .expect("hidden_list rest")
+            .rect[1];
+        assert!(y_rest > y_empty + 50.0);
+
+        let mut enter0 = rest.clone();
+        enter0.surfaces[0].reveal = Some(DockRowReveal {
+            progress: 0.0,
+            group: 3,
+            exiting: false,
+        });
+        let (dl_e0, _) = build_dock_sidebar_with_bounds(&enter0, (260.0, 900.0), &theme);
+        let y_enter0 = dl_e0
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "dock:hidden_list")
+            .expect("hidden_list enter0")
+            .rect[1];
+        assert!(
+            (y_enter0 - y_empty).abs() < 0.05,
+            "{style:?}: first surface entering at 0.0 must not pop GROUPS ({y_enter0} vs {y_empty})"
+        );
+
+        let mut enter_quarter = rest.clone();
+        enter_quarter.surfaces[0].reveal = Some(DockRowReveal {
+            progress: 0.25,
+            group: 3,
+            exiting: false,
+        });
+        let (dl_eq, b_eq) = build_dock_sidebar_with_bounds(&enter_quarter, (260.0, 900.0), &theme);
+        validate_draw_list(&dl_eq).expect("quarter entering valid");
+        let y_eq = dl_eq
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "dock:hidden_list")
+            .expect("hidden_list enter 0.25")
+            .rect[1];
+        assert!(
+            y_eq > y_empty + 5.0 && y_eq < y_rest - 20.0,
+            "{style:?}: GROUPS must interpolate smoothly on enter ({y_empty} < {y_eq} < {y_rest})"
+        );
+        let one_row_h = if style == DockRowStyle::Cards {
+            52.0
+        } else {
+            32.0
+        };
+        assert!(
+            b_eq.open_surfaces.viewport_height < one_row_h - 10.0,
+            "{style:?}: OTHER WINDOWS viewport must shrink smoothly below one row ({})",
+            b_eq.open_surfaces.viewport_height
+        );
+    }
 }

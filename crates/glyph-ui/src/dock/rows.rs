@@ -80,6 +80,27 @@ fn mix_color(base: Color, tint: Color, factor: f32) -> Color {
     ])
 }
 
+/// `(space above, height)` of one `GROUPS` entry in a quiet/cards row style.
+fn quiet_entry_height_for(
+    row_style: DockRowStyle,
+    idx: usize,
+    entry: &DockHiddenTerminalEntry,
+) -> (f32, f32) {
+    if entry.machine.is_some() {
+        (if idx > 0 { SECTION_GAP } else { 0.0 }, MACHINE_H)
+    } else if entry.group.is_some() {
+        (0.0, GROUP_H)
+    } else if row_style == DockRowStyle::Cards {
+        (0.0, CARD_H)
+    } else if matches!(row_style, DockRowStyle::TwoLine)
+        || (matches!(row_style, DockRowStyle::Adaptive) && entry.agent.is_some())
+    {
+        (0.0, TWO_LINE_H)
+    } else {
+        (0.0, COMPACT_H)
+    }
+}
+
 /// Kind glyph shown centered inside a card's left 26×26 tile for an `OTHER WINDOWS` row.
 fn window_kind_glyph(kind_badge: &str) -> &'static str {
     let kind = kind_badge.trim();
@@ -233,18 +254,7 @@ impl Painter<'_> {
 
     /// `(space above, height)` of the `GROUPS` entry `idx`.
     fn quiet_entry_height(&self, idx: usize) -> (f32, f32) {
-        let entry = &self.model.hidden_terminals[idx];
-        if entry.machine.is_some() {
-            (if idx > 0 { SECTION_GAP } else { 0.0 }, MACHINE_H)
-        } else if entry.group.is_some() {
-            (0.0, GROUP_H)
-        } else if self.is_cards() {
-            (0.0, CARD_H)
-        } else if self.two_line(entry) {
-            (0.0, TWO_LINE_H)
-        } else {
-            (0.0, COMPACT_H)
-        }
+        quiet_entry_height_for(self.model.row_style, idx, &self.model.hidden_terminals[idx])
     }
 
     /// The least a list is given: one row in the active style.
@@ -351,22 +361,7 @@ impl Painter<'_> {
                     gap,
                     est_visible: est,
                 },
-                |idx| {
-                    let entry = &hidden[idx];
-                    if entry.machine.is_some() {
-                        (if idx > 0 { SECTION_GAP } else { 0.0 }, MACHINE_H)
-                    } else if entry.group.is_some() {
-                        (0.0, GROUP_H)
-                    } else if row_style == DockRowStyle::Cards {
-                        (0.0, CARD_H)
-                    } else if matches!(row_style, DockRowStyle::TwoLine)
-                        || (matches!(row_style, DockRowStyle::Adaptive) && entry.agent.is_some())
-                    {
-                        (0.0, TWO_LINE_H)
-                    } else {
-                        (0.0, COMPACT_H)
-                    }
-                },
+                |idx| quiet_entry_height_for(row_style, idx, &hidden[idx]),
                 |idx| hidden[idx].reveal,
                 |painter, idx, rect, above| {
                     let entry = &painter.model.hidden_terminals[idx];

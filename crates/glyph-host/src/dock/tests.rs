@@ -1139,15 +1139,27 @@ fn drawer_slide_glides_between_sidebar_and_collapsed_tab_with_c0_handoff_both_si
         assert!(visible_w(just_above.rect()) < 0.05);
         assert!(visible_w(at_handoff.rect()) < 0.05);
 
-        // Mid-flight reversal preserves position with zero jump.
+        // Mid-flight reversal preserves BOTH position AND momentum (velocity-conserving, H2).
         assert!(!ctrl.toggle_collapsed());
-        for _ in 0..8 {
+        for _ in 0..5 {
             let _ = ctrl.step_animations(1.0 / 60.0);
         }
         let mid_p = ctrl.drawer_open_progress();
         assert!(mid_p > 0.1 && mid_p < 0.9, "mid-expand progress {mid_p}");
         assert!(ctrl.toggle_collapsed());
         assert!((ctrl.drawer_open_progress() - mid_p).abs() < 1e-5);
+        // Because velocity is still positive from expanding, 1 frame after reversing toward 0.0
+        // the spring rises strictly above what a zero-velocity release from `mid_p` would reach.
+        let _ = ctrl.step_animations(1.0 / 60.0);
+        let p_after_rev = ctrl.drawer_open_progress();
+        let zero_vel_step = glyph_motion::tokens::GLIDE
+            .exit
+            .sample(mid_p, 0.0, 0.0, 1.0 / 60.0)
+            .x;
+        assert!(
+            p_after_rev > zero_vel_step + 0.01,
+            "{side:?}: reversal must conserve upward velocity ({p_after_rev} vs zero-vel {zero_vel_step})"
+        );
         for _ in 0..60 {
             if !ctrl.step_animations(1.0 / 60.0).1 {
                 break;
@@ -1156,6 +1168,51 @@ fn drawer_slide_glides_between_sidebar_and_collapsed_tab_with_c0_handoff_both_si
         assert!(!ctrl.is_drawer_animating());
         assert_eq!(ctrl.drawer_open_progress(), 0.0);
     }
+
+    // H10 + H9: both `set_config` and clicking `dock:toggle_collapse` engage the drawer spring,
+    // and D3: a scroll ease in flight when collapsing snaps cleanly so collapsed tab is idle/cacheable.
+    let mut ctrl = DockController::new(DockConfig::default());
+    ctrl.start_hidden_scroll_ease_for_test(900.0, 300.0, 3.0, Instant::now());
+    assert!(ctrl.is_scroll_animating());
+    let mut collapsed_cfg = ctrl.config().clone();
+    collapsed_cfg.collapsed = true;
+    ctrl.set_config(collapsed_cfg);
+    assert!(
+        ctrl.is_drawer_animating(),
+        "set_config must engage drawer spring (H10)"
+    );
+    for _ in 0..80 {
+        if !ctrl.step_animations(1.0 / 60.0).1 {
+            break;
+        }
+    }
+    assert!(!ctrl.is_drawer_animating());
+    assert!(
+        !ctrl.is_scroll_animating() && !ctrl.is_animating(),
+        "D3: collapsing must snap any frozen scroll ease so collapsed dock hits cache"
+    );
+
+    let theme = ThemeTokens::dark();
+    let tab_dl = build_dock_collapsed_tab(DockSide::Left, false, DOCK_COLLAPSED_TAB_SIZE, &theme);
+    let tab_rect = Rect2D::new(
+        0.0,
+        400.0,
+        DOCK_COLLAPSED_TAB_SIZE.0,
+        DOCK_COLLAPSED_TAB_SIZE.1,
+    );
+    let click = ctrl.on_mouse_press(
+        OutputId(1),
+        Vec2::new(10.0, 420.0),
+        (1440.0, 900.0),
+        Some(tab_rect),
+        Some(&tab_dl),
+        MouseButton::Left,
+    );
+    assert_eq!(click.actions, vec![DockAction::ToggleCollapse]);
+    assert!(
+        ctrl.is_drawer_animating(),
+        "H9: clicking dock:toggle_collapse must engage drawer spring"
+    );
 }
 
 #[test]
@@ -1283,16 +1340,21 @@ fn list_reconciliation_animates_individual_surface_card_enter_and_exit_and_snaps
     ctrl.reconcile_list_animations(&mut m0, true);
     assert!(!ctrl.is_list_animating());
 
-    // Adding card 2 starts it entering at 0.0.
+    // Adding cards 2 and 3 together starts both entering in ONE shared drawer group (H25).
     let mut m_add = DockSidebarModel {
-        surfaces: vec![win(1), win(2)],
+        surfaces: vec![win(1), win(2), win(3)],
         ..DockSidebarModel::default()
     };
     ctrl.reconcile_list_animations(&mut m_add, true);
     assert!(ctrl.is_list_animating());
     assert!(m_add.surfaces[0].reveal.is_none());
     let r2 = m_add.surfaces[1].reveal.expect("entering card 2");
-    assert!(!r2.exiting && r2.progress == 0.0);
+    let r3 = m_add.surfaces[2].reveal.expect("entering card 3");
+    assert!(!r2.exiting && r2.progress == 0.0 && r2.group != 0);
+    assert_eq!(
+        r2.group, r3.group,
+        "H25: contiguous newly entering rows must share one drawer group"
+    );
 
     for _ in 0..60 {
         if !ctrl.step_animations(1.0 / 60.0).1 {
@@ -1301,16 +1363,71 @@ fn list_reconciliation_animates_individual_surface_card_enter_and_exit_and_snaps
     }
     assert!(!ctrl.is_list_animating());
 
-    // Closing card 1 retains it as an exiting ghost until settled; tab switch snaps immediately.
+    // Closing card 1 retains it as an exiting ghost until settled; sort cycle snaps (H12).
     let mut m_close = DockSidebarModel {
-        surfaces: vec![win(2)],
+        surfaces: vec![win(2), win(3)],
         ..DockSidebarModel::default()
     };
     ctrl.reconcile_list_animations(&mut m_close, true);
     assert!(ctrl.is_list_animating());
-    assert_eq!(m_close.surfaces.len(), 2);
+    assert_eq!(m_close.surfaces.len(), 3);
     assert!(m_close.surfaces[0].reveal.expect("exiting card 1").exiting);
 
+    let mut next_sort = ctrl.config().clone();
+    next_sort.group_sort = next_sort.group_sort.next();
+    ctrl.set_config(next_sort);
+    assert!(
+        !ctrl.is_list_animating(),
+        "H12: sort change must snap list animations"
+    );
+
+    // D4: closing rows while on the Apps tab (or while collapsed) must NOT resurrect stale ghosts
+    // on return to Workspace; the list reseeds cleanly at rest.
+    let mut m_seed3 = DockSidebarModel {
+        surfaces: vec![win(1), win(2), win(3)],
+        ..DockSidebarModel::default()
+    };
+    ctrl.reconcile_list_animations(&mut m_seed3, true);
     ctrl.set_active_tab(DockTab::Apps);
-    assert!(!ctrl.is_list_animating());
+    ctrl.set_active_tab(DockTab::Workspace);
+    let mut m_after_apps = DockSidebarModel {
+        surfaces: vec![win(2)],
+        ..DockSidebarModel::default()
+    };
+    ctrl.reconcile_list_animations(&mut m_after_apps, true);
+    assert!(
+        !ctrl.is_list_animating(),
+        "D4: tab round-trip must not resurrect stale ghosts"
+    );
+    assert_eq!(m_after_apps.surfaces.len(), 1);
+    assert!(m_after_apps.surfaces[0].reveal.is_none());
+
+    // H11 + D4: collapsing the dock to rest snaps lists & clears seed so reopening shows live rows.
+    let mut m_before_collapse = DockSidebarModel {
+        surfaces: vec![win(2), win(3)],
+        ..DockSidebarModel::default()
+    };
+    ctrl.reconcile_list_animations(&mut m_before_collapse, true);
+    assert!(ctrl.is_list_animating());
+    ctrl.toggle_collapsed();
+    for _ in 0..80 {
+        if !ctrl.step_animations(1.0 / 60.0).1 {
+            break;
+        }
+    }
+    assert!(
+        !ctrl.is_list_animating(),
+        "H11: collapse settle must snap list animations"
+    );
+    ctrl.toggle_collapsed();
+    let mut m_after_reopen = DockSidebarModel {
+        surfaces: vec![win(2)],
+        ..DockSidebarModel::default()
+    };
+    ctrl.reconcile_list_animations(&mut m_after_reopen, true);
+    assert!(
+        !ctrl.is_list_animating(),
+        "D4: collapse round-trip must not resurrect closed rows"
+    );
+    assert_eq!(m_after_reopen.surfaces.len(), 1);
 }

@@ -233,6 +233,9 @@ impl StageApp {
             for (&out_id, out_state) in &mut self.outputs {
                 if sole_output || !out_state.dock_customized {
                     out_state.dock.set_config(next.dock.clone());
+                    if !self.booted {
+                        let _ = out_state.dock.snap_all_animations();
+                    }
                     if sole_output {
                         out_state.dock_customized = false;
                     }

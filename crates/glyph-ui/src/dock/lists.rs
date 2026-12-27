@@ -289,7 +289,7 @@ pub(super) fn is_hidden_only_group(
     let has_open_child = entries[idx + 1..]
         .iter()
         .take_while(|e| e.group.is_none() && e.machine.is_none())
-        .any(|e| e.open);
+        .any(|e| e.open && !e.reveal.is_some_and(|r| r.exiting));
     if has_open_child {
         return false;
     }
@@ -412,18 +412,13 @@ impl Painter<'_> {
         }
     }
 
-    /// Heading visibility scale for `OTHER WINDOWS` (`1.0` whenever any non-exiting surface exists,
-    /// else the max reveal of its exiting ghosts so closing the last window glides smoothly to 0).
+    /// Heading visibility scale for `OTHER WINDOWS` (`1.0` whenever any surface is at rest, else
+    /// the max reveal across all entering/exiting surfaces so both opening the first window and
+    /// closing the last window glide `GROUPS` smoothly with zero pop).
     fn surfaces_heading_scale(&self) -> f32 {
         let surfaces = &self.model.surfaces;
         if surfaces.is_empty() {
             return 0.0;
-        }
-        if surfaces
-            .iter()
-            .any(|s| !s.reveal.is_some_and(|r| r.exiting))
-        {
-            return 1.0;
         }
         surfaces
             .iter()

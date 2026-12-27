@@ -232,8 +232,8 @@ impl DockController {
             }
             DockAction::FlipSide => {
                 self.config.side = self.config.side.flipped();
-                if self.config.collapsed {
-                    let _ = self.anim.snap_drawer(true);
+                if self.config.collapsed || self.anim.is_drawer_animating() {
+                    let _ = self.anim.snap_drawer(self.config.collapsed);
                 }
                 true
             }

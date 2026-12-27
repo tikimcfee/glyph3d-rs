@@ -172,13 +172,13 @@ impl<K: Clone + Eq + Hash, T: Clone> RevealListState<K, T> {
             .any(|s| s.exiting || s.spring.is_moving() || s.spring.x < 0.999)
     }
 
+    /// Drop all in-flight reveals and clear the reconciliation seed so the next rendered
+    /// Workspace frame reseeds cleanly at rest without resurrecting stale rows closed while
+    /// hidden (e.g. on the Apps tab, while collapsed, or across a sort change).
     fn snap(&mut self) -> bool {
         let was_animating = self.is_animating();
-        self.slots.retain(|s| !s.exiting);
-        for slot in &mut self.slots {
-            slot.spring = SpringValue::rest(1.0);
-            slot.group = 0;
-        }
+        self.slots.clear();
+        self.seeded = false;
         was_animating
     }
 
@@ -239,6 +239,22 @@ impl<K: Clone + Eq + Hash, T: Clone> RevealListState<K, T> {
                 });
             }
             self.seeded = true;
+            return;
+        }
+
+        // Fast path at rest when keys and order are unchanged (e.g. uncached frames with live apps
+        // or armed kill): refresh live slot entries in place with zero hash-container allocations.
+        if !self.is_animating()
+            && target.len() == self.slots.len()
+            && target
+                .iter()
+                .zip(self.slots.iter())
+                .all(|(entry, slot)| key_of(entry) == slot.key)
+        {
+            for (entry, slot) in target.iter_mut().zip(self.slots.iter_mut()) {
+                set_reveal(entry, None);
+                slot.entry = entry.clone();
+            }
             return;
         }
 
