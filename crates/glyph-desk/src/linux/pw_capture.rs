@@ -20,6 +20,7 @@ use glyph_media::linux_cuda::{
     DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888,
     DRM_FORMAT_XRGB8888,
 };
+use glyph_media::wire::monotonic_clock_us;
 use glyph_media::{base64_encode, bgra_to_rgba, MediaColorInfo, MediaFrameInput, PairedControlMsg};
 use pipewire as pw;
 use pw::{properties::properties, spa};
@@ -32,24 +33,6 @@ use crate::session::FrameMailbox;
 
 /// Maximum `SPA_META_VideoDamage` rectangles retained per frame (bounds allocation/work).
 const MAX_DAMAGE_RECTS: usize = 64;
-
-/// Kernel `CLOCK_MONOTONIC` timestamp in microseconds so separate `g3d-desk` worker processes
-/// (video `screen` and audio `rt`) share one cross-stream OS monotonic clock.
-#[must_use]
-fn monotonic_clock_us() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `CLOCK_MONOTONIC` is always valid on Linux and `ts` is writable stack storage.
-    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) };
-    if rc != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0 {
-        return 0;
-    }
-    (ts.tv_sec as u64)
-        .saturating_mul(1_000_000)
-        .saturating_add((ts.tv_nsec as u64) / 1_000)
-}
 
 /// Bitmask of `SPA_CHUNK_FLAG_CORRUPTED | SPA_CHUNK_FLAG_EMPTY` from `spa/buffer/buffer.h`.
 ///
