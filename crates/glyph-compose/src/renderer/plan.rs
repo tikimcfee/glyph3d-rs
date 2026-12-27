@@ -710,3 +710,66 @@ impl StageCompositor {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glyph_ui::{UiDrawList, UiRect};
+    use glyph_wm::{LayerSurfaceId, Rect2D};
+
+    #[test]
+    fn hud_layer_bounds_expands_for_shadow_blur_beyond_rects() {
+        let mut dl = UiDrawList::new(400.0, 300.0);
+        dl.rects.push(UiRect {
+            rect: [100.0, 100.0, 120.0, 80.0],
+            fill: [0.1, 0.1, 0.1, 1.0],
+            border: [0.0; 4],
+            border_width: 0.0,
+            radius: 6.0,
+            corners: 0,
+            z: 0.1,
+        });
+        let without_shadow = hud_layer_bounds(
+            &HudLayerDraw {
+                layer_id: LayerSurfaceId(1),
+                rect: Rect2D {
+                    x: 10.0,
+                    y: 20.0,
+                    width: 400.0,
+                    height: 300.0,
+                },
+                draw_list: &dl,
+            },
+            None,
+        )
+        .expect("rect bounds");
+        assert!((without_shadow[0] - 108.0).abs() < 0.01);
+        assert!((without_shadow[1] - 232.0).abs() < 0.01);
+
+        dl.push_shadow(
+            [100.0, 106.0, 120.0, 80.0],
+            [0.0, 0.0, 0.0, 0.4],
+            6.0,
+            24.0,
+            0.04,
+        );
+        let with_shadow = hud_layer_bounds(
+            &HudLayerDraw {
+                layer_id: LayerSurfaceId(1),
+                rect: Rect2D {
+                    x: 10.0,
+                    y: 20.0,
+                    width: 400.0,
+                    height: 300.0,
+                },
+                draw_list: &dl,
+            },
+            None,
+        )
+        .expect("shadow bounds");
+        // Shadow blur=24 (+2 pad = 26) pushes min_x to 10+100-26=84 and max_y to 20+106+80+26=232.
+        assert!((with_shadow[0] - 84.0).abs() < 0.01, "{with_shadow:?}");
+        assert!((with_shadow[1] - 256.0).abs() < 0.01, "{with_shadow:?}");
+        assert!((with_shadow[3] - 232.0).abs() < 0.01, "{with_shadow:?}");
+    }
+}

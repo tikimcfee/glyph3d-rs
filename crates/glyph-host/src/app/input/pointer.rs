@@ -231,11 +231,7 @@ impl StageApp {
     }
 
     fn window_drag_motion(&mut self, output_id: OutputId, pt: Vec2) {
-        let Some((viewport, camera)) = self
-            .screens
-            .get(output_id)
-            .map(|s| (s.logical_size, s.camera))
-        else {
+        let Some((viewport, camera)) = self.output_view(output_id) else {
             return;
         };
         let ev = self
@@ -257,11 +253,7 @@ impl StageApp {
         output_id: OutputId,
         pt: Vec2,
     ) {
-        let Some((viewport, camera)) = self
-            .screens
-            .get(output_id)
-            .map(|s| (s.logical_size, s.camera))
-        else {
+        let Some((viewport, camera)) = self.output_view(output_id) else {
             return;
         };
         let titlebar_height = self.live_config.theme.titlebar_height;
@@ -1097,11 +1089,7 @@ impl StageApp {
 
     /// Popups, windows, title bars and the canvas: focus, WM actions and surface input.
     fn router_button(&mut self, output_id: OutputId, pt: Vec2, pressed: bool, btn: MouseButton) {
-        let Some((viewport, camera)) = self
-            .screens
-            .get(output_id)
-            .map(|s| (s.logical_size, s.camera))
-        else {
+        let Some((viewport, camera)) = self.output_view(output_id) else {
             return;
         };
         let popups = self.active_popup_hit_regions(output_id);
@@ -1310,11 +1298,7 @@ impl StageApp {
 
     fn router_wheel(&mut self, output_id: OutputId, pt: Vec2, dx: f32, dy: f32) {
         self.clear_hovered_terminal_link();
-        let Some((viewport, camera)) = self
-            .screens
-            .get(output_id)
-            .map(|s| (s.logical_size, s.camera))
-        else {
+        let Some((viewport, camera)) = self.output_view(output_id) else {
             return;
         };
         let popups = self.active_popup_hit_regions(output_id);

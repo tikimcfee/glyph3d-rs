@@ -195,7 +195,8 @@ pub fn command_glyph(command: &HostKeyCommand, label: &str) -> &'static str {
         HostKeyCommand::ContentZoomIn => "⊕",
         HostKeyCommand::ContentZoomOut => "⊖",
         HostKeyCommand::ToggleNavigationMode => "↔",
-        HostKeyCommand::AddOutputWindow | HostKeyCommand::Copy | HostKeyCommand::Paste => "⧉",
+        // `⧉` is missing from Cousine/Meslo/DejaVu; `❐` is covered across all bundled fonts.
+        HostKeyCommand::AddOutputWindow | HostKeyCommand::Copy | HostKeyCommand::Paste => "❐",
         HostKeyCommand::ToggleDock => "▥",
         HostKeyCommand::ToggleMinimap => "◫",
         // `⑂` is in no bundled font; `⎇` is (DejaVu Sans).

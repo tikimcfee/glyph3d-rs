@@ -368,7 +368,10 @@ impl StageApp {
     }
 
     /// `output_id`'s viewport and camera, when it has a screen (or a test camera).
-    fn output_view(&self, output_id: OutputId) -> Option<((f32, f32), StageCamera)> {
+    pub(in crate::app) fn output_view(
+        &self,
+        output_id: OutputId,
+    ) -> Option<((f32, f32), StageCamera)> {
         if let Some(screen) = self.screens.get(output_id) {
             return Some((screen.logical_size, screen.camera));
         }

@@ -1168,6 +1168,25 @@ fn a_slash_path_opens_a_repo_and_gt_still_runs() {
     type_str(&mut p, "/guide");
     assert_eq!(model_items(&p.model())[0].0, "Open User Guide");
 
+    // Single-segment `/tmp` falls back to opening `/tmp` as a 3D repo.
+    p.open();
+    type_str(&mut p, "/tmp");
+    assert_eq!(active_scope_id(&p.model()), "repos");
+    assert_eq!(
+        model_items(&p.model())[0],
+        ("Open 3D Repo: /tmp".to_owned(), "repo".to_owned())
+    );
+    assert_eq!(
+        p.handle_key(&press("Enter", None)),
+        PaletteOutcome::Execute(HostKeyCommand::SpawnRepoAt(PathBuf::from("/tmp")))
+    );
+
+    // Tab or clicking a chip while a multi-segment path is typed preserves the leading `/`.
+    p.open();
+    type_str(&mut p, "/tmp/demo-repo");
+    assert_eq!(p.handle_key(&tab(false)), PaletteOutcome::Updated);
+    assert_eq!(p.query(), "/tmp/demo-repo");
+
     // `> firefox` is the Run scope, its freeform row first, then what Run matches.
     p.open();
     type_str(&mut p, "> firefox");
@@ -1176,6 +1195,48 @@ fn a_slash_path_opens_a_repo_and_gt_still_runs() {
     let items = model_items(&m);
     assert_eq!(items[0], ("Run: firefox".to_owned(), "exec".to_owned()));
     assert_eq!(items[1], ("App: Firefox".to_owned(), "app".to_owned()));
+
+    // Choosing `> Run` by chip/Tab and typing an unprefixed command also offers to run it.
+    p.open();
+    assert_eq!(p.set_scope(PaletteScope::Run), PaletteOutcome::Updated);
+    type_str(&mut p, "htop -d 5");
+    assert_eq!(
+        model_items(&p.model()),
+        vec![("Run: htop -d 5".to_owned(), "exec".to_owned())]
+    );
+    assert_eq!(
+        p.handle_key(&press("Enter", None)),
+        PaletteOutcome::Execute(HostKeyCommand::LaunchApp(vec![
+            "htop".to_owned(),
+            "-d".to_owned(),
+            "5".to_owned(),
+        ]))
+    );
+
+    // Query text x-position stays stable in Omnibus mode even when search has 0 matches (hint row).
+    let theme = ThemeTokens::default();
+    p.open();
+    type_str(&mut p, "split");
+    let dl_hit = build_palette(&p.model(), (1280.0, 800.0), &theme);
+    let x_hit = dl_hit
+        .texts
+        .iter()
+        .find(|t| t.text == "split")
+        .expect("query split")
+        .pos[0];
+    p.clear_query();
+    type_str(&mut p, "zzzzqq");
+    let dl_miss = build_palette(&p.model(), (1280.0, 800.0), &theme);
+    let x_miss = dl_miss
+        .texts
+        .iter()
+        .find(|t| t.text == "zzzzqq")
+        .expect("query zzzzqq")
+        .pos[0];
+    assert!(
+        (x_hit - x_miss).abs() < 0.01,
+        "Omnibus query text must not jump horizontally on 0-match hint ({x_hit} vs {x_miss})"
+    );
 }
 
 #[test]

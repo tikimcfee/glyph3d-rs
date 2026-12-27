@@ -270,9 +270,14 @@ impl CommandPalette {
             return PaletteOutcome::Ignored;
         }
         let query = self.query.as_str();
-        if let Some((_, rest)) = PaletteScope::from_query(query.trim_start()) {
-            let rest = rest.trim_start().to_owned();
-            self.query.set_text(rest);
+        if let Some((prefix_scope, rest)) = PaletteScope::from_query(query.trim_start()) {
+            // Preserve the leading `/` of a typed filesystem path (`/srv/repos/app`) when switching
+            // scopes with Tab or a scope chip; only strip pure scope sigils (`@foo`, `#bar`, `/guide`).
+            let is_path = prefix_scope == PaletteScope::Repos && rest.trim().contains('/');
+            if !is_path {
+                let rest = rest.trim_start().to_owned();
+                self.query.set_text(rest);
+            }
         }
         self.active_scope = scope;
         self.reset_query_navigation();

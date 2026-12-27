@@ -561,3 +561,205 @@ fn dock_cycle_row_style_persists_to_stage_json_and_invalidates_dock_cache() {
     assert!(!Arc::ptr_eq(&dl_before, &dl_after));
     assert!(all_texts(&dl_after).any(|t| t.text == "2-line"));
 }
+
+#[test]
+fn dock_hover_updates_cache_reveals_close_button_and_clears_on_cursor_left() {
+    use winit::dpi::PhysicalPosition;
+    use winit::event::{DeviceId, WindowEvent};
+    use winit::window::WindowId as WinitWindowId;
+
+    let dir = private_dir("dock-hover-e2e");
+    let mut app = test_app(&dir.0);
+    let out_id = *app.wm.outputs.keys().next().expect("output");
+    app.install_output_hud_layers(out_id);
+    app.screens.register_test_camera(out_id, (1440.0, 900.0));
+
+    // Open two terminals so the first (`t1`, `win1`) is NOT focused (`t2`, `win2` is focused).
+    let group = app.terms.local.clone();
+    let (win1, _) = app
+        .open_terminal_window(
+            group.clone(),
+            "t1".into(),
+            Some("alpha-term".into()),
+            "running",
+            SplitPlacement::Default,
+            true,
+        )
+        .expect("win1");
+    let (_win2, _) = app
+        .open_terminal_window(
+            group.clone(),
+            "t2".into(),
+            Some("beta-term".into()),
+            "running",
+            SplitPlacement::Default,
+            true,
+        )
+        .expect("win2");
+    app.terms.set_snapshot_for_test(Snapshot {
+        version: 1,
+        namespaces: [(
+            group.clone(),
+            NsState::Live(vec![fake_term("t1"), fake_term("t2")]),
+        )]
+        .into_iter()
+        .collect(),
+    });
+
+    // Build initial frame tables (Cards default: unselected `t1` has NO `dock:close:<win1>` box).
+    let (prepared, _, built_huds) = app.run_presentation_forward_pass(out_id);
+    app.store_frame_tables(out_id, &prepared, &built_huds);
+    let dock_id = app.outputs[&out_id].hud.dock;
+    let (_, dock_rect, dl_idle) = built_huds
+        .into_iter()
+        .find(|(id, _, _)| *id == dock_id)
+        .expect("dock");
+    let close_id = format!("dock:close:{}", win1.0);
+    let attach_id = format!("dock:attach:{}/t1", terminals::group_key(&group));
+    assert!(
+        !dl_idle.hit_boxes.iter().any(|h| h.id == close_id),
+        "unselected card must hide its close button before hover"
+    );
+
+    // Move pointer over `t1`'s card through the real `on_cursor_moved` -> `hover_motion` route.
+    let row_hb = dl_idle
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == attach_id)
+        .expect("t1 card hit box");
+    let pt = Vec2::new(
+        dock_rect.x + row_hb.rect[0] + row_hb.rect[2] * 0.5,
+        dock_rect.y + row_hb.rect[1] + row_hb.rect[3] * 0.5,
+    );
+    app.handle_window_event_for_output(
+        None,
+        Some(WinitWindowId::dummy()),
+        out_id,
+        WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(f64::from(pt.x), f64::from(pt.y)),
+        },
+    );
+    assert_eq!(
+        app.dock_for(out_id).unwrap().hovered(),
+        Some(attach_id.as_str())
+    );
+
+    // Rebuilding the dock MUST miss `cached_dock` (DockCacheKey.hovered changed) and emit `dock:close:`.
+    let (_, _, dl_hovered) = app
+        .build_hud_for_output(out_id, None)
+        .into_iter()
+        .find(|(id, _, _)| *id == dock_id)
+        .expect("hovered dock");
+    assert!(
+        !Arc::ptr_eq(&dl_idle, &dl_hovered),
+        "DockCacheKey.hovered must invalidate cached_dock on hover change"
+    );
+    assert!(
+        dl_hovered.hit_boxes.iter().any(|h| h.id == close_id),
+        "hovering an unselected card must reveal its close hit box"
+    );
+
+    // Pointer leaving the output clears dock hover and hides the close button again.
+    app.handle_window_event_for_output(
+        None,
+        Some(WinitWindowId::dummy()),
+        out_id,
+        WindowEvent::CursorLeft {
+            device_id: DeviceId::dummy(),
+        },
+    );
+    assert_eq!(app.dock_for(out_id).unwrap().hovered(), None);
+    let (_, _, dl_left) = app
+        .build_hud_for_output(out_id, None)
+        .into_iter()
+        .find(|(id, _, _)| *id == dock_id)
+        .expect("post-leave dock");
+    assert!(!Arc::ptr_eq(&dl_hovered, &dl_left));
+    assert!(!dl_left.hit_boxes.iter().any(|h| h.id == close_id));
+}
+
+#[test]
+fn sync_ui_char_aspect_drops_cached_dock_on_advance_change() {
+    let dir = private_dir("dock-aspect-cache");
+    let mut app = test_app(&dir.0);
+    let out_id = *app.wm.outputs.keys().next().expect("output");
+    app.install_output_hud_layers(out_id);
+
+    let dock_id = app.outputs[&out_id].hud.dock;
+    let (_, _, dl_before) = app
+        .build_hud_for_output(out_id, None)
+        .into_iter()
+        .find(|(id, _, _)| *id == dock_id)
+        .expect("dock before");
+    assert!(app.outputs[&out_id].cached_dock.is_some());
+
+    // Simulate a theme loaded with a different `char_aspect` than the compositor's font advance.
+    app.live_config.theme.char_aspect = 0.72;
+    app.sync_ui_char_aspect();
+    assert!(
+        app.outputs[&out_id].cached_dock.is_none(),
+        "sync_ui_char_aspect must drop cached_dock when font advance changes"
+    );
+    let (_, _, dl_after) = app
+        .build_hud_for_output(out_id, None)
+        .into_iter()
+        .find(|(id, _, _)| *id == dock_id)
+        .expect("dock after");
+    assert!(!Arc::ptr_eq(&dl_before, &dl_after));
+}
+
+#[test]
+fn dock_tree_populates_structured_agent_metadata_for_cards_and_quiet_rows() {
+    use crate::fleet_bridge::{AgentStatus, FleetAgent, FleetBridge, FleetHostInfo};
+    use glyph_ui::DockAgentState;
+
+    let dir = private_dir("dock-tree-agent");
+    let mut app = test_app(&dir.0);
+    let out_id = *app.wm.outputs.keys().next().expect("output");
+    let agents_group = Target::namespace("agents");
+    app.terms.set_snapshot_for_test(Snapshot {
+        version: 1,
+        namespaces: [(
+            agents_group.clone(),
+            NsState::Live(vec![fake_term("agent-atlas")]),
+        )]
+        .into_iter()
+        .collect(),
+    });
+    app.fleet = FleetBridge::with_fixed_hosts(
+        Some("workstation".to_owned()),
+        vec![FleetHostInfo {
+            name: "workstation".to_owned(),
+            is_local: true,
+            up: true,
+            termd_namespaces: vec!["agents".to_owned()],
+        }],
+        vec![FleetAgent {
+            name: "atlas".to_owned(),
+            host: "workstation".to_owned(),
+            backend: "claude".to_owned(),
+            status: AgentStatus::Processing,
+            session: "agent-atlas".to_owned(),
+        }],
+    );
+
+    let out = app.wm.outputs[&out_id].clone();
+    let cfg = DockConfig {
+        show_hidden_terminals: true,
+        ..DockConfig::default()
+    };
+    let model = app.dock_sidebar_model(&out, out_id, &cfg);
+    let row = model
+        .hidden_terminals
+        .iter()
+        .find(|e| e.termd_id == "agents/agent-atlas")
+        .expect("agent row in dock tree");
+    let agent = row
+        .agent
+        .as_ref()
+        .expect("DockHiddenTerminalEntry.agent must be populated for matched fleet agents");
+    assert_eq!(agent.name, "atlas");
+    assert_eq!(agent.harness, "claude");
+    assert_eq!(agent.state, DockAgentState::Running);
+}

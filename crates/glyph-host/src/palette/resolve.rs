@@ -379,8 +379,24 @@ impl CommandPalette {
         let mut rows = Vec::new();
         self.append_ranked_matches(trimmed, scope, &mut rows);
 
+        // In the `> Run` scope (chosen via chip, Tab, or Alt/Ctrl+7), also offer to run typed
+        // commands directly — after any matching catalog items, or as the sole row when none match.
+        if !prefixed && scope == PaletteScope::Run {
+            rows.push(Self::synthesize_run_row(trimmed));
+        }
+
+        // Single-segment `/path` (e.g. `/tmp`) searches Repos first (`/guide` -> Open User Guide)
+        // and falls back to opening the absolute path as a 3D repo when no catalog item matches.
+        if prefixed
+            && scope == PaletteScope::Repos
+            && rows.is_empty()
+            && !trimmed.contains(char::is_whitespace)
+        {
+            rows.push(ResolvedRow::open_repo(self.query.as_str().trim()));
+        }
+
         // Never execute arbitrary unmatched queries on accidental Enter (e.g. typos or
-        // "shutdown"): require an explicit `>` or `run ` prefix and show a safe hint instead.
+        // "shutdown"): require an explicit `>` / `run ` prefix or the `> Run` scope.
         if rows.is_empty() {
             let label = match scope {
                 PaletteScope::All => format!("No match — type '> {trimmed}' to run"),

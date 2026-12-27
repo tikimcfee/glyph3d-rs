@@ -556,10 +556,11 @@ pub fn build_palette(model: &PaletteModel, size: (f32, f32), theme: &ThemeTokens
         return dl;
     }
 
-    let has_glyphs = model
-        .entries
-        .iter()
-        .any(|e| matches!(e, PaletteEntry::Item { glyph, .. } if !glyph.trim().is_empty()));
+    let has_glyphs = !model.scopes.is_empty()
+        || model
+            .entries
+            .iter()
+            .any(|e| matches!(e, PaletteEntry::Item { glyph, .. } if !glyph.trim().is_empty()));
     let cols = Columns::new(card, typo, has_glyphs);
 
     // 3. Query row.
