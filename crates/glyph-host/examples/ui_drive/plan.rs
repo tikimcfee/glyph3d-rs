@@ -148,45 +148,80 @@ pub fn scratch_name(pid: u32, salt: u128) -> String {
     format!("ui-drive-{pid}-{:06x}", salt & 0xff_ffff)
 }
 
+/// What a look at Stage found of the shell it opens at boot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootShell {
+    /// No window, and no terminal listed in the run's group.
+    Absent,
+    /// Its window is there and its terminal is not listed yet: the group's daemon is still
+    /// coming up, and a stop sent now is refused ("not live").
+    Opening,
+    /// The run's group lists a terminal: it can be stopped.
+    Listed,
+}
+
 /// What to do next about the shell Stage opens at boot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootTerminalStep {
     /// Look again in a moment.
     Wait,
-    /// It is there: stop its group now (the run's own), and give it time to go.
+    /// Its terminal is listed: stop its group now (the run's own), and say so with
+    /// [`BootTerminalWatch::stop_sent`] once the group took the stop.
     Stop,
-    /// It was there and is gone: input may be sent.
+    /// It was stopped and is gone: input may be sent.
     Done,
     /// Give up, and send no input.
     Fail(&'static str),
 }
 
-/// Follows the boot terminal from not yet there, to there, to stopped. The run sends no input
-/// before [`BootTerminalStep::Done`]: Stage opens that shell once, a moment after it first
-/// answers, and a run that did not see it cannot know a key will not be typed into it.
+/// Follows the boot terminal from not yet there, to opening, to listed, to stopped and gone.
+/// The run sends no input before [`BootTerminalStep::Done`]: Stage opens that shell once, a
+/// moment after it first answers, and a run that did not see it and stop it cannot know a key
+/// will not be typed into it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BootTerminalWatch {
-    appeared: bool,
+    seen: bool,
+    stop_sent: bool,
 }
 
 impl BootTerminalWatch {
-    /// `present`: Stage shows a window or lists a terminal in the run's group. `time_up`: the
-    /// time for it to appear (before [`BootTerminalStep::Stop`]) or to go (after) has passed.
-    pub fn step(&mut self, present: bool, time_up: bool) -> BootTerminalStep {
-        match (self.appeared, present) {
-            (false, true) => {
-                self.appeared = true;
-                BootTerminalStep::Stop
-            }
-            (false, false) if time_up => BootTerminalStep::Fail(
+    /// Whether a look has found the shell or its window. The time it gets starts again then.
+    pub fn seen(&self) -> bool {
+        self.seen
+    }
+
+    /// The group took the stop. The time the shell gets to go starts then.
+    pub fn stop_sent(&mut self) {
+        self.stop_sent = true;
+    }
+
+    /// `found`: what this look found. `time_up`: the time for the next thing to happen (the
+    /// shell to appear, its terminal to be listed, the stopped shell to go) has passed.
+    pub fn step(&mut self, found: BootShell, time_up: bool) -> BootTerminalStep {
+        if found != BootShell::Absent {
+            self.seen = true;
+        }
+        match (self.stop_sent, found) {
+            (true, BootShell::Absent) => BootTerminalStep::Done,
+            (true, _) if time_up => BootTerminalStep::Fail(
+                "the shell Stage opened at boot did not stop in time: no input was sent",
+            ),
+            (true, _) => BootTerminalStep::Wait,
+            // Listed is always worth a stop, also at the last moment.
+            (false, BootShell::Listed) => BootTerminalStep::Stop,
+            (false, BootShell::Opening) if time_up => BootTerminalStep::Fail(
+                "the window Stage opened at boot never listed its terminal, so its shell could \
+                 not be stopped: no input was sent",
+            ),
+            (false, BootShell::Absent) if time_up && self.seen => BootTerminalStep::Fail(
+                "the window Stage opened at boot went before its shell could be stopped, and \
+                 it may open again: no input was sent",
+            ),
+            (false, BootShell::Absent) if time_up => BootTerminalStep::Fail(
                 "the shell Stage opens at boot did not appear in time, so it could not be \
                  stopped, and it may still open: no input was sent",
             ),
-            (true, true) if time_up => BootTerminalStep::Fail(
-                "the shell Stage opened at boot did not stop in time: no input was sent",
-            ),
-            (false, false) | (true, true) => BootTerminalStep::Wait,
-            (true, false) => BootTerminalStep::Done,
+            (false, _) => BootTerminalStep::Wait,
         }
     }
 }

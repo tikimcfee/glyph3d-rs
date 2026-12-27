@@ -1656,48 +1656,72 @@ fn ui_drive_starts_nothing_without_a_display_named_on_its_command_line() {
 
 #[test]
 fn ui_drive_sends_no_input_until_it_saw_the_boot_shell_appear_and_go() {
-    use ui_drive_plan::{BootTerminalStep as Step, BootTerminalWatch};
+    use ui_drive_plan::{BootShell::*, BootTerminalStep as Step, BootTerminalWatch};
 
-    // The usual run: not there yet, there (stop it), still there, gone.
-    let mut watch = BootTerminalWatch::default();
-    assert_eq!(watch.step(false, false), Step::Wait);
-    assert_eq!(watch.step(false, false), Step::Wait);
-    assert_eq!(watch.step(true, false), Step::Stop);
-    assert_eq!(watch.step(true, false), Step::Wait);
-    assert_eq!(watch.step(false, false), Step::Done);
-
-    // It never appears: that is a failure, not "nothing to stop". It may open a moment later.
-    let mut watch = BootTerminalWatch::default();
-    assert_eq!(watch.step(false, false), Step::Wait);
-    let Step::Fail(why) = watch.step(false, true) else {
-        panic!("a boot shell that was never seen must fail the run");
+    let fail = |step: Step, words: &[&str]| {
+        let Step::Fail(why) = step else {
+            panic!("expected a failure, got {step:?}");
+        };
+        for word in words {
+            assert!(why.contains(word), "{why}");
+        }
+        assert!(why.contains("no input was sent"), "{why}");
     };
-    assert!(
-        why.contains("did not appear") && why.contains("no input was sent"),
-        "{why}"
+
+    // The usual run: nothing, its window, its terminal listed (stop it), still there, gone.
+    let mut watch = BootTerminalWatch::default();
+    assert_eq!(watch.step(Absent, false), Step::Wait);
+    assert!(!watch.seen());
+    assert_eq!(watch.step(Opening, false), Step::Wait);
+    assert!(watch.seen(), "the window is the first sight of it");
+    // A window whose terminal is not listed is not stopped: its group is not live yet, and
+    // a stop sent now is refused (the first live run of this did exactly that).
+    assert_eq!(watch.step(Opening, false), Step::Wait);
+    assert_eq!(watch.step(Listed, false), Step::Stop);
+    // Until the group took the stop, a listed terminal is offered for stopping again.
+    assert_eq!(watch.step(Listed, false), Step::Stop);
+    watch.stop_sent();
+    assert_eq!(watch.step(Listed, false), Step::Wait);
+    assert_eq!(watch.step(Opening, false), Step::Wait);
+    assert_eq!(watch.step(Absent, false), Step::Done);
+
+    // It never appears: a failure, not "nothing to stop". It may open a moment later.
+    let mut watch = BootTerminalWatch::default();
+    assert_eq!(watch.step(Absent, false), Step::Wait);
+    fail(watch.step(Absent, true), &["did not appear"]);
+
+    // Its window comes and its terminal never does.
+    let mut watch = BootTerminalWatch::default();
+    assert_eq!(watch.step(Opening, false), Step::Wait);
+    fail(watch.step(Opening, true), &["never listed its terminal"]);
+
+    // Its window comes and goes with nothing stopped: nothing is known to be gone for good.
+    let mut watch = BootTerminalWatch::default();
+    assert_eq!(watch.step(Opening, false), Step::Wait);
+    assert_eq!(watch.step(Absent, false), Step::Wait);
+    fail(
+        watch.step(Absent, true),
+        &["went before its shell could be stopped"],
     );
 
-    // It appears at the last moment: still stopped, on a fresh clock.
+    // Gone without a stop is never done, however long it stays gone.
     let mut watch = BootTerminalWatch::default();
-    assert_eq!(watch.step(true, true), Step::Stop);
-    assert_eq!(watch.step(false, false), Step::Done);
+    assert_eq!(watch.step(Listed, false), Step::Stop);
+    assert_eq!(watch.step(Absent, false), Step::Wait);
+    assert_ne!(watch.step(Absent, true), Step::Done);
 
-    // It does not go: a failure too.
+    // Listed at the last moment: still stopped.
     let mut watch = BootTerminalWatch::default();
-    assert_eq!(watch.step(true, false), Step::Stop);
-    assert_eq!(watch.step(true, false), Step::Wait);
-    let Step::Fail(why) = watch.step(true, true) else {
-        panic!("a boot shell that does not stop must fail the run");
-    };
-    assert!(
-        why.contains("did not stop") && why.contains("no input was sent"),
-        "{why}"
-    );
+    assert_eq!(watch.step(Listed, true), Step::Stop);
+    watch.stop_sent();
+    assert_eq!(watch.step(Absent, true), Step::Done);
 
-    // Gone the very next look after the stop, even with the time up: done.
+    // Stopped, and it does not go.
     let mut watch = BootTerminalWatch::default();
-    assert_eq!(watch.step(true, false), Step::Stop);
-    assert_eq!(watch.step(false, true), Step::Done);
+    assert_eq!(watch.step(Listed, false), Step::Stop);
+    watch.stop_sent();
+    assert_eq!(watch.step(Listed, false), Step::Wait);
+    fail(watch.step(Listed, true), &["did not stop"]);
 }
 
 #[test]

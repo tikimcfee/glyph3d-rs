@@ -103,7 +103,7 @@ mod drive {
     use termd_client::{ConnectOptions, Target, Termd};
 
     use crate::plan::{
-        scratch_name, Args, BootTerminalStep, BootTerminalWatch, Plan, STAGE_ENV_REMOVED,
+        scratch_name, Args, BootShell, BootTerminalStep, BootTerminalWatch, Plan, STAGE_ENV_REMOVED,
     };
     use crate::script::{Expect, Script, Shot, Step};
 
@@ -618,30 +618,68 @@ mod drive {
 
     /// Stop the shell Stage opens at boot: a real login shell, which a stray key would type
     /// into. It is this run's own terminal, in its own group and daemon; the group is stopped
-    /// through Stage, as `stagectl stop-group` twice. An error means the shell was not seen to
-    /// appear, or to go, and the caller must send no input.
+    /// through Stage, as `stagectl stop-group` twice, once Stage lists the terminal (before
+    /// that the group's daemon is still coming up and the stop is refused). An error means
+    /// the shell was not seen to appear, be stopped and go, and the caller must send no input.
     fn stop_boot_terminal(stage: &mut PrivateStage) -> Result<String, String> {
         let ns = stage.ns.clone();
         let mut watch = BootTerminalWatch::default();
         let mut until = Instant::now() + BOOT_TERMINAL_WITHIN;
         loop {
             let tree = stage.ask(ControlCommand::SurfaceTree)?;
-            let present = windows_and_terminals(&tree, &ns) != (0, 0);
-            match watch.step(present, Instant::now() >= until) {
-                BootTerminalStep::Wait => {
-                    stage.alive()?;
-                    std::thread::sleep(LOOK_EVERY);
-                }
+            let found = match windows_and_terminals(&tree, &ns) {
+                (0, 0) => BootShell::Absent,
+                (_, 0) => BootShell::Opening,
+                _ => BootShell::Listed,
+            };
+            let seen_before = watch.seen();
+            let time_up = Instant::now() >= until;
+            match watch.step(found, time_up) {
+                BootTerminalStep::Wait => {}
                 BootTerminalStep::Stop => {
-                    // The first call arms the stop, the second within 3 s stops the group.
+                    // The first call arms the stop, the second within 3 s stops the group:
+                    // the reply that says `stopping` is the one that did.
+                    let mut stopping = false;
+                    let mut refused = None;
                     for _ in 0..2 {
-                        stage.ask(ControlCommand::StopGroup { group: ns.clone() })?;
+                        match stage.ask(ControlCommand::StopGroup { group: ns.clone() }) {
+                            Ok(reply) if reply["stopping"] == true => {
+                                stopping = true;
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                refused = Some(e);
+                                break;
+                            }
+                        }
                     }
-                    until = Instant::now() + BOOT_TERMINAL_WITHIN;
+                    if stopping {
+                        watch.stop_sent();
+                        until = Instant::now() + BOOT_TERMINAL_WITHIN;
+                    } else if time_up {
+                        return Err(format!(
+                            "the group of the shell Stage opened at boot did not take the stop \
+                             ({}): no input was sent",
+                            refused.unwrap_or_else(|| "it stayed armed".to_owned())
+                        ));
+                    } else {
+                        // Listed, and its group not live yet after all: look again.
+                        stage.alive()?;
+                        println!(
+                            "  boot terminal: not stopped yet ({})",
+                            refused.unwrap_or_else(|| "armed".to_owned())
+                        );
+                    }
                 }
                 BootTerminalStep::Done => return Ok("stopped".to_owned()),
                 BootTerminalStep::Fail(why) => return Err(why.to_owned()),
             }
+            if watch.seen() && !seen_before {
+                until = Instant::now() + BOOT_TERMINAL_WITHIN;
+            }
+            stage.alive()?;
+            std::thread::sleep(LOOK_EVERY);
         }
     }
 
