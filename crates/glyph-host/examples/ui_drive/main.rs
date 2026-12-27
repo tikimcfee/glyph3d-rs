@@ -643,6 +643,13 @@ mod drive {
         Ok((elements, tree, Value::Array(poses)))
     }
 
+    /// Whether an output has a frame still to draw: the element table is that frame behind.
+    fn frame_pending(elements: &Value) -> bool {
+        elements["outputs"]
+            .as_array()
+            .is_some_and(|outs| outs.iter().any(|o| o["frame_pending"] == true))
+    }
+
     fn wait_still(stage: &mut PrivateStage, timeout_ms: u64) -> Result<Value, String> {
         let until = Instant::now() + Duration::from_millis(timeout_ms);
         let mut looks = 1_u32;
@@ -651,7 +658,8 @@ mod drive {
             stage.pause(until, "Stage to stand still")?;
             let (elements, _, poses) = look(stage)?;
             looks += 1;
-            if elements == last_elements && poses == last_poses {
+            // Two equal looks, and the table they read is of the state as it is.
+            if elements == last_elements && poses == last_poses && !frame_pending(&elements) {
                 return Ok(json!({ "looks": looks }));
             }
             last_elements = elements;
@@ -662,12 +670,23 @@ mod drive {
     fn expect(stage: &mut PrivateStage, want: &Expect) -> Result<Value, String> {
         let until = Instant::now() + Duration::from_millis(want.timeout_ms);
         let mut looks = 0_u32;
+        let mut met_in_a_row = 0_u32;
         loop {
             let (elements, tree, _) = look(stage)?;
             looks += 1;
-            let unmet = want.unmet(&elements, &tree);
+            let mut unmet = want.unmet(&elements, &tree);
+            // The table is the last frame's. With a frame pending it may be of the state
+            // before the step that is being checked, so the conditions count once that frame
+            // is drawn, or, on a Stage that always has one pending (something animating), once
+            // they have held three looks running.
             if unmet.is_empty() {
-                return Ok(json!({ "looks": looks }));
+                met_in_a_row += 1;
+                if !frame_pending(&elements) || met_in_a_row >= 3 {
+                    return Ok(json!({ "looks": looks }));
+                }
+                unmet.push("a frame was still to be drawn".to_owned());
+            } else {
+                met_in_a_row = 0;
             }
             stage
                 .pause(until, "the expectation")
