@@ -16,16 +16,44 @@ const RING_MASK: usize = RING_CAPACITY_FRAMES - 1;
 /// Clean-LAN baseline target fill (`336` stereo frames = `7.0 ms` entry / `5.67 ms` mean: covers
 /// worst-case two 128-frame OS callbacks during a single lost 2.5 ms packet with zero underruns).
 const DEFAULT_TARGET_FILL_FRAMES: u32 = 336;
-/// Maximum adaptive target fill under heavy Wi-Fi jitter (`1200` stereo frames = `25 ms`).
-const MAX_TARGET_FILL_FRAMES: u32 = 1200;
-/// Extra slack above `target` before trimming burst/sleep-wake backlog (`480` frames = `10 ms`).
-const OVERFLOW_TRIM_MARGIN_FRAMES: usize = 480;
-/// Minimum absolute overflow trim threshold (`960` frames = `20 ms`).
-const OVERFLOW_TRIM_MIN_FRAMES: usize = 960;
+/// Maximum adaptive target fill under heavy Wi-Fi jitter (`2400` stereo frames = `50 ms`).
+const MAX_TARGET_FILL_FRAMES: u32 = 2400;
+/// Base extra slack above `target` before hard-trimming runaway backlog (`2160` frames = `45 ms`),
+/// scaled with `target` so legitimate 25-40 ms Wi-Fi bursts arriving at target never trigger
+/// spurious overflow trims while sleep/wake backlogs still trim promptly.
+const OVERFLOW_TRIM_MARGIN_FRAMES: usize = 2160;
 /// Maximum clock-drift micro-resample skew (`±0.4%`, pitch-imperceptible).
 const MAX_DRIFT_SKEW: f64 = 0.004;
 /// Fade-in duration in stereo frames (`64` frames = `1.33 ms`) on resume/trim so steps never click.
 const FADE_IN_FRAMES: u32 = 64;
+/// Adaptive target ratchet step on entering a mid-stream underrun episode (`240` frames = `5.0 ms`).
+const UNDERRUN_RATCHET_FRAMES: u32 = 240;
+/// Adaptive target relaxation step after sustained clean audio (`60` frames = `1.25 ms`).
+const TARGET_RELAX_STEP_FRAMES: u32 = 60;
+/// Uninterrupted clean audio duration (`12 s`) required before relaxing the underrun ratchet.
+const TARGET_RELAX_CLEAN_SECS: usize = 12;
+/// Continuous dead-air empty callback duration (`1.0 s`) before dropping back to initial `!primed`
+/// startup mode (distinguishes brief mid-stream Wi-Fi stalls from long disconnects/restarts).
+const REPRIME_SILENCE_FRAMES: u32 = AUDIO_SAMPLE_RATE;
+/// Maximum short-loss sequence gap (`8` packets = `20 ms`) concealed via Opus PLC before treating
+/// larger jumps as resync/unmute.
+const MAX_PLC_GAP: i32 = 8;
+/// Upper bound on Opus PLC frames synthesized for a single short-loss burst (`8` frames = `20 ms`).
+const MAX_PLC_FRAMES: usize = 8;
+/// Maximum per-packet positive lateness tracked by the Wi-Fi jitter envelope (`40 ms`).
+const MAX_LATE_US: f64 = 40_000.0;
+/// Cap on cumulative one-way transit excess tracked for post-stall burst-drain detection (`100 ms`).
+const MAX_TRANSIT_EXCESS_US: f64 = 100_000.0;
+/// Slow upward baseline bleed (`500 us/s` = `500 ppm`) to absorb crystal clock skew and permanent
+/// route latency shifts without masking real Wi-Fi stalls.
+const BASELINE_BLEED_PPM: f64 = 0.000_5;
+/// Peak-lateness hold window (`30 s`) so periodic Wi-Fi stalls spaced 10-30 s apart do not
+/// collapse back to the 7 ms baseline between bursts.
+const PEAK_HOLD_US: f64 = 30_000_000.0;
+/// Slow exponential decay half-life (`20 s`) of `peak_late_us` after the hold window elapses.
+const PEAK_DECAY_HALF_LIFE_US: f64 = 20_000_000.0;
+/// Minimum observed lateness (`2 ms`) eligible to refresh the peak-hold window on repeat bursts.
+const PEAK_REFRESH_MIN_US: f64 = 2_000.0;
 
 /// Live diagnostic counters for [`AudioPlayoutBuffer`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -57,7 +85,7 @@ pub struct AudioPlayoutBuffer {
     last_r_bits: AtomicU32,
     /// Remaining linear fade-in frames (`0..=FADE_IN_FRAMES`, consumer only) on resume / trim.
     fade_in_rem: AtomicU32,
-    /// Current adaptive target buffer depth in stereo frames (`336..=1200`).
+    /// Current adaptive target buffer depth in stereo frames (`336..=2400`).
     target_frames: AtomicU32,
     /// Dynamic jitter floor updated by producer (`AudioJitterFeeder`) from measured packet jitter.
     jitter_floor_frames: AtomicU32,
@@ -65,8 +93,13 @@ pub struct AudioPlayoutBuffer {
     clean_callbacks: AtomicU32,
     /// Mute flag (`true` outputs silence without counting underruns or ratcheting target).
     muted: AtomicBool,
-    /// Primed flag (`false` until `>= target` initially buffered so playback starts cleanly).
+    /// Primed flag (`false` during initial stream startup or after `>= 1.0 s` dead-air silence).
     primed: AtomicBool,
+    /// Consumer-only starvation episode flag so `target_frames` ratchets once per underrun
+    /// episode rather than slamming to max across consecutive empty callbacks.
+    starved: AtomicBool,
+    /// Consumer-only counter of consecutive completely-empty callback frames (`0..=REPRIME_SILENCE_FRAMES`).
+    starved_frames: AtomicU32,
     /// Running sum & count of observed ring depth at each consumer callback for true mean latency.
     queued_sum: AtomicU64,
     callback_count: AtomicU64,
@@ -106,6 +139,8 @@ impl AudioPlayoutBuffer {
             clean_callbacks: AtomicU32::new(0),
             muted: AtomicBool::new(false),
             primed: AtomicBool::new(false),
+            starved: AtomicBool::new(false),
+            starved_frames: AtomicU32::new(0),
             queued_sum: AtomicU64::new(0),
             callback_count: AtomicU64::new(0),
             frames_pushed: AtomicU64::new(0),
@@ -148,10 +183,14 @@ impl AudioPlayoutBuffer {
             .load(Ordering::Relaxed)
             .checked_div(cbs)
             .map_or(w.wrapping_sub(r) as u32, |v| v as u32);
+        let effective_target = self
+            .target_frames
+            .load(Ordering::Relaxed)
+            .max(self.jitter_floor_frames.load(Ordering::Relaxed));
         AudioPlayoutStats {
             queued_frames: w.wrapping_sub(r),
             mean_queued_frames: mean_q,
-            target_frames: self.target_frames.load(Ordering::Relaxed),
+            target_frames: effective_target,
             frames_pushed: self.frames_pushed.load(Ordering::Relaxed),
             frames_played: self.frames_played.load(Ordering::Relaxed),
             underruns: self.underruns.load(Ordering::Relaxed),
@@ -216,6 +255,8 @@ impl AudioPlayoutBuffer {
                 r = r.wrapping_add(avail.min(out_frames));
                 self.read_pos.store(r, Ordering::Release);
             }
+            self.starved.store(false, Ordering::Relaxed);
+            self.starved_frames.store(0, Ordering::Relaxed);
             for i in 0..out_frames {
                 last_l *= 0.92;
                 last_r *= 0.92;
@@ -255,7 +296,9 @@ impl AudioPlayoutBuffer {
                 return;
             }
             self.primed.store(true, Ordering::Relaxed);
-            // Trim any startup/re-prime socket backlog directly to `target` BEFORE audio starts
+            self.starved.store(false, Ordering::Relaxed);
+            self.starved_frames.store(0, Ordering::Relaxed);
+            // Trim any initial startup socket backlog directly to `target` BEFORE audio starts
             // fading in so sessions never sit at 20-30 ms waiting seconds for 0.4% drift skew!
             if avail > target {
                 let skip = avail - target;
@@ -265,8 +308,11 @@ impl AudioPlayoutBuffer {
             self.fade_in_rem.store(FADE_IN_FRAMES, Ordering::Relaxed);
         }
 
-        // Hard overflow trim (e.g. Wi-Fi stall or sleep-wake burst) with smooth fade-in.
-        let trim_threshold = (target + OVERFLOW_TRIM_MARGIN_FRAMES).max(OVERFLOW_TRIM_MIN_FRAMES);
+        // Hard overflow trim (e.g. sleep-wake backlog) with smooth fade-in. Margin scales with
+        // `target` (at least `45 ms`) so legitimate 25-40 ms Wi-Fi bursts arriving at target
+        // drain gently via clock-drift resampling instead of chopping audio.
+        let trim_margin = target.max(OVERFLOW_TRIM_MARGIN_FRAMES);
+        let trim_threshold = (target + trim_margin).min(RING_CAPACITY_FRAMES - 1024);
         if avail > trim_threshold {
             let skip = avail.saturating_sub(target);
             r = r.wrapping_add(skip);
@@ -301,18 +347,24 @@ impl AudioPlayoutBuffer {
 
         let mut fade_rem = self.fade_in_rem.load(Ordering::Relaxed);
         let mut had_underrun = false;
+        let mut played_any = false;
 
         for i in 0..out_frames {
             let cur_avail = w.wrapping_sub(r);
-            if cur_avail >= 2 {
+            // Exact 1:1 passthrough (`frac < 1e-4`) only reads `idx0`, so a single final frame
+            // (`cur_avail == 1`) must play cleanly without triggering a false underrun.
+            let can_read = cur_avail >= 2 || (cur_avail == 1 && frac < 1e-4);
+            if can_read {
+                played_any = true;
                 let idx0 = (r & RING_MASK) * 2;
                 let (mut l, mut rr) = if frac < 1e-4 {
                     // Exact 1:1 passthrough — zero treble roll-off!
-                    // SAFETY: `cur_avail >= 2` guarantees `r` was published before `w`.
+                    // SAFETY: `can_read` guarantees `cur_avail >= 1`, so `r` was published before `w`.
                     unsafe { (*self.buf[idx0].get(), *self.buf[idx0 + 1].get()) }
                 } else {
                     let idx1 = (r.wrapping_add(1) & RING_MASK) * 2;
-                    // SAFETY: `cur_avail >= 2` guarantees both `r` and `r + 1` were published.
+                    // SAFETY: `can_read` with `frac >= 1e-4` guarantees `cur_avail >= 2`, so both
+                    // `r` and `r + 1` were published before `w`.
                     let (l0, r0, l1, r1) = unsafe {
                         (
                             *self.buf[idx0].get(),
@@ -343,14 +395,26 @@ impl AudioPlayoutBuffer {
                 }
                 let adv = frac.floor() as usize;
                 if adv > 0 {
-                    r = r.wrapping_add(adv.min(cur_avail - 1));
-                    frac -= adv as f64;
+                    let step_adv = adv.min(cur_avail);
+                    r = r.wrapping_add(step_adv);
+                    frac = (frac - step_adv as f64).clamp(0.0, 0.999_98);
                 }
             } else {
-                // Smooth fade-to-zero on underrun (no click/pop!).
+                // Smooth fade-to-zero on underrun (no click/pop!) and arm crossfade so the very
+                // next arriving packet resumes immediately without dead-air re-prime lockout.
                 had_underrun = true;
+                fade_rem = FADE_IN_FRAMES;
+                if cur_avail == 0 {
+                    frac = 0.0;
+                }
                 last_l *= 0.94;
                 last_r *= 0.94;
+                if last_l.abs() < 1e-6 {
+                    last_l = 0.0;
+                }
+                if last_r.abs() < 1e-6 {
+                    last_r = 0.0;
+                }
                 out_interleaved[i * 2] = last_l;
                 out_interleaved[i * 2 + 1] = last_r;
             }
@@ -370,21 +434,44 @@ impl AudioPlayoutBuffer {
         if had_underrun {
             self.underruns.fetch_add(1, Ordering::Relaxed);
             self.clean_callbacks.store(0, Ordering::Relaxed);
-            self.primed.store(false, Ordering::Relaxed);
-            let cur = self.target_frames.load(Ordering::Relaxed).max(floor as u32);
-            let next = (cur + AUDIO_FRAME_SAMPLES as u32).min(MAX_TARGET_FILL_FRAMES);
-            self.target_frames.store(next, Ordering::Relaxed);
+            // Ratchet target once per starvation episode (+5 ms) rather than on every empty
+            // callback, and stay `primed` across brief mid-stream stalls so arriving audio
+            // resumes immediately without re-prime silence lockout or burst discard.
+            let was_starved = self.starved.swap(true, Ordering::Relaxed);
+            if !was_starved {
+                let cur = self.target_frames.load(Ordering::Relaxed).max(floor as u32);
+                let next = (cur + UNDERRUN_RATCHET_FRAMES).min(MAX_TARGET_FILL_FRAMES);
+                self.target_frames.store(next, Ordering::Relaxed);
+            }
+            if played_any {
+                self.starved_frames.store(0, Ordering::Relaxed);
+            } else {
+                let starved_total = self
+                    .starved_frames
+                    .fetch_add(out_frames as u32, Ordering::Relaxed)
+                    .saturating_add(out_frames as u32);
+                if starved_total >= REPRIME_SILENCE_FRAMES {
+                    self.primed.store(false, Ordering::Relaxed);
+                    self.starved.store(false, Ordering::Relaxed);
+                    self.starved_frames.store(0, Ordering::Relaxed);
+                }
+            }
         } else {
+            self.starved.store(false, Ordering::Relaxed);
+            self.starved_frames.store(0, Ordering::Relaxed);
             let clean = self.clean_callbacks.fetch_add(1, Ordering::Relaxed) + 1;
-            // After ~2.0 s of clean callbacks, relax target gently back toward jitter floor.
-            let relax_every = ((AUDIO_SAMPLE_RATE as usize * 2) / out_frames.max(1)) as u32;
+            // After ~12 s of uninterrupted clean callbacks, relax target gently back toward jitter floor.
+            let relax_every =
+                ((AUDIO_SAMPLE_RATE as usize * TARGET_RELAX_CLEAN_SECS) / out_frames.max(1)) as u32;
             if clean >= relax_every.max(100) {
                 self.clean_callbacks.store(0, Ordering::Relaxed);
                 let cur = self.target_frames.load(Ordering::Relaxed);
                 let fl = floor as u32;
                 if cur > fl {
-                    self.target_frames
-                        .store(cur.saturating_sub(60).max(fl), Ordering::Relaxed);
+                    self.target_frames.store(
+                        cur.saturating_sub(TARGET_RELAX_STEP_FRAMES).max(fl),
+                        Ordering::Relaxed,
+                    );
                 }
             }
         }
@@ -408,6 +495,8 @@ pub struct AudioJitterFeeder {
     rx_count: u64,
     jitter_us_ewma: f64,
     peak_late_us: f64,
+    peak_hold_rem_us: f64,
+    transit_excess_us: f64,
     pcm_scratch: Vec<f32>,
 }
 
@@ -425,13 +514,15 @@ impl AudioJitterFeeder {
             rx_count: 0,
             jitter_us_ewma: 0.0,
             peak_late_us: 0.0,
+            peak_hold_rem_us: 0.0,
+            transit_excess_us: 0.0,
             pcm_scratch: vec![0.0; AUDIO_FRAME_FLOATS],
         })
     }
 
     /// Feed one incoming `DeskRtDatagram::AudioOpus` packet, updating arrival-jitter telemetry,
-    /// concealing any short sequence gap (`1..=3`) immediately via Opus PLC, and pushing decoded
-    /// stereo PCM into the lock-free playout ring.
+    /// concealing any short sequence gap (`1..=8`, up to 20 ms) immediately via Opus PLC, and
+    /// pushing decoded stereo PCM into the lock-free playout ring.
     pub fn on_opus_packet(&mut self, seq: u32, payload: &[u8]) {
         self.on_opus_packet_at(seq, payload, Instant::now());
     }
@@ -456,30 +547,85 @@ impl AudioJitterFeeder {
             return;
         }
 
-        // Update steady-state jitter & positive-lateness envelope after the first 16 startup
-        // packets (ignoring initial socket burst drain while OS audio hardware opens).
+        // Large jump (> 20 ms, e.g. unmute or reconnect) -> resync immediately without PLC flood
+        // and re-anchor the delay baseline so pauses are never mistaken for jitter bursts.
+        if delta > MAX_PLC_GAP {
+            self.transit_excess_us = 0.0;
+            self.last_arrival = Some(now);
+            self.decode_and_push(payload);
+            self.next_seq = Some(seq.wrapping_add(1));
+            return;
+        }
+
+        // Update steady-state jitter & attack-hold-decay positive-lateness envelope after the
+        // first 16 startup packets (ignoring initial socket burst drain while OS audio opens).
         if let Some(prev_at) = self.last_arrival {
             if self.rx_count > 16 {
                 let expected_us = (u64::from((delta + 1) as u32)) * AUDIO_FRAME_US;
                 let actual_us = now.saturating_duration_since(prev_at).as_micros() as u64;
-                let diff_us = actual_us.abs_diff(expected_us).min(15_000) as f64;
-                self.jitter_us_ewma += (diff_us - self.jitter_us_ewma) / 16.0;
+                let actual_f = actual_us as f64;
+                let expected_f = expected_us as f64;
 
-                // Positive lateness (a packet arriving late) is what drains the ring; track it
-                // with fast attack and slow decay (~1.5 s half-life) capped at 6.5 ms so steady
-                // Wi-Fi p99 bursts stay glitch-free without a single 15 ms outlier pegging the
-                // ring at 20+ ms for seconds.
-                let late_us = actual_us.saturating_sub(expected_us).min(6_500) as f64;
-                if late_us > self.peak_late_us {
-                    self.peak_late_us = late_us;
-                } else {
-                    self.peak_late_us *= 0.996;
+                // Track cumulative one-way transit excess above the rolling minimum-delay
+                // baseline so both single-packet stalls and multi-step stalls are captured,
+                // while a 500 ppm upward baseline bleed absorbs clock skew and route shifts.
+                let prev_excess = self.transit_excess_us;
+                let delta_delay_us = actual_f - expected_f;
+                let baseline_bleed_us = (actual_f * BASELINE_BLEED_PPM).min(500.0);
+                self.transit_excess_us = (prev_excess + delta_delay_us - baseline_bleed_us)
+                    .clamp(0.0, MAX_TRANSIT_EXCESS_US);
+
+                // Back-to-back burst drain right after a stall (`actual_us ~ 0`, or catching up
+                // an existing positive transit backlog) is NOT fresh jitter and must neither
+                // inflate `jitter_us_ewma` nor prematurely decay the peak envelope.
+                let is_burst_drain = actual_us < expected_us / 2
+                    || (actual_us < expected_us && prev_excess > expected_f);
+
+                if !is_burst_drain {
+                    let diff_us = actual_us.abs_diff(expected_us).min(MAX_LATE_US as u64) as f64;
+                    self.jitter_us_ewma += (diff_us - self.jitter_us_ewma) / 16.0;
                 }
-                let margin_us = (self.jitter_us_ewma * 2.5).max(self.peak_late_us * 1.1);
+
+                let instant_late_us = actual_us.saturating_sub(expected_us) as f64;
+                let observed_late_us = if is_burst_drain {
+                    0.0
+                } else {
+                    instant_late_us.max(self.transit_excess_us)
+                }
+                .min(MAX_LATE_US);
+
+                if observed_late_us > self.peak_late_us {
+                    // Fast attack on real late bursts (up to 40 ms).
+                    self.peak_late_us = observed_late_us;
+                    self.peak_hold_rem_us = PEAK_HOLD_US;
+                } else if observed_late_us >= PEAK_REFRESH_MIN_US
+                    && observed_late_us >= self.peak_late_us * 0.75
+                {
+                    // Repeat burst near current peak: refresh hold window so periodic Wi-Fi
+                    // stalls spaced 10-30 s apart never collapse back toward 7 ms.
+                    self.peak_hold_rem_us = PEAK_HOLD_US;
+                } else if !is_burst_drain {
+                    // Wall-time driven hold + slow exponential decay (20 s half-life after 30 s
+                    // hold) so clean LAN stays tight near 7 ms while periodic Wi-Fi stays stable.
+                    let dt_us = actual_f.min(1_000_000.0);
+                    if self.peak_hold_rem_us > 0.0 {
+                        self.peak_hold_rem_us = (self.peak_hold_rem_us - dt_us).max(0.0);
+                    } else if self.peak_late_us > 0.0 {
+                        let decay =
+                            (-dt_us * std::f64::consts::LN_2 / PEAK_DECAY_HALF_LIFE_US).exp();
+                        self.peak_late_us *= decay;
+                        if self.peak_late_us < 1.0 {
+                            self.peak_late_us = 0.0;
+                        }
+                    }
+                }
+
+                let margin_us = (self.jitter_us_ewma * 2.5).max(self.peak_late_us * 1.15);
                 let jitter_frames =
                     (margin_us * f64::from(AUDIO_SAMPLE_RATE) / 1_000_000.0).ceil() as u32;
-                let floor =
-                    (128 + jitter_frames).clamp(DEFAULT_TARGET_FILL_FRAMES, MAX_TARGET_FILL_FRAMES);
+                let base_cushion = (128 + AUDIO_FRAME_SAMPLES) as u32;
+                let floor = (base_cushion + jitter_frames)
+                    .clamp(DEFAULT_TARGET_FILL_FRAMES, MAX_TARGET_FILL_FRAMES);
                 self.playout.set_jitter_floor_frames(floor);
             }
         }
@@ -491,16 +637,9 @@ impl AudioJitterFeeder {
             return;
         }
 
-        // Large jump (e.g. unmute or reconnect) -> resync immediately without PLC flood.
-        if delta > 4 {
-            self.decode_and_push(payload);
-            self.next_seq = Some(seq.wrapping_add(1));
-            return;
-        }
-
-        // Short loss (`1..=4` packets): conceal missing frames IMMEDIATELY with Opus PLC so the
-        // tight playout ring NEVER drains waiting on a future packet (fixes D1!).
-        let plc_count = (delta as usize).min(3);
+        // Short loss (`1..=8` packets = up to 20 ms): conceal missing frames IMMEDIATELY with
+        // bounded Opus PLC so the playout ring neither drains nor drops short Wi-Fi loss bursts.
+        let plc_count = (delta as usize).min(MAX_PLC_FRAMES);
         for _ in 0..plc_count {
             self.conceal_and_push();
         }
@@ -667,6 +806,568 @@ mod tests {
             fresh.stats().queued_frames <= DEFAULT_TARGET_FILL_FRAMES as usize,
             "prime must trim startup backlog to target, got {} queued",
             fresh.stats().queued_frames
+        );
+    }
+
+    fn encode_sine_frame(
+        enc: &mut OpusLowDelayEncoder,
+        sample_idx: &mut usize,
+        pcm_in: &mut [f32],
+        pkt: &mut [u8],
+    ) -> usize {
+        for i in 0..AUDIO_FRAME_SAMPLES {
+            let t = (*sample_idx as f32) / (AUDIO_SAMPLE_RATE as f32);
+            let s = 0.5 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+            pcm_in[i * 2] = s;
+            pcm_in[i * 2 + 1] = s;
+            *sample_idx += 1;
+        }
+        enc.encode_frame(pcm_in, pkt).expect("encode")
+    }
+
+    /// Deterministic lightweight PRNG (xorshift64) for reproducible simulated network traces.
+    fn next_u64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    /// Requirement 6(a): Realistic Wi-Fi trace with periodic 25 ms arrival stalls spaced 12-14 s
+    /// apart (0% loss, 128-frame OS callbacks, burst drain after each stall) proving the buffer
+    /// adapts past the old 9.83 ms cap and rides through all subsequent 25 ms stalls with
+    /// 0 underruns, 0 overflow trims, and smooth audio (`max_step < 0.06`).
+    #[test]
+    fn wifi_periodic_25ms_stalls_adapt_and_ride_through_cleanly() {
+        let playout = AudioPlayoutBuffer::new();
+        let mut feeder = AudioJitterFeeder::new(Arc::clone(&playout)).expect("feeder");
+        let mut enc = OpusLowDelayEncoder::new(AUDIO_DEFAULT_BITRATE_BPS).expect("enc");
+
+        let t0 = Instant::now();
+        let mut pcm_in = vec![0.0f32; AUDIO_FRAME_FLOATS];
+        let mut pkt = vec![0u8; 256];
+        let mut out_cb = vec![0.0f32; 128 * 2];
+
+        // 42 seconds = 16,800 packets (2.5 ms each) with 25 ms arrival stalls at 2s, 14s, 28s, 40s.
+        const TOTAL_PKTS: u32 = 16_800;
+        const STALL_STARTS_US: [u64; 4] = [2_000_000, 14_000_000, 28_000_000, 40_000_000];
+        const STALL_DUR_US: u64 = 25_000;
+        const CHECKPOINT_SEQ: u32 = 2_000; // t = 5.0 s (after Stall #1 has adapted and refilled)
+
+        let mut rng: u64 = 0x51a1_cafe_1234_5678;
+        let mut arrival_times_us = Vec::with_capacity(TOTAL_PKTS as usize);
+        let mut prev_arr_us: u64 = 0;
+        for seq in 0..TOTAL_PKTS {
+            let nominal_us = u64::from(seq) * AUDIO_FRAME_US;
+            // Light background Wi-Fi jitter (-250..+250 us) plus 25 ms radio stalls with
+            // realistic 50 us back-to-back burst drains when each stall clears.
+            let jitter_us = (next_u64(&mut rng) % 501) as i64 - 250;
+            let mut arr_us = nominal_us.saturating_add_signed(jitter_us);
+            for &stall_start in &STALL_STARTS_US {
+                let stall_end = stall_start + STALL_DUR_US;
+                if nominal_us >= stall_start && nominal_us < stall_end {
+                    arr_us = stall_end;
+                    break;
+                }
+            }
+            if seq > 0 && arr_us < prev_arr_us + 50 {
+                arr_us = prev_arr_us + 50;
+            }
+            prev_arr_us = arr_us;
+            arrival_times_us.push(arr_us);
+        }
+
+        let mut seq: u32 = 0;
+        let mut cb_idx: u64 = 1;
+        let mut sample_idx: usize = 0;
+        let mut prev_l: f32 = 0.0;
+        let mut max_step_after_warmup: f32 = 0.0;
+        let mut underruns_at_checkpoint: Option<u64> = None;
+
+        while seq < TOTAL_PKTS {
+            let next_pkt_us = arrival_times_us[seq as usize];
+            // Exact 48 kHz monotonic callback schedule: cb_idx * 128 / 48_000 s.
+            let next_cb_us = (cb_idx * 128 * 1_000_000) / u64::from(AUDIO_SAMPLE_RATE);
+
+            if next_pkt_us <= next_cb_us {
+                let n = encode_sine_frame(&mut enc, &mut sample_idx, &mut pcm_in, &mut pkt);
+                feeder.on_opus_packet_at(seq, &pkt[..n], t0 + Duration::from_micros(next_pkt_us));
+                seq += 1;
+                if seq == CHECKPOINT_SEQ {
+                    let mid = playout.stats();
+                    assert!(
+                        mid.target_frames >= 1300,
+                        "buffer failed to adapt past 25 ms stall: target_frames={} ({:.2} ms)",
+                        mid.target_frames,
+                        f64::from(mid.target_frames) / 48.0
+                    );
+                    underruns_at_checkpoint = Some(mid.underruns);
+                }
+            } else {
+                playout.read_interleaved_rt(&mut out_cb);
+                for f in 0..128 {
+                    let l = out_cb[f * 2];
+                    if seq > 60 {
+                        let step = (l - prev_l).abs();
+                        if step > max_step_after_warmup {
+                            max_step_after_warmup = step;
+                        }
+                    }
+                    prev_l = l;
+                }
+                cb_idx += 1;
+            }
+        }
+
+        let st = playout.stats();
+        let u_cp = underruns_at_checkpoint.expect("checkpoint reached");
+        assert_eq!(
+            st.underruns, u_cp,
+            "subsequent 25 ms Wi-Fi stalls caused underruns (before={u_cp}, after={}): stats={st:?}",
+            st.underruns
+        );
+        assert_eq!(
+            st.overflow_trims, 0,
+            "25 ms Wi-Fi bursts must not trigger overflow trims: stats={st:?}"
+        );
+        assert_eq!(st.packets_dropped, 0);
+        assert!(
+            max_step_after_warmup < 0.06,
+            "audible click step {max_step_after_warmup:.4} exceeded 0.06 threshold"
+        );
+    }
+
+    /// Requirement 6(b): Clean wired LAN trace (< 1 ms jitter, 0% loss) must stay tight near the
+    /// 7 ms baseline (~5.7-10 ms mean ring depth) with zero latency bloat, zero underruns, and
+    /// zero overflow trims.
+    #[test]
+    fn clean_lan_trace_stays_tight_near_baseline() {
+        let playout = AudioPlayoutBuffer::new();
+        let mut feeder = AudioJitterFeeder::new(Arc::clone(&playout)).expect("feeder");
+        let mut enc = OpusLowDelayEncoder::new(AUDIO_DEFAULT_BITRATE_BPS).expect("enc");
+
+        let t0 = Instant::now();
+        let mut pcm_in = vec![0.0f32; AUDIO_FRAME_FLOATS];
+        let mut pkt = vec![0u8; 256];
+        let mut out_cb = vec![0.0f32; 128 * 2];
+
+        const TOTAL_PKTS: u32 = 4_000; // 10 seconds
+        let mut rng: u64 = 0x1a00_beef_4242_9999;
+        let mut seq: u32 = 0;
+        let mut cb_idx: u64 = 1;
+        let mut sample_idx: usize = 0;
+        let mut prev_l: f32 = 0.0;
+        let mut max_step_after_warmup: f32 = 0.0;
+        let mut prev_arr_us: u64 = 0;
+
+        let mut next_pkt_us_for = |s: u32, prev: &mut u64| -> u64 {
+            let nominal = u64::from(s) * AUDIO_FRAME_US;
+            // Deterministic ±400 us jitter (< 1 ms peak-to-peak).
+            let jitter = (next_u64(&mut rng) % 801) as i64 - 400;
+            let arr = nominal.saturating_add_signed(jitter).max(*prev);
+            *prev = arr;
+            arr
+        };
+        let mut next_pkt_us = next_pkt_us_for(0, &mut prev_arr_us);
+
+        while seq < TOTAL_PKTS {
+            let next_cb_us = (cb_idx * 128 * 1_000_000) / u64::from(AUDIO_SAMPLE_RATE);
+            if next_pkt_us <= next_cb_us {
+                let n = encode_sine_frame(&mut enc, &mut sample_idx, &mut pcm_in, &mut pkt);
+                feeder.on_opus_packet_at(seq, &pkt[..n], t0 + Duration::from_micros(next_pkt_us));
+                seq += 1;
+                if seq < TOTAL_PKTS {
+                    next_pkt_us = next_pkt_us_for(seq, &mut prev_arr_us);
+                }
+            } else {
+                playout.read_interleaved_rt(&mut out_cb);
+                for f in 0..128 {
+                    let l = out_cb[f * 2];
+                    if seq > 60 {
+                        max_step_after_warmup = max_step_after_warmup.max((l - prev_l).abs());
+                    }
+                    prev_l = l;
+                }
+                cb_idx += 1;
+            }
+        }
+
+        let st = playout.stats();
+        assert_eq!(st.underruns, 0, "clean LAN underrun: stats={st:?}");
+        assert_eq!(
+            st.overflow_trims, 0,
+            "clean LAN overflow trim: stats={st:?}"
+        );
+        assert_eq!(st.packets_dropped, 0);
+        assert!(
+            st.target_frames <= 480,
+            "clean LAN target bloated to {} frames ({:.2} ms)",
+            st.target_frames,
+            f64::from(st.target_frames) / 48.0
+        );
+        assert!(
+            (200..=480).contains(&st.mean_queued_frames),
+            "clean LAN mean ring depth out of tight baseline range: {} frames ({:.2} ms)",
+            st.mean_queued_frames,
+            f64::from(st.mean_queued_frames) / 48.0
+        );
+        assert!(
+            max_step_after_warmup < 0.06,
+            "clean LAN click step {max_step_after_warmup:.4} exceeded 0.06"
+        );
+    }
+
+    /// Requirement 6(c): Mid-stream starvation must resume immediately on the very next arriving
+    /// packet without re-prime silence lockout or discarding arriving bursts, and `cur_avail == 1`
+    /// at exact 1:1 passthrough (`frac < 1e-4`) must not falsely trigger an underrun.
+    #[test]
+    fn mid_stream_starvation_resumes_immediately_without_lockout_or_burst_discard() {
+        let buf = AudioPlayoutBuffer::new();
+        let block = vec![0.4f32; AUDIO_FRAME_FLOATS];
+        let mut out = vec![0.0f32; 128 * 2];
+
+        // Prime buffer cleanly, then simulate a Wi-Fi target of 25 ms (1200 frames).
+        for _ in 0..4 {
+            buf.push_interleaved(&block);
+        }
+        buf.read_interleaved_rt(&mut out);
+        buf.set_jitter_floor_frames(1200);
+
+        // Drain the ring completely dry to trigger mid-stream starvation.
+        for _ in 0..8 {
+            buf.read_interleaved_rt(&mut out);
+        }
+        assert!(buf.stats().underruns > 0);
+        let mut prev = out[127 * 2];
+
+        // Push a SINGLE 2.5 ms packet (120 frames << 1200-frame target) and read immediately:
+        // must crossfade into real audio immediately instead of outputting dead re-prime silence!
+        buf.push_interleaved(&block);
+        buf.read_interleaved_rt(&mut out);
+        let mut peak = 0.0f32;
+        let mut max_step = 0.0f32;
+        for f in 0..128 {
+            let s = out[f * 2];
+            peak = peak.max(s.abs());
+            max_step = max_step.max((s - prev).abs());
+            prev = s;
+        }
+        assert!(
+            peak > 0.2,
+            "mid-stream starvation locked out in re-prime silence instead of resuming on next packet (peak={peak:.4})"
+        );
+        assert!(
+            max_step < 0.06,
+            "immediate mid-stream resume produced click step {max_step:.4}"
+        );
+
+        // Drain dry again, then deliver a 14-packet (35 ms = 1680 frames) Wi-Fi burst (> 1200 target):
+        // must resume immediately WITHOUT discarding `avail - target` frames of the arriving burst.
+        for _ in 0..6 {
+            buf.read_interleaved_rt(&mut out);
+        }
+        prev = out[127 * 2];
+        for _ in 0..14 {
+            buf.push_interleaved(&block);
+        }
+        buf.read_interleaved_rt(&mut out);
+        let st_after_burst = buf.stats();
+        let mut burst_peak = 0.0f32;
+        let mut burst_max_step = 0.0f32;
+        for f in 0..128 {
+            let s = out[f * 2];
+            burst_peak = burst_peak.max(s.abs());
+            burst_max_step = burst_max_step.max((s - prev).abs());
+            prev = s;
+        }
+        assert!(burst_peak > 0.2, "burst resume failed to output audio");
+        assert!(
+            burst_max_step < 0.06,
+            "burst resume produced click step {burst_max_step:.4}"
+        );
+        assert_eq!(st_after_burst.overflow_trims, 0);
+        assert!(
+            st_after_burst.queued_frames >= 1500,
+            "mid-stream burst was discarded by re-prime skip: expected >=1500 queued, got {}",
+            st_after_burst.queued_frames
+        );
+
+        // Exact 1:1 passthrough (`frac < 1e-4`) reading down to the exact final frame
+        // (`cur_avail == 1`) must NOT falsely trigger an underrun or strand that last frame.
+        // Case 1: full drain at exact `step == 1.0` (`avail == target == MAX_TARGET_FILL_FRAMES`).
+        let exact = AudioPlayoutBuffer::new();
+        let exact_frames = MAX_TARGET_FILL_FRAMES as usize;
+        let exact_in = vec![0.35f32; exact_frames * 2];
+        let mut exact_out = vec![0.0f32; exact_frames * 2];
+        exact.push_interleaved(&exact_in);
+        exact.read_interleaved_rt(&mut exact_out);
+        let st_exact = exact.stats();
+        assert_eq!(
+            st_exact.underruns, 0,
+            "exact 1:1 read down to cur_avail==1 triggered false underrun: {st_exact:?}"
+        );
+        assert_eq!(
+            st_exact.queued_frames, 0,
+            "exact 1:1 read left final frame stranded: {st_exact:?}"
+        );
+
+        // Case 2: primed buffer (`exact`, currently at `queued_frames == 0` and `frac == 0.0`)
+        // with exactly 1 frame pushed (`cur_avail == 1`, `frac < 1e-4`) produces that sample
+        // cleanly on a 1-frame callback with 0 underruns.
+        let single_in = [0.42f32, 0.42f32];
+        let mut single_out = [0.0f32; 2];
+        exact.push_interleaved(&single_in);
+        assert_eq!(exact.stats().queued_frames, 1);
+        exact.read_interleaved_rt(&mut single_out);
+        assert_eq!(
+            exact.stats().underruns,
+            0,
+            "cur_avail==1 with frac<1e-4 must not falsely underrun"
+        );
+        assert!(
+            (single_out[0] - 0.42).abs() < 1e-4,
+            "cur_avail==1 with frac<1e-4 must output the exact sample, got {}",
+            single_out[0]
+        );
+
+        // True long dead-air silence (>= 1.0 s continuous empty callbacks) drops back to `!primed`
+        // so disconnected sessions stop accruing unbounded underruns and re-prime cleanly.
+        let long_gap = AudioPlayoutBuffer::new();
+        for _ in 0..4 {
+            long_gap.push_interleaved(&block);
+        }
+        long_gap.read_interleaved_rt(&mut out);
+        for _ in 0..400 {
+            long_gap.read_interleaved_rt(&mut out);
+        }
+        let underruns_after_1s = long_gap.stats().underruns;
+        for _ in 0..50 {
+            long_gap.read_interleaved_rt(&mut out);
+        }
+        assert_eq!(
+            long_gap.stats().underruns,
+            underruns_after_1s,
+            "long >=1s disconnect should re-enter !primed and stop racking up underruns"
+        );
+    }
+
+    /// Requirement 6(d): A 6-packet loss burst (`delta == 6`, 15 ms) must invoke Opus PLC instead
+    /// of dropping silently, while larger jumps (`delta > 8`, > 20 ms) resync cleanly without
+    /// a PLC flood.
+    #[test]
+    fn six_packet_loss_burst_invokes_plc_and_large_jump_resyncs() {
+        let playout = AudioPlayoutBuffer::new();
+        let mut feeder = AudioJitterFeeder::new(Arc::clone(&playout)).expect("feeder");
+        let mut enc = OpusLowDelayEncoder::new(AUDIO_DEFAULT_BITRATE_BPS).expect("enc");
+
+        let t0 = Instant::now();
+        let mut pcm_in = vec![0.0f32; AUDIO_FRAME_FLOATS];
+        let mut pkt = vec![0u8; 256];
+        let mut out_cb = vec![0.0f32; 128 * 2];
+
+        // First adapt the jitter buffer via a realistic 25 ms Wi-Fi stall at t = 0.25 s
+        // (seq 100..110), let it stabilize until t = 4.0 s (seq 1600), then drop 6 consecutive
+        // packets (seq 1600..1606 -> delta == 6) and later 9 consecutive packets (seq 1900..1909
+        // -> delta == 9 > MAX_PLC_GAP).
+        const TOTAL_PKTS: u32 = 2_100;
+        let mut arrival_times_us = Vec::with_capacity(TOTAL_PKTS as usize);
+        let mut prev_arr_us = 0u64;
+        for seq in 0..TOTAL_PKTS {
+            let nominal_us = u64::from(seq) * AUDIO_FRAME_US;
+            let mut arr_us = if (250_000..275_000).contains(&nominal_us) {
+                275_000
+            } else {
+                nominal_us
+            };
+            if seq > 0 && arr_us < prev_arr_us + 50 {
+                arr_us = prev_arr_us + 50;
+            }
+            prev_arr_us = arr_us;
+            arrival_times_us.push(arr_us);
+        }
+
+        let mut seq: u32 = 0;
+        let mut cb_idx: u64 = 1;
+        let mut sample_idx: usize = 0;
+        let mut prev_l: f32 = 0.0;
+        let mut max_step_around_plc: f32 = 0.0;
+        let mut underruns_before_loss: Option<u64> = None;
+
+        while seq < TOTAL_PKTS {
+            let next_pkt_us = arrival_times_us[seq as usize];
+            let next_cb_us = (cb_idx * 128 * 1_000_000) / u64::from(AUDIO_SAMPLE_RATE);
+            if next_pkt_us <= next_cb_us {
+                let n = encode_sine_frame(&mut enc, &mut sample_idx, &mut pcm_in, &mut pkt);
+                if seq == 1_550 {
+                    underruns_before_loss = Some(playout.stats().underruns);
+                }
+                let dropped_short = (1_600..1_606).contains(&seq);
+                let dropped_large = (1_900..1_909).contains(&seq);
+                if !dropped_short && !dropped_large {
+                    feeder.on_opus_packet_at(
+                        seq,
+                        &pkt[..n],
+                        t0 + Duration::from_micros(next_pkt_us),
+                    );
+                }
+                seq += 1;
+            } else {
+                playout.read_interleaved_rt(&mut out_cb);
+                for f in 0..128 {
+                    let l = out_cb[f * 2];
+                    if (1_550..1_850).contains(&seq) {
+                        max_step_around_plc = max_step_around_plc.max((l - prev_l).abs());
+                    }
+                    prev_l = l;
+                }
+                cb_idx += 1;
+            }
+        }
+
+        let st = playout.stats();
+        let u_before = underruns_before_loss.expect("pre-loss checkpoint reached");
+        assert_eq!(
+            st.plc_frames, 6,
+            "expected exactly 6 PLC frames for delta==6 and 0 for delta==9 resync: stats={st:?}"
+        );
+        assert_eq!(
+            st.underruns, u_before,
+            "adapted Wi-Fi ring should ride through 6-packet PLC burst with 0 new underruns: stats={st:?}"
+        );
+        assert!(
+            max_step_around_plc < 0.06,
+            "6-packet PLC burst produced click step {max_step_around_plc:.4}"
+        );
+    }
+
+    /// Direct verification of: (1) back-to-back burst drain packets (`actual_us == 0`) neither
+    /// inflating `jitter_us_ewma` nor prematurely decaying `peak_late_us`; (2) 30 s peak-hold
+    /// followed by smooth clean-path decay back to baseline; (3) underrun ratchet stepping +240
+    /// frames once per episode and relaxing slowly after 12 s (not 2 s).
+    #[test]
+    fn burst_drain_preserves_envelope_and_ratchet_relaxes_slowly() {
+        let playout = AudioPlayoutBuffer::new();
+        let mut feeder = AudioJitterFeeder::new(Arc::clone(&playout)).expect("feeder");
+        let mut enc = OpusLowDelayEncoder::new(AUDIO_DEFAULT_BITRATE_BPS).expect("enc");
+
+        let t0 = Instant::now();
+        let mut pcm_in = vec![0.0f32; AUDIO_FRAME_FLOATS];
+        let mut pkt = vec![0u8; 256];
+        let mut sample_idx = 0usize;
+        let mut seq = 0u32;
+        let mut now_us = 0u64;
+
+        // Warm up past the 16-packet startup window cleanly.
+        for _ in 0..24 {
+            let n = encode_sine_frame(&mut enc, &mut sample_idx, &mut pcm_in, &mut pkt);
+            feeder.on_opus_packet_at(seq, &pkt[..n], t0 + Duration::from_micros(now_us));
+            seq += 1;
+            now_us += AUDIO_FRAME_US;
+        }
+
+        // Inject a 25 ms stall (`actual_us = 27_500`, `late_us = 25_000`).
+        now_us += 25_000;
+        let n = encode_sine_frame(&mut enc, &mut sample_idx, &mut pcm_in, &mut pkt);
+        feeder.on_opus_packet_at(seq, &pkt[..n], t0 + Duration::from_micros(now_us));
+        seq += 1;
+
+        let peak_after_stall = feeder.peak_late_us;
+        let ewma_after_stall = feeder.jitter_us_ewma;
+        assert!(
+            (peak_after_stall - 25_000.0).abs() < 1.0,
+            "expected 25 ms peak attack, got {peak_after_stall}"
+        );
+
+        // Deliver 10 back-to-back burst-drain packets at `actual_us == 0`:
+        // neither `peak_late_us` nor `jitter_us_ewma` may be perturbed!
+        for _ in 0..10 {
+            let n = encode_sine_frame(&mut enc, &mut sample_idx, &mut pcm_in, &mut pkt);
+            feeder.on_opus_packet_at(seq, &pkt[..n], t0 + Duration::from_micros(now_us));
+            seq += 1;
+        }
+        assert_eq!(
+            feeder.peak_late_us, peak_after_stall,
+            "burst-drain packets prematurely decayed peak_late_us"
+        );
+        assert_eq!(
+            feeder.jitter_us_ewma, ewma_after_stall,
+            "burst-drain packets falsely inflated jitter_us_ewma"
+        );
+
+        // Advance 25 s of clean packets (within the 30 s peak-hold window): peak must stay held.
+        for _ in 0..10_000 {
+            now_us += AUDIO_FRAME_US;
+            let n = encode_sine_frame(&mut enc, &mut sample_idx, &mut pcm_in, &mut pkt);
+            feeder.on_opus_packet_at(seq, &pkt[..n], t0 + Duration::from_micros(now_us));
+            seq += 1;
+        }
+        assert_eq!(
+            feeder.peak_late_us, peak_after_stall,
+            "peak_late_us collapsed before 30 s hold window elapsed"
+        );
+        assert!(playout.stats().target_frames >= 1500);
+
+        // Advance another 95 s of clean packets (total 120 s quiet -> 90 s past hold = 4.5 half-lives):
+        // envelope must smoothly relax back down to clean-LAN baseline (`336` frames).
+        let quiet_pkt_len = encode_sine_frame(&mut enc, &mut sample_idx, &mut pcm_in, &mut pkt);
+        for _ in 0..38_000 {
+            now_us += AUDIO_FRAME_US;
+            feeder.on_opus_packet_at(
+                seq,
+                &pkt[..quiet_pkt_len],
+                t0 + Duration::from_micros(now_us),
+            );
+            seq += 1;
+        }
+        assert_eq!(
+            playout.stats().target_frames,
+            DEFAULT_TARGET_FILL_FRAMES,
+            "jitter floor failed to relax back to baseline after sustained clean audio: peak={}",
+            feeder.peak_late_us
+        );
+
+        // Verify underrun ratchet steps +240 frames ONCE per episode and relaxes after ~12 s.
+        let rbuf = AudioPlayoutBuffer::new();
+        let block = vec![0.25f32; AUDIO_FRAME_FLOATS];
+        let mut out = vec![0.0f32; 128 * 2];
+        for _ in 0..4 {
+            rbuf.push_interleaved(&block);
+        }
+        rbuf.read_interleaved_rt(&mut out);
+        // Trigger 6 consecutive empty callbacks (one starvation episode).
+        for _ in 0..8 {
+            rbuf.read_interleaved_rt(&mut out);
+        }
+        assert_eq!(
+            rbuf.stats().target_frames,
+            DEFAULT_TARGET_FILL_FRAMES + UNDERRUN_RATCHET_FRAMES,
+            "expected single +240 ratchet for one starvation episode"
+        );
+        // Feed 3 seconds of clean callbacks (1125 callbacks @ 128 frames): must NOT relax yet!
+        for _ in 0..1125 {
+            while rbuf.stats().queued_frames < 800 {
+                rbuf.push_interleaved(&block);
+            }
+            rbuf.read_interleaved_rt(&mut out);
+        }
+        assert_eq!(
+            rbuf.stats().target_frames,
+            DEFAULT_TARGET_FILL_FRAMES + UNDERRUN_RATCHET_FRAMES,
+            "ratchet relaxed too early (before 12 s)"
+        );
+        // Feed another 10 seconds of clean callbacks (crossing 12 s total): must relax by -60.
+        for _ in 0..3750 {
+            while rbuf.stats().queued_frames < 800 {
+                rbuf.push_interleaved(&block);
+            }
+            rbuf.read_interleaved_rt(&mut out);
+        }
+        assert_eq!(
+            rbuf.stats().target_frames,
+            DEFAULT_TARGET_FILL_FRAMES + UNDERRUN_RATCHET_FRAMES - TARGET_RELAX_STEP_FRAMES,
+            "ratchet should relax by -60 frames after 12 s of clean callbacks"
         );
     }
 }
