@@ -284,53 +284,59 @@ impl MediaEncoder for CustomFleetCodec {
                     payload,
                 }])
             }
-            MediaFrameInput::BgraCpu { .. } => {
-                let (w, h, pts_us, packed) = pack_bgra_input(frame)?;
-                let same_ref_dims = self
-                    .enc_ref
-                    .as_ref()
-                    .is_some_and(|(rw, rh, _)| *rw == w && *rh == h);
-                let emit_idr =
-                    self.force_idr || !same_ref_dims || self.frames_in_gop >= self.max_gop_frames;
-
-                let mut payload = Vec::new();
-                let flags = if emit_idr {
-                    payload.push(CUSTOM_MODE_FULL_BGRA_RLE4);
-                    payload.extend_from_slice(&w.to_le_bytes());
-                    payload.extend_from_slice(&h.to_le_bytes());
-                    rle4_encode(&packed, &mut payload);
-                    self.force_idr = false;
-                    self.frames_in_gop = 1;
-                    UnitFlags::IDR
-                } else {
-                    let (_, _, prev) = self.enc_ref.as_ref().expect("checked same_ref_dims");
-                    let xor_buf: Vec<u8> = packed
-                        .iter()
-                        .zip(prev.iter())
-                        .map(|(&a, &b)| a ^ b)
-                        .collect();
-                    payload.push(CUSTOM_MODE_DELTA_BGRA_RLE4);
-                    payload.extend_from_slice(&w.to_le_bytes());
-                    payload.extend_from_slice(&h.to_le_bytes());
-                    rle4_encode(&xor_buf, &mut payload);
-                    self.frames_in_gop = self.frames_in_gop.saturating_add(1);
-                    UnitFlags::EMPTY
-                };
-                self.enc_ref = Some((w, h, packed));
-                Ok(vec![EncodedUnit {
-                    codec_id: self.codec_id,
-                    gop_id: 0,
-                    frame_seq: 0,
-                    pts_us,
-                    flags,
-                    payload,
-                }])
-            }
+            MediaFrameInput::BgraCpu { .. } => self.encode_bgra_frame(frame),
             #[cfg(target_os = "macos")]
             MediaFrameInput::CvPixelBuffer { .. } => {
                 Err("CustomFleetCodec requires CPU BgraCpu or Nv12Cpu input".to_owned())
             }
+            #[cfg(target_os = "linux")]
+            MediaFrameInput::DmaBuf(_) => self.encode_bgra_frame(frame),
         }
+    }
+}
+
+impl CustomFleetCodec {
+    fn encode_bgra_frame(&mut self, frame: &MediaFrameInput) -> Result<Vec<EncodedUnit>, String> {
+        let (w, h, pts_us, packed) = pack_bgra_input(frame)?;
+        let same_ref_dims = self
+            .enc_ref
+            .as_ref()
+            .is_some_and(|(rw, rh, _)| *rw == w && *rh == h);
+        let emit_idr =
+            self.force_idr || !same_ref_dims || self.frames_in_gop >= self.max_gop_frames;
+
+        let mut payload = Vec::new();
+        let flags = if emit_idr {
+            payload.push(CUSTOM_MODE_FULL_BGRA_RLE4);
+            payload.extend_from_slice(&w.to_le_bytes());
+            payload.extend_from_slice(&h.to_le_bytes());
+            rle4_encode(&packed, &mut payload);
+            self.force_idr = false;
+            self.frames_in_gop = 1;
+            UnitFlags::IDR
+        } else {
+            let (_, _, prev) = self.enc_ref.as_ref().expect("checked same_ref_dims");
+            let xor_buf: Vec<u8> = packed
+                .iter()
+                .zip(prev.iter())
+                .map(|(&a, &b)| a ^ b)
+                .collect();
+            payload.push(CUSTOM_MODE_DELTA_BGRA_RLE4);
+            payload.extend_from_slice(&w.to_le_bytes());
+            payload.extend_from_slice(&h.to_le_bytes());
+            rle4_encode(&xor_buf, &mut payload);
+            self.frames_in_gop = self.frames_in_gop.saturating_add(1);
+            UnitFlags::EMPTY
+        };
+        self.enc_ref = Some((w, h, packed));
+        Ok(vec![EncodedUnit {
+            codec_id: self.codec_id,
+            gop_id: 0,
+            frame_seq: 0,
+            pts_us,
+            flags,
+            payload,
+        }])
     }
 }
 
@@ -514,6 +520,11 @@ fn pack_bgra_input(frame: &MediaFrameInput) -> Result<(u16, u16, u64, Vec<u8>), 
         #[cfg(target_os = "macos")]
         MediaFrameInput::CvPixelBuffer { .. } => {
             Err("BGRA codec requires MediaFrameInput::BgraCpu".to_owned())
+        }
+        #[cfg(target_os = "linux")]
+        MediaFrameInput::DmaBuf(dmabuf) => {
+            let packed = crate::linux_cuda::readback_dmabuf_to_bgra(dmabuf)?;
+            Ok((dmabuf.width, dmabuf.height, dmabuf.pts_us, packed))
         }
     }
 }

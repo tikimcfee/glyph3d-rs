@@ -291,6 +291,10 @@ pub enum MediaFrameInput {
         pts_us: u64,
         pixel_buffer: macos_vt::RetainedPixelBuffer,
     },
+    /// Linux zero-copy PipeWire DMA-BUF imported directly into NVIDIA EGL + CUDA + NVENC
+    /// (eliminating GPU->CPU readback and host memcpy).
+    #[cfg(target_os = "linux")]
+    DmaBuf(linux_cuda::LinuxDmaBufFrame),
 }
 
 impl MediaFrameInput {
@@ -303,6 +307,8 @@ impl MediaFrameInput {
             }
             #[cfg(target_os = "macos")]
             Self::CvPixelBuffer { width, height, .. } => (*width, *height),
+            #[cfg(target_os = "linux")]
+            Self::DmaBuf(frame) => (frame.width, frame.height),
         }
     }
 
@@ -313,6 +319,8 @@ impl MediaFrameInput {
             Self::BgraCpu { pts_us, .. } | Self::Nv12Cpu { pts_us, .. } => *pts_us,
             #[cfg(target_os = "macos")]
             Self::CvPixelBuffer { pts_us, .. } => *pts_us,
+            #[cfg(target_os = "linux")]
+            Self::DmaBuf(frame) => frame.pts_us,
         }
     }
 
@@ -323,6 +331,8 @@ impl MediaFrameInput {
             Self::BgraCpu { pts_us, .. } | Self::Nv12Cpu { pts_us, .. } => pts_us,
             #[cfg(target_os = "macos")]
             Self::CvPixelBuffer { pts_us, .. } => pts_us,
+            #[cfg(target_os = "linux")]
+            Self::DmaBuf(frame) => &mut frame.pts_us,
         }
     }
 }

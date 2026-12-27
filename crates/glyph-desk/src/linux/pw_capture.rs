@@ -2,23 +2,36 @@
 //!
 //! Connects `1..N` `StreamRc` instances (one per shared monitor) to the same `CoreRc` inside ONE
 //! `MainLoopRc` thread:
-//! - Drains queued buffers inside `.process()` and forwards strictly the newest frame into each
-//!   monitor's [`FrameMailbox`] (1-frame capture latency, zero backlog).
+//! - Negotiates zero-copy `SPA_DATA_DmaBuf` with EGL-verified NVIDIA DRM modifiers (eliminating
+//!   GPU->CPU readback and `2 GB/s` 4K60 memcpy) while always keeping a transparent non-modifier
+//!   `MemFd`/`MemPtr` fallback pod for compositors or GPUs without CUDA-EGL interop.
+//! - Negotiates `SPA_META_VideoDamage` and `SPA_META_Cursor`, unioning damage rectangles across
+//!   drained buffers and forwarding strictly the newest frame into each monitor's [`FrameMailbox`]
+//!   (1-frame capture latency, zero backlog).
 //! - Supports per-stream disconnect (`disconnect_stream(idx)`) and virtual-monitor resize
 //!   (`request_resize(idx, w, h)`).
 
-use std::os::fd::OwnedFd;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::Arc;
 use std::thread;
 
+use glyph_media::linux_cuda::{
+    query_dmabuf_egl_modifiers, DamageRect, LinuxDmaBufFrame, DRM_FORMAT_ABGR8888,
+    DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888,
+    DRM_FORMAT_XRGB8888,
+};
 use glyph_media::{base64_encode, bgra_to_rgba, MediaColorInfo, MediaFrameInput, PairedControlMsg};
 use pipewire as pw;
 use pw::{properties::properties, spa};
-use spa::buffer::meta::MetaCursor;
+use spa::buffer::meta::{MetaCursor, MetaVideoDamage};
+use spa::buffer::DataType;
 use spa::param::video::VideoFormat;
 use spa::pod::Pod;
 
 use crate::session::FrameMailbox;
+
+/// Maximum `SPA_META_VideoDamage` rectangles retained per frame (bounds allocation/work).
+const MAX_DAMAGE_RECTS: usize = 64;
 
 /// Kernel `CLOCK_MONOTONIC` timestamp in microseconds so separate `g3d-desk` worker processes
 /// (video `screen` and audio `rt`) share one cross-stream OS monotonic clock.
@@ -62,10 +75,203 @@ fn chunk_has_valid_pixels(
     sz >= min_bytes && off.checked_add(sz).is_some_and(|end| end <= data_len)
 }
 
+/// Map a PipeWire 32-bit RGB/BGRA [`VideoFormat`] to its DRM fourcc for zero-copy DMA-BUF import.
+#[must_use]
+fn video_format_to_drm_fourcc(fmt: VideoFormat) -> Option<u32> {
+    if fmt == VideoFormat::BGRA {
+        Some(DRM_FORMAT_ARGB8888)
+    } else if fmt == VideoFormat::BGRx {
+        Some(DRM_FORMAT_XRGB8888)
+    } else if fmt == VideoFormat::RGBA {
+        Some(DRM_FORMAT_ABGR8888)
+    } else if fmt == VideoFormat::RGBx {
+        Some(DRM_FORMAT_XBGR8888)
+    } else {
+        None
+    }
+}
+
+/// Validate a PipeWire single-plane `DataType::DmaBuf` plane before duplicating its FD for
+/// zero-copy import (`offset <= i32::MAX` guards EGL `EGLint` attribute casts).
+#[must_use]
+fn dmabuf_chunk_is_valid(
+    flags_bits: i32,
+    fd: i32,
+    offset: u32,
+    size: u32,
+    stride: i32,
+    width: u32,
+) -> bool {
+    if (flags_bits & INVALID_CHUNK_FLAGS_MASK) != 0
+        || fd < 0
+        || offset > i32::MAX as u32
+        || size == 0
+        || width == 0
+    {
+        return false;
+    }
+    let Some(row_bytes) = width.checked_mul(4) else {
+        return false;
+    };
+    stride > 0 && (stride as u32) >= row_bytes
+}
+
+/// Choose a concrete DRM modifier during PipeWire `SPA_VIDEO_FLAG_MODIFIER_FIXATION_REQUIRED`:
+/// prefer a non-linear GPU-native tiled modifier supported by EGL, then linear (`0`), then any
+/// intersecting modifier.
+#[must_use]
+fn select_fixated_modifier(offered: &[u64], supported: &[u64]) -> Option<u64> {
+    let is_ok =
+        |m: u64| m != DRM_FORMAT_MOD_INVALID && (supported.is_empty() || supported.contains(&m));
+    offered
+        .iter()
+        .copied()
+        .find(|&m| m != DRM_FORMAT_MOD_LINEAR && is_ok(m))
+        .or_else(|| {
+            offered
+                .iter()
+                .copied()
+                .find(|&m| m == DRM_FORMAT_MOD_LINEAR && is_ok(m))
+        })
+        .or_else(|| offered.iter().copied().find(|&m| is_ok(m)))
+}
+
+/// Clamp raw `SPA_META_VideoDamage` `(x, y, w, h)` regions to `[0..width, 0..height]`, dropping
+/// empty or out-of-frame regions and capping output to [`MAX_DAMAGE_RECTS`].
+#[must_use]
+fn clamp_damage_rects(raw: &[(i32, i32, u32, u32)], width: u16, height: u16) -> Vec<DamageRect> {
+    let fw = i64::from(width);
+    let fh = i64::from(height);
+    if fw == 0 || fh == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(raw.len().min(MAX_DAMAGE_RECTS));
+    for &(rx, ry, rw, rh) in raw {
+        if out.len() >= MAX_DAMAGE_RECTS {
+            break;
+        }
+        if rw == 0 || rh == 0 {
+            continue;
+        }
+        let x0 = i64::from(rx).clamp(0, fw);
+        let y0 = i64::from(ry).clamp(0, fh);
+        let x1 = i64::from(rx).saturating_add(i64::from(rw)).clamp(0, fw);
+        let y1 = i64::from(ry).saturating_add(i64::from(rh)).clamp(0, fh);
+        let cw = x1 - x0;
+        let ch = y1 - y0;
+        if cw > 0 && ch > 0 {
+            out.push(DamageRect {
+                x: x0 as u16,
+                y: y0 as u16,
+                width: cw as u16,
+                height: ch as u16,
+            });
+        }
+    }
+    out
+}
+
+/// Duplicate a PipeWire DMA-BUF descriptor with `FD_CLOEXEC` and query its unique kernel
+/// `(st_dev, st_ino)` identity via `fstat(2)`.
+fn dup_dmabuf_fd_with_identity(raw_fd: i32) -> Option<(OwnedFd, u64, u64)> {
+    if raw_fd < 0 {
+        return None;
+    }
+    // SAFETY: `F_DUPFD_CLOEXEC` atomically duplicates `raw_fd` with `FD_CLOEXEC` set.
+    let dup_fd = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return None;
+    }
+    // SAFETY: `dup_fd` is a freshly duplicated open descriptor exclusively owned here.
+    let owned = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+    // SAFETY: `libc::stat` is a plain C struct safe to zero-initialize before `fstat(2)`.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dup_fd` is owned and open for the duration of this call.
+    if unsafe { libc::fstat(dup_fd, &raw mut st) } != 0 {
+        return None;
+    }
+    Some((owned, st.st_dev, st.st_ino))
+}
+
+/// Extract `SPA_META_VideoDamage` raw rectangles from one PipeWire buffer.
+///
+/// Returns `None` if the buffer does not carry `SPA_META_VideoDamage` metadata OR carries more
+/// than [`MAX_DAMAGE_RECTS`] regions (signaling full-frame / pure Spatial AQ rather than a
+/// truncated partial subset that would misclassify dropped regions as static).
+fn extract_raw_damage_rects(buffer: &pw::buffer::Buffer<'_>) -> Option<Vec<(i32, i32, u32, u32)>> {
+    let meta = buffer.find_meta::<MetaVideoDamage>()?;
+    let mut rects = Vec::new();
+    for r in meta.iter() {
+        if rects.len() >= MAX_DAMAGE_RECTS {
+            return None;
+        }
+        rects.push((
+            r.position().x,
+            r.position().y,
+            r.size().width,
+            r.size().height,
+        ));
+    }
+    Some(rects)
+}
+
+/// Parse the offered `SPA_FORMAT_VIDEO_modifier` values from a PipeWire `ParamType::Format` pod
+/// when `SPA_VIDEO_FLAG_MODIFIER_FIXATION_REQUIRED` is set.
+fn parse_offered_modifiers(param: &Pod) -> Vec<u64> {
+    let mut mods = Vec::new();
+    let Ok((_, spa::pod::Value::Object(obj))) =
+        spa::pod::deserialize::PodDeserializer::deserialize_any_from(param.as_bytes())
+    else {
+        return mods;
+    };
+    for prop in &obj.properties {
+        if prop.key != spa::param::format::FormatProperties::VideoModifier.as_raw() {
+            continue;
+        }
+        match &prop.value {
+            spa::pod::Value::Long(v) => {
+                let u = *v as u64;
+                if !mods.contains(&u) {
+                    mods.push(u);
+                }
+            }
+            spa::pod::Value::Choice(spa::pod::ChoiceValue::Long(ch)) => match &ch.1 {
+                spa::utils::ChoiceEnum::Enum {
+                    default,
+                    alternatives,
+                } => {
+                    let d = *default as u64;
+                    if !mods.contains(&d) {
+                        mods.push(d);
+                    }
+                    for &a in alternatives {
+                        let u = a as u64;
+                        if !mods.contains(&u) {
+                            mods.push(u);
+                        }
+                    }
+                }
+                spa::utils::ChoiceEnum::None(v) => {
+                    let u = *v as u64;
+                    if !mods.contains(&u) {
+                        mods.push(u);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    mods
+}
+
 /// Result of draining all queued buffers from one PipeWire `.process()` callback.
 struct DrainSelection<B, C> {
     newest_pixel_buf: Option<B>,
     latest_cursor: Option<C>,
+    /// Union of clamped damage rects across every valid pixel buffer drained in this callback
+    /// (`None` if any valid drained buffer lacked `SPA_META_VideoDamage`, signaling full-frame).
+    merged_damage: Option<Vec<DamageRect>>,
 }
 
 /// Inspect EVERY queued buffer in arrival order:
@@ -74,24 +280,49 @@ struct DrainSelection<B, C> {
 /// - Keep strictly the newest buffer carrying valid, non-empty, non-corrupted pixel data so a
 ///   trailing cursor-only (`SPA_CHUNK_FLAG_EMPTY`) or corrupted (`SPA_CHUNK_FLAG_CORRUPTED`)
 ///   buffer never discards an earlier valid hover pixel frame.
+/// - Union `SPA_META_VideoDamage` rectangles across every valid pixel buffer drained so skipping
+///   an intermediate frame never loses its damaged regions.
 fn select_newest_pixel_and_cursor<B, C>(
     mut next_buf: impl FnMut() -> Option<B>,
     mut extract_cursor: impl FnMut(&B) -> Option<C>,
+    mut extract_damage: impl FnMut(&B) -> Option<Vec<DamageRect>>,
     mut has_valid_pixels: impl FnMut(&mut B) -> bool,
 ) -> DrainSelection<B, C> {
     let mut newest_pixel_buf = None;
     let mut latest_cursor = None;
+    let mut merged_damage: Option<Vec<DamageRect>> = Some(Vec::new());
     while let Some(mut buf) = next_buf() {
         if let Some(cursor) = extract_cursor(&buf) {
             latest_cursor = Some(cursor);
         }
         if has_valid_pixels(&mut buf) {
+            let mut overflowed = false;
+            match (merged_damage.as_mut(), extract_damage(&buf)) {
+                (Some(acc), Some(rects)) => {
+                    for r in rects {
+                        if !acc.contains(&r) {
+                            if acc.len() >= MAX_DAMAGE_RECTS {
+                                overflowed = true;
+                                break;
+                            }
+                            acc.push(r);
+                        }
+                    }
+                }
+                _ => {
+                    overflowed = true;
+                }
+            }
+            if overflowed {
+                merged_damage = None;
+            }
             newest_pixel_buf = Some(buf);
         }
     }
     DrainSelection {
         newest_pixel_buf,
         latest_cursor,
+        merged_damage,
     }
 }
 
@@ -107,6 +338,21 @@ fn buffer_has_valid_pixels(
     let datas = buffer.datas_mut();
     if datas.is_empty() {
         return false;
+    }
+    if datas[0].type_() == DataType::DmaBuf {
+        if datas.len() != 1 || video_format_to_drm_fourcc(fmt).is_none() {
+            return false;
+        }
+        let d0 = &datas[0];
+        let chunk = d0.chunk();
+        return dmabuf_chunk_is_valid(
+            chunk.flags().bits(),
+            d0.fd(),
+            chunk.offset(),
+            chunk.size(),
+            chunk.stride(),
+            w,
+        );
     }
     if fmt == VideoFormat::NV12 {
         return nv12_datas_valid(datas, w as u16, h as u16);
@@ -228,6 +474,10 @@ struct StreamState {
     idx: usize,
     format: spa::param::video::VideoInfoRaw,
     has_format: bool,
+    has_modifier: bool,
+    preferred_size: (u32, u32),
+    target_fps: u16,
+    egl_modifiers: Vec<u64>,
     last_cursor_hash: Option<u64>,
     mailbox: Arc<FrameMailbox>,
 }
@@ -279,6 +529,24 @@ fn run_pw_loop(
 
     let mut streams = Vec::with_capacity(targets.len());
     let mut listeners = Vec::with_capacity(targets.len());
+    let dmabuf_disabled =
+        std::env::var_os("G3D_DESK_DISABLE_DMABUF").is_some_and(|v| !v.is_empty() && v != "0");
+    let egl_modifiers = if dmabuf_disabled {
+        log::info!("g3d-desk PipeWire: DMA-BUF disabled via G3D_DESK_DISABLE_DMABUF");
+        Vec::new()
+    } else {
+        let mods = query_dmabuf_egl_modifiers(DRM_FORMAT_ARGB8888);
+        if mods.is_empty() {
+            log::info!("g3d-desk PipeWire: no NVIDIA EGL DMA-BUF modifiers available; using MemFd");
+        } else {
+            log::info!(
+                "g3d-desk PipeWire: advertising {} NVIDIA EGL DMA-BUF modifiers (primary=0x{:016x})",
+                mods.len(),
+                mods[0],
+            );
+        }
+        mods
+    };
 
     for (idx, target) in targets.into_iter().enumerate() {
         let stream = pw::stream::StreamRc::new(
@@ -296,6 +564,10 @@ fn run_pw_loop(
             idx,
             format: spa::param::video::VideoInfoRaw::default(),
             has_format: false,
+            has_modifier: false,
+            preferred_size: target.initial_size,
+            target_fps,
+            egl_modifiers: egl_modifiers.clone(),
             last_cursor_hash: None,
             mailbox: target.mailbox,
         };
@@ -309,10 +581,14 @@ fn run_pw_loop(
                 }
             })
             .param_changed(|stream, st, id, param| {
-                let Some(param) = param else { return };
                 if id != spa::param::ParamType::Format.as_raw() {
                     return;
                 }
+                let Some(param) = param else {
+                    st.has_format = false;
+                    st.has_modifier = false;
+                    return;
+                };
                 let Ok((media_type, media_subtype)) = spa::param::format_utils::parse_format(param)
                 else {
                     return;
@@ -322,26 +598,100 @@ fn run_pw_loop(
                 {
                     return;
                 }
-                if st.format.parse(param).is_ok() {
-                    st.has_format = true;
-                    log::info!(
-                        "g3d-desk PipeWire mon[{}] format: {:?} {}x{} @ {}/{}",
-                        st.idx,
-                        st.format.format(),
-                        st.format.size().width,
-                        st.format.size().height,
-                        st.format.framerate().num,
-                        st.format.framerate().denom,
-                    );
-                    let meta_bytes = build_cursor_meta_pod();
-                    if let Some(meta_pod) = Pod::from_bytes(&meta_bytes) {
-                        let mut p = [meta_pod];
-                        if let Err(err) = stream.update_params(&mut p) {
-                            log::debug!(
-                                "g3d-desk PipeWire mon[{}] cursor meta negotiation: {err}",
-                                st.idx
-                            );
+                let mut parsed = spa::param::video::VideoInfoRaw::default();
+                if parsed.parse(param).is_err() {
+                    return;
+                }
+                let raw_flags = parsed.as_raw().flags;
+                let has_mod = (raw_flags & spa::sys::SPA_VIDEO_FLAG_MODIFIER) != 0;
+                let need_fixate =
+                    (raw_flags & spa::sys::SPA_VIDEO_FLAG_MODIFIER_FIXATION_REQUIRED) != 0;
+
+                if need_fixate {
+                    // Clear active format state until fixation completes so any trailing
+                    // pre-resize buffer in `.process()` is never tagged with unfixated geometry.
+                    st.has_format = false;
+                    st.has_modifier = false;
+                    let offered = parse_offered_modifiers(param);
+                    let fix_w = if parsed.size().width > 0 {
+                        parsed.size().width
+                    } else {
+                        st.preferred_size.0
+                    };
+                    let fix_h = if parsed.size().height > 0 {
+                        parsed.size().height
+                    } else {
+                        st.preferred_size.1
+                    };
+                    st.preferred_size = (fix_w, fix_h);
+                    let fallback_pod = build_format_pod(fix_w, fix_h, st.target_fps);
+                    if let Some(chosen) = select_fixated_modifier(&offered, &st.egl_modifiers) {
+                        log::info!(
+                            "g3d-desk PipeWire mon[{}] fixating DMA-BUF modifier 0x{:016x} at {}x{} (from {} offered)",
+                            st.idx,
+                            chosen,
+                            fix_w,
+                            fix_h,
+                            offered.len(),
+                        );
+                        let fix_pod = build_fixated_dmabuf_format_pod(
+                            parsed.format(),
+                            chosen,
+                            fix_w,
+                            fix_h,
+                            st.target_fps,
+                        );
+                        if let (Some(p0), Some(p1)) =
+                            (Pod::from_bytes(&fix_pod), Pod::from_bytes(&fallback_pod))
+                        {
+                            let mut p = [p0, p1];
+                            if let Err(err) = stream.update_params(&mut p) {
+                                log::warn!(
+                                    "g3d-desk PipeWire mon[{}] modifier fixation failed: {err}",
+                                    st.idx
+                                );
+                            }
+                            return;
                         }
+                    } else if let Some(p0) = Pod::from_bytes(&fallback_pod) {
+                        log::info!(
+                            "g3d-desk PipeWire mon[{}] no intersecting DMA-BUF modifier; falling back to MemFd",
+                            st.idx
+                        );
+                        let mut p = [p0];
+                        let _ = stream.update_params(&mut p);
+                        return;
+                    }
+                }
+
+                st.format = parsed;
+                st.has_format = true;
+                st.has_modifier = has_mod;
+                log::info!(
+                    "g3d-desk PipeWire mon[{}] format: {:?} {}x{} @ {}/{} dmabuf={} mod=0x{:016x}",
+                    st.idx,
+                    st.format.format(),
+                    st.format.size().width,
+                    st.format.size().height,
+                    st.format.framerate().num,
+                    st.format.framerate().denom,
+                    has_mod,
+                    st.format.modifier(),
+                );
+                let buf_bytes = build_buffers_param_pod(has_mod);
+                let dmg_bytes = build_video_damage_meta_pod();
+                let cur_bytes = build_cursor_meta_pod();
+                if let (Some(bp), Some(dp), Some(cp)) = (
+                    Pod::from_bytes(&buf_bytes),
+                    Pod::from_bytes(&dmg_bytes),
+                    Pod::from_bytes(&cur_bytes),
+                ) {
+                    let mut p = [bp, dp, cp];
+                    if let Err(err) = stream.update_params(&mut p) {
+                        log::debug!(
+                            "g3d-desk PipeWire mon[{}] buffers/meta negotiation: {err}",
+                            st.idx
+                        );
                     }
                 }
             })
@@ -350,10 +700,11 @@ fn run_pw_loop(
                 let w = st.format.size().width;
                 let h = st.format.size().height;
                 let fmt = st.format.format();
-                // Inspect EVERY queued buffer in arrival order: capture cursor-shape metadata
-                // from every buffer and retain strictly the newest valid, non-empty,
-                // non-corrupted pixel buffer (so trailing cursor-only EMPTY buffers never discard
-                // an earlier valid pixel frame or flash stale MemFd contents).
+                let w_u16 = w.min(u32::from(u16::MAX)) as u16;
+                let h_u16 = h.min(u32::from(u16::MAX)) as u16;
+                // Inspect EVERY queued buffer in arrival order: capture cursor-shape metadata,
+                // union VideoDamage rectangles across valid pixel frames, and retain strictly the
+                // newest valid, non-empty, non-corrupted pixel buffer.
                 let selection = select_newest_pixel_and_cursor(
                     || stream.dequeue_buffer(),
                     |buf| {
@@ -361,6 +712,13 @@ fn run_pw_loop(
                             return None;
                         }
                         extract_cursor_shape(buf, &mut st.last_cursor_hash)
+                    },
+                    |buf| {
+                        if !can_emit {
+                            return None;
+                        }
+                        extract_raw_damage_rects(buf)
+                            .map(|raw| clamp_damage_rects(&raw, w_u16, h_u16))
                     },
                     |buf| can_emit && buffer_has_valid_pixels(buf, fmt, w, h),
                 );
@@ -380,6 +738,51 @@ fn run_pw_loop(
                 let datas = buffer.datas_mut();
                 if datas.is_empty() {
                     return;
+                }
+
+                // Zero-copy single-plane DMA-BUF path: dup FD with FD_CLOEXEC + fstat inode
+                // identity (zero CPU pixel copy!), forwarding clamped VideoDamage rects for NVENC
+                // qpDeltaMap ROI.
+                if datas.len() == 1 && datas[0].type_() == DataType::DmaBuf {
+                    if let Some(drm_fourcc) = video_format_to_drm_fourcc(fmt) {
+                        let d0 = &datas[0];
+                        let chunk = d0.chunk();
+                        let flags_bits = chunk.flags().bits();
+                        let offset = chunk.offset();
+                        let size = chunk.size();
+                        let stride_i32 = chunk.stride();
+                        let raw_fd = d0.fd();
+                        if dmabuf_chunk_is_valid(flags_bits, raw_fd, offset, size, stride_i32, w) {
+                            if let Some((owned_fd, dev_id, inode)) =
+                                dup_dmabuf_fd_with_identity(raw_fd)
+                            {
+                                let drm_modifier = if st.has_modifier {
+                                    st.format.modifier()
+                                } else {
+                                    DRM_FORMAT_MOD_INVALID
+                                };
+                                st.mailbox.push_frame(MediaFrameInput::DmaBuf(
+                                    LinuxDmaBufFrame {
+                                        width: w as u16,
+                                        height: h as u16,
+                                        drm_fourcc,
+                                        drm_modifier,
+                                        offset,
+                                        stride: stride_i32 as u32,
+                                        pts_us,
+                                        dev_id,
+                                        inode,
+                                        fd: Arc::new(owned_fd),
+                                        damage_rects: selection
+                                            .merged_damage
+                                            .unwrap_or_default(),
+                                    },
+                                ));
+                                return;
+                            }
+                        }
+                    }
+                    // Fall through to mapped MemFd/MemPtr if `d0.data()` happens to be mapped.
                 }
 
                 if fmt == VideoFormat::NV12 {
@@ -450,17 +853,40 @@ fn run_pw_loop(
             .register()
             .map_err(|e| format!("stream listener register({idx}): {e}"))?;
 
-        let initial_pod =
+        let fallback_pod =
             build_format_pod(target.initial_size.0, target.initial_size.1, target_fps);
-        let mut params = [Pod::from_bytes(&initial_pod)
-            .ok_or_else(|| "invalid PipeWire format pod".to_owned())?];
-        stream
-            .connect(
+        let dmabuf_pod = (!egl_modifiers.is_empty()).then(|| {
+            build_dmabuf_enum_format_pod(
+                target.initial_size.0,
+                target.initial_size.1,
+                target_fps,
+                &egl_modifiers,
+            )
+        });
+        let connect_res = if let Some(ref db_bytes) = dmabuf_pod {
+            let mut params = [
+                Pod::from_bytes(db_bytes)
+                    .ok_or_else(|| "invalid PipeWire DMA-BUF format pod".to_owned())?,
+                Pod::from_bytes(&fallback_pod)
+                    .ok_or_else(|| "invalid PipeWire fallback format pod".to_owned())?,
+            ];
+            stream.connect(
                 spa::utils::Direction::Input,
                 Some(target.node_id),
                 pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
                 &mut params,
             )
+        } else {
+            let mut params = [Pod::from_bytes(&fallback_pod)
+                .ok_or_else(|| "invalid PipeWire format pod".to_owned())?];
+            stream.connect(
+                spa::utils::Direction::Input,
+                Some(target.node_id),
+                pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+                &mut params,
+            )
+        };
+        connect_res
             .map_err(|e| format!("PipeWire stream.connect(node={}): {e}", target.node_id))?;
 
         streams.push(stream);
@@ -469,6 +895,7 @@ fn run_pw_loop(
 
     let ml_cmd = mainloop.clone();
     let streams_cmd = streams.clone();
+    let egl_mods_cmd = egl_modifiers;
     let _cmd_attach = cmd_rx.attach(mainloop.loop_(), move |cmd| match cmd {
         PwCmd::Stop => {
             ml_cmd.quit();
@@ -480,14 +907,33 @@ fn run_pw_loop(
         }
         PwCmd::Resize { idx, width, height } => {
             if let Some(stream) = streams_cmd.get(idx) {
-                let pod_bytes = build_format_pod(u32::from(width), u32::from(height), target_fps);
-                if let Some(pod) = Pod::from_bytes(&pod_bytes) {
-                    let mut p = [pod];
-                    if let Err(err) = stream.update_params(&mut p) {
-                        log::warn!(
-                            "g3d-desk PipeWire mon[{idx}] resize to {width}x{height} failed: {err}"
-                        );
+                let fallback_bytes =
+                    build_format_pod(u32::from(width), u32::from(height), target_fps);
+                let res = if !egl_mods_cmd.is_empty() {
+                    let db_bytes = build_dmabuf_enum_format_pod(
+                        u32::from(width),
+                        u32::from(height),
+                        target_fps,
+                        &egl_mods_cmd,
+                    );
+                    if let (Some(p0), Some(p1)) =
+                        (Pod::from_bytes(&db_bytes), Pod::from_bytes(&fallback_bytes))
+                    {
+                        let mut p = [p0, p1];
+                        stream.update_params(&mut p)
+                    } else {
+                        Ok(())
                     }
+                } else if let Some(pod) = Pod::from_bytes(&fallback_bytes) {
+                    let mut p = [pod];
+                    stream.update_params(&mut p)
+                } else {
+                    Ok(())
+                };
+                if let Err(err) = res {
+                    log::warn!(
+                        "g3d-desk PipeWire mon[{idx}] resize to {width}x{height} failed: {err}"
+                    );
                 }
             }
         }
@@ -643,6 +1089,270 @@ fn build_format_pod(preferred_w: u32, preferred_h: u32, target_fps: u16) -> Vec<
         &spa::pod::Value::Object(obj),
     )
     .expect("serialize PipeWire format pod")
+    .0
+    .into_inner()
+}
+
+fn build_dmabuf_enum_format_pod(
+    preferred_w: u32,
+    preferred_h: u32,
+    target_fps: u16,
+    modifiers: &[u64],
+) -> Vec<u8> {
+    let w = preferred_w.clamp(320, 7680);
+    let h = preferred_h.clamp(240, 4320);
+    let fps = u32::from(target_fps.clamp(1, 240));
+    let mod_alts: Vec<i64> = modifiers.iter().map(|&m| m as i64).collect();
+    let default_mod = mod_alts.first().copied().unwrap_or(0);
+    let obj = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
+        id: spa::param::ParamType::EnumFormat.as_raw(),
+        properties: vec![
+            spa::pod::Property {
+                key: spa::param::format::FormatProperties::MediaType.as_raw(),
+                flags: spa::pod::PropertyFlags::empty(),
+                value: spa::pod::Value::Id(spa::utils::Id(
+                    spa::param::format::MediaType::Video.as_raw(),
+                )),
+            },
+            spa::pod::Property {
+                key: spa::param::format::FormatProperties::MediaSubtype.as_raw(),
+                flags: spa::pod::PropertyFlags::empty(),
+                value: spa::pod::Value::Id(spa::utils::Id(
+                    spa::param::format::MediaSubtype::Raw.as_raw(),
+                )),
+            },
+            spa::pod::Property {
+                key: spa::param::format::FormatProperties::VideoFormat.as_raw(),
+                flags: spa::pod::PropertyFlags::empty(),
+                value: spa::pod::Value::Choice(spa::pod::ChoiceValue::Id(spa::utils::Choice(
+                    spa::utils::ChoiceFlags::empty(),
+                    spa::utils::ChoiceEnum::Enum {
+                        default: spa::utils::Id(VideoFormat::BGRA.as_raw()),
+                        alternatives: vec![
+                            spa::utils::Id(VideoFormat::BGRA.as_raw()),
+                            spa::utils::Id(VideoFormat::BGRx.as_raw()),
+                            spa::utils::Id(VideoFormat::RGBA.as_raw()),
+                            spa::utils::Id(VideoFormat::RGBx.as_raw()),
+                        ],
+                    },
+                ))),
+            },
+            spa::pod::Property {
+                key: spa::param::format::FormatProperties::VideoModifier.as_raw(),
+                flags: spa::pod::PropertyFlags::MANDATORY | spa::pod::PropertyFlags::DONT_FIXATE,
+                value: spa::pod::Value::Choice(spa::pod::ChoiceValue::Long(spa::utils::Choice(
+                    spa::utils::ChoiceFlags::empty(),
+                    spa::utils::ChoiceEnum::Enum {
+                        default: default_mod,
+                        alternatives: mod_alts,
+                    },
+                ))),
+            },
+            spa::pod::Property {
+                key: spa::param::format::FormatProperties::VideoSize.as_raw(),
+                flags: spa::pod::PropertyFlags::empty(),
+                value: spa::pod::Value::Choice(spa::pod::ChoiceValue::Rectangle(
+                    spa::utils::Choice(
+                        spa::utils::ChoiceFlags::empty(),
+                        spa::utils::ChoiceEnum::Range {
+                            default: spa::utils::Rectangle {
+                                width: w,
+                                height: h,
+                            },
+                            min: spa::utils::Rectangle {
+                                width: 320,
+                                height: 240,
+                            },
+                            max: spa::utils::Rectangle {
+                                width: 7680,
+                                height: 4320,
+                            },
+                        },
+                    ),
+                )),
+            },
+            spa::pod::Property {
+                key: spa::param::format::FormatProperties::VideoFramerate.as_raw(),
+                flags: spa::pod::PropertyFlags::empty(),
+                value: spa::pod::Value::Choice(spa::pod::ChoiceValue::Fraction(
+                    spa::utils::Choice(
+                        spa::utils::ChoiceFlags::empty(),
+                        spa::utils::ChoiceEnum::Range {
+                            default: spa::utils::Fraction { num: fps, denom: 1 },
+                            min: spa::utils::Fraction { num: 0, denom: 1 },
+                            max: spa::utils::Fraction { num: 240, denom: 1 },
+                        },
+                    ),
+                )),
+            },
+        ],
+    };
+    spa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &spa::pod::Value::Object(obj),
+    )
+    .expect("serialize PipeWire DMA-BUF format pod")
+    .0
+    .into_inner()
+}
+
+fn build_fixated_dmabuf_format_pod(
+    fmt: VideoFormat,
+    modifier: u64,
+    preferred_w: u32,
+    preferred_h: u32,
+    target_fps: u16,
+) -> Vec<u8> {
+    let w = preferred_w.clamp(320, 7680);
+    let h = preferred_h.clamp(240, 4320);
+    let fps = u32::from(target_fps.clamp(1, 240));
+    let obj = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
+        id: spa::param::ParamType::EnumFormat.as_raw(),
+        properties: vec![
+            spa::pod::Property {
+                key: spa::param::format::FormatProperties::MediaType.as_raw(),
+                flags: spa::pod::PropertyFlags::empty(),
+                value: spa::pod::Value::Id(spa::utils::Id(
+                    spa::param::format::MediaType::Video.as_raw(),
+                )),
+            },
+            spa::pod::Property {
+                key: spa::param::format::FormatProperties::MediaSubtype.as_raw(),
+                flags: spa::pod::PropertyFlags::empty(),
+                value: spa::pod::Value::Id(spa::utils::Id(
+                    spa::param::format::MediaSubtype::Raw.as_raw(),
+                )),
+            },
+            spa::pod::Property {
+                key: spa::param::format::FormatProperties::VideoFormat.as_raw(),
+                flags: spa::pod::PropertyFlags::empty(),
+                value: spa::pod::Value::Id(spa::utils::Id(fmt.as_raw())),
+            },
+            spa::pod::Property {
+                key: spa::param::format::FormatProperties::VideoModifier.as_raw(),
+                flags: spa::pod::PropertyFlags::MANDATORY,
+                value: spa::pod::Value::Long(modifier as i64),
+            },
+            spa::pod::Property {
+                key: spa::param::format::FormatProperties::VideoSize.as_raw(),
+                flags: spa::pod::PropertyFlags::empty(),
+                value: spa::pod::Value::Choice(spa::pod::ChoiceValue::Rectangle(
+                    spa::utils::Choice(
+                        spa::utils::ChoiceFlags::empty(),
+                        spa::utils::ChoiceEnum::Range {
+                            default: spa::utils::Rectangle {
+                                width: w,
+                                height: h,
+                            },
+                            min: spa::utils::Rectangle {
+                                width: 320,
+                                height: 240,
+                            },
+                            max: spa::utils::Rectangle {
+                                width: 7680,
+                                height: 4320,
+                            },
+                        },
+                    ),
+                )),
+            },
+            spa::pod::Property {
+                key: spa::param::format::FormatProperties::VideoFramerate.as_raw(),
+                flags: spa::pod::PropertyFlags::empty(),
+                value: spa::pod::Value::Choice(spa::pod::ChoiceValue::Fraction(
+                    spa::utils::Choice(
+                        spa::utils::ChoiceFlags::empty(),
+                        spa::utils::ChoiceEnum::Range {
+                            default: spa::utils::Fraction { num: fps, denom: 1 },
+                            min: spa::utils::Fraction { num: 0, denom: 1 },
+                            max: spa::utils::Fraction { num: 240, denom: 1 },
+                        },
+                    ),
+                )),
+            },
+        ],
+    };
+    spa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &spa::pod::Value::Object(obj),
+    )
+    .expect("serialize PipeWire fixated DMA-BUF format pod")
+    .0
+    .into_inner()
+}
+
+fn build_buffers_param_pod(allow_dmabuf: bool) -> Vec<u8> {
+    let data_types = if allow_dmabuf {
+        (1 << spa::sys::SPA_DATA_DmaBuf)
+            | (1 << spa::sys::SPA_DATA_MemFd)
+            | (1 << spa::sys::SPA_DATA_MemPtr)
+    } else {
+        (1 << spa::sys::SPA_DATA_MemFd) | (1 << spa::sys::SPA_DATA_MemPtr)
+    };
+    let obj = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamBuffers.as_raw(),
+        id: spa::param::ParamType::Buffers.as_raw(),
+        properties: vec![
+            spa::pod::Property {
+                key: spa::sys::SPA_PARAM_BUFFERS_dataType,
+                flags: spa::pod::PropertyFlags::empty(),
+                value: spa::pod::Value::Int(data_types),
+            },
+            spa::pod::Property {
+                key: spa::sys::SPA_PARAM_BUFFERS_buffers,
+                flags: spa::pod::PropertyFlags::empty(),
+                value: spa::pod::Value::Choice(spa::pod::ChoiceValue::Int(spa::utils::Choice(
+                    spa::utils::ChoiceFlags::empty(),
+                    spa::utils::ChoiceEnum::Range {
+                        default: 4,
+                        min: 2,
+                        max: 8,
+                    },
+                ))),
+            },
+        ],
+    };
+    spa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &spa::pod::Value::Object(obj),
+    )
+    .expect("serialize PipeWire buffers param pod")
+    .0
+    .into_inner()
+}
+
+fn build_video_damage_meta_pod() -> Vec<u8> {
+    let region_sz = std::mem::size_of::<spa::sys::spa_meta_region>() as i32;
+    let obj = spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamMeta.as_raw(),
+        id: spa::param::ParamType::Meta.as_raw(),
+        properties: vec![
+            spa::pod::Property {
+                key: spa::sys::SPA_PARAM_META_type,
+                flags: spa::pod::PropertyFlags::empty(),
+                value: spa::pod::Value::Id(spa::utils::Id(spa::sys::SPA_META_VideoDamage)),
+            },
+            spa::pod::Property {
+                key: spa::sys::SPA_PARAM_META_size,
+                flags: spa::pod::PropertyFlags::empty(),
+                value: spa::pod::Value::Choice(spa::pod::ChoiceValue::Int(spa::utils::Choice(
+                    spa::utils::ChoiceFlags::empty(),
+                    spa::utils::ChoiceEnum::Range {
+                        default: 16 * region_sz,
+                        min: region_sz,
+                        max: (MAX_DAMAGE_RECTS as i32) * region_sz,
+                    },
+                ))),
+            },
+        ],
+    };
+    spa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &spa::pod::Value::Object(obj),
+    )
+    .expect("serialize PipeWire VideoDamage meta pod")
     .0
     .into_inner()
 }
@@ -841,6 +1551,7 @@ mod tests {
         let sel1 = select_newest_pixel_and_cursor(
             || q1.pop_front(),
             |b| b.cursor,
+            |_| Some(vec![]),
             |b| chunk_has_valid_pixels(b.flags, 0, b.size, 1024, 1024),
         );
         assert_eq!(sel1.newest_pixel_buf.map(|b| b.id), Some(1));
@@ -865,6 +1576,7 @@ mod tests {
         let sel2 = select_newest_pixel_and_cursor(
             || q2.pop_front(),
             |b| b.cursor,
+            |_| Some(vec![]),
             |b| chunk_has_valid_pixels(b.flags, 0, b.size, 1024, 1024),
         );
         assert_eq!(sel2.newest_pixel_buf.map(|b| b.id), Some(11));
@@ -888,10 +1600,400 @@ mod tests {
         let sel3 = select_newest_pixel_and_cursor(
             || q3.pop_front(),
             |b| b.cursor,
+            |_| Some(vec![]),
             |b| chunk_has_valid_pixels(b.flags, 0, b.size, 1024, 1024),
         );
         assert!(sel3.newest_pixel_buf.is_none());
         assert_eq!(sel3.latest_cursor, Some("wait"));
+
+        // Case 4: Two valid pixel buffers drained in one callback -> damage rects MUST union!
+        let r_a = DamageRect {
+            x: 10,
+            y: 20,
+            width: 100,
+            height: 50,
+        };
+        let r_b = DamageRect {
+            x: 300,
+            y: 400,
+            width: 80,
+            height: 60,
+        };
+        let mut q4 = VecDeque::from([
+            FakeBuf {
+                id: 30,
+                flags: spa::sys::SPA_CHUNK_FLAG_NONE as i32,
+                size: 1024,
+                cursor: None,
+            },
+            FakeBuf {
+                id: 31,
+                flags: spa::sys::SPA_CHUNK_FLAG_NONE as i32,
+                size: 1024,
+                cursor: None,
+            },
+        ]);
+        let sel4 = select_newest_pixel_and_cursor(
+            || q4.pop_front(),
+            |b| b.cursor,
+            |b| {
+                if b.id == 30 {
+                    Some(vec![r_a])
+                } else {
+                    Some(vec![r_b, r_a])
+                }
+            },
+            |b| chunk_has_valid_pixels(b.flags, 0, b.size, 1024, 1024),
+        );
+        assert_eq!(sel4.newest_pixel_buf.map(|b| b.id), Some(31));
+        assert_eq!(sel4.merged_damage, Some(vec![r_a, r_b]));
+
+        // Case 5: Overflowing > MAX_DAMAGE_RECTS unique regions MUST fall back to `None`
+        // (pure Spatial AQ) instead of keeping a truncated subset that penalizes dropped rects!
+        let mut q5 = VecDeque::from([
+            FakeBuf {
+                id: 40,
+                flags: spa::sys::SPA_CHUNK_FLAG_NONE as i32,
+                size: 1024,
+                cursor: None,
+            },
+            FakeBuf {
+                id: 41,
+                flags: spa::sys::SPA_CHUNK_FLAG_NONE as i32,
+                size: 1024,
+                cursor: None,
+            },
+        ]);
+        let sel5 = select_newest_pixel_and_cursor(
+            || q5.pop_front(),
+            |b| b.cursor,
+            |b| {
+                let base = if b.id == 40 { 0u16 } else { 40u16 };
+                Some(
+                    (0..40u16)
+                        .map(|i| DamageRect {
+                            x: (base + i) * 10,
+                            y: 0,
+                            width: 10,
+                            height: 10,
+                        })
+                        .collect(),
+                )
+            },
+            |b| chunk_has_valid_pixels(b.flags, 0, b.size, 1024, 1024),
+        );
+        assert_eq!(sel5.newest_pixel_buf.map(|b| b.id), Some(41));
+        assert_eq!(
+            sel5.merged_damage, None,
+            "damage union exceeding MAX_DAMAGE_RECTS must fall back to None"
+        );
+    }
+
+    #[test]
+    fn dmabuf_modifier_selection_chunk_validation_and_damage_clamping() {
+        let tiled = 0x0300_0000_00e0_8014u64;
+        let supported = [tiled, DRM_FORMAT_MOD_LINEAR];
+        // Prefer NVIDIA tiled over linear when both are offered.
+        assert_eq!(
+            select_fixated_modifier(&[DRM_FORMAT_MOD_LINEAR, tiled], &supported),
+            Some(tiled)
+        );
+        // Fall back cleanly to linear when tiled isn't offered.
+        assert_eq!(
+            select_fixated_modifier(&[DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR], &supported),
+            Some(DRM_FORMAT_MOD_LINEAR)
+        );
+        // Reject when no offered modifier intersects supported EGL modifiers.
+        assert_eq!(
+            select_fixated_modifier(&[0x0100_0000_0000_0001], &supported),
+            None
+        );
+
+        let ok = spa::sys::SPA_CHUNK_FLAG_NONE as i32;
+        let bad = spa::sys::SPA_CHUNK_FLAG_CORRUPTED as i32;
+        assert!(dmabuf_chunk_is_valid(ok, 12, 0, 8_294_400, 7680, 1920));
+        assert!(dmabuf_chunk_is_valid(
+            ok,
+            12,
+            i32::MAX as u32,
+            8_294_400,
+            7680,
+            1920
+        ));
+        assert!(!dmabuf_chunk_is_valid(
+            ok,
+            12,
+            (i32::MAX as u32) + 1,
+            8_294_400,
+            7680,
+            1920
+        ));
+        assert!(!dmabuf_chunk_is_valid(bad, 12, 0, 8_294_400, 7680, 1920));
+        assert!(!dmabuf_chunk_is_valid(ok, -1, 0, 8_294_400, 7680, 1920));
+        assert!(!dmabuf_chunk_is_valid(ok, 12, 0, 0, 7680, 1920));
+        assert!(!dmabuf_chunk_is_valid(ok, 12, 0, 8_294_400, 1024, 1920));
+
+        assert_eq!(
+            video_format_to_drm_fourcc(VideoFormat::BGRA),
+            Some(DRM_FORMAT_ARGB8888)
+        );
+        assert_eq!(
+            video_format_to_drm_fourcc(VideoFormat::BGRx),
+            Some(DRM_FORMAT_XRGB8888)
+        );
+        assert_eq!(
+            video_format_to_drm_fourcc(VideoFormat::RGBA),
+            Some(DRM_FORMAT_ABGR8888)
+        );
+        assert_eq!(
+            video_format_to_drm_fourcc(VideoFormat::RGBx),
+            Some(DRM_FORMAT_XBGR8888)
+        );
+        assert_eq!(video_format_to_drm_fourcc(VideoFormat::NV12), None);
+
+        // Damage rect clamping: negative origin, out-of-bounds width/height, zero-area filtering.
+        let clamped = clamp_damage_rects(
+            &[
+                (-10, -20, 50, 60),
+                (1900, 1070, 100, 100),
+                (2000, 0, 10, 10),
+                (10, 10, 0, 50),
+            ],
+            1920,
+            1080,
+        );
+        assert_eq!(
+            clamped,
+            vec![
+                DamageRect {
+                    x: 0,
+                    y: 0,
+                    width: 40,
+                    height: 40
+                },
+                DamageRect {
+                    x: 1900,
+                    y: 1070,
+                    width: 20,
+                    height: 10
+                },
+            ]
+        );
+
+        // Serialized DMA-BUF enum format pod must round-trip its VideoModifier choice list.
+        let pod_bytes = build_dmabuf_enum_format_pod(1920, 1080, 60, &[tiled, 0]);
+        let pod = Pod::from_bytes(&pod_bytes).expect("valid pod");
+        assert_eq!(parse_offered_modifiers(pod), vec![tiled, 0]);
+    }
+
+    #[test]
+    #[ignore = "live KWin ScreenCast zero-copy DMA-BUF vs MemFd -> NVENC HEVC benchmark & pixel readback"]
+    fn live_kwin_dmabuf_vs_memfd_nvenc_hevc_benchmark() {
+        use std::time::{Duration, Instant};
+
+        use glyph_media::linux_cuda::{egl_display_refcount, CudaPrimaryCtx};
+        use glyph_media::{
+            create_media_encoder, frame_to_rgba, CodecId, MediaColorInfo, MediaEncoderConfig,
+        };
+
+        fn process_cpu_us() -> u64 {
+            // SAFETY: `libc::rusage` is a plain C struct safe to zero-initialize.
+            let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+            // SAFETY: `RUSAGE_SELF` writes this process's user+system CPU usage into `ru`.
+            if unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut ru) } != 0 {
+                return 0;
+            }
+            let u = (ru.ru_utime.tv_sec as u64) * 1_000_000 + (ru.ru_utime.tv_usec as u64);
+            let s = (ru.ru_stime.tv_sec as u64) * 1_000_000 + (ru.ru_stime.tv_usec as u64);
+            u + s
+        }
+
+        fn open_fd_counts() -> (usize, usize) {
+            let mut total = 0usize;
+            let mut dmabuf = 0usize;
+            if let Ok(rd) = std::fs::read_dir("/proc/self/fd") {
+                for entry in rd.flatten() {
+                    total += 1;
+                    if let Ok(target) = std::fs::read_link(entry.path()) {
+                        if target.to_string_lossy().contains("dmabuf") {
+                            dmabuf += 1;
+                        }
+                    }
+                }
+            }
+            (total, dmabuf)
+        }
+
+        fn run_mode(
+            label: &str,
+            disable_dmabuf: bool,
+            target_frames: usize,
+            check_steady_fds: bool,
+        ) {
+            if disable_dmabuf {
+                // SAFETY: single-threaded ignored benchmark test toggling test-only env flag.
+                unsafe { std::env::set_var("G3D_DESK_DISABLE_DMABUF", "1") };
+            } else {
+                // SAFETY: single-threaded ignored benchmark test restoring default DMA-BUF path.
+                unsafe { std::env::remove_var("G3D_DESK_DISABLE_DMABUF") };
+            }
+
+            let (fds_before, dmabuf_fds_before) = open_fd_counts();
+            let mut portal =
+                crate::linux::portal::open_portal_session(false, false, None).expect("open portal");
+            let pw_fd = portal.take_pipewire_fd().expect("pw fd");
+            let s0 = portal.streams.first().expect("stream 0").clone();
+
+            let mailbox = Arc::new(FrameMailbox::new());
+            let handle = spawn_pipewire_multi_capture(
+                pw_fd,
+                vec![PwStreamTarget {
+                    node_id: s0.node_id,
+                    initial_size: (s0.width, s0.height),
+                    mailbox: Arc::clone(&mailbox),
+                }],
+                60,
+            )
+            .expect("spawn pw capture");
+
+            let mut enc = create_media_encoder(CodecId::HevcAnnexB).expect("create HEVC encoder");
+            let mut configured: Option<(u16, u16)> = None;
+            let mut dmabuf_frames = 0usize;
+            let mut cpu_frames = 0usize;
+            let mut dmg_frames = 0usize;
+            let mut empty_dmg_frames = 0usize;
+            let mut encode_us_sum = 0u128;
+            let mut encode_count = 0usize;
+            let mut first_idr_bytes = 0usize;
+            let mut p_bytes_sum = 0usize;
+            let mut p_bytes_max = 0usize;
+            let mut p_count = 0usize;
+            let mut readback_ok = false;
+            let mut cached_last_frame: Option<MediaFrameInput> = None;
+            let mut cpu_start_us = 0u64;
+
+            let start_wall = Instant::now();
+            while encode_count < target_frames && start_wall.elapsed() < Duration::from_secs(6) {
+                let Some(frame) = mailbox.wait_frame_timeout(Duration::from_millis(500)) else {
+                    break;
+                };
+                let (w, h) = frame.size();
+                if configured != Some((w, h)) {
+                    enc.configure(MediaEncoderConfig {
+                        codec_id: CodecId::HevcAnnexB,
+                        width: w,
+                        height: h,
+                        color_info: MediaColorInfo::Bt709Limited,
+                        target_fps: 60,
+                        bitrate_kbps: 16_000,
+                        max_gop_frames: 120,
+                    })
+                    .expect("configure NVENC");
+                    configured = Some((w, h));
+                }
+                match &frame {
+                    MediaFrameInput::DmaBuf(db) => {
+                        dmabuf_frames += 1;
+                        if db.damage_rects.is_empty() {
+                            empty_dmg_frames += 1;
+                        } else {
+                            dmg_frames += 1;
+                        }
+                        if !readback_ok {
+                            let (rw, rh, rgba) =
+                                frame_to_rgba(&frame).expect("DmaBuf snapshot readback");
+                            assert_eq!((rw, rh), (u32::from(w), u32::from(h)));
+                            assert_eq!(rgba.len(), usize::from(w) * usize::from(h) * 4);
+                            readback_ok = true;
+                        }
+                    }
+                    MediaFrameInput::BgraCpu { .. } | MediaFrameInput::Nv12Cpu { .. } => {
+                        cpu_frames += 1;
+                    }
+                }
+                if encode_count == 3 {
+                    cpu_start_us = process_cpu_us();
+                }
+                let t0 = Instant::now();
+                let units = enc.encode(&frame).expect("NVENC encode");
+                let dt = t0.elapsed().as_micros();
+                assert_eq!(units.len(), 1);
+                let u = &units[0];
+                assert!(u.payload.starts_with(&[0, 0, 0, 1]));
+                if encode_count == 0 {
+                    assert!(u.flags.is_idr());
+                    first_idr_bytes = u.payload.len();
+                } else {
+                    if encode_count >= 3 {
+                        encode_us_sum += dt;
+                    }
+                    p_bytes_sum += u.payload.len();
+                    p_bytes_max = p_bytes_max.max(u.payload.len());
+                    p_count += 1;
+                }
+                cached_last_frame = Some(frame);
+                encode_count += 1;
+            }
+            let cpu_elapsed_us = process_cpu_us().saturating_sub(cpu_start_us);
+
+            // Stop PipeWire BEFORE re-encoding `cached_last_frame` on forced PLI/IDR — proves
+            // `Arc<OwnedFd>` keeps the DMA-BUF alive for `session.rs`'s `last_frame` cache!
+            handle.stop();
+            if let Some(mut last) = cached_last_frame.take() {
+                *last.pts_us_mut() = last.pts_us().saturating_add(1);
+                enc.request_idr();
+                let pli_units = enc
+                    .encode(&last)
+                    .expect("PLI re-encode of cached last_frame after capture stop");
+                assert_eq!(pli_units.len(), 1);
+                assert!(pli_units[0].flags.is_idr());
+            }
+
+            drop(enc);
+            drop(portal);
+
+            // Verify zero leaked CUDA/EGL leases and zero leaked DMA-BUF FDs on teardown!
+            let cuda_refs = CudaPrimaryCtx::global().map(|c| c.refcount()).unwrap_or(0);
+            let egl_refs = egl_display_refcount();
+            let (fds_after, dmabuf_fds_after) = open_fd_counts();
+            assert_eq!(cuda_refs, 0, "CUDA primary ctx refcount must return to 0");
+            assert_eq!(egl_refs, 0, "EGL display refcount must return to 0");
+            assert_eq!(
+                dmabuf_fds_after, 0,
+                "{label}: leaked {dmabuf_fds_after} DMA-BUF FDs after teardown (before={dmabuf_fds_before})"
+            );
+
+            let measured = encode_count.saturating_sub(3).max(1);
+            let avg_enc_ms = (encode_us_sum as f64) / (measured as f64) / 1000.0;
+            let avg_cpu_ms = (cpu_elapsed_us as f64) / (measured as f64) / 1000.0;
+            let avg_p_bytes = p_bytes_sum.checked_div(p_count).unwrap_or(0);
+            eprintln!(
+                "LIVE_KWIN[{label}]: frames={encode_count} dmabuf={dmabuf_frames} cpu={cpu_frames} dmg_nonempty={dmg_frames} dmg_empty={empty_dmg_frames} avg_enc_ms={avg_enc_ms:.2} avg_cpu_ms={avg_cpu_ms:.2} idr0={first_idr_bytes}B p_avg={avg_p_bytes}B p_max={p_bytes_max}B fds({fds_before}->{fds_after}) dmabuf_fds={dmabuf_fds_after} cuda_ref={cuda_refs} egl_ref={egl_refs}"
+            );
+            assert!(
+                encode_count >= 5,
+                "{label}: captured too few frames ({encode_count})"
+            );
+            if check_steady_fds {
+                assert_eq!(
+                    fds_after, fds_before,
+                    "{label}: steady-state open FD leak ({fds_before} -> {fds_after})"
+                );
+            }
+            if !disable_dmabuf {
+                assert!(dmabuf_frames >= 5, "expected live KWin DMA-BUF frames");
+                assert!(readback_ok, "expected DMA-BUF snapshot readback to pass");
+            } else {
+                assert!(cpu_frames >= 5, "expected MemFd fallback CPU frames");
+            }
+        }
+
+        // Warm once, then benchmark MemFd vs DMA-BUF and verify exact 0 FD delta on steady repeat!
+        run_mode("MEMFD_CPU_COPY", true, 40, false);
+        run_mode("DMABUF_ZEROCOPY_1", false, 40, false);
+        run_mode("DMABUF_ZEROCOPY_2", false, 40, true);
+        // SAFETY: restore env before exit.
+        unsafe { std::env::remove_var("G3D_DESK_DISABLE_DMABUF") };
     }
 
     #[test]

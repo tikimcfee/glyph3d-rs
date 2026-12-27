@@ -172,6 +172,8 @@ pub fn frame_to_rgba(frame: &MediaFrameInput) -> Result<(u32, u32, Vec<u8>), Str
         MediaFrameInput::CvPixelBuffer { .. } => {
             Err("frame_to_rgba requires CPU BgraCpu or Nv12Cpu input".to_owned())
         }
+        #[cfg(target_os = "linux")]
+        MediaFrameInput::DmaBuf(dmabuf) => crate::linux_cuda::readback_dmabuf_to_rgba(dmabuf),
     }
 }
 
