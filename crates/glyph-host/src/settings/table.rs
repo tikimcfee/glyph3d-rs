@@ -686,7 +686,7 @@ pub static SETTINGS: &[Setting] = &[
     Setting {
         key: "palette.width",
         label: "Command Palette Width",
-        description: "Width of the Command Palette card in logical pixels (default 480px)",
+        description: "Width of the Command Palette card in logical pixels (default 580px)",
         tab: Geometry,
         section: "Tiling & Chrome",
         kind: Kind::Float {

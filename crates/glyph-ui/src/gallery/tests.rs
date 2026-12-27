@@ -103,11 +103,11 @@ fn every_scene_passes_the_default_audit_for_every_preset_at_three_sizes() {
             }
         }
     }
-    // 12 presets in each of the 4 row styles, 3 sizes, 9 scenes; 17 layers a (preset, style,
+    // 12 presets in each of the 5 row styles, 3 sizes, 9 scenes; 17 layers a (preset, style,
     // size): 3 dock scenes of one layer, 5 of a dock under one more, and the title bars' dock
     // and three bars.
-    assert_eq!(frames, 12 * 4 * 3 * 9);
-    assert_eq!(layers, 12 * 4 * 3 * (3 + 5 * 2 + 4));
+    assert_eq!(frames, 12 * DockRowStyle::ALL.len() * 3 * 9);
+    assert_eq!(layers, 12 * DockRowStyle::ALL.len() * 3 * (3 + 5 * 2 + 4));
 }
 
 /// The strict audit adds two checks to the default one: no text is wider than the room it is
@@ -813,7 +813,18 @@ fn a_label_is_centred_in_its_pill() {
     ];
     let mut checked = 0;
     for (scene, name, labels) in pills {
-        let rep = scene_report(scene);
+        let rep = if scene == GalleryScene::DockWorkspace {
+            report(
+                &build_scene(
+                    scene,
+                    SIZES[1],
+                    &dark().with_dock_rows(DockRowStyle::Classic),
+                ),
+                &AuditConfig::default(),
+            )
+        } else {
+            scene_report(scene)
+        };
         let layer = layer(&rep, name);
         for label in labels {
             for t in layer.texts.iter().filter(|t| t.text == *label) {
@@ -873,7 +884,14 @@ fn right_aligned_text_reaches_its_edge() {
     );
 
     // The dock's section counts end at its column's right edge, where the header ends.
-    let rep = scene_report(GalleryScene::DockWorkspace);
+    let rep = report(
+        &build_scene(
+            GalleryScene::DockWorkspace,
+            SIZES[1],
+            &dark().with_dock_rows(DockRowStyle::Classic),
+        ),
+        &AuditConfig::default(),
+    );
     let dock = layer(&rep, "dock");
     let header = rep.hit_rect("dock", "dock:drag_move").expect("the header");
     let column_end = header[0] + header[2];
@@ -957,7 +975,9 @@ fn a_status_pill_is_never_cut_and_an_error_is_urgent() {
         let theme = (preset.build_tokens)();
         let urgent = theme.border_urgent.with_alpha(0.95).to_hex();
         for width in [180.0, 200.0, 240.0, 320.0, 480.0] {
-            let dl = build_dock_sidebar(&fixtures::dock_workspace_model(), (width, 900.0), &theme);
+            let mut model = fixtures::dock_workspace_model();
+            model.row_style = DockRowStyle::Classic;
+            let dl = build_dock_sidebar(&model, (width, 900.0), &theme);
             let pills: Vec<_> = dl
                 .clips
                 .iter()
@@ -992,7 +1012,14 @@ fn a_status_pill_is_never_cut_and_an_error_is_urgent() {
 
 #[test]
 fn an_urgent_row_is_tinted_and_railed_and_its_pill_keeps_its_colour() {
-    let rep = scene_report(GalleryScene::DockWorkspace);
+    let rep = report(
+        &build_scene(
+            GalleryScene::DockWorkspace,
+            SIZES[1],
+            &dark().with_dock_rows(DockRowStyle::Classic),
+        ),
+        &AuditConfig::default(),
+    );
     let dock = layer(&rep, "dock");
     let row = rep
         .hit_rect("dock", "dock:attach:agents/5")
@@ -1054,7 +1081,14 @@ fn a_title_bars_status_pill_drops_the_name_before_the_status() {
 
 #[test]
 fn the_groups_tree_indents_with_depth_and_each_depth_has_one_left_edge() {
-    let rep = scene_report(GalleryScene::DockWorkspace);
+    let rep = report(
+        &build_scene(
+            GalleryScene::DockWorkspace,
+            SIZES[1],
+            &dark().with_dock_rows(DockRowStyle::Classic),
+        ),
+        &AuditConfig::default(),
+    );
     let dock = layer(&rep, "dock");
     // Where a row's own text starts: the leftmost text on the row that is not a chevron.
     let starts = |prefix: &str| -> Vec<(f32, f32, f32)> {
@@ -1255,7 +1289,14 @@ fn the_palettes_placeholder_starts_after_its_caret() {
 
 #[test]
 fn window_rows_share_a_title_edge_whatever_their_kind() {
-    let rep = scene_report(GalleryScene::DockWorkspace);
+    let rep = report(
+        &build_scene(
+            GalleryScene::DockWorkspace,
+            SIZES[1],
+            &dark().with_dock_rows(DockRowStyle::Classic),
+        ),
+        &AuditConfig::default(),
+    );
     let dock = layer(&rep, "dock");
     let (app, repo) = (text(dock, "APP"), text(dock, "REPO"));
     let pill = |t: &TextElement| {

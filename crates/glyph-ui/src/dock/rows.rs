@@ -84,7 +84,8 @@ fn mix_color(base: Color, tint: Color, factor: f32) -> Color {
 fn window_kind_glyph(kind_badge: &str) -> &'static str {
     let kind = kind_badge.trim();
     if kind.eq_ignore_ascii_case("REPO") {
-        "⑂"
+        // `⑂` is in no bundled font; `⎇` is in bundled DejaVu Sans (matches Omnibus Repos glyph).
+        "⎇"
     } else if kind.eq_ignore_ascii_case("TERM") || kind.eq_ignore_ascii_case("RMT") {
         ">_"
     } else {

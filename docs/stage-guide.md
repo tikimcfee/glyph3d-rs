@@ -100,7 +100,7 @@ Each output hosts a growing 2D grid of viewports (rows `1`..`9` via `Mod+1`..`9`
 
 ### Command Palette, 3D Repos & Wayland Apps
 
-- **Command Palette** (`Mod+K` or `Mod+Space`): Fuzzy-search built-in Stage actions, cached desktop apps (`App: ...`), running child processes (`Kill: ...`), local fleet agents, and group stops (`Stop group: ...`).
+- **Command Palette** (`Mod+K` or `Mod+Space`): Omnibus command launcher with interactive scope tabs (**All**, **Recent**, **@ Fleet**, **Layout**, **# View**, **/ Repos**, **> Run**). Press `Tab`/`Shift+Tab` to cycle scopes, `Alt+1`–`Alt+7` (or `Ctrl+1`–`Ctrl+7`) to jump directly to a scope, click any scope chip, or type a prefix (`@`, `#`, `/`, `>`) to filter live across built-in Stage actions, cached desktop apps (`App: ...`), running child processes (`Kill: ...`), local fleet agents, and group stops (`Stop group: ...`).
 - **Freeform palette commands**:
   - `run <command>` or `> <command>` launches an arbitrary command.
   - `repo <path>` opens a live 3D repository scene at `<path>` (`~` expands to `$HOME`).
@@ -380,7 +380,7 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 | Layout & 3D | `theme.radius_sm` | Small Corner Radius | `5px` | `0..=10000px` (UI `0..=24px`) | Corner rounding radius for pills, badges, and buttons |
 | Layout & 3D | `theme.radius_md` | Medium Corner Radius | `8px` | `0..=10000px` (UI `0..=32px`) | Corner rounding radius for floating panels and cards |
 | Layout & 3D | `theme.border_width` | Chrome Border Width | `1px` | `0..=10000px` (UI `0..=8px`) | Stroke thickness for window and panel borders |
-| Layout & 3D | `palette.width` | Command Palette Width | `480px` | `320..=960px` | Width of the Command Palette card in logical pixels (default 480px) |
+| Layout & 3D | `palette.width` | Command Palette Width | `580px` | `320..=960px` | Width of the Command Palette card in logical pixels (default 580px) |
 | Layout & 3D | `palette.height` | Command Palette Height | `520px` | `240..=900px` | Maximum height of the Command Palette card in logical pixels (default 520px) |
 | Layout & 3D | `wm.workspace_x_spacing` | Workspace X Spacing | `120px` | `0..=100000px` (UI `0..=2000px`) | Horizontal gap between adjacent growing-grid viewports |
 | Layout & 3D | `wm.workspace_y_spacing` | Workspace Y Spacing | `120px` | `0..=100000px` (UI `0..=2000px`) | Vertical gap between stacked workspaces in 3D/overview |
@@ -400,6 +400,7 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 | Behavior & Dock | `dock.minimap_visible` | Show Workspace Minimap | `true` | `true` / `false` | Show or hide the Stage workspace minimap overlay |
 | Behavior & Dock | `dock.show_hidden_terminals` | Show Hidden Terminals | `false` | `true` / `false` | Reveal unmounted background terminals in the dock Groups list |
 | Behavior & Dock | `dock.group_sort` | Dock Group Sort | `Host` | `Host` / `Active` / `Name` | Order of machines, groups, and terminals in the dock Groups list |
+| Behavior & Dock | `dock.row_style` | Dock Row Style | `Cards` | `Cards` / `2-line` / `Adapt` / `Compact` / `Classic` | Visual layout and density of rows in the dock sidebar lists |
 | Behavior & Dock | `keybinds.wm_mod` | Primary Modifier | `Super` | `Super` (`Cmd` on macOS) / `Ctrl+Alt` | Primary modifier key for Stage shortcuts and drag |
 | Behavior & Dock | `terminal.macos_option_as_alt` | macOS Option as Alt | `Both` | `Both` / `Left` / `Right` / `None` | Which macOS Option key sends Alt/Meta (ESC) in focused terminals |
 | Behavior & Dock | `terminal.selection_clear_on_typing` | Clear Selection on Typing | `true` | `true` / `false` | Automatically clear active terminal text selection when typing |

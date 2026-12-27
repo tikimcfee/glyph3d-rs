@@ -649,7 +649,7 @@ fn cards_render_raised_boxes_kind_tiles_inline_status_chips_and_no_rail_or_pills
     // Every card has a 26×26 left kind tile with the right glyph and ZERO 2 px left rail.
     for (id, expected_glyph) in [
         ("dock:win:41", "▣"),
-        ("dock:win:42", "⑂"),
+        ("dock:win:42", "⎇"),
         ("dock:attach:default/1", ">_"),
         ("dock:attach:default/2", ">_"),
         ("dock:attach:agents/4", "◆"),

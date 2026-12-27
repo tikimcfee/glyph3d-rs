@@ -511,15 +511,19 @@ virtual output, debug build): a tour takes 5 to 6 s, Stage reports about 216 MiB
 in use (`stagectl inspect`, `vram_usage_bytes`), and the GPU's free memory drops by about 360 MiB
 while the session is up, KWin's share included.
 
-**The dock's row styles.** `glyph_ui::DockRowStyle` is `classic` (boxed one-line rows with
-status pills, the default) or one of the quiet styles in `crates/glyph-ui/src/dock/rows.rs`:
-`compact` (one line: a state dot, the title, the state or the cwd at the right), `two-line`
-(the title over `state · harness · cwd`) and `adaptive` (two lines for agents, one for plain
-terminals). A quiet row has no box, is filled only while hovered, selected or urgent, and shows
-its close or kill button only while hovered or selected. The style is not a stage.json key yet:
-`GLYPH_STAGE_DOCK_ROWS=two-line` picks it for one Stage process
-(`crates/glyph-host/src/dock/config.rs`), and the gallery's `dock-workspace` and
-`dock-workspace-hover` scenes show each with `--dock-rows`.
+**The dock's row styles and the Omnibus palette.** `glyph_ui::DockRowStyle` defaults to `cards`
+(raised 48 px cards with a 26×26 state-tinted kind tile, inline status chip, muted meta line,
+and hover-revealed `×`), and can be collapsed or switched live to `two-line` (title over
+`state · harness · cwd`), `adaptive` (two lines for agents, one for plain terminals), `compact`
+(one line with a state dot), or `classic` (boxed one-line rows with status pills). The style is
+persisted in `stage.json` under `dock.row_style`, editable in Settings (Behavior & Dock), and
+cycled in one click via the `GROUPS` header toggle (`dock:cycle_row_style`); the gallery's
+`dock-workspace` and `dock-workspace-hover` scenes render each style with `--dock-rows`. The
+Command Palette (`Mod+K` / `Mod+Space`) renders as the P1 Omnibus card (580 px dynamic height
+with soft SDF drop shadow via `UiShadow` / `SHAPE_MODE_SHADOW`, taller 44 px query row,
+interactive scope chips `All / Recent / @ Fleet / Layout / # View / / Repos / > Run` cycled via
+`Tab`/`Shift+Tab`, jumped directly with `Alt+1..7` or `Ctrl+1..7`, or auto-scoped by typing
+`@`/`#`/`/`/`>`, leading glyph column, and individual per-key outlined keycaps).
 
 **On a hidden display.** Run Stage inside a virtual KWin session so nothing shows on screen,
 with every path private, then read pixels with `stagectl shot`:

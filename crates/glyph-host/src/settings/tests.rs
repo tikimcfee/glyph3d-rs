@@ -1568,7 +1568,7 @@ fn search_precision_and_transient_recorder_editor_cleanup_regressions() {
         panic!("expected ApplyConfig for palette.width inc");
     };
     cfg = *next;
-    assert!((cfg.palette.width - 500.0).abs() < 1e-3);
+    assert!((cfg.palette.width - 600.0).abs() < 1e-3);
     let (_, pal_h_dec) = click_hit(
         &mut win,
         "settings:prop:dec:palette.height",
