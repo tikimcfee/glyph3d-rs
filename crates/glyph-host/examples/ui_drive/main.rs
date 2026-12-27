@@ -53,6 +53,8 @@ fn main() -> std::process::ExitCode {
 mod drive {
     use std::collections::BTreeMap;
     use std::fs;
+    // `pre_exec`, for the parent-death signal: Linux has it.
+    #[cfg(target_os = "linux")]
     use std::os::unix::process::CommandExt as _;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitCode, Stdio};
