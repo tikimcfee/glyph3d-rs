@@ -664,8 +664,9 @@ impl Painter<'_> {
         }
     }
 
-    /// `GROUPS` heading on the left with compact borderless Row Style + Sort + Hidden toggle pills
-    /// on the right.
+    /// `GROUPS` heading on the left with compact borderless Sort + Hidden toggle pills on the
+    /// right. Both pills hold fixed geometry across sort-mode cycles and active/inactive states
+    /// so clicking one never shifts its neighbor under the pointer.
     fn groups_header(&mut self) {
         let t = self.theme;
         let model = self.model;
@@ -685,10 +686,11 @@ impl Painter<'_> {
             } else {
                 sort_raw
             };
-            let style_label = model.row_style.short_label();
             let active = model.show_hidden_terminals;
-            let hidden_pad = if active { (8.0, 5.0) } else { (5.0, 5.0) };
-            let hidden_pad_sum = hidden_pad.0 + hidden_pad.1;
+            // Reserve identical total horizontal padding for active and inactive states so
+            // toggling `Hidden` (which paints the 2 px left accent pip) never shifts either pill.
+            let hidden_pad = if active { (8.0, 5.0) } else { (6.5, 6.5) };
+            let hidden_pad_sum = 13.0;
             let full_hidden_cols = if model.hidden_terminal_count > 0 {
                 7 + decimal_digits(model.hidden_terminal_count)
             } else {
@@ -703,17 +705,16 @@ impl Painter<'_> {
                 self.theme.cols_width(full_hidden_cols, self.caption_px) + hidden_pad_sum;
             let compact_hidden_w =
                 self.theme.cols_width(compact_hidden_cols, self.caption_px) + hidden_pad_sum;
-            let sort_w_ideal = self.theme.text_width(sort_label, self.caption_px) + 10.0;
-            let style_w_ideal = self.theme.text_width(style_label, self.caption_px) + 10.0;
+            // Size the Sort pill to at least the widest built-in mode ("Active", 6 cols) so
+            // cycling `Host -> Active -> Name` keeps the pill width and x-origin rock-steady.
+            let sort_text_w = self
+                .theme
+                .text_width(sort_label, self.caption_px)
+                .max(self.theme.text_width("Active", self.caption_px));
+            let sort_w_ideal = sort_text_w + 10.0;
             let pill_gap = 4.0;
 
-            let all_three_full =
-                full_hidden_w + pill_gap + sort_w_ideal + pill_gap + style_w_ideal <= avail;
-            let all_three_compact =
-                compact_hidden_w + pill_gap + sort_w_ideal + pill_gap + style_w_ideal <= avail;
-            let two_full = full_hidden_w + pill_gap + sort_w_ideal <= avail;
-
-            let use_full_hidden = all_three_full || (!all_three_compact && two_full);
+            let use_full_hidden = full_hidden_w + pill_gap + sort_w_ideal <= avail;
             let hidden_owned = if model.hidden_terminal_count > 0 {
                 let prefix = if use_full_hidden { "Hidden " } else { "Hid " };
                 Some(join_prefix_u64(prefix, model.hidden_terminal_count as u64))
@@ -790,23 +791,6 @@ impl Painter<'_> {
                     (4.0, 4.0),
                     quiet_pill_look,
                 );
-
-                // Compact 1-click row-style toggle pill (`Cards` / `2-line` / `Adapt` /
-                // `Compact` / `Classic`) sits left of `Host` and omits cleanly on ultra-narrow
-                // docks so neither text nor pills collide.
-                let style_right = sort_x - pill_gap;
-                let style_avail = style_right - min_left;
-                if style_avail >= 28.0 {
-                    let stw = style_w_ideal.min(style_avail);
-                    let style_x = style_right - stw;
-                    self.pill(
-                        [style_x, self.y, stw, GROUPS_HEADER_H],
-                        "dock:cycle_row_style",
-                        (style_label, self.caption_px),
-                        (4.0, 4.0),
-                        quiet_pill_look,
-                    );
-                }
             }
         }
 

@@ -82,12 +82,18 @@ fn hover_is_kept_only_for_the_row_styles_that_draw_it() {
     assert_eq!(dock.hovered(), Some("dock:attach:agents/4"));
 
     // Classic rows draw no hover: switching to Classic forgets the pointer, and nothing is kept.
-    dock.set_row_style(DockRowStyle::Classic);
+    dock.set_config(DockConfig {
+        row_style: DockRowStyle::Classic,
+        ..DockConfig::default()
+    });
     assert_eq!(dock.hovered(), None);
     assert!(!dock.set_hovered(Some("dock:attach:agents/4")));
     assert_eq!(dock.hovered(), None);
 
-    dock.set_row_style(DockRowStyle::TwoLine);
+    dock.set_config(DockConfig {
+        row_style: DockRowStyle::TwoLine,
+        ..DockConfig::default()
+    });
     assert!(dock.set_hovered(Some("dock:attach:agents/4")));
     assert_eq!(dock.hovered(), Some("dock:attach:agents/4"));
     // The same box again is no change; another one, or none, is.
@@ -95,13 +101,6 @@ fn hover_is_kept_only_for_the_row_styles_that_draw_it() {
     assert!(dock.set_hovered(Some("dock:close:21")));
     assert!(dock.set_hovered(None));
     assert!(!dock.set_hovered(None));
-    // Updating DockConfig to Classic also clears hover.
-    assert!(dock.set_hovered(Some("dock:close:21")));
-    dock.set_config(DockConfig {
-        row_style: DockRowStyle::Classic,
-        ..DockConfig::default()
-    });
-    assert_eq!(dock.hovered(), None);
 
     // The pointer's box is the topmost one under it, in the dock's own coordinates.
     let model = glyph_ui::DockSidebarModel::default();
@@ -378,20 +377,8 @@ fn dock_button_clicks_and_collapsed_tab_expand_dispatch_cleanly() {
     assert_eq!(r.actions, vec![DockAction::CycleGroupSort]);
     assert_eq!(ctrl.config().group_sort, DockGroupSort::Active);
 
-    // 1-click row-style toggle cycles `Cards -> TwoLine -> Adaptive -> Compact -> Classic -> Cards`.
-    assert_eq!(ctrl.config().row_style, glyph_ui::DockRowStyle::Cards);
-    for expected in [
-        glyph_ui::DockRowStyle::TwoLine,
-        glyph_ui::DockRowStyle::Adaptive,
-        glyph_ui::DockRowStyle::Compact,
-        glyph_ui::DockRowStyle::Classic,
-        glyph_ui::DockRowStyle::Cards,
-    ] {
-        let r = click_id(&mut ctrl, "dock:cycle_row_style");
-        assert!(r.config_mutated && r.config_committed);
-        assert_eq!(r.actions, vec![DockAction::CycleRowStyle]);
-        assert_eq!(ctrl.config().row_style, expected);
-    }
+    // Row-style cycling lives in Settings/config, not on a GROUPS header pill.
+    assert_eq!(parse_dock_hit_action("dock:cycle_row_style"), None);
 
     let r = click_id(&mut ctrl, "dock:machine:workstation");
     assert!(!r.config_mutated && !r.config_committed);

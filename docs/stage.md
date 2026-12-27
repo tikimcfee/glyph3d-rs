@@ -122,8 +122,9 @@ No crate here depends on `egui`. `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-co
   A window is named by (host or local, group, terminal id) everywhere, the saved layout
   included. A hidden terminal is one in the list with no window. `stagectl --json tree`
   reports the list as the dock shows it, as `groups`: each group's state (its terminal count,
-  `connecting`, `not running` or `not reachable`) and its terminals, each with `open`; a
-  folded group lists only those with a window.
+  `connecting`, `not running` or `not reachable`) and its visible terminals, each with `open`; a
+  folded group keeps its count and omits its terminals, while unfolding a hidden-only group peeks
+  at its hidden terminals even when the global `Hidden` toggle is off.
 - The dock lists every group, local and on linked machines, live, with its terminals; a group's header folds it, and
   its kill button stops the whole group (`stagectl stop-group GROUP`: the first call arms it
   for 3 s, a second stops it). A terminal made outside Stage in Stage's group opens a window
@@ -516,8 +517,8 @@ while the session is up, KWin's share included.
 and hover-revealed `×`), and can be collapsed or switched live to `two-line` (title over
 `state · harness · cwd`), `adaptive` (two lines for agents, one for plain terminals), `compact`
 (one line with a state dot), or `classic` (boxed one-line rows with status pills). The style is
-persisted in `stage.json` under `dock.row_style`, editable in Settings (Behavior & Dock), and
-cycled in one click via the `GROUPS` header toggle (`dock:cycle_row_style`); the gallery's
+persisted in `stage.json` under `dock.row_style` and editable in Settings (Behavior & Dock) or via
+`stagectl config patch`; the gallery's
 `dock-workspace` and `dock-workspace-hover` scenes render each style with `--dock-rows`. When
 `anim.enabled` is true, collapsing/expanding the dock (`Mod+B`, `dock:toggle_collapse`) slides the
 drawer off/onto its edge via a `glyph-motion` `GLIDE` spring with a continuous pull-tab handoff

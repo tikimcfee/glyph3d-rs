@@ -482,11 +482,11 @@ fn dock_and_minimap_caches_reuse_arc_when_unchanged_and_invalidate_on_mutation()
 }
 
 #[test]
-fn dock_cycle_row_style_persists_to_stage_json_and_invalidates_dock_cache() {
-    use glyph_port::MouseButton;
+fn dock_row_style_patch_persists_to_stage_json_invalidates_cache_and_header_omits_style_pill() {
+    use glyph_port::{ControlCommand, ControlRequest};
     use glyph_ui::DockRowStyle;
 
-    let dir = private_dir("dock-cycle-row-style");
+    let dir = private_dir("dock-row-style-patch");
     let config_path = dir.0.join("stage.json");
     std::fs::write(&config_path, br#"{"wm":{"gap":6.0}}"#).unwrap();
     let mut app = test_app(&dir.0);
@@ -495,7 +495,7 @@ fn dock_cycle_row_style_persists_to_stage_json_and_invalidates_dock_cache() {
     app.booted = true;
     app.apply_watched_config_text(br#"{"wm":{"gap":6.0}}"#, true);
 
-    // Seed a group so the `GROUPS` header (with `dock:cycle_row_style`) renders.
+    // Seed a group so the `GROUPS` header renders.
     let local = app.terms.local.clone();
     app.terms.set_snapshot_for_test(Snapshot {
         version: 1,
@@ -513,53 +513,43 @@ fn dock_cycle_row_style_persists_to_stage_json_and_invalidates_dock_cache() {
             .expect("dock layer")
     };
 
-    let (_, dock_rect, dl_before) = get_dock_layer(&mut app);
-    assert!(all_texts(&dl_before).any(|t| t.text == "Cards"));
-    let hb = dl_before
+    let (_, _, dl_before) = get_dock_layer(&mut app);
+    assert!(
+        !dl_before
+            .hit_boxes
+            .iter()
+            .any(|h| h.id == "dock:cycle_row_style"),
+        "GROUPS header must not expose dock:cycle_row_style"
+    );
+    assert!(dl_before
         .hit_boxes
         .iter()
-        .find(|h| h.id == "dock:cycle_row_style")
-        .expect("missing dock:cycle_row_style");
-    let pt = Vec2::new(
-        dock_rect.x + hb.rect[0] + hb.rect[2] * 0.5,
-        dock_rect.y + hb.rect[1] + hb.rect[3] * 0.5,
-    );
+        .any(|h| h.id == "dock:cycle_group_sort"));
+    assert!(dl_before
+        .hit_boxes
+        .iter()
+        .any(|h| h.id == "dock:toggle_hidden_terminals"));
 
-    let ev = app.dock_for_mut(out_id).unwrap().on_mouse_press(
-        out_id,
-        pt,
-        (1440.0, 900.0),
-        Some(dock_rect),
-        Some(&dl_before),
-        MouseButton::Left,
-    );
-    let _ = app
-        .dock_for_mut(out_id)
-        .unwrap()
-        .on_mouse_release(MouseButton::Left);
-    assert!(ev.consumed && ev.config_mutated && ev.config_committed);
-    assert_eq!(ev.actions, vec![DockAction::CycleRowStyle]);
-
-    app.apply_dock_actions(
-        None,
-        out_id,
-        ev.actions,
-        ev.config_mutated,
-        ev.config_committed,
-    );
+    // Updating `dock.row_style` via config patch persists cleanly without clobbering `wm.gap`.
+    let (resp, mutated) = app.handle_control_request(&ControlRequest {
+        id: 1,
+        command: ControlCommand::PatchConfig {
+            patch: serde_json::json!({"dock": {"row_style": "two-line"}}),
+            persist: true,
+        },
+    });
+    assert!(resp.ok && mutated, "patch failed: {:?}", resp.error);
     assert_eq!(app.dock_config_for(out_id).row_style, DockRowStyle::TwoLine);
     assert_eq!(app.live_config.dock.row_style, DockRowStyle::TwoLine);
 
-    // Persisted cleanly in `stage.json` under `dock.row_style` without clobbering `wm.gap`.
     let saved: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(saved["dock"]["row_style"], "two-line");
     assert_eq!(saved["wm"]["gap"], 6.0);
 
-    // Dock cache invalidates and the header pill reflects the new style label `"2-line"`.
+    // Dock cache invalidates on the row-style change.
     let (_, _, dl_after) = get_dock_layer(&mut app);
     assert!(!Arc::ptr_eq(&dl_before, &dl_after));
-    assert!(all_texts(&dl_after).any(|t| t.text == "2-line"));
 }
 
 #[test]
@@ -1120,4 +1110,216 @@ fn stage_app_closing_surface_card_collapses_smoothly_and_anim_disabled_snaps_mid
         .open_surfaces
         .content_height;
     assert!(h_one < h_mid);
+}
+
+#[test]
+fn stage_app_group_fold_collapses_open_and_hidden_terminals_smoothly_and_peeks_hidden_only_group() {
+    let dir = private_dir("dock-group-honest-fold");
+    let mut app = test_app(&dir.0);
+    app.live_config.anim.enabled = true;
+    let out_id = *app.wm.outputs.keys().next().expect("output");
+    app.install_output_hud_layers(out_id);
+    app.screens.register_test_output(out_id, (1440, 900));
+
+    let local = app.terms.local.clone();
+    let agents = Target::NamespaceIn {
+        dir: dir.0.clone(),
+        ns: "agents".into(),
+    };
+    let bus = Target::NamespaceIn {
+        dir: dir.0.clone(),
+        ns: "rmux-bus".into(),
+    };
+
+    // Open 2 terminals in `agents`, leave 1 hidden in `agents`, 2 hidden in `rmux-bus`,
+    // and 2 hidden (0 open) in the start group `local`.
+    let _ = app
+        .open_terminal_window(
+            agents.clone(),
+            "a1".into(),
+            Some("agent-one".into()),
+            "running",
+            SplitPlacement::Default,
+            true,
+        )
+        .expect("open a1");
+    let _ = app
+        .open_terminal_window(
+            agents.clone(),
+            "a2".into(),
+            Some("agent-two".into()),
+            "running",
+            SplitPlacement::Default,
+            true,
+        )
+        .expect("open a2");
+    app.terms.set_snapshot_for_test(Snapshot {
+        version: 1,
+        namespaces: [
+            (
+                local.clone(),
+                NsState::Live(vec![fake_term("l1"), fake_term("l2")]),
+            ),
+            (
+                agents.clone(),
+                NsState::Live(vec![fake_term("a1"), fake_term("a2"), fake_term("a3")]),
+            ),
+            (
+                bus.clone(),
+                NsState::Live(vec![fake_term("b1"), fake_term("b2")]),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    });
+    // Settle initial spawn/empty-cue animations so Frame 0 starts at 0 Hz idle.
+    for _ in 0..80 {
+        if !app.step_animations(1.0 / 60.0) {
+            break;
+        }
+    }
+
+    let dock_id = app.outputs[&out_id].hud.dock;
+    let build_dock = |app: &mut StageApp| {
+        app.build_hud_for_output(out_id, None)
+            .into_iter()
+            .find(|(id, _, _)| *id == dock_id)
+            .expect("dock")
+            .2
+    };
+    let group_children = |app: &StageApp, prefix: &str| -> Vec<String> {
+        let cfg = app.dock_config_for(out_id).clone();
+        let windows =
+            crate::dock::collect_dock_surfaces(&app.wm, out_id, |_| ("TERM".to_owned(), None));
+        app.build_dock_group_entries_for(Some(out_id), Instant::now(), &windows, &cfg)
+            .0
+            .into_iter()
+            .filter(|e| e.machine.is_none() && e.group.is_none() && e.termd_id.starts_with(prefix))
+            .map(|e| e.termd_id)
+            .collect()
+    };
+    let group_header = |app: &StageApp, key: &str| -> DockHiddenTerminalEntry {
+        let cfg = app.dock_config_for(out_id).clone();
+        let windows =
+            crate::dock::collect_dock_surfaces(&app.wm, out_id, |_| ("TERM".to_owned(), None));
+        app.build_dock_group_entries_for(Some(out_id), Instant::now(), &windows, &cfg)
+            .0
+            .into_iter()
+            .find(|e| e.group.is_some() && e.termd_id == key)
+            .unwrap_or_else(|| panic!("missing group header '{key}'"))
+    };
+
+    let agents_key = terminals::group_key(&agents);
+    let bus_key = terminals::group_key(&bus);
+    let local_key = terminals::group_key(&local);
+
+    // 1. Hidden OFF: `agents` (2 open + 1 hidden) shows only its 2 open rows (`subtitle = "2"`),
+    // while hidden-only `rmux-bus` and hidden-only start group `local` default to folded (`▸`).
+    let _ = build_dock(&mut app);
+    let h_before = app.outputs[&out_id]
+        .dock_scroll_bounds
+        .hidden_terminals
+        .content_height;
+    assert_eq!(group_header(&app, &agents_key).group, Some(false));
+    assert_eq!(group_header(&app, &agents_key).subtitle, "2");
+    assert_eq!(
+        group_children(&app, &format!("{agents_key}/")),
+        vec![format!("{agents_key}/a1"), format!("{agents_key}/a2")]
+    );
+    assert_eq!(group_header(&app, &bus_key).group, Some(true));
+    assert_eq!(group_header(&app, &bus_key).subtitle, "2 hidden");
+    assert!(group_children(&app, &format!("{bus_key}/")).is_empty());
+    assert_eq!(group_header(&app, &local_key).group, Some(true));
+    assert_eq!(group_header(&app, &local_key).subtitle, "2 hidden");
+
+    // 2. Folding `agents` while Hidden is OFF collapses ALL open children smoothly (0 rows left)
+    // and keeps its non-hidden-only subtitle `"2"` and truthful total hidden count (5).
+    app.toggle_group_fold(out_id, &agents_key);
+    assert_eq!(group_header(&app, &agents_key).group, Some(true));
+    assert_eq!(group_header(&app, &agents_key).subtitle, "2");
+    assert!(
+        group_children(&app, &format!("{agents_key}/")).is_empty(),
+        "folding a group must hide its open terminals too"
+    );
+    let (_, total_hidden) = app.build_dock_group_entries_for(
+        Some(out_id),
+        Instant::now(),
+        &crate::dock::collect_dock_surfaces(&app.wm, out_id, |_| ("TERM".to_owned(), None)),
+        &app.dock_config_for(out_id).clone(),
+    );
+    assert_eq!(
+        total_hidden, 5,
+        "open terminals tucked by fold must not inflate hidden count"
+    );
+
+    let _ = build_dock(&mut app);
+    assert!(app.dock_for(out_id).unwrap().is_list_animating());
+    let mut collapse_heights = Vec::new();
+    for _ in 0..80 {
+        let still = app.step_animations(1.0 / 60.0);
+        let _ = build_dock(&mut app);
+        collapse_heights.push(
+            app.outputs[&out_id]
+                .dock_scroll_bounds
+                .hidden_terminals
+                .content_height,
+        );
+        if !still {
+            break;
+        }
+    }
+    let h_folded = *collapse_heights.last().unwrap();
+    assert!(
+        h_folded < h_before - 70.0,
+        "collapsing 2 open cards must shrink GROUPS ({h_before} -> {h_folded})"
+    );
+    assert!(
+        collapse_heights
+            .iter()
+            .any(|&h| h > h_folded + 10.0 && h < h_before - 10.0),
+        "group fold must animate intermediate heights"
+    );
+
+    // 3. Unfolding `agents` while Hidden is OFF restores ONLY its 2 open rows (never leaks `a3`).
+    app.toggle_group_fold(out_id, &agents_key);
+    assert_eq!(group_header(&app, &agents_key).group, Some(false));
+    assert_eq!(
+        group_children(&app, &format!("{agents_key}/")),
+        vec![format!("{agents_key}/a1"), format!("{agents_key}/a2")]
+    );
+
+    // 4. Clicking hidden-only `rmux-bus` ONCE while Hidden is OFF peeks its 2 hidden terminals;
+    // clicking it again folds them back cleanly. Same for hidden-only start group `local`.
+    app.toggle_group_fold(out_id, &bus_key);
+    assert_eq!(group_header(&app, &bus_key).group, Some(false));
+    assert_eq!(group_header(&app, &bus_key).subtitle, "2");
+    assert_eq!(group_header(&app, &bus_key).hidden_count, 0);
+    assert_eq!(
+        group_children(&app, &format!("{bus_key}/")),
+        vec![format!("{bus_key}/b1"), format!("{bus_key}/b2")]
+    );
+    app.toggle_group_fold(out_id, &bus_key);
+    assert_eq!(group_header(&app, &bus_key).group, Some(true));
+    assert_eq!(group_header(&app, &bus_key).subtitle, "2 hidden");
+    assert_eq!(group_header(&app, &bus_key).hidden_count, 2);
+    assert!(group_children(&app, &format!("{bus_key}/")).is_empty());
+
+    app.toggle_group_fold(out_id, &local_key);
+    assert_eq!(group_header(&app, &local_key).group, Some(false));
+    assert_eq!(
+        group_children(&app, &format!("{local_key}/")),
+        vec![format!("{local_key}/l1"), format!("{local_key}/l2")]
+    );
+
+    // 5. With Hidden ON: `agents` shows all 3 (`a1`, `a2`, `a3`, subtitle `"3"`), and folding
+    // `agents` collapses all 3 while keeping subtitle `"3"` (not dimmed as hidden-only).
+    let mut cfg = app.dock_config_for(out_id).clone();
+    cfg.show_hidden_terminals = true;
+    app.dock_for_mut(out_id).unwrap().set_config(cfg);
+    assert_eq!(group_header(&app, &agents_key).subtitle, "3");
+    assert_eq!(group_children(&app, &format!("{agents_key}/")).len(), 3);
+    app.toggle_group_fold(out_id, &agents_key);
+    assert_eq!(group_header(&app, &agents_key).group, Some(true));
+    assert_eq!(group_header(&app, &agents_key).subtitle, "3");
+    assert!(group_children(&app, &format!("{agents_key}/")).is_empty());
 }

@@ -767,19 +767,26 @@ fn cards_pass_strict_audit_across_all_theme_presets_sizes_and_dock_widths() {
                     preset.name,
                     style.as_str()
                 );
-                if width >= 240.0 {
+                assert!(
+                    !dl.hit_boxes.iter().any(|h| h.id == "dock:cycle_row_style"),
+                    "{} {} width {width}: unexpected dock:cycle_row_style pill",
+                    preset.name,
+                    style.as_str()
+                );
+                if width >= 180.0 {
                     assert!(
-                        dl.hit_boxes.iter().any(|h| h.id == "dock:cycle_row_style"),
-                        "{} {} width {width}: missing dock:cycle_row_style",
+                        dl.hit_boxes.iter().any(|h| h.id == "dock:cycle_group_sort"),
+                        "{} {} width {width}: missing dock:cycle_group_sort",
                         preset.name,
                         style.as_str()
                     );
                     assert!(
-                        dl.texts.iter().any(|t| t.text == style.short_label()),
-                        "{} {} width {width}: missing label {}",
+                        dl.hit_boxes
+                            .iter()
+                            .any(|h| h.id == "dock:toggle_hidden_terminals"),
+                        "{} {} width {width}: missing dock:toggle_hidden_terminals",
                         preset.name,
-                        style.as_str(),
-                        style.short_label()
+                        style.as_str()
                     );
                 }
             }

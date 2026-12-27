@@ -309,7 +309,6 @@ impl StageApp {
                 | DockAction::ToggleMinimap
                 | DockAction::ToggleHiddenTerminals
                 | DockAction::CycleGroupSort
-                | DockAction::CycleRowStyle
                 | DockAction::ContextMenu(_) => {}
                 DockAction::ToggleLiveApp(_)
                 | DockAction::ToggleKeepLiveApp(_)

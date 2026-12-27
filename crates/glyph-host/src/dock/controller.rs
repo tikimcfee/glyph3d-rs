@@ -137,13 +137,6 @@ impl DockController {
     }
 
     /// Draw the lists' rows in `style`. A style that draws no hover forgets the pointer.
-    pub fn set_row_style(&mut self, style: glyph_ui::DockRowStyle) {
-        self.config.row_style = style;
-        if style == glyph_ui::DockRowStyle::Classic {
-            self.hovered = None;
-        }
-    }
-
     /// The dock hit id under the pointer, for the row styles that draw hover.
     #[must_use]
     pub fn hovered(&self) -> Option<&str> {

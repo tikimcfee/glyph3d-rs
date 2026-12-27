@@ -33,6 +33,7 @@ struct DockGroupItem {
     short_name: String,
     state: GroupState,
     is_folded: bool,
+    reveal_hidden: bool,
     open_count: usize,
     tucked_hidden: usize,
     has_focused: bool,
@@ -279,27 +280,35 @@ fn seed_dock_machines(
 }
 
 impl StageApp {
-    /// Whether group `target` is currently folded in `output_id`'s dock (falling back to
+    /// Explicit per-output fold override for `target`, if the user toggled it (falling back to
     /// `default_dock_folds` when `output_id` has no installed dock controller).
+    fn group_fold_override(&self, output_id: Option<OutputId>, target: &Target) -> Option<bool> {
+        let key = group_key(target);
+        if let Some(dock) = output_id.and_then(|id| self.dock_for(id)) {
+            dock.group_fold(&key)
+        } else {
+            self.default_dock_folds.get(&key).copied()
+        }
+    }
+
+    /// Whether group `target` is currently folded in `output_id`'s dock.
     pub(in crate::app) fn is_group_folded_for(
         &self,
         output_id: Option<OutputId>,
         target: &Target,
         show_hidden_terminals: bool,
         has_open: bool,
+        has_hidden: bool,
     ) -> bool {
-        let key = group_key(target);
-        let touched = if let Some(dock) = output_id.and_then(|id| self.dock_for(id)) {
-            dock.group_fold(&key)
-        } else {
-            self.default_dock_folds.get(&key).copied()
-        };
-        match touched {
+        match self.group_fold_override(output_id, target) {
             Some(folded) => folded,
-            // When the `Hidden` toggle is OFF, untouched non-start groups with no open panes
-            // default to folded (`▸`) as calm hidden-only rows; groups showing open panes (or any
-            // untouched group when `Hidden` is toggled ON) show expanded (`▾`).
-            None => !show_hidden_terminals && !has_open && *target != self.terms.local,
+            // When the `Hidden` toggle is OFF, untouched groups with no open panes default to
+            // folded (`▸`) if they are non-start groups or hold hidden terminals; an empty or
+            // connecting start group stays expanded (`▾`), as does any untouched group when
+            // `Hidden` is ON or when it has open panes.
+            None => {
+                !show_hidden_terminals && !has_open && (has_hidden || *target != self.terms.local)
+            }
         }
     }
 
@@ -450,14 +459,21 @@ impl StageApp {
                 });
             }
 
-            let is_folded =
-                self.is_group_folded_for(output_id, &target, show_hidden, open_count > 0);
+            let explicit_fold = self.group_fold_override(output_id, &target);
+            let is_folded = self.is_group_folded_for(
+                output_id,
+                &target,
+                show_hidden,
+                open_count > 0,
+                hidden_count > 0,
+            );
+            // Explicitly unfolding a hidden-only group while `Hidden` is OFF acts as a per-group
+            // peek so clicking `▸ group  N hidden` reveals its N hidden terminals instead of
+            // flipping the chevron over zero rows.
+            let explicit_unfold = explicit_fold == Some(false);
+            let reveal_hidden = !is_folded && (show_hidden || (explicit_unfold && open_count == 0));
             total_hidden_terminals += hidden_count;
-            let tucked_hidden = if !show_hidden || is_folded {
-                hidden_count
-            } else {
-                0
-            };
+            let tucked_hidden = if reveal_hidden { 0 } else { hidden_count };
 
             sort_dock_terminals(&mut terminal_items, sort);
 
@@ -505,6 +521,7 @@ impl StageApp {
                 short_name,
                 state,
                 is_folded,
+                reveal_hidden,
                 open_count,
                 tucked_hidden,
                 has_focused,
@@ -570,7 +587,7 @@ impl StageApp {
                     (GroupState::Live(count), _) => {
                         if group.tucked_hidden > 0 && group.open_count == 0 {
                             format!("{} hidden", group.tucked_hidden)
-                        } else if group.tucked_hidden > 0 {
+                        } else if group.tucked_hidden > 0 && !show_hidden {
                             format!("{}", group.open_count)
                         } else {
                             format!("{count}")
@@ -591,9 +608,11 @@ impl StageApp {
                     kill_armed_progress: self.kill_arm.group_progress(&group.target, now),
                     ..DockHiddenTerminalEntry::default()
                 });
-                for term in group.terminals {
-                    if term.entry.open || (show_hidden && !group.is_folded) {
-                        entries.push(term.entry);
+                if !group.is_folded {
+                    for term in group.terminals {
+                        if term.entry.open || group.reveal_hidden {
+                            entries.push(term.entry);
+                        }
                     }
                 }
             }
@@ -629,8 +648,22 @@ impl StageApp {
                 .providers
                 .values()
                 .any(|p| matches!(p, HostProvider::Terminal(t) if t.target() == &target));
+            let has_hidden = match self.terms.snapshot().namespaces.get(&target) {
+                Some(term_session::NsState::Live(terms)) => terms.iter().any(|info| {
+                    !self.providers.values().any(|p| {
+                        matches!(p, HostProvider::Terminal(t) if t.target() == &target && t.id() == info.id)
+                    })
+                }),
+                _ => false,
+            };
             let show_hidden = self.dock_config_for(output_id).show_hidden_terminals;
-            let folded = self.is_group_folded_for(Some(output_id), &target, show_hidden, has_open);
+            let folded = self.is_group_folded_for(
+                Some(output_id),
+                &target,
+                show_hidden,
+                has_open,
+                has_hidden,
+            );
             let next = !folded;
             let is_primary = self.is_primary_output(output_id);
             if let Some(dock) = self.dock_for_mut(output_id) {

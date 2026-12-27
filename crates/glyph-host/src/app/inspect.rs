@@ -196,8 +196,8 @@ impl StageApp {
             })
             .collect();
         let now = Instant::now();
-        // The dock's group list: each group with its state, and its terminals (folded groups
-        // list only those with a window), each saying whether it has a window.
+        // The dock's group list: each group with its state, and its visible terminals (folded
+        // groups omit their terminals), each saying whether it has a window.
         let mut groups: Vec<serde_json::Value> = Vec::new();
         for row in self.build_hidden_terminal_entries(now, &[]) {
             if row.machine.is_some() {

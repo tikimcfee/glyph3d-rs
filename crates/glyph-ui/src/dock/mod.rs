@@ -149,7 +149,7 @@ impl DockRowStyle {
         }
     }
 
-    /// Next style in the 1-click collapse/density cycle
+    /// Next style in [`Self::ALL`] cycle order
     /// (`Cards -> TwoLine -> Adaptive -> Compact -> Classic -> Cards`).
     #[must_use]
     pub const fn next(self) -> Self {
@@ -162,7 +162,7 @@ impl DockRowStyle {
         }
     }
 
-    /// Compact display label shown on the `GROUPS` header toggle pill and in Settings.
+    /// Compact display label shown in Settings and UI controls.
     #[must_use]
     pub const fn short_label(self) -> &'static str {
         match self {
@@ -480,7 +480,7 @@ pub struct DockSidebarModel {
 /// - Utility row (`dock:spawn_agent` when `fleet_enabled` else `dock:spawn_terminal`,
 ///   `dock:toggle_palette`, `dock:toggle_settings`)
 /// - Scrollable `OTHER WINDOWS` (auto-hidden when empty) and `GROUPS` lists (`dock:surface_list`,
-///   `dock:win:<id>`, `dock:close:<id>`, `dock:cycle_row_style`, `dock:cycle_group_sort`,
+///   `dock:win:<id>`, `dock:close:<id>`, `dock:cycle_group_sort`,
 ///   `dock:toggle_hidden_terminals`, `dock:machine:<host>`, `dock:spawn_host:<host>`,
 ///   `dock:group:<group>`, `dock:spawn_group:<group>`, `dock:stop_group:<group>`)
 /// - Full-height inner resize edge (`dock:resize_edge`)

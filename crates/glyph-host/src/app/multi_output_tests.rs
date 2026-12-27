@@ -119,6 +119,16 @@ fn per_output_dock_isolation_across_config_tab_group_and_machine_folds() {
 
     let local = app.terms.local.clone();
     let local_key = group_key(&local);
+    let _ = app
+        .open_terminal_window(
+            local.clone(),
+            "t1".into(),
+            Some("shell".into()),
+            "running",
+            SplitPlacement::Default,
+            true,
+        )
+        .expect("open local terminal");
     app.terms.set_snapshot_for_test(Snapshot {
         version: 1,
         namespaces: BTreeMap::from([(local, NsState::Live(vec![fake_term_info("t1", "shell")]))]),
@@ -159,13 +169,15 @@ fn per_output_dock_isolation_across_config_tab_group_and_machine_folds() {
     );
     assert!(app.dock_for(out2).unwrap().is_machine_collapsed("local"));
 
-    // Built group lists reflect each output's own folds independently.
+    // Built group lists reflect each output's own folds independently (including open children).
+    let term_key = format!("{local_key}/t1");
     let entries1 = app.build_hidden_terminal_entries_for(Some(out1), Instant::now(), &[]);
     let grp1 = entries1
         .iter()
         .find(|e| e.termd_id == local_key)
         .expect("out1 group");
     assert_eq!(grp1.group, Some(false));
+    assert!(entries1.iter().any(|e| e.termd_id == term_key));
 
     let entries2 = app.build_hidden_terminal_entries_for(Some(out2), Instant::now(), &[]);
     let grp2 = entries2
@@ -173,6 +185,7 @@ fn per_output_dock_isolation_across_config_tab_group_and_machine_folds() {
         .find(|e| e.termd_id == local_key)
         .expect("out2 group");
     assert_eq!(grp2.group, Some(true));
+    assert!(!entries2.iter().any(|e| e.termd_id == term_key));
 }
 
 #[test]

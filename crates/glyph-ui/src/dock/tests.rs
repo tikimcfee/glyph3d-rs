@@ -461,16 +461,17 @@ fn groups_header_renders_sort_and_hidden_toggle_pills_and_auto_hides_empty_other
     assert!(!dl_off.texts.iter().any(|t| t.text == "OTHER WINDOWS"));
     assert!(!dl_off.hit_boxes.iter().any(|h| h.id == "dock:surface_list"));
     assert!(dl_off.texts.iter().any(|t| t.text == "GROUPS"));
-    assert!(dl_off.texts.iter().any(|t| t.text == "Cards"));
     assert!(dl_off.texts.iter().any(|t| t.text == "Host"));
     assert!(dl_off.texts.iter().any(|t| t.text == "Hidden 4"));
+    assert!(
+        !dl_off
+            .hit_boxes
+            .iter()
+            .any(|h| h.id == "dock:cycle_row_style"),
+        "GROUPS header must not expose a row-style cycle pill"
+    );
 
-    // All three header pills are clickable and non-overlapping (`Cards` < `Host` < `Hidden 4`).
-    let style_hb = dl_off
-        .hit_boxes
-        .iter()
-        .find(|h| h.id == "dock:cycle_row_style")
-        .expect("row style cycle hit box");
+    // Both header pills are clickable and non-overlapping (`Host` < `Hidden 4`).
     let sort_hb = dl_off
         .hit_boxes
         .iter()
@@ -482,17 +483,11 @@ fn groups_header_renders_sort_and_hidden_toggle_pills_and_auto_hides_empty_other
         .find(|h| h.id == "dock:toggle_hidden_terminals")
         .expect("hidden toggle hit box");
     assert!(
-        style_hb.rect[0] + style_hb.rect[2] < sort_hb.rect[0],
-        "row style pill must sit left of sort pill"
-    );
-    assert!(
         sort_hb.rect[0] + sort_hb.rect[2] < hidden_hb.rect[0],
         "sort pill must sit left of hidden toggle pill"
     );
-    let (stx, sty) = center_of(style_hb.rect);
     let (sx, sy) = center_of(sort_hb.rect);
     let (hx, hy) = center_of(hidden_hb.rect);
-    assert_eq!(dl_off.hit_test(stx, sty), Some("dock:cycle_row_style"));
     assert_eq!(dl_off.hit_test(sx, sy), Some("dock:cycle_group_sort"));
     assert_eq!(
         dl_off.hit_test(hx, hy),
@@ -513,11 +508,70 @@ fn groups_header_renders_sort_and_hidden_toggle_pills_and_auto_hides_empty_other
     let dl_on = build_dock_sidebar(&model, (240.0, 720.0), &theme);
     validate_draw_list(&dl_on).expect("groups header (hidden on) valid");
     assert!(dl_on.texts.iter().any(|t| t.text == "Active"));
+    let on_sort_hb = dl_on
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:cycle_group_sort")
+        .unwrap();
     let on_hb = dl_on
         .hit_boxes
         .iter()
         .find(|h| h.id == "dock:toggle_hidden_terminals")
         .unwrap();
+    // Both pills hold rock-steady horizontal geometry across Hidden toggle and Host/Active/Name
+    // sort cycles (at standard and narrow dock widths) so clicks never shift a neighbor pill.
+    for width in [180.0_f32, 240.0, 352.0] {
+        let mut probe = model.clone();
+        probe.show_hidden_terminals = false;
+        probe.group_sort_label = "Host".into();
+        let base = build_dock_sidebar(&probe, (width, 720.0), &theme);
+        let base_sort = base
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "dock:cycle_group_sort")
+            .expect("base sort pill")
+            .rect;
+        let base_hidden = base
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "dock:toggle_hidden_terminals")
+            .expect("base hidden pill")
+            .rect;
+        for (shown, sort_lbl) in [
+            (true, "Host"),
+            (false, "Active"),
+            (true, "Active"),
+            (false, "Name"),
+            (true, "Name"),
+        ] {
+            probe.show_hidden_terminals = shown;
+            probe.group_sort_label = sort_lbl.into();
+            let dl = build_dock_sidebar(&probe, (width, 720.0), &theme);
+            let s = dl
+                .hit_boxes
+                .iter()
+                .find(|h| h.id == "dock:cycle_group_sort")
+                .expect("sort pill")
+                .rect;
+            let h = dl
+                .hit_boxes
+                .iter()
+                .find(|h| h.id == "dock:toggle_hidden_terminals")
+                .expect("hidden pill")
+                .rect;
+            assert!(
+                (s[0] - base_sort[0]).abs() < 0.01 && (s[2] - base_sort[2]).abs() < 0.01,
+                "width {width} ({shown}, {sort_lbl}): sort pill shifted {base_sort:?} -> {s:?}"
+            );
+            assert!(
+                (h[0] - base_hidden[0]).abs() < 0.01 && (h[2] - base_hidden[2]).abs() < 0.01,
+                "width {width} ({shown}, {sort_lbl}): hidden pill shifted {base_hidden:?} -> {h:?}"
+            );
+        }
+    }
+    assert!((on_sort_hb.rect[0] - sort_hb.rect[0]).abs() < 0.01);
+    assert!((on_hb.rect[0] - hidden_hb.rect[0]).abs() < 0.01);
+
     let on_rect = dl_on
         .rects
         .iter()
@@ -1105,6 +1159,35 @@ fn dock_machine_headers_indented_groups_and_dimmed_hidden_only_rows_render_clean
         "hidden-only group fill alpha ({}) should be dimmer than active group ({})",
         dimmed_box.fill[3],
         active_box.fill[3]
+    );
+
+    // Folding an active group (open terminals tucked inside, subtitle `"2"` rather than
+    // `"N hidden"`) must keep active header brightness instead of dimming like a hidden-only row.
+    let mut folded_active = classic.clone();
+    folded_active
+        .hidden_terminals
+        .retain(|e| e.termd_id != "default/shell-0");
+    if let Some(def) = folded_active
+        .hidden_terminals
+        .iter_mut()
+        .find(|e| e.termd_id == "default")
+    {
+        def.group = Some(true);
+        def.subtitle = "2".into();
+        def.hidden_count = 1;
+    }
+    let dl_folded_active = build_dock_sidebar(&folded_active, (240.0, 800.0), &theme);
+    let folded_grp_hb = dl_folded_active
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:group:default")
+        .expect("folded active group");
+    let folded_active_box = all_rects(&dl_folded_active)
+        .find(|r| r.rect == folded_grp_hb.rect)
+        .unwrap();
+    assert_eq!(
+        folded_active_box.fill[3], active_box.fill[3],
+        "folded active group must not be styled as hidden-only"
     );
     assert!(dl
         .hit_boxes

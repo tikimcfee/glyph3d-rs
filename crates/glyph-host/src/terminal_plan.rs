@@ -328,7 +328,7 @@ pub enum GroupRow {
 /// The dock's group list: `start` first, then every other group in the snapshot or with a
 /// window open, each header followed by its terminals by id: the ones its group lists and the
 /// ones with a window (listed or not: its group may be down, connecting, or not list it yet).
-/// A folded group shows only those with a window. A group not yet answered says connecting;
+/// A folded group keeps its count and omits its terminals. A group not yet answered says connecting;
 /// one down says why in its header, and is left out unless it is `start` or a window is open
 /// in it (a group that ended leaves the list).
 #[must_use]
@@ -370,9 +370,9 @@ pub fn group_rows(
         for (_, id) in open.iter().filter(|(t, _)| t == target) {
             ids.entry(id.as_str()).or_insert(None);
         }
-        for (id, info) in ids {
-            let is_open = open.contains(&(target.clone(), id.to_owned()));
-            if is_open || !is_folded {
+        if !is_folded {
+            for (id, info) in ids {
+                let is_open = open.contains(&(target.clone(), id.to_owned()));
                 rows.push(GroupRow::Terminal {
                     target: target.clone(),
                     id: id.to_owned(),
@@ -865,9 +865,8 @@ mod tests {
             (down.clone(), "d1".to_owned()),
             (unseen.clone(), "r1".to_owned()),
         ]);
-        // Folded or not, a group shows its open terminals.
-        let folded = HashSet::from([down.clone(), unseen.clone()]);
-        let rows = group_rows(&s, &start, &open, &folded);
+        // Unfolded groups list every open window even when the group is down or unseen.
+        let rows = group_rows(&s, &start, &open, &HashSet::new());
         let terms: Vec<(&str, bool, bool)> = rows
             .iter()
             .filter_map(|r| match r {
@@ -893,7 +892,8 @@ mod tests {
         let start = Target::namespace("default");
         let a = Target::namespace("a");
         let s = snap(1, vec![(&start, live(&["s1"])), (&a, live(&["x", "y"]))]);
-        let rows = group_rows(&s, &start, &HashSet::new(), &HashSet::from([a.clone()]));
+        let open = HashSet::from([(a.clone(), "x".to_owned())]);
+        let rows = group_rows(&s, &start, &open, &HashSet::from([a.clone()]));
         assert_eq!(rows.len(), 3);
         assert!(matches!(
             &rows[2],
