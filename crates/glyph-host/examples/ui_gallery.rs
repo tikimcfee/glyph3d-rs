@@ -10,7 +10,9 @@
 //! ```
 //!
 //! Each picture is `<out>/<scene>__<theme>__<scale>x[__<label>].png` (`--crop` adds
-//! `…__crop.png`, the scene's subject alone). `<out>/manifest.json` has one entry per picture:
+//! `…__crop.png`, the scene's subject alone); a run with another `--size`, font family, weight
+//! or `--font-px` puts that in the name too (`…__2x__800x600__13px`), so it writes beside the
+//! earlier pictures and not over them. `<out>/manifest.json` has one entry per picture:
 //! its scene, theme, size, scale and font, both audits (`glyph_ui::audit_draw_list`'s default
 //! and strict configurations, counted by kind), and every hit box and text run in viewport
 //! pixels, so a reviewer or a harness names an element by its layer and hit id. A run adds its
@@ -18,9 +20,18 @@
 //! `runs` (revision, adapter, the entries it wrote and, with `--report-vram`, the GPU memory
 //! `nvidia-smi` attributes to the process after its first picture).
 //!
+//! The manifest is written whole or not at all (a temporary file renamed over it, under a lock
+//! on `<out>/manifest.lock` held for the run), also when a run fails half way: the entries of
+//! the pictures it finished are in it, the run's line says what failed, and a picture it had
+//! begun to replace is entered as unknown rather than as what it was. A run that draws nothing
+//! (`--no-render`) never replaces an entry that has a picture.
+//!
 //! `--no-render` writes the manifest alone and never touches a GPU. A render makes a device:
 //! on a host that shares its GPU, go through `cargo glyph gpu-run`.
+//! Exit status: 0 done, 1 a failure (a blank or unwritable picture), 2 usage.
 
+#[path = "ui_gallery/manifest.rs"]
+mod manifest;
 #[path = "ui_gallery/process.rs"]
 mod process;
 
@@ -49,6 +60,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use term_cells::{Cell, Screen};
 
+use crate::manifest::{entry_name, Manifest, Recorded, Variant};
 use crate::process::output_within;
 
 /// The family Stage's settings start with (`compose.font_family`).
@@ -237,23 +249,14 @@ fn plan(args: &Args) -> Result<Plan, String> {
             ));
         }
     }
+    let size = parse_size(&args.size)?;
     Ok(Plan {
         scenes,
         themes,
-        size: parse_size(&args.size)?,
+        size,
         scales,
         label: args.label.clone(),
     })
-}
-
-/// `<scene>__<theme>__<scale>x[__<label>]`: an entry's name in the manifest and its file's stem.
-fn entry_name(scene: GalleryScene, theme: &str, scale: u32, label: Option<&str>) -> String {
-    let mut name = format!("{}__{theme}__{scale}x", scene.name());
-    if let Some(label) = label {
-        name.push_str("__");
-        name.push_str(label);
-    }
-    name
 }
 
 /// The checkout's short revision and whether its tree differs from it.
@@ -461,43 +464,102 @@ fn inked(image: &image::RgbaImage) -> usize {
     image.pixels().filter(|p| **p != first).count()
 }
 
-/// The manifest at `path`, when there is one this tool wrote: its entries by name, and its runs.
-fn read_manifest(path: &Path) -> (BTreeMap<String, Value>, Vec<Value>) {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return (BTreeMap::new(), Vec::new());
-    };
-    let Ok(Value::Object(mut manifest)) = serde_json::from_str::<Value>(&text) else {
-        eprintln!(
-            "ui_gallery: {} is not a manifest; starting a new one",
-            path.display()
-        );
-        return (BTreeMap::new(), Vec::new());
-    };
-    let list = |key: &str, manifest: &mut serde_json::Map<String, Value>| match manifest.remove(key)
-    {
-        Some(Value::Array(items)) => items,
-        _ => Vec::new(),
-    };
-    let entries = list("entries", &mut manifest)
-        .into_iter()
-        .filter_map(|e| Some((e.get("name")?.as_str()?.to_owned(), e)))
-        .collect();
-    (entries, list("runs", &mut manifest))
+/// Why a run ended early: a mistake in what was asked (exit 2), or something that failed
+/// (exit 1).
+enum Stopped {
+    Usage(String),
+    Failed(String),
 }
 
-fn run(args: &Args) -> Result<(), String> {
-    let plan = plan(args)?;
+/// `image` as a PNG in memory, so its file can be written whole or not at all.
+fn png_bytes(image: &image::RgbaImage) -> Result<Vec<u8>, String> {
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .map_err(|e| format!("PNG encoding failed: {e}"))?;
+    Ok(encoded.into_inner())
+}
+
+/// Why a picture was not written, and whether a file of its name may have been replaced by
+/// then (so that what the manifest said of it is no longer known to be true).
+struct PictureFailed {
+    began: bool,
+    error: String,
+}
+
+/// Draws one scene and writes its picture (and its crop): their file names.
+fn write_pictures(
+    renderer: &mut Renderer,
+    frame: &GalleryFrame,
+    look: &GalleryLook,
+    scale: u32,
+    out: &Path,
+    name: &str,
+    crop: bool,
+) -> Result<(String, Option<String>), PictureFailed> {
+    let before = |error: String| PictureFailed {
+        began: false,
+        error,
+    };
+    let image = renderer.render(frame, look, scale).map_err(before)?;
+    // A picture of one colour is a render that drew nothing.
+    if inked(&image) == 0 {
+        return Err(before("the picture is blank".to_owned()));
+    }
+    // Both are encoded before either file is touched.
+    let png = (format!("{name}.png"), png_bytes(&image).map_err(before)?);
+    let crop = if crop {
+        let cut = cropped(&image, frame.crop, scale);
+        Some((
+            format!("{name}__crop.png"),
+            png_bytes(&cut).map_err(before)?,
+        ))
+    } else {
+        None
+    };
+    let save = |file: &str, bytes: &[u8]| {
+        let path = out.join(file);
+        local_sock::write_atomic(&path, bytes).map_err(|e| PictureFailed {
+            began: true,
+            error: format!("cannot write {}: {e}", path.display()),
+        })
+    };
+    if let Some((file, bytes)) = &crop {
+        save(file, bytes)?;
+    }
+    save(&png.0, &png.1)?;
+    Ok((png.0, crop.map(|c| c.0)))
+}
+
+fn run(args: &Args) -> Result<(), Stopped> {
+    let plan = plan(args).map_err(Stopped::Usage)?;
+    let failed = |e: String| Stopped::Failed(e);
     let out = &args.out;
-    std::fs::create_dir_all(out).map_err(|e| format!("cannot make {}: {e}", out.display()))?;
+    std::fs::create_dir_all(out)
+        .map_err(|e| failed(format!("cannot make {}: {e}", out.display())))?;
+    // One run at a time reads, changes and writes a directory's manifest.
+    let lock_path = out.join("manifest.lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| failed(format!("cannot open {}: {e}", lock_path.display())))?;
+    if lock.try_lock().is_err() {
+        eprintln!("ui_gallery: waiting for another run in {}", out.display());
+        lock.lock()
+            .map_err(|e| failed(format!("cannot lock {}: {e}", lock_path.display())))?;
+    }
     let manifest_path = out.join("manifest.json");
-    let (mut entries, mut runs) = read_manifest(&manifest_path);
+    let mut manifest = Manifest::read(&manifest_path);
     let mut run_entries = Vec::new();
+    let mut kept_pictured = Vec::new();
     let (rev, dirty) = git_rev();
 
     let mut renderer = if args.no_render {
         None
     } else {
-        Some(Renderer::new(&args.font_family, args.font_weight)?)
+        Some(Renderer::new(&args.font_family, args.font_weight).map_err(failed)?)
     };
     let adapter = renderer.as_ref().map(Renderer::adapter);
     if let Some(adapter) = &adapter {
@@ -505,17 +567,26 @@ fn run(args: &Args) -> Result<(), String> {
     }
 
     let viewport = (plan.size.0 as f32, plan.size.1 as f32);
+    let variant = Variant {
+        size: plan.size,
+        family: (args.font_family != DEFAULT_FONT_FAMILY).then_some(args.font_family.as_str()),
+        weight: (args.font_weight != DEFAULT_STAGE_FONT_WEIGHT).then_some(args.font_weight),
+        font_px: args.font_px,
+        label: plan.label.as_deref(),
+    };
     let mut vram_mib: Option<u64> = None;
     let mut vram_asked = false;
     let mut written = 0usize;
-    for preset in &plan.themes {
+    // The first picture that fails ends the drawing; the manifest is written all the same.
+    let mut failure: Option<String> = None;
+    'all: for preset in &plan.themes {
         let mut look = GalleryLook::from_preset(preset);
         if let Some(px) = args.font_px {
             look.theme.font_px = px;
         }
         for &scale in &plan.scales {
             for &scene in &plan.scenes {
-                let name = entry_name(scene, preset.name, scale, plan.label.as_deref());
+                let name = entry_name(scene.name(), preset.name, scale, &variant);
                 let frame = build_scene(scene, viewport, &look);
                 let strict = report(&frame, &AuditConfig::strict());
                 let default = audit(&frame, &AuditConfig::default());
@@ -523,30 +594,26 @@ fn run(args: &Args) -> Result<(), String> {
                 let mut file = None;
                 let mut crop_file = None;
                 if let Some(renderer) = renderer.as_mut() {
-                    let image = renderer.render(&frame, &look, scale)?;
+                    let pictures =
+                        write_pictures(renderer, &frame, &look, scale, out, &name, args.crop);
                     if args.report_vram && !vram_asked {
                         vram_asked = true;
                         vram_mib = own_vram_mib();
                     }
-                    // A picture of one colour is a render that drew nothing.
-                    if inked(&image) == 0 {
-                        return Err(format!("{name}: the picture is blank"));
+                    match pictures {
+                        Ok((png, crop)) => {
+                            file = Some(png);
+                            crop_file = crop;
+                            written += 1;
+                        }
+                        Err(PictureFailed { began, error }) => {
+                            if began {
+                                manifest.forget_picture(&name, &error);
+                            }
+                            failure = Some(format!("{name}: {error}"));
+                            break 'all;
+                        }
                     }
-                    let png = format!("{name}.png");
-                    let save = |image: &image::RgbaImage, file: &str| {
-                        let path = out.join(file);
-                        image
-                            .save(&path)
-                            .map_err(|e| format!("cannot write {}: {e}", path.display()))
-                    };
-                    save(&image, &png)?;
-                    file = Some(png);
-                    if args.crop {
-                        let png = format!("{name}__crop.png");
-                        save(&cropped(&image, frame.crop, scale), &png)?;
-                        crop_file = Some(png);
-                    }
-                    written += 1;
                 }
                 println!(
                     "ui_gallery: {name}  audit default {} strict {}",
@@ -582,37 +649,43 @@ fn run(args: &Args) -> Result<(), String> {
                 };
                 // By way of text, so an `f32` is written as itself (134.2) and not as the
                 // `f64` nearest to it (134.20001220703125).
-                let entry = serde_json::to_string(&entry)
+                let entry = match serde_json::to_string(&entry)
                     .and_then(|text| serde_json::from_str::<Value>(&text))
-                    .map_err(|e| e.to_string())?;
-                run_entries.push(name.clone());
-                entries.insert(name, entry);
+                {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        failure = Some(format!("{name}: {e}"));
+                        break 'all;
+                    }
+                };
+                match manifest.record(&name, entry, renderer.is_some()) {
+                    Recorded::Written => run_entries.push(name),
+                    Recorded::KeptPictured => {
+                        println!("ui_gallery: {name}  has a picture: its entry stays as it is");
+                        kept_pictured.push(name);
+                    }
+                }
             }
         }
     }
 
-    let total = entries.len();
-    runs.push(json!({
+    let total = manifest.entries.len();
+    manifest.runs.push(json!({
         "git_rev": rev,
         "git_dirty": dirty,
         "adapter": adapter,
         "vram_mib": vram_mib,
         "pictures": written,
         "entries": run_entries,
+        "kept_pictured": kept_pictured,
+        "error": failure,
     }));
     // The revision and the adapter at the top are the last run's; `runs` has every run's.
-    let manifest = json!({
-        "tool": "ui_gallery",
-        "version": 1,
-        "git_rev": rev,
-        "git_dirty": dirty,
-        "adapter": adapter,
-        "runs": runs,
-        "entries": entries.into_values().collect::<Vec<_>>(),
-    });
-    let text = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
-    std::fs::write(&manifest_path, text + "\n")
-        .map_err(|e| format!("cannot write {}: {e}", manifest_path.display()))?;
+    let head = json!({ "git_rev": rev, "git_dirty": dirty, "adapter": adapter });
+    let text = serde_json::to_string_pretty(&manifest.to_value(&head))
+        .map_err(|e| failed(e.to_string()))?;
+    local_sock::write_atomic(&manifest_path, (text + "\n").as_bytes())
+        .map_err(|e| failed(format!("cannot write {}: {e}", manifest_path.display())))?;
     if args.report_vram {
         match vram_mib {
             Some(mib) => println!("ui_gallery: this process holds {mib} MiB of GPU memory"),
@@ -623,7 +696,12 @@ fn run(args: &Args) -> Result<(), String> {
         "ui_gallery: {written} picture(s) written, {total} entries in {}",
         manifest_path.display()
     );
-    Ok(())
+    match failure {
+        Some(e) => Err(failed(format!(
+            "{e} (the manifest has the {written} picture(s) written before it)"
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn main() -> ExitCode {
@@ -645,9 +723,13 @@ fn main() -> ExitCode {
     }
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
+        Err(Stopped::Usage(e)) => {
             eprintln!("ui_gallery: {e}");
             ExitCode::from(2)
+        }
+        Err(Stopped::Failed(e)) => {
+            eprintln!("ui_gallery: {e}");
+            ExitCode::FAILURE
         }
     }
 }
