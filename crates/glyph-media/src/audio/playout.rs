@@ -22,8 +22,19 @@ const MAX_TARGET_FILL_FRAMES: u32 = 2400;
 /// scaled with `target` so legitimate 25-40 ms Wi-Fi bursts arriving at target never trigger
 /// spurious overflow trims while sleep/wake backlogs still trim promptly.
 const OVERFLOW_TRIM_MARGIN_FRAMES: usize = 2160;
-/// Maximum clock-drift micro-resample skew (`±0.4%`, pitch-imperceptible).
-const MAX_DRIFT_SKEW: f64 = 0.004;
+/// Maximum clock-drift micro-resample skew (`±0.2%` = `±3.46 cents`, below dynamic pitch-glide JND
+/// while still refilling a post-burst Wi-Fi deficit in ~5 s).
+const MAX_DRIFT_SKEW: f64 = 0.002;
+/// One-pole LPF divisor on callback-entry ring fill (`tau ≈ 341 ms` at 128-frame callbacks) so the
+/// 25 Hz 120-vs-128 frame beat sawtooth and 25 ms Wi-Fi cushion drains never excite the resampler.
+const AVAIL_EWMA_DIVISOR: f64 = 128.0;
+/// Hysteresis threshold (`96` frames = `2.0 ms`) above which filtered fill error engages resampling.
+const DRIFT_ENGAGE_FRAMES: f64 = 96.0;
+/// Hysteresis threshold (`24` frames = `0.5 ms`) below which resampling disengages back to 1:1.
+const DRIFT_DISENGAGE_FRAMES: f64 = 24.0;
+/// Maximum gentle phase-return skew (`±0.05%` = `±0.87 cents`) when gliding `frac -> 0` after
+/// disengaging the resampler.
+const DRIFT_SNAP_MAX_SKEW: f64 = 0.000_5;
 /// Fade-in duration in stereo frames (`64` frames = `1.33 ms`) on resume/trim so steps never click.
 const FADE_IN_FRAMES: u32 = 64;
 /// Adaptive target ratchet step on entering a mid-stream underrun episode (`240` frames = `5.0 ms`).
@@ -35,11 +46,13 @@ const TARGET_RELAX_CLEAN_SECS: usize = 12;
 /// Continuous dead-air empty callback duration (`1.0 s`) before dropping back to initial `!primed`
 /// startup mode (distinguishes brief mid-stream Wi-Fi stalls from long disconnects/restarts).
 const REPRIME_SILENCE_FRAMES: u32 = AUDIO_SAMPLE_RATE;
-/// Maximum short-loss sequence gap (`8` packets = `20 ms`) concealed via Opus PLC before treating
-/// larger jumps as resync/unmute.
+/// Maximum short-loss sequence gap (`8` packets = `20 ms`) classified as concealable short loss
+/// before treating larger jumps as resync/unmute.
 const MAX_PLC_GAP: i32 = 8;
-/// Upper bound on Opus PLC frames synthesized for a single short-loss burst (`8` frames = `20 ms`).
-const MAX_PLC_FRAMES: usize = 8;
+/// Upper bound on consecutive Opus PLC frames synthesized per short-loss burst (`5` frames = `12.5 ms`):
+/// stops right before Apple `AudioToolbox` Opus's `loss_count == 5` MDCT noise-fill cliff while
+/// matching `libopus` bit-for-bit across `1..=5` lost frames.
+const MAX_PLC_FRAMES: usize = 5;
 /// Maximum per-packet positive lateness tracked by the Wi-Fi jitter envelope (`40 ms`).
 const MAX_LATE_US: f64 = 40_000.0;
 /// Cap on cumulative one-way transit excess tracked for post-stall burst-drain detection (`100 ms`).
@@ -88,6 +101,18 @@ pub struct AudioPlayoutBuffer {
     /// Previous played stereo sample for click-free fade-out across callbacks (consumer only).
     last_l_bits: AtomicU32,
     last_r_bits: AtomicU32,
+    /// Fixed stereo crossfade anchor latched when arming `fade_in_rem` so crossfades are truly
+    /// linear across all `FADE_IN_FRAMES` samples rather than recursive IIR (consumer only).
+    fade_from_l_bits: AtomicU32,
+    fade_from_r_bits: AtomicU32,
+    /// Cached raw ring input sample at `read_pos - 1` for race-free 4-point Catmull-Rom cubic
+    /// Hermite interpolation without reading behind released `read_pos` (consumer only).
+    prev_in_l_bits: AtomicU32,
+    prev_in_r_bits: AtomicU32,
+    /// Low-pass filtered callback-entry fill in frames (`< 0.0` until initialized; consumer only).
+    avail_ewma_bits: AtomicU32,
+    /// Hysteresis latch indicating whether clock-drift resampling is currently engaged (consumer only).
+    resampling_active: AtomicBool,
     /// Remaining linear fade-in frames (`0..=FADE_IN_FRAMES`, consumer only) on resume / trim.
     fade_in_rem: AtomicU32,
     /// Current adaptive target buffer depth in stereo frames (`336..=2400`).
@@ -138,6 +163,12 @@ impl AudioPlayoutBuffer {
             read_frac_q16: AtomicU32::new(0),
             last_l_bits: AtomicU32::new(0),
             last_r_bits: AtomicU32::new(0),
+            fade_from_l_bits: AtomicU32::new(0),
+            fade_from_r_bits: AtomicU32::new(0),
+            prev_in_l_bits: AtomicU32::new(0),
+            prev_in_r_bits: AtomicU32::new(0),
+            avail_ewma_bits: AtomicU32::new((-1.0f32).to_bits()),
+            resampling_active: AtomicBool::new(false),
             fade_in_rem: AtomicU32::new(FADE_IN_FRAMES),
             target_frames: AtomicU32::new(DEFAULT_TARGET_FILL_FRAMES),
             jitter_floor_frames: AtomicU32::new(DEFAULT_TARGET_FILL_FRAMES),
@@ -159,9 +190,13 @@ impl AudioPlayoutBuffer {
 
     /// Enable or disable local mute (drains cleanly at 0.0 amplitude without ratcheting target).
     pub fn set_muted(&self, muted: bool) {
-        let prev = self.muted.swap(muted, Ordering::AcqRel);
-        if prev && !muted {
-            self.fade_in_rem.store(FADE_IN_FRAMES, Ordering::Relaxed);
+        if muted {
+            self.muted.store(true, Ordering::Release);
+        } else if self.muted.load(Ordering::Acquire) {
+            // Re-prime cleanly BEFORE clearing `muted` so the RT callback never observes
+            // `!muted && primed` across the remote-host unmute RTT (D-lat-4).
+            self.primed.store(false, Ordering::Release);
+            self.muted.store(false, Ordering::Release);
         }
     }
 
@@ -257,11 +292,17 @@ impl AudioPlayoutBuffer {
         // counting underruns or ratcheting target_frames (D-lat-4).
         if muted {
             if avail > 0 {
-                r = r.wrapping_add(avail.min(out_frames));
+                let drain = avail.min(out_frames);
+                r = r.wrapping_add(drain);
                 self.read_pos.store(r, Ordering::Release);
+            }
+            if avail <= out_frames {
+                self.primed.store(false, Ordering::Relaxed);
             }
             self.starved.store(false, Ordering::Relaxed);
             self.starved_frames.store(0, Ordering::Relaxed);
+            self.resampling_active.store(false, Ordering::Relaxed);
+            self.read_frac_q16.store(0, Ordering::Relaxed);
             for i in 0..out_frames {
                 last_l *= 0.92;
                 last_r *= 0.92;
@@ -276,12 +317,23 @@ impl AudioPlayoutBuffer {
             }
             self.last_l_bits.store(last_l.to_bits(), Ordering::Relaxed);
             self.last_r_bits.store(last_r.to_bits(), Ordering::Relaxed);
+            self.fade_from_l_bits
+                .store(last_l.to_bits(), Ordering::Relaxed);
+            self.fade_from_r_bits
+                .store(last_r.to_bits(), Ordering::Relaxed);
             self.frames_played
                 .fetch_add(out_frames as u64, Ordering::Relaxed);
             return;
         }
 
-        if !self.primed.load(Ordering::Relaxed) {
+        let mut fade_from_l = f32::from_bits(self.fade_from_l_bits.load(Ordering::Relaxed));
+        let mut fade_from_r = f32::from_bits(self.fade_from_r_bits.load(Ordering::Relaxed));
+        let mut fade_rem = self.fade_in_rem.load(Ordering::Relaxed);
+        let mut prev_in_l = f32::from_bits(self.prev_in_l_bits.load(Ordering::Relaxed));
+        let mut prev_in_r = f32::from_bits(self.prev_in_r_bits.load(Ordering::Relaxed));
+        let mut reanchor_ewma = false;
+
+        if !self.primed.load(Ordering::Acquire) {
             if avail < target {
                 // Carry exponential fade smoothly across callbacks instead of hard-stepping to 0.0!
                 for i in 0..out_frames {
@@ -298,23 +350,93 @@ impl AudioPlayoutBuffer {
                 }
                 self.last_l_bits.store(last_l.to_bits(), Ordering::Relaxed);
                 self.last_r_bits.store(last_r.to_bits(), Ordering::Relaxed);
+                self.fade_from_l_bits
+                    .store(last_l.to_bits(), Ordering::Relaxed);
+                self.fade_from_r_bits
+                    .store(last_r.to_bits(), Ordering::Relaxed);
                 return;
             }
             self.primed.store(true, Ordering::Relaxed);
             self.starved.store(false, Ordering::Relaxed);
             self.starved_frames.store(0, Ordering::Relaxed);
-            // Trim any initial startup socket backlog directly to `target` BEFORE audio starts
-            // fading in so sessions never sit at 20-30 ms waiting seconds for 0.4% drift skew!
+            self.resampling_active.store(false, Ordering::Relaxed);
+            self.read_frac_q16.store(0, Ordering::Relaxed);
+            // Trim any initial startup/unmute socket backlog directly to `target` BEFORE audio
+            // starts fading in so sessions never sit at 20-30 ms waiting seconds for drift skew.
             if avail > target {
                 let skip = avail - target;
                 r = r.wrapping_add(skip);
                 avail = target;
+                let prev_slot = (r.wrapping_sub(1) & RING_MASK) * 2;
+                // SAFETY: `skip >= 1`, so `r - 1` lies inside `[old_r .. w)` before `read_pos` Release.
+                unsafe {
+                    prev_in_l = *self.buf[prev_slot].get();
+                    prev_in_r = *self.buf[prev_slot + 1].get();
+                }
+            } else {
+                prev_in_l = 0.0;
+                prev_in_r = 0.0;
             }
-            self.fade_in_rem.store(FADE_IN_FRAMES, Ordering::Relaxed);
+            fade_from_l = last_l;
+            fade_from_r = last_r;
+            fade_rem = FADE_IN_FRAMES;
+            reanchor_ewma = true;
         }
 
-        // Hard overflow trim (e.g. sleep-wake backlog) with smooth fade-in. Margin scales with
-        // `target` (at least `45 ms`) so legitimate 25-40 ms Wi-Fi bursts arriving at target
+        // While recovering from mid-stream starvation, hold smooth fade-out until at least one
+        // full callback (`>= out_frames`, e.g. 2 packets on 128-frame callbacks — NOT full
+        // `target`!) is queued so non-burst 1-packet-at-a-time resumes never chug on 120-vs-128
+        // frame tails.
+        let was_starved_entry = self.starved.load(Ordering::Relaxed);
+        if was_starved_entry && avail < out_frames {
+            let mid_avail = avail.saturating_sub(out_frames / 2);
+            self.queued_sum
+                .fetch_add(mid_avail as u64, Ordering::Relaxed);
+            self.callback_count.fetch_add(1, Ordering::Relaxed);
+            for i in 0..out_frames {
+                last_l *= 0.94;
+                last_r *= 0.94;
+                if last_l.abs() < 1e-6 {
+                    last_l = 0.0;
+                }
+                if last_r.abs() < 1e-6 {
+                    last_r = 0.0;
+                }
+                out_interleaved[i * 2] = last_l;
+                out_interleaved[i * 2 + 1] = last_r;
+            }
+            self.last_l_bits.store(last_l.to_bits(), Ordering::Relaxed);
+            self.last_r_bits.store(last_r.to_bits(), Ordering::Relaxed);
+            self.fade_from_l_bits
+                .store(last_l.to_bits(), Ordering::Relaxed);
+            self.fade_from_r_bits
+                .store(last_r.to_bits(), Ordering::Relaxed);
+            self.fade_in_rem.store(FADE_IN_FRAMES, Ordering::Relaxed);
+            self.read_frac_q16.store(0, Ordering::Relaxed);
+            self.frames_played
+                .fetch_add(out_frames as u64, Ordering::Relaxed);
+            self.underruns.fetch_add(1, Ordering::Relaxed);
+            self.clean_callbacks.store(0, Ordering::Relaxed);
+            let starved_total = self
+                .starved_frames
+                .fetch_add(out_frames as u32, Ordering::Relaxed)
+                .saturating_add(out_frames as u32);
+            if starved_total >= REPRIME_SILENCE_FRAMES {
+                self.primed.store(false, Ordering::Relaxed);
+                self.starved.store(false, Ordering::Relaxed);
+                self.starved_frames.store(0, Ordering::Relaxed);
+                self.resampling_active.store(false, Ordering::Relaxed);
+            }
+            return;
+        }
+        if was_starved_entry {
+            reanchor_ewma = true;
+            prev_in_l = 0.0;
+            prev_in_r = 0.0;
+        }
+
+        // Hard overflow trim (e.g. sleep-wake backlog) with smooth linear fade-in. Margin scales
+        // with `target` (at least `45 ms`) so legitimate 25-40 ms Wi-Fi bursts arriving at target
         // drain gently via clock-drift resampling instead of chopping audio.
         let trim_margin = target.max(OVERFLOW_TRIM_MARGIN_FRAMES);
         let trim_threshold = (target + trim_margin).min(RING_CAPACITY_FRAMES - 1024);
@@ -322,8 +444,20 @@ impl AudioPlayoutBuffer {
             let skip = avail.saturating_sub(target);
             r = r.wrapping_add(skip);
             avail = w.wrapping_sub(r);
+            if skip > 0 {
+                let prev_slot = (r.wrapping_sub(1) & RING_MASK) * 2;
+                // SAFETY: `skip >= 1`, so `r - 1` lies inside `[old_r .. w)` before `read_pos` Release.
+                unsafe {
+                    prev_in_l = *self.buf[prev_slot].get();
+                    prev_in_r = *self.buf[prev_slot + 1].get();
+                }
+            }
             self.overflow_trims.fetch_add(1, Ordering::Relaxed);
-            self.fade_in_rem.store(FADE_IN_FRAMES, Ordering::Relaxed);
+            self.resampling_active.store(false, Ordering::Relaxed);
+            fade_from_l = last_l;
+            fade_from_r = last_r;
+            fade_rem = FADE_IN_FRAMES;
+            reanchor_ewma = true;
         }
 
         // True midpoint ring depth across this callback (`avail` at entry -> `avail - out_frames` at exit).
@@ -332,40 +466,81 @@ impl AudioPlayoutBuffer {
             .fetch_add(mid_avail as u64, Ordering::Relaxed);
         self.callback_count.fetch_add(1, Ordering::Relaxed);
 
-        // Gentle proportional clock-drift skew (±0.4% max). Inside a narrow deadband near target,
-        // snap fractional phase gently back to 0.0 so steady-state audio runs at exact 1:1
-        // passthrough with zero linear-interpolation treble cut (J2).
-        let err = (avail as f64) - (target as f64);
-        let raw_skew = (err * 0.000_015).clamp(-MAX_DRIFT_SKEW, MAX_DRIFT_SKEW);
-        let mut frac = f64::from(self.read_frac_q16.load(Ordering::Relaxed)) / 65536.0;
-        let step = if raw_skew.abs() < 0.000_25 {
-            if frac > 0.0 && frac < 0.5 {
-                1.0 - (frac / 64.0).min(0.003)
-            } else if frac >= 0.5 {
-                1.0 + ((1.0 - frac) / 64.0).min(0.003)
-            } else {
-                1.0
-            }
+        // Low-pass filter callback-entry fill (`tau ≈ 341 ms`) with engage/disengage hysteresis
+        // (`96 f` / `24 f`) so neither the 25 Hz 120-vs-128 sawtooth nor adapted 25 ms Wi-Fi
+        // cushion drains disturb bit-exact 1:1 passthrough. When resampling IS needed, cap skew
+        // at `±0.2%` (`±3.46 cents`) and interpolate with 4-point Catmull-Rom cubic Hermite.
+        let prev_ewma = f32::from_bits(self.avail_ewma_bits.load(Ordering::Relaxed));
+        let avail_ewma = if reanchor_ewma || prev_ewma < 0.0 {
+            avail as f64
         } else {
-            1.0 + raw_skew
+            f64::from(prev_ewma) + ((avail as f64) - f64::from(prev_ewma)) / AVAIL_EWMA_DIVISOR
+        };
+        self.avail_ewma_bits
+            .store((avail_ewma as f32).to_bits(), Ordering::Relaxed);
+
+        let ewma_err = avail_ewma - (target as f64);
+        let mut active = self.resampling_active.load(Ordering::Relaxed);
+        if active {
+            if ewma_err.abs() < DRIFT_DISENGAGE_FRAMES {
+                active = false;
+                self.resampling_active.store(false, Ordering::Relaxed);
+            }
+        } else if ewma_err.abs() > DRIFT_ENGAGE_FRAMES {
+            active = true;
+            self.resampling_active.store(true, Ordering::Relaxed);
+        }
+
+        let mut frac = f64::from(self.read_frac_q16.load(Ordering::Relaxed)) / 65536.0;
+        let out_f = out_frames as f64;
+        let step = if active {
+            1.0 + (ewma_err * 0.000_015).clamp(-MAX_DRIFT_SKEW, MAX_DRIFT_SKEW)
+        } else if frac < 1e-4 {
+            1.0
+        } else if frac < 0.5 {
+            // Walk smoothly down to `0.0` at <= ±0.05% (±0.87 cents) without overshooting zero.
+            1.0 - (frac / out_f).min(DRIFT_SNAP_MAX_SKEW)
+        } else {
+            // Walk smoothly up to `1.0` at <= ±0.05% (±0.87 cents) without overshooting `1.0`.
+            1.0 + ((1.0 - frac) / out_f).min(DRIFT_SNAP_MAX_SKEW)
         };
 
-        let mut fade_rem = self.fade_in_rem.load(Ordering::Relaxed);
         let mut had_underrun = false;
         let mut played_any = false;
 
         for i in 0..out_frames {
             let cur_avail = w.wrapping_sub(r);
             // Exact 1:1 passthrough (`frac < 1e-4`) only reads `idx0`, so a single final frame
-            // (`cur_avail == 1`) must play cleanly without triggering a false underrun.
-            let can_read = cur_avail >= 2 || (cur_avail == 1 && frac < 1e-4);
+            // (`cur_avail == 1`) plays cleanly without triggering a false underrun. Once an
+            // underrun begins inside a callback, stay in smooth fade-out for the remainder.
+            let can_read = !had_underrun && (cur_avail >= 2 || (cur_avail == 1 && frac < 1e-4));
             if can_read {
                 played_any = true;
                 let idx0 = (r & RING_MASK) * 2;
                 let (mut l, mut rr) = if frac < 1e-4 {
-                    // Exact 1:1 passthrough — zero treble roll-off!
+                    // Exact 1:1 passthrough — bit-exact, zero treble roll-off!
                     // SAFETY: `can_read` guarantees `cur_avail >= 1`, so `r` was published before `w`.
                     unsafe { (*self.buf[idx0].get(), *self.buf[idx0 + 1].get()) }
+                } else if cur_avail >= 3 {
+                    let idx1 = (r.wrapping_add(1) & RING_MASK) * 2;
+                    let idx2 = (r.wrapping_add(2) & RING_MASK) * 2;
+                    // SAFETY: `cur_avail >= 3` guarantees `r`, `r + 1`, and `r + 2` are all
+                    // published before `w`; `prev_in_*` is consumer-cached (`r - 1`).
+                    let (l0, r0, l1, r1, l2, r2) = unsafe {
+                        (
+                            *self.buf[idx0].get(),
+                            *self.buf[idx0 + 1].get(),
+                            *self.buf[idx1].get(),
+                            *self.buf[idx1 + 1].get(),
+                            *self.buf[idx2].get(),
+                            *self.buf[idx2 + 1].get(),
+                        )
+                    };
+                    let t = frac as f32;
+                    (
+                        catmull_rom(prev_in_l, l0, l1, l2, t),
+                        catmull_rom(prev_in_r, r0, r1, r2, t),
+                    )
                 } else {
                     let idx1 = (r.wrapping_add(1) & RING_MASK) * 2;
                     // SAFETY: `can_read` with `frac >= 1e-4` guarantees `cur_avail >= 2`, so both
@@ -384,9 +559,9 @@ impl AudioPlayoutBuffer {
 
                 if fade_rem > 0 {
                     let gain = (FADE_IN_FRAMES - fade_rem + 1) as f32 / (FADE_IN_FRAMES as f32);
-                    // Crossfade smoothly from `last_l/last_r` into the new signal (zero click!).
-                    l = last_l * (1.0 - gain) + l * gain;
-                    rr = last_r * (1.0 - gain) + rr * gain;
+                    // True linear crossfade from the fixed `fade_from` anchor into the new signal.
+                    l = fade_from_l * (1.0 - gain) + l * gain;
+                    rr = fade_from_r * (1.0 - gain) + rr * gain;
                     fade_rem -= 1;
                 }
                 last_l = l;
@@ -395,23 +570,38 @@ impl AudioPlayoutBuffer {
                 out_interleaved[i * 2 + 1] = last_r;
 
                 frac += step;
-                if raw_skew.abs() < 0.000_25 && (frac - 1.0).abs() < 0.005 {
-                    frac = 1.0;
-                }
                 let adv = frac.floor() as usize;
+                let mut step_adv = 0usize;
                 if adv > 0 {
-                    let step_adv = adv.min(cur_avail);
+                    step_adv = adv.min(cur_avail);
+                    let prev_slot = (r.wrapping_add(step_adv - 1) & RING_MASK) * 2;
+                    // SAFETY: `step_adv` is in `1..=cur_avail`, so `r + step_adv - 1 < w`.
+                    unsafe {
+                        prev_in_l = *self.buf[prev_slot].get();
+                        prev_in_r = *self.buf[prev_slot + 1].get();
+                    }
                     r = r.wrapping_add(step_adv);
                     frac = (frac - step_adv as f64).clamp(0.0, 0.999_98);
                 }
+                if !active {
+                    if frac < 1e-4 {
+                        frac = 0.0;
+                    } else if frac > 1.0 - 1e-4 && cur_avail > step_adv {
+                        let snap_slot = (r & RING_MASK) * 2;
+                        // SAFETY: `cur_avail > step_adv` guarantees the updated `r` is still `< w`.
+                        unsafe {
+                            prev_in_l = *self.buf[snap_slot].get();
+                            prev_in_r = *self.buf[snap_slot + 1].get();
+                        }
+                        r = r.wrapping_add(1);
+                        frac = 0.0;
+                    }
+                }
             } else {
-                // Smooth fade-to-zero on underrun (no click/pop!) and arm crossfade so the very
-                // next arriving packet resumes immediately without dead-air re-prime lockout.
+                // Smooth fade-to-zero on underrun (no click/pop!) and arm linear crossfade anchor
+                // so resuming once `>= out_frames` arrives never clicks.
                 had_underrun = true;
                 fade_rem = FADE_IN_FRAMES;
-                if cur_avail == 0 {
-                    frac = 0.0;
-                }
                 last_l *= 0.94;
                 last_r *= 0.94;
                 if last_l.abs() < 1e-6 {
@@ -420,9 +610,17 @@ impl AudioPlayoutBuffer {
                 if last_r.abs() < 1e-6 {
                     last_r = 0.0;
                 }
+                fade_from_l = last_l;
+                fade_from_r = last_r;
                 out_interleaved[i * 2] = last_l;
                 out_interleaved[i * 2 + 1] = last_r;
             }
+        }
+
+        // Reset fractional phase whenever `!can_read` was hit (even if `cur_avail == 1` with
+        // nonzero `frac`) so a single trailing frame is never stranded across starvation.
+        if had_underrun {
+            frac = 0.0;
         }
 
         self.read_pos.store(r, Ordering::Release);
@@ -432,6 +630,14 @@ impl AudioPlayoutBuffer {
         );
         self.last_l_bits.store(last_l.to_bits(), Ordering::Relaxed);
         self.last_r_bits.store(last_r.to_bits(), Ordering::Relaxed);
+        self.fade_from_l_bits
+            .store(fade_from_l.to_bits(), Ordering::Relaxed);
+        self.fade_from_r_bits
+            .store(fade_from_r.to_bits(), Ordering::Relaxed);
+        self.prev_in_l_bits
+            .store(prev_in_l.to_bits(), Ordering::Relaxed);
+        self.prev_in_r_bits
+            .store(prev_in_r.to_bits(), Ordering::Relaxed);
         self.fade_in_rem.store(fade_rem, Ordering::Relaxed);
         self.frames_played
             .fetch_add(out_frames as u64, Ordering::Relaxed);
@@ -441,7 +647,7 @@ impl AudioPlayoutBuffer {
             self.clean_callbacks.store(0, Ordering::Relaxed);
             // Ratchet target once per starvation episode (+5 ms) rather than on every empty
             // callback, and stay `primed` across brief mid-stream stalls so arriving audio
-            // resumes immediately without re-prime silence lockout or burst discard.
+            // resumes promptly without re-prime silence lockout or burst discard.
             let was_starved = self.starved.swap(true, Ordering::Relaxed);
             if !was_starved {
                 let cur = self.target_frames.load(Ordering::Relaxed).max(floor as u32);
@@ -459,6 +665,7 @@ impl AudioPlayoutBuffer {
                     self.primed.store(false, Ordering::Relaxed);
                     self.starved.store(false, Ordering::Relaxed);
                     self.starved_frames.store(0, Ordering::Relaxed);
+                    self.resampling_active.store(false, Ordering::Relaxed);
                 }
             }
         } else {
@@ -485,6 +692,17 @@ impl AudioPlayoutBuffer {
     pub(crate) fn record_plc_frame(&self) {
         self.plc_frames.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// 4-point Catmull-Rom cubic Hermite interpolation at `t in [0, 1]` between `y0` and `y1`.
+#[inline]
+fn catmull_rom(ym1: f32, y0: f32, y1: f32, y2: f32, t: f32) -> f32 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * y0)
+        + (-ym1 + y1) * t
+        + (2.0 * ym1 - 5.0 * y0 + 4.0 * y1 - y2) * t2
+        + (-ym1 + 3.0 * y0 - 3.0 * y1 + y2) * t3)
 }
 
 /// Producer-side immediate-PLC Opus decoder + arrival-jitter estimator feeding [`AudioPlayoutBuffer`].
@@ -526,8 +744,8 @@ impl AudioJitterFeeder {
     }
 
     /// Feed one incoming `DeskRtDatagram::AudioOpus` packet, updating arrival-jitter telemetry,
-    /// concealing any short sequence gap (`1..=8`, up to 20 ms) immediately via Opus PLC, and
-    /// pushing decoded stereo PCM into the lock-free playout ring.
+    /// concealing any short sequence gap (`1..=8`, bounded at `5` PLC frames / `12.5 ms`)
+    /// immediately via Opus PLC, and pushing decoded stereo PCM into the lock-free playout ring.
     pub fn on_opus_packet(&mut self, seq: u32, payload: &[u8]) {
         self.on_opus_packet_at(seq, payload, Instant::now());
     }
@@ -657,7 +875,8 @@ impl AudioJitterFeeder {
         }
 
         // Short loss (`1..=8` packets = up to 20 ms): conceal missing frames IMMEDIATELY with
-        // bounded Opus PLC so the playout ring neither drains nor drops short Wi-Fi loss bursts.
+        // bounded Opus PLC (capped at `5` frames = 12.5 ms to avoid macOS AudioToolbox's
+        // `loss_count == 5` MDCT noise-fill cliff).
         let plc_count = (delta as usize).min(MAX_PLC_FRAMES);
         for _ in 0..plc_count {
             self.conceal_and_push();
@@ -904,6 +1123,9 @@ mod tests {
         let mut prev_l: f32 = 0.0;
         let mut max_step_after_warmup: f32 = 0.0;
         let mut underruns_at_checkpoint: Option<u64> = None;
+        // Track whether resampling ever engages once Stall #1 has fully refilled (t >= 12 s,
+        // spanning Stalls #2, #3, #4): the LPF + 96-frame hysteresis must hold 0% interpolation!
+        let mut adapted_interp_callbacks: u64 = 0;
 
         while seq < TOTAL_PKTS {
             let next_pkt_us = arrival_times_us[seq as usize];
@@ -926,6 +1148,12 @@ mod tests {
                 }
             } else {
                 playout.read_interleaved_rt(&mut out_cb);
+                if seq >= 4_800
+                    && (playout.read_frac_q16.load(Ordering::Relaxed) != 0
+                        || playout.resampling_active.load(Ordering::Relaxed))
+                {
+                    adapted_interp_callbacks += 1;
+                }
                 for f in 0..128 {
                     let l = out_cb[f * 2];
                     if seq > 60 {
@@ -952,6 +1180,10 @@ mod tests {
             "25 ms Wi-Fi bursts must not trigger overflow trims: stats={st:?}"
         );
         assert_eq!(st.packets_dropped, 0);
+        assert_eq!(
+            adapted_interp_callbacks, 0,
+            "adapted 25 ms Wi-Fi stall ride-through excited resampler on {adapted_interp_callbacks} callbacks"
+        );
         assert!(
             max_step_after_warmup < 0.06,
             "audible click step {max_step_after_warmup:.4} exceeded 0.06 threshold"
@@ -980,6 +1212,7 @@ mod tests {
         let mut prev_l: f32 = 0.0;
         let mut max_step_after_warmup: f32 = 0.0;
         let mut prev_arr_us: u64 = 0;
+        let mut interp_callbacks_after_warmup: u64 = 0;
 
         let mut next_pkt_us_for = |s: u32, prev: &mut u64| -> u64 {
             let nominal = u64::from(s) * AUDIO_FRAME_US;
@@ -1002,6 +1235,12 @@ mod tests {
                 }
             } else {
                 playout.read_interleaved_rt(&mut out_cb);
+                if seq > 60
+                    && (playout.read_frac_q16.load(Ordering::Relaxed) != 0
+                        || playout.resampling_active.load(Ordering::Relaxed))
+                {
+                    interp_callbacks_after_warmup += 1;
+                }
                 for f in 0..128 {
                     let l = out_cb[f * 2];
                     if seq > 60 {
@@ -1020,6 +1259,10 @@ mod tests {
             "clean LAN overflow trim: stats={st:?}"
         );
         assert_eq!(st.packets_dropped, 0);
+        assert_eq!(
+            interp_callbacks_after_warmup, 0,
+            "clean LAN 120->128 beat excited resampler on {interp_callbacks_after_warmup} callbacks (must be 0% interp!)"
+        );
         assert!(
             st.target_frames <= 480,
             "clean LAN target bloated to {} frames ({:.2} ms)",
@@ -1059,11 +1302,24 @@ mod tests {
             buf.read_interleaved_rt(&mut out);
         }
         assert!(buf.stats().underruns > 0);
+        let queued_before_single = buf.stats().queued_frames;
+
+        // Push 1 single 2.5 ms packet (120 frames < out_frames = 128): must hold fade-out for
+        // that ~2.5 ms rather than playing 120 frames and chugging on samples 120..127.
+        buf.push_interleaved(&block);
+        buf.read_interleaved_rt(&mut out);
+        assert_eq!(
+            buf.stats().queued_frames,
+            queued_before_single + AUDIO_FRAME_SAMPLES,
+            "partial <out_frames packet during starvation must wait for 2nd packet to avoid chugging"
+        );
         let mut prev = out[127 * 2];
 
-        // Push a SINGLE 2.5 ms packet (120 frames << 1200-frame target) and read immediately:
-        // must crossfade into real audio immediately instead of outputting dead re-prime silence!
+        // Push the 2nd 2.5 ms packet (240 frames >= 128, still 5x below 1200-frame target!):
+        // must crossfade into real audio immediately (NO re-prime silence lockout!) and sustain
+        // a 1-packet-at-a-time stream (120 f / 2.5 ms vs 128 f / 2.667 ms) with ZERO chugging!
         buf.push_interleaved(&block);
+        let underruns_before_resume = buf.stats().underruns;
         buf.read_interleaved_rt(&mut out);
         let mut peak = 0.0f32;
         let mut max_step = 0.0f32;
@@ -1075,11 +1331,37 @@ mod tests {
         }
         assert!(
             peak > 0.2,
-            "mid-stream starvation locked out in re-prime silence instead of resuming on next packet (peak={peak:.4})"
+            "mid-stream starvation locked out in re-prime silence instead of resuming at 240 f (peak={peak:.4})"
         );
         assert!(
             max_step < 0.06,
             "immediate mid-stream resume produced click step {max_step:.4}"
+        );
+        // Continue 20 callbacks of 1-packet-at-a-time arrival (exact 48 kHz 120f vs 128f cadence):
+        // must incur ZERO additional underruns (no 375 Hz chugging buzz!).
+        let mut pkt_s = 240u64;
+        let mut cb_s = 128u64;
+        for _ in 0..20 {
+            cb_s += 128;
+            while pkt_s < cb_s {
+                buf.push_interleaved(&block);
+                pkt_s += AUDIO_FRAME_SAMPLES as u64;
+            }
+            buf.read_interleaved_rt(&mut out);
+            for f in 0..128 {
+                let s = out[f * 2];
+                max_step = max_step.max((s - prev).abs());
+                prev = s;
+            }
+        }
+        assert_eq!(
+            buf.stats().underruns,
+            underruns_before_resume,
+            "non-burst 1-packet-at-a-time resume chugged with extra underruns"
+        );
+        assert!(
+            max_step < 0.06,
+            "non-burst resume produced click step {max_step:.4}"
         );
 
         // Drain dry again, then deliver a 14-packet (35 ms = 1680 frames) Wi-Fi burst (> 1200 target):
@@ -1172,9 +1454,10 @@ mod tests {
         );
     }
 
-    /// Requirement 6(d): A 6-packet loss burst (`delta == 6`, 15 ms) must invoke Opus PLC instead
-    /// of dropping silently, while larger jumps (`delta > 8`, > 20 ms) resync cleanly without
-    /// a PLC flood.
+    /// Requirement 6(d) + ear-audit #2: A 6-packet (`delta == 6`, 15 ms) and 8-packet
+    /// (`delta == 8`, 20 ms) loss burst must invoke Opus PLC instead of dropping silently, capped
+    /// at `MAX_PLC_FRAMES = 5` (`12.5 ms`) to stay clear of Apple AudioToolbox's `loss_count == 5`
+    /// MDCT noise-fill cliff, while larger jumps (`delta > 8`) resync cleanly without PLC flood.
     #[test]
     fn six_packet_loss_burst_invokes_plc_and_large_jump_resyncs() {
         let playout = AudioPlayoutBuffer::new();
@@ -1187,10 +1470,11 @@ mod tests {
         let mut out_cb = vec![0.0f32; 128 * 2];
 
         // First adapt the jitter buffer via a realistic 25 ms Wi-Fi stall at t = 0.25 s
-        // (seq 100..110), let it stabilize until t = 4.0 s (seq 1600), then drop 6 consecutive
-        // packets (seq 1600..1606 -> delta == 6) and later 9 consecutive packets (seq 1900..1909
-        // -> delta == 9 > MAX_PLC_GAP).
-        const TOTAL_PKTS: u32 = 2_100;
+        // (seq 100..110), let it stabilize until t = 6.0 s (seq 2400), then test:
+        // - 6-packet loss burst (seq 2400..2406 -> delta == 6 -> 5 PLC frames)
+        // - 8-packet loss burst (seq 2800..2808 -> delta == 8 -> 5 PLC frames, <= 5 cap!)
+        // - 9-packet loss jump  (seq 3200..3209 -> delta == 9 > MAX_PLC_GAP -> 0 PLC frames)
+        const TOTAL_PKTS: u32 = 3_400;
         let mut arrival_times_us = Vec::with_capacity(TOTAL_PKTS as usize);
         let mut prev_arr_us = 0u64;
         for seq in 0..TOTAL_PKTS {
@@ -1213,30 +1497,38 @@ mod tests {
         let mut prev_l: f32 = 0.0;
         let mut max_step_around_plc: f32 = 0.0;
         let mut underruns_before_loss: Option<u64> = None;
+        let mut plc_after_delta6: Option<u64> = None;
+        let mut plc_after_delta8: Option<u64> = None;
 
         while seq < TOTAL_PKTS {
             let next_pkt_us = arrival_times_us[seq as usize];
             let next_cb_us = (cb_idx * 128 * 1_000_000) / u64::from(AUDIO_SAMPLE_RATE);
             if next_pkt_us <= next_cb_us {
                 let n = encode_sine_frame(&mut enc, &mut sample_idx, &mut pcm_in, &mut pkt);
-                if seq == 1_550 {
+                if seq == 2_350 {
                     underruns_before_loss = Some(playout.stats().underruns);
                 }
-                let dropped_short = (1_600..1_606).contains(&seq);
-                let dropped_large = (1_900..1_909).contains(&seq);
-                if !dropped_short && !dropped_large {
+                let dropped_d6 = (2_400..2_406).contains(&seq);
+                let dropped_d8 = (2_800..2_808).contains(&seq);
+                let dropped_d9 = (3_200..3_209).contains(&seq);
+                if !dropped_d6 && !dropped_d8 && !dropped_d9 {
                     feeder.on_opus_packet_at(
                         seq,
                         &pkt[..n],
                         t0 + Duration::from_micros(next_pkt_us),
                     );
                 }
+                if seq == 2_410 {
+                    plc_after_delta6 = Some(playout.stats().plc_frames);
+                } else if seq == 2_812 {
+                    plc_after_delta8 = Some(playout.stats().plc_frames);
+                }
                 seq += 1;
             } else {
                 playout.read_interleaved_rt(&mut out_cb);
                 for f in 0..128 {
                     let l = out_cb[f * 2];
-                    if (1_550..1_850).contains(&seq) {
+                    if (2_350..2_750).contains(&seq) {
                         max_step_around_plc = max_step_around_plc.max((l - prev_l).abs());
                     }
                     prev_l = l;
@@ -1248,12 +1540,23 @@ mod tests {
         let st = playout.stats();
         let u_before = underruns_before_loss.expect("pre-loss checkpoint reached");
         assert_eq!(
-            st.plc_frames, 6,
-            "expected exactly 6 PLC frames for delta==6 and 0 for delta==9 resync: stats={st:?}"
+            plc_after_delta6,
+            Some(MAX_PLC_FRAMES as u64),
+            "delta==6 must invoke PLC capped at MAX_PLC_FRAMES={MAX_PLC_FRAMES}"
+        );
+        assert_eq!(
+            plc_after_delta8,
+            Some((MAX_PLC_FRAMES * 2) as u64),
+            "delta==8 must synthesize <= {MAX_PLC_FRAMES} PLC frames (avoiding macOS PLC #6 cliff)"
+        );
+        assert_eq!(
+            st.plc_frames,
+            (MAX_PLC_FRAMES * 2) as u64,
+            "delta==9 (> MAX_PLC_GAP) must resync with 0 additional PLC frames: stats={st:?}"
         );
         assert_eq!(
             st.underruns, u_before,
-            "adapted Wi-Fi ring should ride through 6-packet PLC burst with 0 new underruns: stats={st:?}"
+            "adapted Wi-Fi ring should ride through 6- and 8-packet PLC bursts with 0 new underruns: stats={st:?}"
         );
         assert!(
             max_step_around_plc < 0.06,
@@ -1532,6 +1835,182 @@ mod tests {
             feeder_c.peak_late_us >= 24_500.0,
             "multi-step stall failed to accumulate full ~25 ms excess: peak={}",
             feeder_c.peak_late_us
+        );
+    }
+
+    /// Counterfactual tests for all 4 `ear-audit` (#19 / #22) DSP refinements:
+    /// (a) Opposite-phase `+0.9 -> -0.9` hard overflow trim uses true fixed-anchor linear
+    ///     crossfade (`max_step <= 0.035`, vs old recursive-IIR `0.1427`);
+    /// (b) Mute -> unmute across realistic 25 ms remote-host RTT causes 0 fake underruns and
+    ///     0 target ratchet (D-lat-4);
+    /// (c) Hitting `!can_read` with `cur_avail == 1` and nonzero `frac` resets `frac = 0.0`
+    ///     instead of stranding the frame;
+    /// (d) 4-point Catmull-Rom cubic Hermite preserves 10 kHz treble (`>= 0.94` vs 2-point
+    ///     linear's `0.79`) both standalone and inside active `read_interleaved_rt` resampling.
+    #[test]
+    fn dsp_audit_fixes_linear_crossfade_mute_rtt_stranded_frame_and_catmull_rom() {
+        let mut out = vec![0.0f32; 128 * 2];
+
+        // (a) Opposite-phase +0.9 -> -0.9 overflow trim: true 64-frame linear crossfade has
+        // constant step 1.8 / 64 = 0.028125 (<= 0.035; old recursive IIR hit 0.1427!).
+        let xfade_buf = AudioPlayoutBuffer::new();
+        let pos_block = vec![0.9f32; AUDIO_FRAME_FLOATS];
+        let neg_block = vec![-0.9f32; AUDIO_FRAME_FLOATS];
+        for _ in 0..4 {
+            xfade_buf.push_interleaved(&pos_block);
+        }
+        // Play past the initial 64-frame startup fade so output settles solidly at +0.9.
+        xfade_buf.read_interleaved_rt(&mut out);
+        assert!((out[127 * 2] - 0.9).abs() < 1e-4);
+        let mut prev = out[127 * 2];
+
+        // Push a large -0.9 backlog exceeding `trim_threshold` so hard overflow trim fires.
+        for _ in 0..25 {
+            xfade_buf.push_interleaved(&neg_block);
+        }
+        xfade_buf.read_interleaved_rt(&mut out);
+        assert_eq!(xfade_buf.stats().overflow_trims, 1);
+        let mut max_step = 0.0f32;
+        for f in 0..128 {
+            let s = out[f * 2];
+            max_step = max_step.max((s - prev).abs());
+            prev = s;
+        }
+        assert!(
+            max_step <= 0.035,
+            "opposite-phase +0.9->-0.9 crossfade step {max_step:.4} exceeded linear 0.035 bound (recursive IIR regression?)"
+        );
+        assert!((out[127 * 2] - (-0.9)).abs() < 1e-4);
+
+        // (b) Mute -> unmute RTT: 10 empty callbacks (~26.7 ms RTT) after `set_muted(false)` must
+        // record 0 underruns and 0 target ratchet, then re-prime cleanly on arriving packets.
+        let mute_buf = AudioPlayoutBuffer::new();
+        let sig_block = vec![0.5f32; AUDIO_FRAME_FLOATS];
+        for _ in 0..4 {
+            mute_buf.push_interleaved(&sig_block);
+        }
+        mute_buf.read_interleaved_rt(&mut out);
+        let target_before = mute_buf.stats().target_frames;
+        mute_buf.set_muted(true);
+        for _ in 0..8 {
+            mute_buf.read_interleaved_rt(&mut out);
+        }
+        mute_buf.set_muted(false);
+        // Simulate ~26.7 ms remote-host unmute RTT before Opus packets resume arriving.
+        for _ in 0..10 {
+            mute_buf.read_interleaved_rt(&mut out);
+        }
+        assert_eq!(
+            mute_buf.stats().underruns,
+            0,
+            "unmute RTT caused fake underruns: {:?}",
+            mute_buf.stats()
+        );
+        assert_eq!(
+            mute_buf.stats().target_frames,
+            target_before,
+            "unmute RTT ratcheted target_frames (violates D-lat-4)"
+        );
+        // Resume packets arriving -> re-primes cleanly without clicks.
+        prev = out[127 * 2];
+        for _ in 0..4 {
+            mute_buf.push_interleaved(&sig_block);
+        }
+        mute_buf.read_interleaved_rt(&mut out);
+        let mut resume_peak = 0.0f32;
+        let mut resume_step = 0.0f32;
+        for f in 0..128 {
+            let s = out[f * 2];
+            resume_peak = resume_peak.max(s.abs());
+            resume_step = resume_step.max((s - prev).abs());
+            prev = s;
+        }
+        assert!(resume_peak > 0.3, "unmute failed to resume audio");
+        assert!(
+            resume_step < 0.06,
+            "unmute resume click step {resume_step:.4}"
+        );
+
+        // (c) Stranded 1-frame + nonzero `frac` reset on `!can_read`:
+        let strand = AudioPlayoutBuffer::new();
+        let exact_n = MAX_TARGET_FILL_FRAMES as usize;
+        strand.push_interleaved(&vec![0.3f32; exact_n * 2]);
+        strand.read_interleaved_rt(&mut vec![0.0f32; exact_n * 2]);
+        // Push 1 frame and inject nonzero `frac = 0.5` so `!can_read` triggers with `cur_avail == 1`.
+        strand.push_interleaved(&[0.5f32, 0.5f32]);
+        strand.read_frac_q16.store(32_768, Ordering::Relaxed);
+        assert_eq!(strand.stats().queued_frames, 1);
+        strand.read_interleaved_rt(&mut out);
+        assert_eq!(
+            strand.read_frac_q16.load(Ordering::Relaxed),
+            0,
+            "frac must reset to 0.0 on !can_read even when cur_avail == 1"
+        );
+        // Once 2 packets arrive, playback resumes cleanly with that frame included (not stranded).
+        strand.push_interleaved(&sig_block);
+        strand.push_interleaved(&sig_block);
+        let u_before_unstrand = strand.stats().underruns;
+        strand.read_interleaved_rt(&mut out);
+        assert_eq!(strand.stats().underruns, u_before_unstrand);
+
+        // (d) 4-point Catmull-Rom cubic Hermite 10 kHz treble preservation:
+        // At 10 kHz / 48 kHz and t = 0.5, 2-point linear attenuates by cos(pi*10/48) = 0.793 (-2.0 dB),
+        // whereas Catmull-Rom achieves ~0.955 (-0.4 dB).
+        let omega = 2.0 * std::f32::consts::PI * 10_000.0 / (AUDIO_SAMPLE_RATE as f32);
+        let sample_at = |x: f32| (omega * x).sin();
+        let y_cr = catmull_rom(
+            sample_at(-1.0),
+            sample_at(0.0),
+            sample_at(1.0),
+            sample_at(2.0),
+            0.5,
+        );
+        let y_exact = sample_at(0.5);
+        let ratio = (y_cr / y_exact).abs();
+        assert!(
+            ratio > 0.94,
+            "Catmull-Rom 10 kHz response ratio {ratio:.4} too low (expected >0.94 vs linear 0.793)"
+        );
+
+        // Also exercise live Catmull-Rom resampling inside `read_interleaved_rt` on a 10 kHz sine:
+        let cr_buf = AudioPlayoutBuffer::new();
+        let total_in = 1600usize;
+        let mut sine_in = vec![0.0f32; total_in * 2];
+        for i in 0..total_in {
+            let s = (omega * (i as f32)).sin();
+            sine_in[i * 2] = s;
+            sine_in[i * 2 + 1] = s;
+        }
+        // Prime cleanly with first 336 frames, then raise target by +600 frames to engage active
+        // `-0.2%` resampling (`step = 0.998`), and verify peak amplitude around `t ≈ 0.5` stays >= 0.94!
+        cr_buf.push_interleaved(&sine_in[..336 * 2]);
+        cr_buf.read_interleaved_rt(&mut out);
+        cr_buf.set_jitter_floor_frames(1200);
+        cr_buf.push_interleaved(&sine_in[336 * 2..]);
+        let mut min_cb_peak = f32::MAX;
+        let mut saw_active_frac = false;
+        for _ in 0..8 {
+            cr_buf.read_interleaved_rt(&mut out);
+            let f_q16 = cr_buf.read_frac_q16.load(Ordering::Relaxed);
+            if cr_buf.resampling_active.load(Ordering::Relaxed)
+                && (16_384..=49_152).contains(&f_q16)
+            {
+                saw_active_frac = true;
+                let pk = out
+                    .iter()
+                    .step_by(2)
+                    .map(|x| x.abs())
+                    .fold(0.0f32, f32::max);
+                min_cb_peak = min_cb_peak.min(pk);
+            }
+        }
+        assert!(
+            saw_active_frac,
+            "live Catmull-Rom test did not reach mid-sample active resampling phase"
+        );
+        assert!(
+            min_cb_peak >= 0.93,
+            "active 10 kHz resampling peak dropped to {min_cb_peak:.4} (expected >= 0.93 with Catmull-Rom)"
         );
     }
 }
