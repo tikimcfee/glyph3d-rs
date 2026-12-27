@@ -11,7 +11,7 @@
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -57,15 +57,19 @@ fn spawn_test_tone_capture(
 fn spawn_system_audio_capture(
     tx: mpsc::SyncSender<[f32; AUDIO_FRAME_FLOATS]>,
     stop: Arc<AtomicBool>,
+    capture_drops: Arc<AtomicU64>,
 ) -> Result<Box<dyn AudioCaptureHandle>, String> {
     #[cfg(target_os = "linux")]
     {
         Ok(Box::new(crate::linux::spawn_pipewire_audio_capture(
-            tx, stop,
+            tx,
+            stop,
+            capture_drops,
         )?))
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = capture_drops;
         // Phase 3 wires ScreenCaptureKit audio capture on macOS; fall back cleanly to synthetic
         // tone on non-Linux hosts in the interim.
         spawn_test_tone_capture(tx, stop)
@@ -175,11 +179,12 @@ pub fn run_rt_audio_worker(
         .map_err(|e| format!("spawn rt data reader: {e}"))?;
 
     let (pcm_tx, pcm_rx) = mpsc::sync_channel::<[f32; AUDIO_FRAME_FLOATS]>(16);
+    let capture_drops = Arc::new(AtomicU64::new(0));
 
     let capture_handle: Box<dyn AudioCaptureHandle> = if test_tone {
         spawn_test_tone_capture(pcm_tx, Arc::clone(&stop))?
     } else {
-        spawn_system_audio_capture(pcm_tx, Arc::clone(&stop))?
+        spawn_system_audio_capture(pcm_tx, Arc::clone(&stop), Arc::clone(&capture_drops))?
     };
 
     log::info!(
@@ -236,7 +241,15 @@ pub fn run_rt_audio_worker(
     }
     let _ = ctrl_join.join();
     let _ = data_join.join();
-    log::info!("g3d-desk rt: session ended cleanly after {packets_sent} packets (caller={caller})");
+    let drops = capture_drops.load(Ordering::Relaxed);
+    if drops > 0 {
+        log::warn!(
+            "g3d-desk rt: audio capture channel dropped {drops} PCM frames (caller={caller})"
+        );
+    }
+    log::info!(
+        "g3d-desk rt: session ended cleanly after {packets_sent} packets (capture_drops={drops}, caller={caller})"
+    );
     Ok(())
 }
 
@@ -273,6 +286,101 @@ fn generate_test_tone(tx: mpsc::SyncSender<[f32; AUDIO_FRAME_FLOATS]>, stop: Arc
     }
 }
 
+/// Stereo frames pulled per simulated silent-drain callback (matches 128-frame CoreAudio/PipeWire
+/// hardware quantum at 48 kHz = `2.666667 ms`).
+const SILENT_DRAIN_CALLBACK_FRAMES: usize = 128;
+
+/// Exact monotonic offset from stream start for audio callback `callback_index`
+/// (`callback_index * frames_per_callback` samples at `sample_rate_hz`).
+///
+/// Computing from a fixed anchor via exact integer division avoids both the cumulative `+0.333 us`
+/// rounding drift of `+2_667 us` steps and scheduler wake-jitter accumulation that otherwise slow
+/// simulated playback below 48 kHz and fabricate overflow trims.
+fn monotonic_callback_offset(
+    callback_index: u64,
+    frames_per_callback: u32,
+    sample_rate_hz: u32,
+) -> Duration {
+    debug_assert!(sample_rate_hz > 0, "sample_rate_hz must be non-zero");
+    let total_nanos =
+        u128::from(callback_index) * u128::from(frames_per_callback) * 1_000_000_000u128
+            / u128::from(sample_rate_hz.max(1));
+    let secs = (total_nanos / 1_000_000_000u128) as u64;
+    let subsec_nanos = (total_nanos % 1_000_000_000u128) as u32;
+    Duration::new(secs, subsec_nanos)
+}
+
+/// Dedicated silent-drain consumer thread for `g3d-desk audio-test --no-play`.
+///
+/// Runs independently of the socket-receive loop so network stalls genuinely drain the playout
+/// ring (exposing real underruns instead of pausing the consumer), paced against an exact 48 kHz
+/// monotonic schedule from the first packet's arrival.
+struct SilentDrainHandle {
+    stop: Arc<AtomicBool>,
+    start_tx: Option<mpsc::SyncSender<Instant>>,
+    join: thread::JoinHandle<f32>,
+}
+
+impl SilentDrainHandle {
+    fn spawn(playout: Arc<AudioPlayoutBuffer>, stop: Arc<AtomicBool>) -> Result<Self, String> {
+        let (start_tx, start_rx) = mpsc::sync_channel::<Instant>(1);
+        let thread_stop = Arc::clone(&stop);
+        let join = thread::Builder::new()
+            .name("g3d-desk-audio-drain".to_owned())
+            .spawn(move || {
+                boost_audio_thread_qos();
+                let Ok(drain_start) = start_rx.recv() else {
+                    return 0.0;
+                };
+                let mut drain_scratch = [0.0f32; SILENT_DRAIN_CALLBACK_FRAMES * 2];
+                let mut peak_abs: f32 = 0.0;
+                let mut callback_index: u64 = 1;
+                while !thread_stop.load(Ordering::Acquire) {
+                    let target_at = drain_start
+                        + monotonic_callback_offset(
+                            callback_index,
+                            SILENT_DRAIN_CALLBACK_FRAMES as u32,
+                            AUDIO_SAMPLE_RATE,
+                        );
+                    let now = Instant::now();
+                    if target_at > now {
+                        thread::sleep(target_at - now);
+                    }
+                    if thread_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    playout.read_interleaved_rt(&mut drain_scratch);
+                    for &sample in &drain_scratch {
+                        let abs = sample.abs();
+                        if abs > peak_abs {
+                            peak_abs = abs;
+                        }
+                    }
+                    callback_index += 1;
+                }
+                peak_abs
+            })
+            .map_err(|e| format!("spawn audio-test silent-drain thread: {e}"))?;
+        Ok(Self {
+            stop,
+            start_tx: Some(start_tx),
+            join,
+        })
+    }
+
+    fn notify_first_packet(&mut self) {
+        if let Some(tx) = self.start_tx.take() {
+            let _ = tx.send(Instant::now());
+        }
+    }
+
+    fn stop_and_join(mut self) -> f32 {
+        self.stop.store(true, Ordering::Release);
+        drop(self.start_tx.take());
+        self.join.join().unwrap_or(0.0)
+    }
+}
+
 /// Built-in `g3d-desk audio-test <host>` diagnostic measuring real RTT, inter-arrival jitter,
 /// Opus packet loss / PLC count, underruns, actual mean ring depth, and measured OS device output
 /// latency over `stage.desk.rt/v1`.
@@ -298,6 +406,7 @@ pub fn run_audio_test_client(
 
     let playout = AudioPlayoutBuffer::new();
     let mut feeder = AudioJitterFeeder::new(Arc::clone(&playout))?;
+    let stop = Arc::new(AtomicBool::new(false));
     let audio_out = if play_audio {
         Some(AudioOutputStream::start(
             Arc::clone(&playout),
@@ -306,13 +415,20 @@ pub fn run_audio_test_client(
     } else {
         None
     };
+    let mut silent_drain = if !play_audio {
+        Some(SilentDrainHandle::spawn(
+            Arc::clone(&playout),
+            Arc::clone(&stop),
+        )?)
+    } else {
+        None
+    };
 
     let start = Instant::now();
-    let stop = Arc::new(AtomicBool::new(false));
 
     // Send 10 Hz `ClockPing` datagrams while the test runs.
     let ping_stop = Arc::clone(&stop);
-    let ping_thread = thread::Builder::new()
+    let ping_thread = match thread::Builder::new()
         .name("g3d-desk-audio-ping".to_owned())
         .spawn(move || {
             let mut ping_id: u32 = 1;
@@ -330,8 +446,15 @@ pub fn run_audio_test_client(
                 ping_id = ping_id.wrapping_add(1);
                 thread::sleep(Duration::from_millis(100));
             }
-        })
-        .map_err(|e| format!("spawn audio-test ping thread: {e}"))?;
+        }) {
+        Ok(handle) => handle,
+        Err(e) => {
+            if let Some(drain) = silent_drain {
+                let _ = drain.stop_and_join();
+            }
+            return Err(format!("spawn audio-test ping thread: {e}"));
+        }
+    };
 
     let mut rx_packets: u64 = 0;
     let mut rx_bytes: u64 = 0;
@@ -345,26 +468,8 @@ pub fn run_audio_test_client(
     let mut prev_transit_us: Option<i64> = None;
     let mut jitter_us: f64 = 0.0;
     let mut rtts_us: Vec<u64> = Vec::new();
-    let mut drain_scratch = vec![0.0f32; 128 * 2];
-    let mut next_silent_drain: Option<Instant> = None;
-    let mut peak_abs: f32 = 0.0;
 
     while start.elapsed() < duration {
-        if !play_audio {
-            if let Some(ref mut next_at) = next_silent_drain {
-                let now = Instant::now();
-                if now >= *next_at {
-                    playout.read_interleaved_rt(&mut drain_scratch);
-                    for &s in &drain_scratch {
-                        let a = s.abs();
-                        if a > peak_abs {
-                            peak_abs = a;
-                        }
-                    }
-                    *next_at = now + Duration::from_micros(2_667);
-                }
-            }
-        }
         match read_data_frame(&mut data_reader) {
             Ok(DataFrame::Datagram(bytes)) => {
                 let Ok(dgram) = DeskRtDatagram::from_bytes(&bytes) else {
@@ -410,8 +515,8 @@ pub fn run_audio_test_client(
                         prev_transit_us = Some(transit);
 
                         feeder.on_opus_packet(seq, &payload);
-                        if !play_audio && next_silent_drain.is_none() {
-                            next_silent_drain = Some(Instant::now() + Duration::from_micros(2_667));
+                        if let Some(ref mut drain) = silent_drain {
+                            drain.notify_first_packet();
                         }
                     }
                     DeskRtDatagram::ClockPong { t0_us, .. } => {
@@ -437,6 +542,7 @@ pub fn run_audio_test_client(
     drop(audio_out);
 
     stop.store(true, Ordering::Release);
+    let peak_abs = silent_drain.map_or(0.0, SilentDrainHandle::stop_and_join);
     let _ = write_ctrl_msg(&mut ctrl_stream, &PairedControlMsg::Close);
     let _ = ctrl_stream.shutdown(Shutdown::Both);
     let _ = data_reader.shutdown(Shutdown::Both);
@@ -457,8 +563,12 @@ pub fn run_audio_test_client(
     let rtt_p50 = pct_of(&rtts_us, 0.50);
     let rtt_p95 = pct_of(&rtts_us, 0.95);
     let rtt_max = pct_of(&rtts_us, 1.00);
+    let tx_p50 = pct_of(&tx_gaps_us, 0.50);
+    let tx_p95 = pct_of(&tx_gaps_us, 0.95);
     let tx_p99 = pct_of(&tx_gaps_us, 0.99);
     let tx_max = pct_of(&tx_gaps_us, 1.00);
+    let rx_p50 = pct_of(&rx_gaps_us, 0.50);
+    let rx_p95 = pct_of(&rx_gaps_us, 0.95);
     let rx_p99 = pct_of(&rx_gaps_us, 0.99);
     let rx_max = pct_of(&rx_gaps_us, 1.00);
     let one_way_ms = rtt_p50 * 0.5;
@@ -485,22 +595,115 @@ pub fn run_audio_test_client(
         "g3d-desk audio-test {host} ({elapsed_s:.1} s, 2.5 ms stereo 48 kHz Opus, play={play_audio}):"
     );
     println!(
-        "  packets: {rx_packets} rx (gaps={seq_gaps}, plc={}, ooo={out_of_order}, avg={avg_bytes:.1} B, {kbps:.1} kbps)",
-        stats.plc_frames
+        "  packets: {rx_packets} rx (gaps={seq_gaps}, plc={}, ooo={out_of_order}, dropped={}, avg={avg_bytes:.1} B, {kbps:.1} kbps)",
+        stats.plc_frames,
+        stats.packets_dropped,
     );
     println!(
         "  rtt_ms:  p50={rtt_p50:.2}  p95={rtt_p95:.2}  max={rtt_max:.2}  (one_way≈{one_way_ms:.2} ms, pongs={})",
         rtts_us.len()
     );
     println!(
-        "  jitter:  {:.2} ms  |  mean_ring: {mean_ring_ms:.1} ms (target {target_buf_ms:.1} ms)  |  out_dev: {out_dev_ms:.2} ms  |  underruns: {}  |  trims: {}  |  peak: {peak_dbfs:.1} dBFS",
+        "  jitter:  {:.2} ms  |  mean_ring: {mean_ring_ms:.1} ms  |  target: {target_buf_ms:.1} ms  |  out_dev: {out_dev_ms:.2} ms  |  underruns: {}  |  trims: {}  |  peak: {peak_dbfs:.1} dBFS",
         jitter_us / 1000.0,
         stats.underruns,
         stats.overflow_trims,
     );
-    println!("  gaps_ms: tx(p99={tx_p99:.2} max={tx_max:.2})  rx(p99={rx_p99:.2} max={rx_max:.2})");
+    println!(
+        "  gaps_ms: tx(p50={tx_p50:.2} p95={tx_p95:.2} p99={tx_p99:.2} max={tx_max:.2})  rx(p50={rx_p50:.2} p95={rx_p95:.2} p99={rx_p99:.2} max={rx_max:.2})"
+    );
     println!(
         "  measured glass-to-ear latency: ~{total_glass_to_ear:.1} ms ({capture_pkt_ms:.2} ms cap/pkt + 2.50 ms Opus + {one_way_ms:.2} ms net + {mean_ring_ms:.1} ms ring + {out_dev_ms:.2} ms DAC)"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monotonic_callback_offset_has_zero_cumulative_drift_at_48khz() {
+        let frames = SILENT_DRAIN_CALLBACK_FRAMES as u32;
+        assert_eq!(
+            monotonic_callback_offset(0, frames, AUDIO_SAMPLE_RATE),
+            Duration::ZERO
+        );
+        // 3 * 128 = 384 samples = 8.000 ms exact at 48 kHz.
+        assert_eq!(
+            monotonic_callback_offset(3, frames, AUDIO_SAMPLE_RATE),
+            Duration::from_millis(8)
+        );
+        // 375 * 128 = 48_000 samples = 1.000000000 s exact at 48 kHz.
+        assert_eq!(
+            monotonic_callback_offset(375, frames, AUDIO_SAMPLE_RATE),
+            Duration::from_secs(1)
+        );
+        // 37_500 * 128 = 4_800_000 samples = 100.000000000 s exact at 48 kHz.
+        assert_eq!(
+            monotonic_callback_offset(37_500, frames, AUDIO_SAMPLE_RATE),
+            Duration::from_secs(100)
+        );
+
+        // Verify strict monotonicity and zero cumulative drift across 10,000 callbacks:
+        // every step is 2_666_666 ns or 2_666_667 ns, and total elapsed at 10,000 callbacks
+        // matches the exact rational 1_280_000 / 48_000 s to within 1 ns (vs >3.3 ms drift from
+        // naive +2_667 us accumulation).
+        let mut prev = Duration::ZERO;
+        for callback_index in 1..=10_000u64 {
+            let offset = monotonic_callback_offset(callback_index, frames, AUDIO_SAMPLE_RATE);
+            let step_ns = offset
+                .checked_sub(prev)
+                .expect("callback offsets must be strictly increasing")
+                .as_nanos();
+            assert!(
+                step_ns == 2_666_666 || step_ns == 2_666_667,
+                "unexpected step at callback {callback_index}: {step_ns} ns"
+            );
+            prev = offset;
+        }
+        assert_eq!(prev, Duration::new(26, 666_666_666));
+        let implied_rate_hz = (10_000.0 * f64::from(frames)) / prev.as_secs_f64();
+        assert!(
+            (implied_rate_hz - f64::from(AUDIO_SAMPLE_RATE)).abs() < 1e-4,
+            "implied sample rate {implied_rate_hz} Hz drifted from {AUDIO_SAMPLE_RATE} Hz"
+        );
+    }
+
+    #[test]
+    fn silent_drain_handle_stops_cleanly_without_first_packet() {
+        let playout = AudioPlayoutBuffer::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let drain = SilentDrainHandle::spawn(playout, stop).expect("spawn silent drain");
+        let peak_abs = drain.stop_and_join();
+        assert_eq!(peak_abs, 0.0);
+    }
+
+    #[test]
+    fn silent_drain_handle_drains_independently_and_reports_peak() {
+        let playout = AudioPlayoutBuffer::new();
+        let block = [0.5f32; AUDIO_FRAME_FLOATS];
+        for _ in 0..8 {
+            playout.push_interleaved(&block);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut drain =
+            SilentDrainHandle::spawn(Arc::clone(&playout), stop).expect("spawn silent drain");
+        drain.notify_first_packet();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while playout.stats().frames_played == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "silent drain thread did not consume frames before deadline"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        let peak_abs = drain.stop_and_join();
+        assert!(
+            peak_abs > 0.4,
+            "expected drained peak_abs > 0.4 from 0.5 amplitude block, got {peak_abs}"
+        );
+    }
 }

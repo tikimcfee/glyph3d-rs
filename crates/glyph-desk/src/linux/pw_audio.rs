@@ -5,7 +5,7 @@
 //! seamlessly. Uses `AtomicUsize` for channel count (zero RT_PROCESS data race, D4) and fixed
 //! inline `[f32; AUDIO_FRAME_FLOATS]` buffers (zero heap allocation in the RT audio callback).
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -43,21 +43,41 @@ struct CaptureState {
     stop: Arc<AtomicBool>,
     /// Shared atomically between mainloop `param_changed` and RT `process` (fixes D4 data race).
     channels: Arc<AtomicUsize>,
+    /// RT-safe count of captured 2.5 ms PCM frames dropped when the encoder channel is full.
+    dropped_frames: Arc<AtomicU64>,
+}
+
+/// Non-blocking RT-safe handoff from PipeWire's audio callback into the Opus encoder channel.
+///
+/// Increments `dropped_frames` (`Ordering::Relaxed`) on `Full` so capture backpressure is never
+/// silently lost, while ignoring `Disconnected` during normal teardown.
+fn try_send_pcm_frame(
+    tx: &mpsc::SyncSender<[f32; AUDIO_FRAME_FLOATS]>,
+    frame: [f32; AUDIO_FRAME_FLOATS],
+    dropped_frames: &AtomicU64,
+) {
+    if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(frame) {
+        dropped_frames.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Start low-latency PipeWire sink-monitor capture streaming exact 2.5 ms (`240` interleaved `f32`)
 /// fixed-size chunks into `tx`. Never allocates or blocks in PipeWire's RT audio callback.
+///
+/// Increments `dropped_frames` with `Ordering::Relaxed` whenever `tx` is full and a frame must be
+/// discarded to keep PipeWire's real-time callback non-blocking.
 ///
 /// # Errors
 /// Returns an error if the PipeWire audio daemon cannot be connected.
 pub fn spawn_pipewire_audio_capture(
     tx: mpsc::SyncSender<[f32; AUDIO_FRAME_FLOATS]>,
     stop: Arc<AtomicBool>,
+    dropped_frames: Arc<AtomicU64>,
 ) -> Result<PwAudioCaptureHandle, String> {
     let inner = PwAudioThreadHandle::spawn(
         "g3d-desk-pw-audio",
         Duration::from_secs(3),
-        move |quit_rx, ready_tx| run_pw_audio_capture(tx, stop, quit_rx, ready_tx),
+        move |quit_rx, ready_tx| run_pw_audio_capture(tx, stop, dropped_frames, quit_rx, ready_tx),
     )?;
     Ok(PwAudioCaptureHandle { inner })
 }
@@ -65,6 +85,7 @@ pub fn spawn_pipewire_audio_capture(
 fn run_pw_audio_capture(
     tx: mpsc::SyncSender<[f32; AUDIO_FRAME_FLOATS]>,
     stop: Arc<AtomicBool>,
+    dropped_frames: Arc<AtomicU64>,
     quit_rx: pw::channel::Receiver<()>,
     ready_tx: &mpsc::SyncSender<Result<(), String>>,
 ) -> Result<(), String> {
@@ -100,6 +121,7 @@ fn run_pw_audio_capture(
         acc_len: 0,
         stop,
         channels: channels_atomic,
+        dropped_frames,
     };
 
     let _listener = stream
@@ -177,6 +199,7 @@ fn run_pw_audio_capture(
                     // Drop oldest frame if somehow overflowing (never grow heap!).
                     st.acc.copy_within(AUDIO_FRAME_FLOATS..st.acc_len, 0);
                     st.acc_len -= AUDIO_FRAME_FLOATS;
+                    st.dropped_frames.fetch_add(1, Ordering::Relaxed);
                 }
                 st.acc[st.acc_len] = l;
                 st.acc[st.acc_len + 1] = r;
@@ -188,7 +211,7 @@ fn run_pw_audio_capture(
                     st.acc.copy_within(AUDIO_FRAME_FLOATS..st.acc_len, 0);
                     st.acc_len -= AUDIO_FRAME_FLOATS;
                     // Non-blocking send so we NEVER stall PipeWire's RT audio thread.
-                    let _ = st.tx.try_send(frame);
+                    try_send_pcm_frame(&st.tx, frame, &st.dropped_frames);
                 }
             }
         })
@@ -213,4 +236,32 @@ fn run_pw_audio_capture(
     let _ = ready_tx.send(Ok(()));
     mainloop.run();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_send_pcm_frame_counts_full_channel_drops_and_ignores_disconnect() {
+        let (tx, rx) = mpsc::sync_channel::<[f32; AUDIO_FRAME_FLOATS]>(2);
+        let dropped = AtomicU64::new(0);
+        let frame = [0.25f32; AUDIO_FRAME_FLOATS];
+
+        // First two sends fit in the bounded channel with zero drops.
+        try_send_pcm_frame(&tx, frame, &dropped);
+        try_send_pcm_frame(&tx, frame, &dropped);
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+
+        // Next three sends overflow the full channel and increment the drop counter.
+        try_send_pcm_frame(&tx, frame, &dropped);
+        try_send_pcm_frame(&tx, frame, &dropped);
+        try_send_pcm_frame(&tx, frame, &dropped);
+        assert_eq!(dropped.load(Ordering::Relaxed), 3);
+
+        // Once the receiver disconnects on shutdown, sends must not be miscounted as drops.
+        drop(rx);
+        try_send_pcm_frame(&tx, frame, &dropped);
+        assert_eq!(dropped.load(Ordering::Relaxed), 3);
+    }
 }

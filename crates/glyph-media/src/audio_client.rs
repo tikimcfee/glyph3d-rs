@@ -8,7 +8,7 @@
 use std::os::unix::net::UnixStream;
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_dp_wire::{read_data_frame, DataFrame};
 
@@ -21,6 +21,88 @@ use crate::transport::SplitStreamCtl;
 use crate::wire::{write_ctrl_msg, DeskRtDatagram, PairedControlMsg};
 
 const AUDIO_CTRL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const PLAYOUT_DIAG_INTERVAL: Duration = Duration::from_secs(10);
+
+fn frames_to_ms(frames: u32) -> f64 {
+    f64::from(frames) / (f64::from(AUDIO_SAMPLE_RATE) / 1000.0)
+}
+
+/// Concise session-close playout summary for Stage logs.
+fn format_playout_close_summary(host: &str, stats: &AudioPlayoutStats) -> String {
+    let mean_ring_ms = frames_to_ms(stats.mean_queued_frames);
+    let target_ms = frames_to_ms(stats.target_frames);
+    format!(
+        "glyph-media: desk audio closed for '{host}' (frames_played={} underruns={} plc_frames={} overflow_trims={} packets_dropped={} mean_ring_ms={mean_ring_ms:.1} target_ms={target_ms:.1})",
+        stats.frames_played,
+        stats.underruns,
+        stats.plc_frames,
+        stats.overflow_trims,
+        stats.packets_dropped,
+    )
+}
+
+/// Format a periodic playout glitch delta line, returning `None` when none of the glitch counters
+/// increased so clean sessions emit zero extra log noise.
+fn format_playout_glitch_delta(
+    host: &str,
+    elapsed_s: f64,
+    prev: &AudioPlayoutStats,
+    current: &AudioPlayoutStats,
+) -> Option<String> {
+    let delta_underruns = current.underruns.saturating_sub(prev.underruns);
+    let delta_plc_frames = current.plc_frames.saturating_sub(prev.plc_frames);
+    let delta_overflow_trims = current.overflow_trims.saturating_sub(prev.overflow_trims);
+    let delta_packets_dropped = current.packets_dropped.saturating_sub(prev.packets_dropped);
+    if delta_underruns == 0
+        && delta_plc_frames == 0
+        && delta_overflow_trims == 0
+        && delta_packets_dropped == 0
+    {
+        return None;
+    }
+    let mean_ring_ms = frames_to_ms(current.mean_queued_frames);
+    let target_ms = frames_to_ms(current.target_frames);
+    Some(format!(
+        "glyph-media: desk audio '{host}' ({elapsed_s:.1}s delta): underruns=+{delta_underruns} ({}) plc_frames=+{delta_plc_frames} ({}) overflow_trims=+{delta_overflow_trims} ({}) packets_dropped=+{delta_packets_dropped} ({}) mean_ring_ms={mean_ring_ms:.1} target_ms={target_ms:.1}",
+        current.underruns,
+        current.plc_frames,
+        current.overflow_trims,
+        current.packets_dropped,
+    ))
+}
+
+/// Timer-free periodic playout glitch snapshot tracker piggybacked on incoming audio packets.
+#[derive(Clone, Copy, Debug)]
+struct PlayoutDeltaTracker {
+    last_check_at: Instant,
+    prev_stats: AudioPlayoutStats,
+}
+
+impl PlayoutDeltaTracker {
+    fn new(started_at: Instant, initial_stats: AudioPlayoutStats) -> Self {
+        Self {
+            last_check_at: started_at,
+            prev_stats: initial_stats,
+        }
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_check_at) >= PLAYOUT_DIAG_INTERVAL
+    }
+
+    fn poll(&mut self, host: &str, now: Instant, current: AudioPlayoutStats) -> Option<String> {
+        if !self.is_due(now) {
+            return None;
+        }
+        let elapsed_s = now
+            .saturating_duration_since(self.last_check_at)
+            .as_secs_f64();
+        let line = format_playout_glitch_delta(host, elapsed_s, &self.prev_stats, &current);
+        self.last_check_at = now;
+        self.prev_stats = current;
+        line
+    }
+}
 
 /// Live per-host real-time audio receiver (`stage.desk.rt/v1`, RFC 9221 QUIC datagrams).
 ///
@@ -116,15 +198,14 @@ impl DeskAudioClient {
                     return;
                 }
 
-                let _audio_out =
-                    match AudioOutputStream::start(Arc::clone(&bg_playout), &bg_app) {
-                        Ok(out) => out,
-                        Err(err) => {
-                            log::warn!("glyph-media: desk audio output init failed: {err}");
-                            bg_ctl.mark_closed_and_shutdown();
-                            return;
-                        }
-                    };
+                let audio_out = match AudioOutputStream::start(Arc::clone(&bg_playout), &bg_app) {
+                    Ok(out) => out,
+                    Err(err) => {
+                        log::warn!("glyph-media: desk audio output init failed: {err}");
+                        bg_ctl.mark_closed_and_shutdown();
+                        return;
+                    }
+                };
 
                 // Inform host of initial mute state.
                 if bg_playout.is_muted() {
@@ -162,13 +243,24 @@ impl DeskAudioClient {
                     "glyph-media: desk audio connected for '{bg_host}' (2.5 ms stereo Opus)"
                 );
 
+                let mut diag_tracker =
+                    PlayoutDeltaTracker::new(Instant::now(), bg_playout.stats());
+
                 while !bg_ctl.is_shutdown() {
                     match read_data_frame(&mut data_reader) {
                         Ok(DataFrame::Datagram(bytes)) => {
                             if let Ok(DeskRtDatagram::AudioOpus { seq, payload, .. }) =
                                 DeskRtDatagram::from_bytes(&bytes)
                             {
-                                feeder.on_opus_packet(seq, &payload);
+                                let now = Instant::now();
+                                feeder.on_opus_packet_at(seq, &payload, now);
+                                if diag_tracker.is_due(now) {
+                                    if let Some(line) =
+                                        diag_tracker.poll(&bg_host, now, bg_playout.stats())
+                                    {
+                                        log::info!("{line}");
+                                    }
+                                }
                             }
                         }
                         Ok(_) => {}
@@ -176,11 +268,15 @@ impl DeskAudioClient {
                     }
                 }
 
+                // Stop OS audio playback before tearing down sockets and snapshotting final stats
+                // so teardown cannot fabricate end-of-session underruns.
+                drop(audio_out);
                 bg_ctl.mark_closed_and_shutdown();
                 if let Some(j) = ctrl_join {
                     let _ = j.join();
                 }
-                log::info!("glyph-media: desk audio closed for '{bg_host}'");
+                let final_stats = bg_playout.stats();
+                log::info!("{}", format_playout_close_summary(&bg_host, &final_stats));
             })
             .map_err(|e| format!("spawn desk audio thread: {e}"))?;
 
@@ -229,5 +325,121 @@ impl Drop for DeskAudioClient {
     fn drop(&mut self) {
         let _ = self.ctrl_tx.try_send(PairedControlMsg::Close);
         self.ctl.request_shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playout_delta_tracker_silent_when_clean_and_emits_only_on_glitch_increases() {
+        let t0 = Instant::now();
+        let mut stats = AudioPlayoutStats {
+            mean_queued_frames: 336,
+            target_frames: 336,
+            ..AudioPlayoutStats::default()
+        };
+        let mut tracker = PlayoutDeltaTracker::new(t0, stats);
+
+        // Before the 10s interval elapses, even a glitch waits for the window boundary without
+        // advancing the snapshot baseline.
+        stats.underruns = 1;
+        let t_early = t0 + Duration::from_secs(9);
+        assert!(!tracker.is_due(t_early));
+        assert!(tracker.poll("host-a", t_early, stats).is_none());
+
+        // Clean window (no glitch increases even while frames_played advances) emits nothing.
+        stats.underruns = 0;
+        stats.frames_played = 480_000;
+        let t10 = t0 + Duration::from_secs(10);
+        assert!(tracker.is_due(t10));
+        assert!(tracker.poll("host-a", t10, stats).is_none());
+
+        // Underrun + PLC increase in the next 10s window emits a single delta line.
+        stats.underruns = 2;
+        stats.plc_frames = 3;
+        stats.mean_queued_frames = 480; // 10.0 ms
+        stats.target_frames = 576; // 12.0 ms
+        let t20 = t10 + Duration::from_secs(10);
+        let line = tracker
+            .poll("host-a", t20, stats)
+            .expect("expected delta line when underruns/plc_frames increased");
+        assert!(line.contains("host-a"), "missing host: {line}");
+        assert!(line.contains("10.0s delta"), "missing window: {line}");
+        assert!(
+            line.contains("underruns=+2 (2)"),
+            "missing underruns: {line}"
+        );
+        assert!(line.contains("plc_frames=+3 (3)"), "missing plc: {line}");
+        assert!(
+            line.contains("overflow_trims=+0 (0)"),
+            "missing trims: {line}"
+        );
+        assert!(
+            line.contains("packets_dropped=+0 (0)"),
+            "missing dropped: {line}"
+        );
+        assert!(
+            line.contains("mean_ring_ms=10.0 target_ms=12.0"),
+            "missing ring/target ms: {line}"
+        );
+
+        // Subsequent clean window with unchanged glitch totals stays silent.
+        let t30 = t20 + Duration::from_secs(10);
+        assert!(tracker.poll("host-a", t30, stats).is_none());
+
+        // Overflow trim alone triggers a delta line.
+        stats.overflow_trims = 1;
+        let t40 = t30 + Duration::from_secs(10);
+        let trim_line = tracker
+            .poll("host-a", t40, stats)
+            .expect("expected delta line on overflow_trims increase");
+        assert!(
+            trim_line.contains("overflow_trims=+1 (1)"),
+            "unexpected trim line: {trim_line}"
+        );
+        assert!(
+            trim_line.contains("underruns=+0 (2)"),
+            "old underruns should report +0 delta: {trim_line}"
+        );
+
+        // Packet drop alone triggers a delta line.
+        stats.packets_dropped = 4;
+        let t50 = t40 + Duration::from_secs(10);
+        let drop_line = tracker
+            .poll("host-a", t50, stats)
+            .expect("expected delta line on packets_dropped increase");
+        assert!(
+            drop_line.contains("packets_dropped=+4 (4)"),
+            "unexpected drop line: {drop_line}"
+        );
+    }
+
+    #[test]
+    fn playout_close_summary_formats_all_telemetry_fields() {
+        let stats = AudioPlayoutStats {
+            queued_frames: 240,
+            mean_queued_frames: 360, // 7.5 ms
+            target_frames: 480,      // 10.0 ms
+            frames_pushed: 960_240,
+            frames_played: 960_000,
+            underruns: 2,
+            overflow_trims: 1,
+            plc_frames: 5,
+            packets_dropped: 3,
+        };
+        let summary = format_playout_close_summary("host-b", &stats);
+        assert!(
+            summary.contains("desk audio closed for 'host-b'"),
+            "{summary}"
+        );
+        assert!(summary.contains("frames_played=960000"), "{summary}");
+        assert!(summary.contains("underruns=2"), "{summary}");
+        assert!(summary.contains("plc_frames=5"), "{summary}");
+        assert!(summary.contains("overflow_trims=1"), "{summary}");
+        assert!(summary.contains("packets_dropped=3"), "{summary}");
+        assert!(summary.contains("mean_ring_ms=7.5"), "{summary}");
+        assert!(summary.contains("target_ms=10.0"), "{summary}");
     }
 }
