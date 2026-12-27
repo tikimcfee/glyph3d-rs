@@ -25,6 +25,25 @@ pub struct UiRect {
     pub z: f32,
 }
 
+/// Soft drop shadow under a floating card, drawn by `glyph-compose`'s shape shader in its
+/// shadow mode: the rounded box `rect` (corner `radius`) fades from `color` at its edge to
+/// nothing `blur` px outside it.
+///
+/// A shadow paints before the first rect of its list whose `z` is at least its own, so it lies
+/// over what is under the card (a scrim) and under the card itself.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiShadow {
+    /// `[x, y, width, height]` of the shadow's box (usually the card, a few px lower).
+    pub rect: [f32; 4],
+    /// sRGB RGBA colour at the box's edge (`0..1`).
+    pub color: [f32; 4],
+    pub radius: f32,
+    /// How far outside `rect` the shadow fades to nothing, in logical px.
+    pub blur: f32,
+    /// Local sub-layer depth bias (`larger = nearer`), as [`UiRect::z`].
+    pub z: f32,
+}
+
 /// Text run emitted by `glyph-ui` (rendered via `glyph-compose`'s Slug font pipeline).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiText {
@@ -68,6 +87,9 @@ pub struct UiDrawList {
     /// Optional GPU-clipped scroll viewports drawn atop unclipped `rects`/`texts`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clips: Vec<UiClipRegion>,
+    /// Soft drop shadows under floating cards, in `z` order (see [`UiShadow`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shadows: Vec<UiShadow>,
 }
 
 impl UiDrawList {
@@ -79,6 +101,7 @@ impl UiDrawList {
             texts: Vec::new(),
             hit_boxes: Vec::new(),
             clips: Vec::new(),
+            shadows: Vec::new(),
         }
     }
 
@@ -98,7 +121,29 @@ impl UiDrawList {
             texts: Vec::with_capacity(texts),
             hit_boxes: Vec::with_capacity(hit_boxes),
             clips: Vec::new(),
+            shadows: Vec::new(),
         }
+    }
+
+    /// Add a soft drop shadow: the rounded box `rect` fading from `color` to nothing `blur` px
+    /// outside it. Non-finite or empty input, or a transparent colour, adds nothing.
+    pub fn push_shadow(&mut self, rect: [f32; 4], color: [f32; 4], radius: f32, blur: f32, z: f32) {
+        let color = clean_color(color);
+        if rect.iter().any(|v| !v.is_finite())
+            || rect[2] <= 0.0
+            || rect[3] <= 0.0
+            || color[3] <= 0.0
+            || !z.is_finite()
+        {
+            return;
+        }
+        self.shadows.push(UiShadow {
+            rect,
+            color,
+            radius: clean_non_neg(radius).min(rect[2] * 0.5).min(rect[3] * 0.5),
+            blur: clean_non_neg(blur),
+            z,
+        });
     }
 
     /// Return the topmost hit box id containing surface-local `(x, y)`.
@@ -632,6 +677,49 @@ mod tests {
         // Empty `clips` omits the field on JSON serialization, keeping wire output compact.
         let json = serde_json::to_string(&dl).expect("serialize");
         assert!(!json.contains("\"clips\""));
+        assert!(!json.contains("\"shadows\""));
+        let back: UiDrawList = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, dl);
+    }
+
+    #[test]
+    fn push_shadow_keeps_what_can_be_drawn_and_round_trips() {
+        let mut dl = UiDrawList::new(400.0, 300.0);
+        dl.push_shadow(
+            [10.0, 16.0, 200.0, 100.0],
+            [0.0, 0.0, 0.0, 0.44],
+            300.0,
+            24.0,
+            0.04,
+        );
+        // Nothing to draw: empty, non-finite, transparent, or at no depth.
+        dl.push_shadow([0.0, 0.0, 0.0, 10.0], [0.0, 0.0, 0.0, 0.5], 4.0, 8.0, 0.0);
+        dl.push_shadow(
+            [f32::NAN, 0.0, 10.0, 10.0],
+            [0.0, 0.0, 0.0, 0.5],
+            4.0,
+            8.0,
+            0.0,
+        );
+        dl.push_shadow([0.0, 0.0, 10.0, 10.0], [0.0, 0.0, 0.0, 0.0], 4.0, 8.0, 0.0);
+        dl.push_shadow([0.0, 0.0, 10.0, 10.0], [0.0; 4], 4.0, 8.0, f32::INFINITY);
+        assert_eq!(dl.shadows.len(), 1);
+        let s = dl.shadows[0];
+        // The radius is at most half the box's smaller side; the colour is clean.
+        assert_eq!((s.radius, s.blur, s.z), (50.0, 24.0, 0.04));
+        assert_eq!(s.color, [0.0, 0.0, 0.0, 0.44]);
+        dl.push_shadow(
+            [0.0, 0.0, 10.0, 10.0],
+            [2.0, -1.0, 0.5, 0.5],
+            -3.0,
+            -9.0,
+            0.0,
+        );
+        assert_eq!(dl.shadows[1].color, [1.0, 0.0, 0.5, 0.5]);
+        assert_eq!((dl.shadows[1].radius, dl.shadows[1].blur), (0.0, 0.0));
+
+        let json = serde_json::to_string(&dl).expect("serialize");
+        assert!(json.contains("\"shadows\""));
         let back: UiDrawList = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, dl);
     }

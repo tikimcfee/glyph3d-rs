@@ -24,6 +24,10 @@ const PAD: f32 = 4.0;
 const ROW_PAD_X: f32 = 10.0;
 const SEPARATOR_H: f32 = 9.0;
 const HINT_GAP: f32 = 18.0;
+/// The card's drop shadow: how far below the card its box sits, how far it fades, its colour.
+const SHADOW_OFFSET_Y: f32 = 4.0;
+const SHADOW_BLUR: f32 = 18.0;
+const SHADOW_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 0.40];
 
 /// One row of the menu.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -126,7 +130,8 @@ pub fn context_menu_rect(
     [place(anchor.0, w, vw), place(anchor.1, h, vh), w, h]
 }
 
-/// Draws the card for a `size` (from [`context_menu_rect`]) in card-local coordinates.
+/// Draws the card for a `size` (from [`context_menu_rect`]) in card-local coordinates, on a
+/// soft drop shadow that reaches past the card (and so past the list's own size).
 #[must_use]
 pub fn build_context_menu(
     model: &ContextMenuModel,
@@ -138,6 +143,15 @@ pub fn build_context_menu(
     let Some(card) = clip_to_bounds([0.0, 0.0, w, h], (w, h)) else {
         return dl;
     };
+    let radius = safe_radius(theme.radius_md, card);
+    // At the card's own depth: a shadow paints before the first rect at or above its `z`.
+    dl.push_shadow(
+        [card[0], card[1] + SHADOW_OFFSET_Y, card[2], card[3]],
+        SHADOW_COLOR,
+        radius,
+        SHADOW_BLUR,
+        0.0,
+    );
     dl.rects.push(UiRect {
         rect: card,
         // Opaque, as the dock and the palette's card are: the HUD blends in linear light, so
@@ -145,7 +159,7 @@ pub fn build_context_menu(
         fill: theme.bg_panel.with_alpha(1.0).0,
         border: theme.border_focused.with_alpha(0.85).0,
         border_width: safe_border(theme.border_width.max(1.0), card),
-        radius: safe_radius(theme.radius_md, card),
+        radius,
         corners: 0,
         z: 0.0,
     });
@@ -320,6 +334,28 @@ mod tests {
 
     fn overlap(a: [f32; 4], b: [f32; 4]) -> bool {
         a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+    }
+
+    #[test]
+    fn the_card_floats_on_a_soft_shadow_drawn_before_it() {
+        let theme = ThemeTokens::default();
+        let m = model();
+        let size = context_menu_size(&m, &theme);
+        let dl = build_context_menu(&m, size, &theme);
+        assert_eq!(dl.shadows.len(), 1);
+        let s = dl.shadows[0];
+        assert_eq!(s.rect, [0.0, 4.0, size.0, size.1]);
+        assert_eq!(s.color, [0.0, 0.0, 0.0, 0.40]);
+        assert_eq!(s.blur, 18.0);
+        let card = &dl.rects[0];
+        assert_eq!(card.rect, [0.0, 0.0, size.0, size.1]);
+        assert_eq!(s.radius, card.radius);
+        // At the card's depth, so it paints before the card and under it.
+        assert!(s.z <= card.z);
+        // An empty menu draws nothing, its shadow included.
+        assert!(build_context_menu(&m, (0.0, 0.0), &theme)
+            .shadows
+            .is_empty());
     }
 
     #[test]

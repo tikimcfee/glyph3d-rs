@@ -51,7 +51,7 @@ pub use dock::{
     DockLiveSummary, DockRowStyle, DockSide, DockSidebarModel, DockSurfaceEntry, DockTab,
     DockViewportBounds, DOCK_COLLAPSED_TAB_SIZE, DOCK_RESIZE_EDGE_PX,
 };
-pub use draw::{UiClipRegion, UiDrawList, UiHitBox, UiRect, UiText};
+pub use draw::{UiClipRegion, UiDrawList, UiHitBox, UiRect, UiShadow, UiText};
 pub use guide::{
     build_guide, clean_inline_markdown, content_font_sizes, content_source_gutter_width,
     guide_content_width_px, guide_content_width_px_for, guide_layout_metrics, guide_line_height,

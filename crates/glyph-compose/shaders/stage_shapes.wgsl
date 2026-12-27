@@ -27,6 +27,9 @@
 //   - Hard rect mode (`style.w == 4`): zero-fringe solid fill (skips `AA_MARGIN` and
 //     `sd_round_box`) for terminal panels, per-cell/selection backgrounds, cursors, and
 //     underline/strikethrough rules so adjacent translucent cells tile with a 0-px seam.
+//   - Shadow mode (`style.w == 5`): a soft drop shadow under a floating card. The quad grows by
+//     the blur (`style.x`); coverage is full a quarter blur inside the rounded box and falls
+//     off cubically to nothing `style.x` px outside it, in `fill` (no border).
 
 const FLAG_CLIP: u32 = 1u;
 const FLAG_TARGET_SRGB: u32 = 2u;
@@ -57,7 +60,7 @@ struct ShapeIn {
     @location(0) rect: vec4<f32>,
     @location(1) fill: vec4<f32>,
     @location(2) border: vec4<f32>,
-    // x: border width, y: corner radius, z: local z bias (larger = nearer), w: mode (0 rect, 1 grid, 2 hazard, 3 outset frame, 4 hard rect).
+    // x: border width (shadow: blur), y: corner radius, z: local z bias (larger = nearer), w: mode (0 rect, 1 grid, 2 hazard, 3 outset frame, 4 hard rect, 5 shadow).
     @location(3) style: vec4<f32>,
     // Corner mask: 0 = all four; bits 1 = BL, 2 = BR, 4 = TR, 8 = TL.
     @location(4) corners: u32,
@@ -82,6 +85,7 @@ const MODE_GRID: f32 = 1.0;
 const MODE_HAZARD: f32 = 2.0;
 const MODE_OUTSET_FRAME: f32 = 3.0;
 const MODE_HARD_RECT: f32 = 4.0;
+const MODE_SHADOW: f32 = 5.0;
 
 // Fringe (local px) added around every rect so the analytic AA edge is not cut off.
 const AA_MARGIN: f32 = 1.0;
@@ -129,17 +133,22 @@ fn vs_shape(@builtin(vertex_index) vi: u32, inst: ShapeIn) -> VsOut {
     let is_hard = inst.style.w == MODE_HARD_RECT;
     let is_grid = inst.style.w == MODE_GRID;
     let is_outset = inst.style.w == MODE_OUTSET_FRAME;
+    let is_shadow = inst.style.w == MODE_SHADOW;
     let use_outset_strip = is_outset && draw.rect.z > 0.0 && draw.rect.w > 0.0;
 
     let inst_half = 0.5 * max(inst.rect.zw, vec2<f32>(0.0));
     let inst_center = inst.rect.xy + inst_half;
     let glow_w = select(0.0, max(draw.aux.x, 0.0), is_outset);
     let base_margin = select(AA_MARGIN, 0.0, is_hard || is_grid || use_outset_strip);
-    let margin = select(
+    var margin = select(
         base_margin,
         max(inst.style.x, 0.0) + glow_w + AA_MARGIN + 1.0,
         is_outset && !use_outset_strip,
     );
+    if is_shadow {
+        // The shadow fades out `blur` px past the box: the quad reaches that far.
+        margin = max(inst.style.x, 0.0) + AA_MARGIN;
+    }
     let local_xy = inst_center + (corner * 2.0 - 1.0) * (inst_half + vec2<f32>(margin));
     let half = select(inst_half, 0.5 * max(draw.rect.zw, vec2<f32>(0.0)), use_outset_strip);
     let sdf_center = select(inst_center, draw.rect.xy + half, use_outset_strip);
@@ -374,6 +383,32 @@ fn fs_shape(in: VsOut) -> @location(0) vec4<f32> {
         }
 
         let c = col * clamp(draw.params.x, 0.0, 1.0);
+        if c.a <= 1.0 / 1024.0 {
+            discard;
+        }
+        if (u32(draw.params.z) & FLAG_DEBUG_OVERDRAW) != 0u {
+            return OVERDRAW_HEAT;
+        }
+        return c;
+    }
+
+    if in.grid.w == MODE_SHADOW {
+        // +Y is down: p.y < 0 is the top edge.
+        var r = in.radii.w;
+        if in.p.x < 0.0 && in.p.y < 0.0 {
+            r = in.radii.x;
+        } else if in.p.x >= 0.0 && in.p.y < 0.0 {
+            r = in.radii.y;
+        } else if in.p.x >= 0.0 && in.p.y >= 0.0 {
+            r = in.radii.z;
+        }
+        // Full a quarter blur inside the box, nothing `blur` px outside it, a cubic between:
+        // a soft penumbra with no visible edge at either end.
+        let d = sd_round_box(in.p, in.half_size, r);
+        let blur = max(in.border_width, 1.0);
+        let t = clamp((d + 0.25 * blur) / (1.25 * blur), 0.0, 1.0);
+        let falloff = (1.0 - t) * (1.0 - t) * (1.0 - t);
+        let c = in.fill * falloff * clamp(draw.params.x, 0.0, 1.0);
         if c.a <= 1.0 / 1024.0 {
             discard;
         }

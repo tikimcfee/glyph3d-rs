@@ -589,6 +589,110 @@ fn gpu_hud_clip_region_clips_shapes_cached_text_and_field_text_on_all_edges() {
     comp.set_gles_downlevel(false);
 }
 
+/// A card's drop shadow, as the HUD draws it: it darkens the scrim around and below the card,
+/// fades to nothing a blur away, never paints over the card, and lies under the card's
+/// anti-aliased edge. Each claim is checked against the render it would equal if the shadow
+/// were drawn in the wrong place in the one shape draw (before the scrim, after the card).
+#[test]
+fn gpu_hud_card_shadow_darkens_the_scrim_and_stays_under_its_card() {
+    use glyph_ui::{UiDrawList, UiRect};
+
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    // The card's bottom edge on a pixel centre (row 260), so that row is half card.
+    let card = [200.0_f32, 100.0, 240.0, 160.5];
+    let list = |scrim: bool, shadow: bool| {
+        let mut dl = UiDrawList::new(VP.0, VP.1);
+        if scrim {
+            dl.rects.push(UiRect {
+                rect: [0.0, 0.0, VP.0, VP.1],
+                fill: [0.5, 0.5, 0.5, 0.5],
+                border: [0.0; 4],
+                border_width: 0.0,
+                radius: 0.0,
+                corners: 0,
+                z: 0.0,
+            });
+        }
+        dl.rects.push(UiRect {
+            rect: card,
+            fill: [0.9, 0.9, 0.9, 1.0],
+            border: [0.0; 4],
+            border_width: 0.0,
+            radius: 10.0,
+            corners: 0,
+            z: 0.10,
+        });
+        if shadow {
+            dl.push_shadow(
+                [card[0], card[1] + 6.0, card[2], card[3]],
+                [0.0, 0.0, 0.0, 0.44],
+                10.0,
+                24.0,
+                0.04,
+            );
+        }
+        dl
+    };
+    let mut render = |dl: &UiDrawList| {
+        let hud_layers = [HudLayerDraw {
+            layer_id: LayerSurfaceId(402),
+            rect: Rect2D::new(0.0, 0.0, VP.0, VP.1),
+            draw_list: dl,
+        }];
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: ortho_camera(),
+            clear_color: CLEAR,
+            windows: &[],
+            hud_layers: &hud_layers,
+            drag_hint: None,
+            glyph_mode: None,
+        };
+        comp.render_to_rgba(&gpu, W, H, &frame)
+    };
+    let luma = |buf: &[u8], x: u32, y: u32| {
+        let p = pixel(buf, x, y);
+        u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])
+    };
+    let full = render(&list(true, true));
+    let unshadowed = render(&list(true, false));
+    let bare = render(&list(false, true));
+    assert_eq!(full.len(), (W * H * 4) as usize);
+
+    let scrim = luma(&unshadowed, 20, 20);
+    // Below the card, the shadow darkens the scrim, most near the card, and is gone a blur
+    // (24 px) past its box (which ends at 267).
+    let column: Vec<u32> = (262..300).map(|y| luma(&full, 320, y)).collect();
+    assert!(column[0] + 30 < scrim, "{} vs scrim {scrim}", column[0]);
+    assert!(
+        column.windows(2).all(|w| w[0] <= w[1]),
+        "the shadow lightens away from the card: {column:?}"
+    );
+    assert_eq!(luma(&full, 320, 296), scrim, "nothing a blur past the box");
+    // Beside the card too, less of it, and gone past the blur.
+    assert!(luma(&full, 446, 180) < scrim);
+    assert_eq!(luma(&full, 470, 180), scrim);
+
+    // The scrim is still under the shadow: drawn before it, not depth-tested away by it.
+    assert!(
+        luma(&full, 320, 270) > luma(&bare, 320, 270) + 20,
+        "with the scrim {} vs without {}",
+        luma(&full, 320, 270),
+        luma(&bare, 320, 270)
+    );
+    // The card is untouched by its shadow, and its half-covered bottom row has the shadow
+    // under it: drawn before the card, not depth-tested away under the card's edge.
+    assert_eq!(pixel(&full, 320, 180), pixel(&unshadowed, 320, 180));
+    assert_eq!(pixel(&full, 320, 258), pixel(&unshadowed, 320, 258));
+    assert!(
+        luma(&full, 320, 260) + 10 < luma(&unshadowed, 320, 260),
+        "edge {} with the shadow vs {} without",
+        luma(&full, 320, 260),
+        luma(&unshadowed, 320, 260)
+    );
+}
+
 #[test]
 fn single_pass_render_keeps_one_frame_slot_and_preserve_state_is_non_intrusive() {
     let gpu = glyph_gpu::gpu::test_device::context();

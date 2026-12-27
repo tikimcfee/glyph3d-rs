@@ -236,6 +236,19 @@ fn hud_layer_bounds(
         max_y = max_y.max(oy + y + h + pad);
         any = true;
     }
+    // A shadow reaches its blur past its box, outside the layer's own rect.
+    for s in &layer.draw_list.shadows {
+        let [x, y, w, h] = s.rect;
+        if w <= 0.0 || h <= 0.0 {
+            continue;
+        }
+        let pad = s.blur.max(0.0) + 2.0;
+        min_x = min_x.min(ox + x - pad);
+        max_x = max_x.max(ox + x + w + pad);
+        min_y = min_y.min(oy + y - pad);
+        max_y = max_y.max(oy + y + h + pad);
+        any = true;
+    }
     for t in &layer.draw_list.texts {
         if t.font_px <= 0.0 || t.text.is_empty() {
             continue;

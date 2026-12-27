@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::chrome::{MinimapModel, PerfHudModel, TitleBarModel};
-use crate::draw::{UiDrawList, UiRect, UiText};
+use crate::draw::{UiDrawList, UiRect, UiShadow, UiText};
 use crate::palette::PaletteModel;
 use crate::theme::ThemeTokens;
 
@@ -20,7 +20,7 @@ pub const MAX_PLUGIN_Z_ABS: f32 = 4_000.0;
 pub const MIN_PLUGIN_FONT_PX: f32 = 4.0;
 /// Maximum font size accepted from a plugin or template draw list (matches `MAX_THEME_FONT_PX`).
 pub const MAX_PLUGIN_FONT_PX: f32 = 256.0;
-/// Maximum number of SDF rects accepted from one plugin invocation.
+/// Maximum number of SDF rects (shadows included) accepted from one plugin invocation.
 pub const MAX_PLUGIN_RECTS: usize = 4_096;
 /// Maximum number of text runs accepted from one plugin invocation.
 pub const MAX_PLUGIN_TEXTS: usize = 4_096;
@@ -139,6 +139,22 @@ fn validate_rect(r: &UiRect, label: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A shadow is a rect without a border: the same bounds, its blur held as a border width is.
+fn validate_shadow(s: &UiShadow, label: &str) -> Result<(), String> {
+    validate_rect(
+        &UiRect {
+            rect: s.rect,
+            fill: s.color,
+            border: [0.0; 4],
+            border_width: s.blur,
+            radius: s.radius,
+            corners: 0,
+            z: s.z,
+        },
+        label,
+    )
+}
+
 fn validate_text(t: &UiText, label: &str, total_text_bytes: &mut usize) -> Result<(), String> {
     if t.text.len() > MAX_PLUGIN_TEXT_RUN_BYTES {
         return Err(format!(
@@ -199,6 +215,7 @@ pub fn validate_draw_list(dl: &UiDrawList) -> Result<(), String> {
     let total_rects = dl
         .rects
         .len()
+        .saturating_add(dl.shadows.len())
         .saturating_add(dl.clips.iter().map(|c| c.rects.len()).sum());
     if total_rects > MAX_PLUGIN_RECTS {
         return Err(format!(
@@ -223,6 +240,9 @@ pub fn validate_draw_list(dl: &UiDrawList) -> Result<(), String> {
     }
     for (idx, r) in dl.rects.iter().enumerate() {
         validate_rect(r, &format!("rect[{idx}]"))?;
+    }
+    for (idx, s) in dl.shadows.iter().enumerate() {
+        validate_shadow(s, &format!("shadow[{idx}]"))?;
     }
     let mut total_text_bytes: usize = 0;
     for (idx, t) in dl.texts.iter().enumerate() {
@@ -388,6 +408,16 @@ mod tests {
         }
     }
 
+    fn shadow() -> UiShadow {
+        UiShadow {
+            rect: [10.0, 16.0, 120.0, 60.0],
+            color: [0.0, 0.0, 0.0, 0.44],
+            radius: 8.0,
+            blur: 24.0,
+            z: 0.04,
+        }
+    }
+
     fn valid() -> UiDrawList {
         let mut dl = UiDrawList::new(200.0, 100.0);
         dl.rects.push(rect());
@@ -414,6 +444,9 @@ mod tests {
         dl.texts = vec![text(); MAX_PLUGIN_TEXTS];
         dl.hit_boxes = vec![dl.hit_boxes[0].clone(); MAX_PLUGIN_HIT_BOXES];
         validate_draw_list(&dl).expect("counts at the caps are accepted");
+        let mut shadowed = valid();
+        shadowed.shadows.push(shadow());
+        validate_draw_list(&shadowed).expect("a card's shadow is accepted");
         dl.texts[0].max_width = None;
         validate_draw_list(&dl).unwrap();
     }
@@ -437,6 +470,58 @@ mod tests {
             (
                 "too many rects",
                 Box::new(|d| d.rects = vec![rect(); MAX_PLUGIN_RECTS + 1]),
+            ),
+            (
+                "too many rects and shadows",
+                Box::new(|d| {
+                    d.rects = vec![rect(); MAX_PLUGIN_RECTS];
+                    d.shadows = vec![shadow()];
+                }),
+            ),
+            (
+                "NaN shadow x",
+                Box::new(|d| {
+                    d.shadows = vec![UiShadow {
+                        rect: [f32::NAN, 0.0, 4.0, 4.0],
+                        ..shadow()
+                    }]
+                }),
+            ),
+            (
+                "out-of-range shadow color",
+                Box::new(|d| {
+                    d.shadows = vec![UiShadow {
+                        color: [0.0, 0.0, 0.0, 2.0],
+                        ..shadow()
+                    }]
+                }),
+            ),
+            (
+                "infinite shadow blur",
+                Box::new(|d| {
+                    d.shadows = vec![UiShadow {
+                        blur: f32::INFINITY,
+                        ..shadow()
+                    }]
+                }),
+            ),
+            (
+                "negative shadow radius",
+                Box::new(|d| {
+                    d.shadows = vec![UiShadow {
+                        radius: -1.0,
+                        ..shadow()
+                    }]
+                }),
+            ),
+            (
+                "NaN shadow z",
+                Box::new(|d| {
+                    d.shadows = vec![UiShadow {
+                        z: f32::NAN,
+                        ..shadow()
+                    }]
+                }),
             ),
             (
                 "too many texts",

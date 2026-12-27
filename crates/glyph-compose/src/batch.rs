@@ -16,7 +16,7 @@ use glyph_font::{
     text_display_cols, EmojiSource, FamilyId, FontAtlas, GlyphCacheAtlas, GlyphCacheKey, BLANK_SLOT,
 };
 use glyph_text::SparseEmojiSource;
-use glyph_ui::{UiDrawList, UiRect};
+use glyph_ui::{UiDrawList, UiRect, UiShadow};
 use glyph_wm::{ClipBox, Transform3D};
 use term_cells::{attrs, Screen};
 
@@ -55,6 +55,9 @@ pub const SHAPE_MODE_HAZARD: f32 = 2.0;
 /// `ShapeInstance::style[3]`: draw a zero-fringe hard solid rect (skips `AA_MARGIN` and
 /// `sd_round_box` so adjacent translucent terminal selection cells tile with a 0-px seam).
 pub const SHAPE_MODE_HARD_RECT: f32 = 4.0;
+/// `ShapeInstance::style[3]`: a soft drop shadow (`glyph_ui::UiShadow`): the rounded box fades
+/// from its fill at the edge to nothing `style[0]` (the blur) px outside it.
+pub const SHAPE_MODE_SHADOW: f32 = 5.0;
 
 /// Primary diagonal caution-stripe sRGB RGBA colour (high-visibility warning amber-gold).
 pub const HAZARD_STRIPE_AMBER: [f32; 4] = [1.0, 0.74, 0.06, 1.0];
@@ -264,7 +267,8 @@ pub struct ShapeInstance {
     /// sRGB RGBA border.
     pub border: [f32; 4],
     /// `[border_width, radius, local_z, mode]` (mode `0` rect, [`SHAPE_MODE_GRID`] grid,
-    /// [`SHAPE_MODE_HAZARD`] caution-stripe warning overlay).
+    /// [`SHAPE_MODE_HAZARD`] caution-stripe warning overlay, [`SHAPE_MODE_HARD_RECT`] hard rect,
+    /// [`SHAPE_MODE_SHADOW`] soft shadow with its blur in place of the border width).
     pub style: [f32; 4],
     /// Corner mask: `0` = all; bits `1=BL, 2=BR, 4=TR, 8=TL`.
     pub corners: u32,
@@ -313,6 +317,25 @@ impl ShapeInstance {
             border: r.border,
             style: [r.border_width, r.radius, z_base + r.z * z::UI_SCALE, 0.0],
             corners: r.corners,
+        }
+    }
+
+    /// Convert a `glyph-ui` drop shadow, offset by `(dx, dy)` and lifted by `z_base`
+    /// ([`SHAPE_MODE_SHADOW`]: the blur rides in `style[0]`, no border).
+    #[must_use]
+    pub fn from_shadow(s: &UiShadow, dx: f32, dy: f32, z_base: f32) -> Self {
+        let [x, y, w, h] = s.rect;
+        Self {
+            rect: [x + dx, y + dy, w, h],
+            fill: s.color,
+            border: [0.0; 4],
+            style: [
+                s.blur.max(0.0),
+                s.radius.max(0.0),
+                z_base + s.z * z::UI_SCALE,
+                SHAPE_MODE_SHADOW,
+            ],
+            corners: 0,
         }
     }
 }
@@ -429,7 +452,13 @@ pub fn hud_view_proj_y_up(viewport: (f32, f32)) -> Mat4 {
     )
 }
 
-/// Append a `glyph-ui` list's rects (offset by `(dx, dy)`) to `out`.
+/// Append a `glyph-ui` list's rects and drop shadows (offset by `(dx, dy)`) to `out`, in the
+/// one draw the rects take.
+///
+/// Each shadow goes in just before the first rect whose `z` is at least its own: after what is
+/// under its card (a scrim), so it darkens that, and before the card, so the card's anti-aliased
+/// edge blends over the shadow rather than the shadow being depth-tested away under it. HUD
+/// shapes write depth, so this order is what makes both hold.
 pub fn push_ui_rects(
     list: &UiDrawList,
     dx: f32,
@@ -437,11 +466,15 @@ pub fn push_ui_rects(
     z_base: f32,
     out: &mut Vec<ShapeInstance>,
 ) {
-    out.extend(
-        list.rects
-            .iter()
-            .map(|r| ShapeInstance::from_ui(r, dx, dy, z_base)),
-    );
+    out.reserve(list.rects.len() + list.shadows.len());
+    let mut shadows = list.shadows.iter().peekable();
+    for r in &list.rects {
+        while let Some(s) = shadows.next_if(|s| s.z <= r.z) {
+            out.push(ShapeInstance::from_shadow(s, dx, dy, z_base));
+        }
+        out.push(ShapeInstance::from_ui(r, dx, dy, z_base));
+    }
+    out.extend(shadows.map(|s| ShapeInstance::from_shadow(s, dx, dy, z_base)));
 }
 
 /// Extract `(aspect, underline, strike)` cell metrics for `family` from `atlas`.
@@ -1400,6 +1433,102 @@ mod tests {
         assert_eq!(s.rect, [11.0, 22.0, 3.0, 4.0]);
         assert!((s.style[2] - (0.6 + 2.0 * z::UI_SCALE)).abs() < 1e-6);
         assert_eq!(s.corners, 8);
+    }
+
+    #[test]
+    fn shadow_shape_carries_blur_radius_and_mode_5() {
+        let sh = UiShadow {
+            rect: [4.0, 10.0, 200.0, 120.0],
+            color: [0.0, 0.0, 0.0, 0.44],
+            radius: 9.0,
+            blur: 24.0,
+            z: 0.04,
+        };
+        let s = ShapeInstance::from_shadow(&sh, 100.0, 50.0, 2.0);
+        assert_eq!(s.rect, [104.0, 60.0, 200.0, 120.0]);
+        assert_eq!(s.fill, [0.0, 0.0, 0.0, 0.44]);
+        assert_eq!(s.border, [0.0; 4]);
+        assert_eq!(s.style[0], 24.0);
+        assert_eq!(s.style[1], 9.0);
+        assert!((s.style[2] - (2.0 + 0.04 * z::UI_SCALE)).abs() < 1e-6);
+        assert_eq!(s.style[3], SHAPE_MODE_SHADOW);
+        assert_eq!(s.corners, 0);
+        // A negative blur or radius never widens or inverts the quad.
+        let neg = ShapeInstance::from_shadow(
+            &UiShadow {
+                blur: -8.0,
+                radius: -2.0,
+                ..sh
+            },
+            0.0,
+            0.0,
+            0.0,
+        );
+        assert_eq!((neg.style[0], neg.style[1]), (0.0, 0.0));
+    }
+
+    #[test]
+    fn the_shader_and_the_batch_agree_on_every_shape_mode() {
+        let src = crate::shaders::STAGE_SHAPES_WGSL;
+        for (name, mode) in [
+            ("MODE_GRID", SHAPE_MODE_GRID),
+            ("MODE_HAZARD", SHAPE_MODE_HAZARD),
+            ("MODE_HARD_RECT", SHAPE_MODE_HARD_RECT),
+            ("MODE_SHADOW", SHAPE_MODE_SHADOW),
+        ] {
+            let decl = format!("const {name}: f32 = {mode:.1};");
+            assert!(src.contains(&decl), "stage_shapes.wgsl lacks `{decl}`");
+        }
+    }
+
+    #[test]
+    fn a_shadow_is_drawn_over_the_scrim_and_under_its_card_in_one_list() {
+        let rect = |z: f32, fill: f32| UiRect {
+            rect: [0.0, 0.0, 10.0, 10.0],
+            fill: [fill; 4],
+            border: [0.0; 4],
+            border_width: 0.0,
+            radius: 0.0,
+            corners: 0,
+            z,
+        };
+        let mut list = UiDrawList::new(100.0, 100.0);
+        // Scrim, card, a row on the card.
+        list.rects = vec![rect(0.0, 0.1), rect(0.10, 0.2), rect(0.16, 0.3)];
+        list.push_shadow(
+            [0.0, 6.0, 10.0, 10.0],
+            [0.0, 0.0, 0.0, 0.44],
+            2.0,
+            24.0,
+            0.04,
+        );
+        // A second card's shadow at its card's own depth goes before that card too.
+        list.rects.push(rect(0.5, 0.4));
+        list.push_shadow(
+            [20.0, 20.0, 10.0, 10.0],
+            [0.0, 0.0, 0.0, 0.4],
+            2.0,
+            18.0,
+            0.5,
+        );
+        let mut out = Vec::new();
+        push_ui_rects(&list, 0.0, 0.0, 0.0, &mut out);
+        let modes: Vec<f32> = out.iter().map(|s| s.style[3]).collect();
+        let fills: Vec<f32> = out.iter().map(|s| s.fill[0]).collect();
+        assert_eq!(
+            modes,
+            [0.0, SHAPE_MODE_SHADOW, 0.0, 0.0, SHAPE_MODE_SHADOW, 0.0]
+        );
+        assert_eq!(fills, [0.1, 0.0, 0.2, 0.3, 0.0, 0.4]);
+
+        // With nothing above it, a shadow still lands, at the end.
+        let mut lone = UiDrawList::new(10.0, 10.0);
+        lone.rects.push(rect(0.0, 0.1));
+        lone.push_shadow([0.0, 0.0, 5.0, 5.0], [0.0, 0.0, 0.0, 0.5], 1.0, 4.0, 0.2);
+        let mut out = Vec::new();
+        push_ui_rects(&lone, 0.0, 0.0, 0.0, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1].style[3], SHAPE_MODE_SHADOW);
     }
 
     #[test]
