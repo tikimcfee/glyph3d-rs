@@ -9,9 +9,17 @@ The pictures: `ui_gallery`'s eight scenes, theme `dark`, 1440x900, at 1x and 2x
 `gruvbox_dark`. Positions quoted in pixels are logical, from that run's `manifest.json`. Line
 numbers are of this revision.
 
+One picture is cited by file below and is committed beside this note:
+`out/ui-chrome-roughness-2026-12-26/context-menu__dark__2x__crop.png`. It was drawn again for
+that purpose, by the same command for that one scene, on the branch that landed the gallery
+(`crates/glyph-ui/src/context_menu.rs`, the dock's drawing under it and the compositor's
+shaders are as they were at `772a4ad3`). The other scenes are named, not cited as files: the
+command above draws them.
+
 Ordered by how soon the eye lands on them.
 
-1. **The context menu is see-through.** `context-menu__dark__2x__crop.png`: the dock rows under
+1. **The context menu is see-through.**
+   `out/ui-chrome-roughness-2026-12-26/context-menu__dark__2x__crop.png`: the dock rows under
    the card (`RUN`, `WAIT`, `ERROR`, `stop`, a cwd) read through it as ghost text, and the urgent
    row tints it red. The card is filled with `theme.bg_panel` as it is (alpha 0.96 in `dark`);
    the HUD blends in linear light, so 4% of bright text over a dark card is plainly readable. The
