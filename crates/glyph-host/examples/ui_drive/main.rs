@@ -74,7 +74,9 @@ mod drive {
     use serde_json::{json, Value};
     use termd_client::{ConnectOptions, Target, Termd};
 
-    use crate::plan::{Args, BootTerminalStep, BootTerminalWatch, Plan, STAGE_ENV_REMOVED};
+    use crate::plan::{
+        scratch_name, Args, BootTerminalStep, BootTerminalWatch, Plan, STAGE_ENV_REMOVED,
+    };
     use crate::script::{Expect, Script, Shot, Step};
 
     /// How long Stage gets to answer its first request.
@@ -134,7 +136,12 @@ mod drive {
         /// The terminal daemon of the run's own directory: stopped here, or already gone.
         termd: String,
         fleet: String,
+        /// The run's scratch directory.
+        scratch_dir: String,
         scratch_dir_removed: bool,
+        /// What the teardown could not clear, each with how to; empty after a clean one.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        left_behind: Vec<String>,
     }
 
     #[derive(Serialize, Debug)]
@@ -326,10 +333,27 @@ mod drive {
             stage_bin: &Path,
             deadline: Instant,
         ) -> Result<Self, Box<(String, TeardownReport)>> {
-            let id = std::process::id();
+            // A name of this run's own: `create_dir` fails on one that is there, so nothing of
+            // an earlier run (one that was killed, say) is ever shared or in the way.
+            let pid = std::process::id();
+            let made = (0..16u128).find_map(|attempt| {
+                let salt = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                let name = scratch_name(pid, salt.wrapping_add(attempt.wrapping_mul(0x9e_3779)));
+                let dir = Path::new("/tmp").join(&name);
+                let mut builder = fs::DirBuilder::new();
+                std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                builder.create(&dir).ok().map(|()| (dir, name))
+            });
+            let Some((dir, ns)) = made else {
+                let why = "cannot make a scratch directory under /tmp".to_owned();
+                return Err(Box::new((why, TeardownReport::default())));
+            };
+            println!("  scratch: {} (terminal group {ns})", dir.display());
             let mut stage = Self {
-                dir: PathBuf::from(format!("/tmp/ui-drive-{id}")),
-                ns: format!("ui-drive-{id}"),
+                dir,
+                ns,
                 wayland_display: wayland_display.to_owned(),
                 process: None,
                 bus: None,
@@ -337,12 +361,6 @@ mod drive {
                 deadline,
                 done: None,
             };
-            if stage.dir.exists() {
-                // Not ours: nothing to tear down, and nothing of it is touched.
-                let in_the_way = format!("{} is in the way", stage.dir.display());
-                stage.done = Some(TeardownReport::default());
-                return Err(Box::new((in_the_way, TeardownReport::default())));
-            }
             match stage.boot(script, allow_input, stage_bin) {
                 Ok(()) => Ok(stage),
                 Err(e) => Err(Box::new((e, stage.teardown()))),
@@ -493,15 +511,22 @@ mod drive {
             // The terminal daemon of this run's own directory and group, if Stage brought one up.
             let td = self.dir.join("td");
             let termd_socket = td.join(format!("termd-{}.sock", self.ns));
+            let mut termd_left = false;
             report.termd = if termd_socket.exists() {
                 let target = Target::namespace_in(&td, &self.ns);
                 let opts = ConnectOptions::default();
                 match Termd::connect_with(&target, "ui-drive-stop", opts, Box::new(|| {})) {
                     Ok(termd) => match termd.stop_and_wait() {
                         Ok(_) => "stopped".to_owned(),
-                        Err(e) => format!("stop failed: {e}"),
+                        Err(e) => {
+                            termd_left = true;
+                            format!("stop failed: {e}")
+                        }
                     },
-                    Err(e) => format!("not reachable: {e}"),
+                    Err(e) => {
+                        termd_left = true;
+                        format!("not reachable: {e}")
+                    }
                 }
             } else {
                 "not running (no socket left: it ends with its last terminal)".to_owned()
@@ -513,7 +538,25 @@ mod drive {
                 }
                 None => "none".to_owned(),
             };
-            report.scratch_dir_removed = fs::remove_dir_all(&self.dir).is_ok();
+            report.scratch_dir = self.dir.display().to_string();
+            if termd_left {
+                // A daemon that may still be up lives in this directory (its socket, its
+                // log): removing it would leave a daemon nobody can reach. It stays, named.
+                report.left_behind.push(format!(
+                    "the terminal daemon of {dir} may still be running ({why}); its directory \
+                     was left for it: G3D_TERMD_DIR={dir}/td g3d --ns {ns} stop, then remove {dir}",
+                    dir = self.dir.display(),
+                    why = report.termd,
+                    ns = self.ns,
+                ));
+            } else {
+                match fs::remove_dir_all(&self.dir) {
+                    Ok(()) => report.scratch_dir_removed = true,
+                    Err(e) => report
+                        .left_behind
+                        .push(format!("{} could not be removed: {e}", self.dir.display())),
+                }
+            }
             self.done = Some(report.clone());
             report
         }
@@ -766,6 +809,7 @@ mod drive {
             "driver_pid": std::process::id(),
             "stage_pid": stage.pid(),
             "group": stage.ns,
+            "scratch_dir": stage.dir,
             "input_injection": allow_input,
             "hold_secs": secs,
         });
@@ -1002,11 +1046,14 @@ mod drive {
                         Err(format!("the boot terminal could not be stopped: {e}"))
                     }
                 };
-                // Stage's figures are read before a hold: a signal that ends one ends the asking.
-                if let Ok(value) = stage.ask(ControlCommand::Inspect) {
-                    inspect = value;
+                // Stage's figures are read before a hold (a signal that ends one ends the
+                // asking), and not at all after a signal: that goes straight to the teardown.
+                if !INTERRUPTED.load(Ordering::SeqCst) {
+                    if let Ok(value) = stage.ask(ControlCommand::Inspect) {
+                        inspect = value;
+                    }
+                    nvidia = nvidia_smi_used_mib(stage.pid());
                 }
-                nvidia = nvidia_smi_used_mib(stage.pid());
                 let outcome = match (outcome, args.hold) {
                     (Ok(()), Some(secs)) => {
                         hold(&mut stage, secs, &out, allow_input).map(|ended| {
@@ -1025,6 +1072,14 @@ mod drive {
                 teardown = stopped;
                 Err(format!("Stage did not start: {e}"))
             }
+        };
+        // A run that passed and left a daemon or a directory behind has not passed.
+        let outcome = match outcome {
+            Ok(()) if !teardown.left_behind.is_empty() => Err(format!(
+                "the teardown left something behind: {}",
+                teardown.left_behind.join("; ")
+            )),
+            other => other,
         };
         let report = Report {
             script: script.name.clone(),
@@ -1066,6 +1121,9 @@ mod drive {
             report.teardown.fleet,
             report.teardown.scratch_dir_removed
         );
+        for left in &report.teardown.left_behind {
+            eprintln!("  LEFT BEHIND: {left}");
+        }
         match &outcome {
             Ok(()) => {
                 println!(

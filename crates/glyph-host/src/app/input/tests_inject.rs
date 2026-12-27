@@ -1699,3 +1699,20 @@ fn ui_drive_sends_no_input_until_it_saw_the_boot_shell_appear_and_go() {
     assert_eq!(watch.step(true, false), Step::Stop);
     assert_eq!(watch.step(false, true), Step::Done);
 }
+
+#[test]
+fn a_run_of_ui_drive_has_a_scratch_name_no_later_run_gets() {
+    use ui_drive_plan::scratch_name;
+
+    let a = scratch_name(4242, 0x1234_5678_9abc);
+    assert_eq!(a, "ui-drive-4242-789abc");
+    // The same process id at another moment is another name.
+    assert_ne!(a, scratch_name(4242, 0x1234_5678_9abd));
+    assert_ne!(a, scratch_name(4243, 0x1234_5678_9abc));
+    // Plain, and short enough for a socket path under /tmp (about a hundred bytes hold one).
+    let longest = scratch_name(u32::MAX, u128::MAX);
+    assert!(longest
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    assert!(format!("/tmp/{longest}/td/termd-{longest}.sock.lock").len() < 100);
+}

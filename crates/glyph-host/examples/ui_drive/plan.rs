@@ -1,6 +1,6 @@
 //! What a `ui_drive` invocation is allowed to do, decided before anything is started: its
-//! arguments, the display Stage will be given, and what to do about the shell Stage opens at
-//! boot. Plain decisions over plain data, so
+//! arguments, the display Stage will be given, the name of the run's scratch directory, and
+//! what to do about the shell Stage opens at boot. Plain decisions over plain data, so
 //! `crates/glyph-host/src/app/input/tests_inject.rs` holds them without starting a Stage.
 
 use std::path::{Path, PathBuf};
@@ -140,6 +140,13 @@ pub const STAGE_ENV_REMOVED: [&str; 11] = [
     "GLYPH_STAGE_NO_FLEET",
     "GLYPH_BUS_CONTROL_SOCKET",
 ];
+
+/// The name of a run's scratch directory under `/tmp` and of its terminal group: this
+/// process's id and six hex digits of `salt` (the clock), so a later run that gets the same
+/// id does not get the same name. Short: a socket path holds about a hundred bytes.
+pub fn scratch_name(pid: u32, salt: u128) -> String {
+    format!("ui-drive-{pid}-{:06x}", salt & 0xff_ffff)
+}
 
 /// What to do next about the shell Stage opens at boot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
