@@ -170,7 +170,7 @@
 # crates/glyph-unicode (4), glyph-vt::cell_width (17), and glyph-vt::term (200) unit tests
 # onto upstream g3d-termd (where g3d-vt + glyph-unicode run 262 tests).
 # 2739 -> 2741 set: Raise test_floor from 2739 to 2741 after t686
-test_floor = 2754
+test_floor = 2763
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # test target `test --relax` runs, each golden render, each kind = "cmd"
