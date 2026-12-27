@@ -33,6 +33,122 @@ use local_sock::SelfPipe;
 use crate::data_sock::DataSockListener;
 use crate::hostname_short;
 
+/// Minimum interval between consecutive adaptive bitrate adjustments.
+const ABR_ADJUST_INTERVAL: Duration = Duration::from_millis(500);
+/// Maximum queuing delay (`srtt - min_rtt`) considered clean enough for upward bitrate recovery.
+const ABR_QUEUE_DELAY_CLEAN_MS: u16 = 10;
+/// Queuing delay threshold above which a rising delay gradient starts proactive backoff.
+const ABR_QUEUE_DELAY_RISING_MS: u16 = 15;
+/// Sustained queuing delay threshold that always triggers proactive backoff (AP RF bufferbloat).
+const ABR_QUEUE_DELAY_BACKOFF_MS: u16 = 20;
+/// Queuing delay at or above which proactive delay backoff reaches the full 25% reduction.
+const ABR_QUEUE_DELAY_SEVERE_MS: u16 = 40;
+/// Interval loss rate (`>= 15‰` = `1.5%`) treated as real congestion rather than random RF loss.
+const ABR_LOSS_BACKOFF_PERMILLE: u16 = 15;
+/// Maximum single-step multiplicative backoff percentage (`25%`).
+const ABR_MAX_BACKOFF_PCT: u32 = 25;
+
+/// Effective adaptive bitrate ceiling respecting both host bounds and peer `Configure { max_kbps }`.
+#[must_use]
+fn effective_max_bitrate_kbps(
+    host_min_kbps: u32,
+    host_max_kbps: u32,
+    peer_max_kbps: Option<u32>,
+) -> u32 {
+    let ceiling = peer_max_kbps.map_or(host_max_kbps, |peer| host_max_kbps.min(peer));
+    ceiling.max(host_min_kbps)
+}
+
+/// Pure P2-2 adaptive bitrate step decision driven by one [`PathTelemetry`] snapshot.
+///
+/// Returns `(next_bitrate_kbps, next_prev_queue_delay_ms)`:
+/// - Always stays within `[min_bitrate_kbps, min(host_max_bitrate_kbps, peer_max_bitrate_kbps)]`.
+/// - When [`PathTelemetry::factored_metrics`] is populated (`TELEMETRY_FLAG_HAS_FACTORED`):
+///   - Ignores isolated random wireless packet loss (`!is_stalled_50ms() && cc_events_delta == 0
+///     && loss_permille < 15 && queue_delay_ms < 20`, unless queuing delay is actively climbing
+///     past `15 ms`): holds steady instead of slashing bitrate 25%.
+///   - Backs off smoothly (`5%..=25%`) on rising or elevated queuing delay (`>= 15 ms` rising or
+///     `>= 20 ms` sustained) before `STALLED_50MS`, on real packet loss (`>= 15‰`), on QUIC
+///     congestion events (`cc_events_delta > 0`), or on `STALLED_50MS` (`25%`).
+///   - Recovers smoothly (`+max(10%, 500 kbps)`) up to the effective ceiling once queuing delay
+///     is clean (`< 10 ms`) with zero loss and zero CC events.
+/// - When factored metrics are absent (legacy emitter), falls back cleanly to
+///   `is_stalled_50ms() || is_congested()`.
+#[must_use]
+fn compute_abr_target_kbps(
+    cur_bitrate_kbps: u32,
+    min_bitrate_kbps: u32,
+    host_max_bitrate_kbps: u32,
+    peer_max_bitrate_kbps: Option<u32>,
+    prev_queue_delay_ms: Option<u16>,
+    t: PathTelemetry,
+) -> (u32, Option<u16>) {
+    let effective_max = effective_max_bitrate_kbps(
+        min_bitrate_kbps,
+        host_max_bitrate_kbps,
+        peer_max_bitrate_kbps,
+    );
+    let clamped_cur = cur_bitrate_kbps.clamp(min_bitrate_kbps, effective_max);
+
+    let Some(m) = t.factored_metrics() else {
+        let next = if t.is_stalled_50ms() || t.is_congested() {
+            ((u64::from(clamped_cur) * 3) / 4) as u32
+        } else {
+            clamped_cur.saturating_add((clamped_cur / 10).max(500))
+        };
+        return (next.clamp(min_bitrate_kbps, effective_max), None);
+    };
+
+    let delay_rising = prev_queue_delay_ms.is_some_and(|prev| m.queue_delay_ms > prev);
+    let delay_gradient_ms =
+        prev_queue_delay_ms.map_or(0, |prev| m.queue_delay_ms.saturating_sub(prev));
+
+    let stall_pct: u32 = if t.is_stalled_50ms() {
+        ABR_MAX_BACKOFF_PCT
+    } else {
+        0
+    };
+    let cc_pct: u32 = if m.cc_events_delta >= 2 {
+        ABR_MAX_BACKOFF_PCT
+    } else if m.cc_events_delta == 1 {
+        15
+    } else {
+        0
+    };
+    let loss_pct: u32 = if m.loss_permille >= ABR_LOSS_BACKOFF_PERMILLE {
+        (15 + u32::from(m.loss_permille - ABR_LOSS_BACKOFF_PERMILLE) / 3).min(ABR_MAX_BACKOFF_PCT)
+    } else {
+        0
+    };
+    let delay_pct: u32 = if m.queue_delay_ms >= ABR_QUEUE_DELAY_SEVERE_MS {
+        ABR_MAX_BACKOFF_PCT
+    } else if m.queue_delay_ms >= ABR_QUEUE_DELAY_BACKOFF_MS {
+        let base = 10
+            + (u32::from(m.queue_delay_ms - ABR_QUEUE_DELAY_BACKOFF_MS) * 15)
+                / u32::from(ABR_QUEUE_DELAY_SEVERE_MS - ABR_QUEUE_DELAY_BACKOFF_MS);
+        let grad_boost = u32::from(delay_gradient_ms) / 4;
+        (base + grad_boost).min(ABR_MAX_BACKOFF_PCT)
+    } else if m.queue_delay_ms >= ABR_QUEUE_DELAY_RISING_MS && delay_rising {
+        (5 + u32::from(delay_gradient_ms) / 2).min(10)
+    } else {
+        0
+    };
+
+    let backoff_pct = stall_pct.max(cc_pct).max(loss_pct).max(delay_pct);
+    let next = if backoff_pct > 0 {
+        ((u64::from(clamped_cur) * u64::from(100 - backoff_pct)) / 100) as u32
+    } else if m.queue_delay_ms < ABR_QUEUE_DELAY_CLEAN_MS && m.loss_permille == 0 {
+        clamped_cur.saturating_add((clamped_cur / 10).max(500))
+    } else {
+        clamped_cur
+    };
+
+    (
+        next.clamp(min_bitrate_kbps, effective_max),
+        Some(m.queue_delay_ms),
+    )
+}
+
 /// Latest-wins 1-slot capture mailbox: overwrites any un-encoded frame immediately so capture
 /// latency never builds a queue behind NVENC or the network.
 #[derive(Default)]
@@ -540,6 +656,8 @@ pub fn run_desk_session(
     let mut cur_w = enc_cfg.width;
     let mut cur_h = enc_cfg.height;
     let mut cur_bitrate_kbps = enc_cfg.bitrate_kbps;
+    let mut peer_max_bitrate_kbps: Option<u32> = None;
+    let mut prev_queue_delay_ms: Option<u16> = None;
     let mut last_bitrate_adjust = Instant::now();
     let mut frames_sent: u64 = 0;
     let mut last_frame: Option<MediaFrameInput> = None;
@@ -590,11 +708,17 @@ pub fn run_desk_session(
                             }
                         }
                     }
-                    // Clamp peer-requested bitrate to the host's configured min..=max bounds (J2).
-                    let clamped_kbps = if max_kbps > 0 {
-                        let c = max_kbps.clamp(cfg.min_bitrate_kbps, cfg.max_bitrate_kbps);
-                        cur_bitrate_kbps = c;
-                        c
+                    // Track peer-requested bitrate ceiling clamped to host bounds (J2, P2-2) so
+                    // ABR recovery never exceeds `min(cfg.max_bitrate_kbps, peer_max_bitrate_kbps)`,
+                    // and immediately clamp down if the peer lowers its ceiling below current rate.
+                    let applied_kbps = if max_kbps > 0 {
+                        let clamped_cap =
+                            max_kbps.clamp(cfg.min_bitrate_kbps, cfg.max_bitrate_kbps);
+                        peer_max_bitrate_kbps = Some(clamped_cap);
+                        if cur_bitrate_kbps > clamped_cap {
+                            cur_bitrate_kbps = clamped_cap;
+                        }
+                        cur_bitrate_kbps
                     } else {
                         0
                     };
@@ -606,7 +730,7 @@ pub fn run_desk_session(
                         width: 0,
                         height: 0,
                         target_hz,
-                        max_kbps: clamped_kbps,
+                        max_kbps: applied_kbps,
                         scale_pct,
                     }
                 }
@@ -642,15 +766,20 @@ pub fn run_desk_session(
                     break;
                 }
             }
-            // Adaptive bitrate driven strictly by real QUIC `PATH_TELEMETRY` feedback.
-            if last_bitrate_adjust.elapsed() >= Duration::from_millis(500) {
-                let target_kbps = if t.is_stalled_50ms() || t.is_congested() {
-                    ((cur_bitrate_kbps * 3) / 4).max(cfg.min_bitrate_kbps)
-                } else {
-                    (cur_bitrate_kbps + (cur_bitrate_kbps / 10).max(500)).min(cfg.max_bitrate_kbps)
-                };
-                if target_kbps != cur_bitrate_kbps
-                    && gop_sender
+            // P2-2 delay-gradient + loss-rate adaptive bitrate driven by real QUIC
+            // `PATH_TELEMETRY` feedback, capped by both host bounds and peer `Configure.max_kbps`.
+            if last_bitrate_adjust.elapsed() >= ABR_ADJUST_INTERVAL {
+                let (target_kbps, next_q) = compute_abr_target_kbps(
+                    cur_bitrate_kbps,
+                    cfg.min_bitrate_kbps,
+                    cfg.max_bitrate_kbps,
+                    peer_max_bitrate_kbps,
+                    prev_queue_delay_ms,
+                    t,
+                );
+                prev_queue_delay_ms = next_q;
+                if target_kbps != cur_bitrate_kbps {
+                    if gop_sender
                         .handle_control(PairedControlMsg::Configure {
                             serial: 0,
                             width: 0,
@@ -660,8 +789,11 @@ pub fn run_desk_session(
                             scale_pct: 0,
                         })
                         .is_ok()
-                {
-                    cur_bitrate_kbps = target_kbps;
+                    {
+                        cur_bitrate_kbps = target_kbps;
+                        last_bitrate_adjust = Instant::now();
+                    }
+                } else {
                     last_bitrate_adjust = Instant::now();
                 }
             }
@@ -1852,5 +1984,316 @@ mod tests {
 
         write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::Close).unwrap();
         worker.join().expect("worker joined cleanly");
+    }
+
+    #[test]
+    fn abr_p2_2_ignores_isolated_rf_loss_backs_off_on_queue_delay_and_caps_at_peer_max() {
+        use agent_dp_wire::{
+            FactoredPathMetrics, TELEMETRY_FLAG_CONGESTED, TELEMETRY_FLAG_STALLED_50MS,
+        };
+
+        let host_min = 2_000u32;
+        let host_max = 35_000u32;
+        let peer_max = Some(20_000u32);
+
+        let factored = |flags: u32, queue_delay_ms: u16, loss_permille: u16, cc: u8| {
+            PathTelemetry {
+                srtt_us: 10_000 + u32::from(queue_delay_ms) * 1_000,
+                cwnd_bytes: 65_536,
+                lost_packets: u32::from(loss_permille),
+                max_datagram_payload: 1_200,
+                tx_queue_age_ms: 4,
+                flags,
+                pacing_rate_kbps: 20_000,
+            }
+            .with_factored_metrics(FactoredPathMetrics {
+                queue_delay_ms,
+                loss_permille,
+                cc_events_delta: cc,
+            })
+        };
+
+        // (a) Isolated random 1-packet wireless loss (`loss < 15‰`, `cc == 0`, low queue delay,
+        // NOT stalled) MUST NOT slash bitrate — even if legacy `TELEMETRY_FLAG_CONGESTED` is set!
+        let isolated_low_q = factored(TELEMETRY_FLAG_CONGESTED, 4, 5, 0);
+        let (next, prev_q) = compute_abr_target_kbps(
+            18_000,
+            host_min,
+            host_max,
+            peer_max,
+            Some(4),
+            isolated_low_q,
+        );
+        assert_eq!(
+            next, 18_000,
+            "isolated 1-pkt RF loss at 4 ms queue must hold bitrate instead of slashing"
+        );
+        assert_eq!(prev_q, Some(4));
+
+        // Even at flat 18 ms queue (< 20 ms and not climbing), isolated loss < 15‰ holds steady.
+        let isolated_flat_18 = factored(TELEMETRY_FLAG_CONGESTED, 18, 10, 0);
+        let (next_flat, _) = compute_abr_target_kbps(
+            18_000,
+            host_min,
+            host_max,
+            peer_max,
+            Some(18),
+            isolated_flat_18,
+        );
+        assert_eq!(
+            next_flat, 18_000,
+            "flat 18 ms queue with isolated loss < 15‰ must hold instead of slashing"
+        );
+
+        // (b) Rising `queue_delay_ms` triggers proactive smooth backoff BEFORE `STALLED_50MS`!
+        let mut rate = 20_000u32;
+        let mut q_prev = Some(5u16);
+        let rising_17 = factored(0, 17, 0, 0);
+        assert!(!rising_17.is_stalled_50ms());
+        (rate, q_prev) =
+            compute_abr_target_kbps(rate, host_min, host_max, peer_max, q_prev, rising_17);
+        assert!(
+            (18_000..20_000).contains(&rate),
+            "5->17 ms rising queue should trigger gentle proactive backoff (5-10%), got {rate}"
+        );
+        assert_eq!(q_prev, Some(17));
+
+        let elevated_28 = factored(0, 28, 0, 0);
+        assert!(!elevated_28.is_stalled_50ms());
+        let rate_before_28 = rate;
+        (rate, q_prev) =
+            compute_abr_target_kbps(rate, host_min, host_max, peer_max, q_prev, elevated_28);
+        assert!(
+            rate < rate_before_28,
+            "28 ms sustained RF queue must back off further before STALLED_50MS (was {rate_before_28}, got {rate})"
+        );
+        assert_eq!(q_prev, Some(28));
+
+        // Sustained 25 ms flat queue (>= 20 ms) continues backing off even when gradient == 0.
+        let flat_25 = factored(0, 25, 0, 0);
+        let (rate_after_flat25, _) =
+            compute_abr_target_kbps(rate, host_min, host_max, peer_max, Some(25), flat_25);
+        assert!(
+            rate_after_flat25 < rate,
+            "sustained 25 ms flat queue must continue backing off"
+        );
+
+        // Real packet loss (`>= 15‰`) or QUIC CC event (`cc_events_delta > 0`) triggers backoff.
+        let (after_loss, _) = compute_abr_target_kbps(
+            20_000,
+            host_min,
+            host_max,
+            peer_max,
+            Some(4),
+            factored(0, 4, 20, 0),
+        );
+        assert!(
+            after_loss < 20_000,
+            "real 2.0% loss (20‰) must back off, got {after_loss}"
+        );
+        let (after_cc, _) = compute_abr_target_kbps(
+            20_000,
+            host_min,
+            host_max,
+            peer_max,
+            Some(4),
+            factored(0, 4, 0, 1),
+        );
+        assert_eq!(after_cc, 17_000, "single CC event should back off 15%");
+
+        // STALLED_50MS triggers firm 25% backoff floored at host_min.
+        let (after_stall, _) = compute_abr_target_kbps(
+            20_000,
+            host_min,
+            host_max,
+            peer_max,
+            Some(4),
+            factored(TELEMETRY_FLAG_STALLED_50MS, 4, 0, 0),
+        );
+        assert_eq!(after_stall, 15_000);
+        let (floored, _) = compute_abr_target_kbps(
+            2_100,
+            host_min,
+            host_max,
+            peer_max,
+            Some(4),
+            factored(TELEMETRY_FLAG_STALLED_50MS, 45, 50, 2),
+        );
+        assert_eq!(floored, host_min);
+
+        // (c) Clean recovery ramps smoothly and NEVER exceeds peer `Configure { max_kbps }` ceiling
+        // (20_000), even though host_max is 35_000!
+        let clean = factored(0, 3, 0, 0);
+        let mut rec = 12_000u32;
+        let mut rec_q = Some(3u16);
+        for _ in 0..20 {
+            (rec, rec_q) = compute_abr_target_kbps(rec, host_min, host_max, peer_max, rec_q, clean);
+            assert!(
+                rec <= 20_000,
+                "ABR exceeded Stage's Configure max_kbps=20000 ceiling: {rec}"
+            );
+        }
+        assert_eq!(rec, 20_000, "clean link should recover to peer ceiling");
+
+        // Without peer cap (None), clean link recovers all the way to host_max (35_000).
+        let mut uncapped = 20_000u32;
+        for _ in 0..20 {
+            (uncapped, _) =
+                compute_abr_target_kbps(uncapped, host_min, host_max, None, Some(3), clean);
+        }
+        assert_eq!(uncapped, host_max);
+
+        // Peer cap larger than host_max still clamps to host_max.
+        assert_eq!(
+            effective_max_bitrate_kbps(host_min, host_max, Some(50_000)),
+            host_max
+        );
+        // Peer cap smaller than host_min clamps to host_min.
+        assert_eq!(
+            effective_max_bitrate_kbps(host_min, host_max, Some(500)),
+            host_min
+        );
+
+        // (d) Legacy `!has_factored_metrics()` fallback preserves boolean `is_congested()` /
+        // `is_stalled_50ms()` behavior while still honoring `peer_max_bitrate_kbps`.
+        let legacy_congested = PathTelemetry {
+            flags: TELEMETRY_FLAG_CONGESTED,
+            ..PathTelemetry::default()
+        };
+        assert!(!legacy_congested.has_factored_metrics());
+        let (leg_down, leg_q) = compute_abr_target_kbps(
+            20_000,
+            host_min,
+            host_max,
+            peer_max,
+            Some(10),
+            legacy_congested,
+        );
+        assert_eq!(leg_down, 15_000, "legacy CONGESTED must back off 25%");
+        assert_eq!(leg_q, None);
+
+        let legacy_clean = PathTelemetry::default();
+        let (leg_up, _) =
+            compute_abr_target_kbps(19_500, host_min, host_max, peer_max, None, legacy_clean);
+        assert_eq!(
+            leg_up, 20_000,
+            "legacy clean recovery must still obey peer Configure max_kbps cap"
+        );
+    }
+
+    #[test]
+    fn desk_session_configure_lowers_bitrate_immediately_and_caps_recovery() {
+        struct RecordingBitrateEncoder {
+            inner: RawBgraCodec,
+            bitrates: Arc<Mutex<Vec<u32>>>,
+            reconfig_tx: std::sync::mpsc::SyncSender<u32>,
+        }
+        impl glyph_media::MediaEncoder for RecordingBitrateEncoder {
+            fn codec_id(&self) -> CodecId {
+                self.inner.codec_id()
+            }
+            fn configure(&mut self, cfg: glyph_media::MediaEncoderConfig) -> Result<(), String> {
+                self.inner.configure(cfg)
+            }
+            fn reconfigure_bitrate(&mut self, bitrate_kbps: u32) -> Result<(), String> {
+                self.bitrates
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(bitrate_kbps);
+                let _ = self.reconfig_tx.try_send(bitrate_kbps);
+                self.inner.reconfigure_bitrate(bitrate_kbps)
+            }
+            fn request_idr(&mut self) {
+                self.inner.request_idr();
+            }
+            fn encode(
+                &mut self,
+                frame: &MediaFrameInput,
+            ) -> Result<Vec<glyph_media::EncodedUnit>, String> {
+                self.inner.encode(frame)
+            }
+        }
+
+        let (host_ctrl, mut peer_ctrl) = UnixStream::pair().expect("ctrl pair");
+        let (host_data, _peer_data) = UnixStream::pair().expect("data pair");
+        peer_ctrl
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let bitrates = Arc::new(Mutex::new(Vec::new()));
+        let (reconfig_tx, reconfig_rx) = std::sync::mpsc::sync_channel::<u32>(8);
+        let mailbox = Arc::new(FrameMailbox::new());
+        let worker = thread::spawn({
+            let bitrates = Arc::clone(&bitrates);
+            move || {
+                run_desk_session(
+                    host_ctrl,
+                    host_data,
+                    DeskSessionConfig {
+                        title: "configure cap test".to_owned(),
+                        codec_id: CodecId::Raw,
+                        initial_width: 16,
+                        initial_height: 16,
+                        target_fps: 60,
+                        initial_bitrate_kbps: 24_000,
+                        max_bitrate_kbps: 35_000,
+                        min_bitrate_kbps: 2_000,
+                        virtual_output: false,
+                        max_virtual_dim: 4096,
+                        sibling_monitors: Vec::new(),
+                    },
+                    Box::new(RecordingBitrateEncoder {
+                        inner: RawBgraCodec::new(),
+                        bitrates,
+                        reconfig_tx,
+                    }),
+                    mailbox,
+                    Box::new(NullInputSink),
+                    None,
+                )
+                .expect("run_desk_session");
+            }
+        });
+
+        let _hello = read_ctrl_msg(&mut peer_ctrl).expect("Hello");
+
+        // Peer lowers ceiling from initial 24_000 to 14_000 -> encoder must clamp immediately.
+        write_ctrl_msg(
+            &mut peer_ctrl,
+            &PairedControlMsg::Configure {
+                serial: 1,
+                width: 0,
+                height: 0,
+                target_hz: 60,
+                max_kbps: 14_000,
+                scale_pct: 0,
+            },
+        )
+        .expect("send Configure 14_000");
+        assert_eq!(
+            reconfig_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(14_000),
+            "Configure lowering max_kbps must reconfigure encoder immediately"
+        );
+
+        // Sending a higher ceiling (20_000) does NOT abruptly spike above current 14_000;
+        // ABR ramps smoothly toward it instead.
+        write_ctrl_msg(
+            &mut peer_ctrl,
+            &PairedControlMsg::Configure {
+                serial: 2,
+                width: 0,
+                height: 0,
+                target_hz: 60,
+                max_kbps: 20_000,
+                scale_pct: 0,
+            },
+        )
+        .expect("send Configure 20_000");
+        write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::Close).unwrap();
+        worker.join().expect("worker joined cleanly");
+
+        let seen = bitrates.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(seen, vec![14_000]);
     }
 }
