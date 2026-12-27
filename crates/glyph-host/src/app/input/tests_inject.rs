@@ -800,6 +800,170 @@ fn pointer_input_acts_on_the_state_as_it_is_without_a_frame_or_a_guest_pass() {
     assert!(!state.hit_regions.iter().any(|r| r.layer_id == live_layer));
 }
 
+/// A card Stage draws for a template, 400 by 200 in the output's top left corner, over the
+/// dock's tabs: plain, or one hit box all over (`cover:all`).
+fn cover_the_dock_tabs(app: &mut StageApp, with_hit_box: bool) {
+    let mut root = serde_json::json!({
+        "kind": "box",
+        "width": { "Fixed": 400.0 },
+        "height": { "Fixed": 200.0 },
+        "children": [{ "kind": "text", "text": "over the dock" }]
+    });
+    if with_hit_box {
+        root["hit_id"] = serde_json::json!("cover:all");
+    }
+    let (resp, _) = send(
+        app,
+        ControlCommand::UpsertTemplate {
+            template: serde_json::json!({ "id": "cover", "offset": [0.0, 0.0], "root": root }),
+        },
+    );
+    assert!(resp.ok, "{:?}", resp.error);
+}
+
+#[test]
+fn a_card_over_a_dock_element_takes_the_press_where_routing_gives_it_one() {
+    let (_dir, mut app, out) = injecting_app("inject-card-over-dock");
+    let tab = rect_of(element(&elements(&mut app), "dock:tab:apps"));
+    let (x, y) = (tab[0] + tab[2] * 0.5, tab[1] + tab[3] * 0.5);
+    let template_layer = |app: &mut StageApp| {
+        frame(app);
+        list_elements(app)["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["layer"] == "template")
+            .expect("the card is drawn")
+            .clone()
+    };
+
+    // A template card with no hit box is drawn over the tab and takes no press: routing's
+    // `Template` stage looks for a hit box under the pointer and finds none.
+    cover_the_dock_tabs(&mut app, false);
+    let card = template_layer(&mut app);
+    assert!(contains(rect_of(&card), x, y), "{card} covers {x},{y}");
+    let reply = input(&mut app, InputEvent::click_id("dock:tab:apps")).unwrap();
+    assert_eq!(reply["hit"]["id"], "dock:tab:apps", "{reply}");
+    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Apps);
+    input(&mut app, InputEvent::click_id("dock:tab:workspace")).unwrap();
+    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Workspace);
+
+    // With a hit box over the tab the card takes the press, though it is kept out of the
+    // table the pointer router reads.
+    cover_the_dock_tabs(&mut app, true);
+    let card = template_layer(&mut app);
+    assert!(
+        !app.outputs[&out]
+            .hit_regions
+            .iter()
+            .any(|r| r.layer_id.0 == card["layer_id"].as_u64().unwrap()),
+        "the card is not in the router's table"
+    );
+    // By id: refused, naming what covers the tab.
+    let err = input(&mut app, InputEvent::click_id("dock:tab:apps")).unwrap_err();
+    assert!(
+        err.contains("'dock dock:tab:apps' is covered") && err.contains("by template cover:all"),
+        "{err}"
+    );
+    // By point: delivered, the reply names the card's box, and the dock did not get the press.
+    let reply = input(&mut app, InputEvent::click_at(x, y)).unwrap();
+    assert_eq!(reply["hit"]["layer"], "template", "{reply}");
+    assert_eq!(reply["hit"]["id"], "cover:all");
+    assert_eq!(
+        app.dock_for(out).unwrap().active_tab(),
+        DockTab::Workspace,
+        "routing gave the press to the card, as the reply said"
+    );
+    assert!(
+        !app.template_pointer_captured,
+        "the release ended the card's capture"
+    );
+    let (resp, _) = send(
+        &mut app,
+        ControlCommand::RemoveTemplate {
+            id: "cover".to_owned(),
+        },
+    );
+    assert!(resp.ok);
+
+    // A guest's card takes a press anywhere on it: routing's `Template` stage again.
+    frame(&mut app);
+    app.outputs.get_mut(&out).unwrap().live_hud_cards =
+        vec![crate::app::output::RenderedLiveHudCard {
+            name: "guest".to_owned(),
+            layer_id: glyph_wm::LayerSurfaceId(StageApp::LIVE_HUD_LAYER_BASE | 1),
+            rect: glyph_wm::Rect2D::new(0.0, 0.0, 400.0, 200.0),
+            draw_list: std::sync::Arc::new(glyph_ui::UiDrawList::new(400.0, 200.0)),
+        }];
+    let err = input(&mut app, InputEvent::click_id("dock:tab:apps")).unwrap_err();
+    assert!(err.contains("by live"), "{err}");
+    let reply = input(&mut app, InputEvent::click_at(x, y)).unwrap();
+    assert_eq!(reply["hit"]["layer"], "live", "{reply}");
+    assert!(
+        reply["hit"]["id"].is_null(),
+        "on the card, on none of its boxes"
+    );
+    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Workspace);
+    assert!(
+        !app.live_pointer_captured,
+        "the release ended the guest card's capture"
+    );
+}
+
+#[test]
+fn the_perf_hud_takes_a_press_on_its_card_and_passes_one_beside_it() {
+    let (_dir, mut app, out) = injecting_app("inject-perf-hud");
+    let (resp, _) = send(
+        &mut app,
+        ControlCommand::SetDebugOverlay {
+            flags: glyph_port::DebugOverlayFlags {
+                perf_hud: true,
+                ..glyph_port::DebugOverlayFlags::default()
+            },
+        },
+    );
+    assert!(resp.ok);
+    frame(&mut app);
+    let card = app.outputs[&out]
+        .perf_hud
+        .as_ref()
+        .and_then(|dl| dl.rects.first())
+        .expect("the perf HUD draws a card")
+        .rect;
+    let on_card = (card[0] + card[2] * 0.5, card[1] + card[3] * 0.5);
+    let reply = input(&mut app, InputEvent::move_to(on_card.0, on_card.1)).unwrap();
+    assert_eq!(reply["hit"]["layer"], "perf_hud", "{reply}");
+    let down = InputEvent::PointerDown {
+        x: None,
+        y: None,
+        id: None,
+        button: InputButton::Left,
+    };
+    input(&mut app, down).unwrap();
+    assert!(
+        app.perf_hud_pointer_captured,
+        "routing's PerfHud stage took the press the reply put on the card"
+    );
+    let up = InputEvent::PointerUp {
+        x: None,
+        y: None,
+        id: None,
+        button: InputButton::Left,
+    };
+    input(&mut app, up).unwrap();
+
+    // The layer spans the output; off the card it takes nothing.
+    let dock_tab = rect_of(element(&elements(&mut app), "dock:tab:apps"));
+    assert!(!contains(card, dock_tab[0] + 4.0, dock_tab[1] + 4.0));
+    let reply = input(&mut app, InputEvent::click_id("dock:tab:apps")).unwrap();
+    assert_eq!(reply["hit"]["id"], "dock:tab:apps");
+    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Apps);
+    // Its close button is an element like any other.
+    let reply = input(&mut app, InputEvent::click_id("close_perf_hud")).unwrap();
+    assert_eq!(reply["hit"]["layer"], "perf_hud");
+    assert!(!app.debug_overlay.perf_hud, "the click closed it");
+}
+
 #[test]
 fn a_ui_tape_event_is_an_input_event_as_serialized() {
     let mut tape = glyph_ui::UiTape::new();

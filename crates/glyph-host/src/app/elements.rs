@@ -176,21 +176,44 @@ impl TitleBarProjection {
     }
 }
 
-/// Whether a layer of this kind takes every pointer event inside its rect, hit box or not.
-/// The others (cards drawn over the viewport) pass a point that is on none of their hit boxes.
-fn layer_is_solid(kind: &str) -> bool {
-    matches!(
-        kind,
-        "dock"
-            | "minimap"
-            | "palette"
-            | "settings"
-            | "guide"
-            | "viewer"
-            | "spawn_modal"
-            | "context_menu"
-            | "hud"
-    )
+/// How much of the output a layer takes a left press on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Takes {
+    /// Every point of the output: the layer is modal while it is open.
+    Output,
+    /// Every point of its rect.
+    Rect,
+    /// Its card (the first rect it draws) and its hit boxes: the layer spans the output but
+    /// draws one card on it.
+    Card,
+    /// Its hit boxes alone.
+    HitBoxes,
+}
+
+/// Where button routing offers a left press to a layer of this kind when nothing holds a
+/// capture, and how much of the output the layer takes: `route_button`'s order
+/// (`app/input/route.rs`) written as a table. A lower rank is offered the press first; among
+/// layers of one rank the one drawn last is. Cards a guest or a template draws and the perf HUD
+/// are in it although they are kept out of the WM's `hit_regions`: routing reaches them through
+/// its own stages (`Template`, `PerfHud`), ahead of the dock, by `live_hud_hit` (anywhere on a
+/// guest's card), `template_hit` (on a template's hit boxes) and `perf_hud_hit` (on the card).
+fn routing_of(kind: &str) -> (u8, Takes) {
+    match kind {
+        "palette" => (0, Takes::Output),
+        "context_menu" => (1, Takes::Output),
+        "spawn_modal" => (2, Takes::Output),
+        "viewer" => (3, Takes::Rect),
+        "guide" => (4, Takes::Rect),
+        "settings" => (5, Takes::Rect),
+        "live" => (6, Takes::Rect),
+        // A template card takes a press on the hit boxes its nodes declare and nowhere else.
+        "template" => (7, Takes::HitBoxes),
+        "perf_hud" => (8, Takes::Card),
+        "dock" => (9, Takes::Rect),
+        "empty_cue" => (10, Takes::HitBoxes),
+        // The minimap and any other WM layer: the pointer router's, topmost first.
+        _ => (11, Takes::Rect),
+    }
 }
 
 impl StageApp {
@@ -283,6 +306,33 @@ impl StageApp {
             out.live_hud_cards = live_cards;
         }
         self.store_frame_tables(output_id, &prepared, &built_huds);
+    }
+
+    /// `output_id`'s stored layers in the order button routing offers them a press
+    /// ([`routing_of`]), each with its kind and what it takes.
+    fn layers_in_routing_order(
+        &self,
+        output_id: OutputId,
+    ) -> Vec<(&HudHitRegion, &'static str, Takes)> {
+        let Some(out) = self.outputs.get(&output_id) else {
+            return Vec::new();
+        };
+        let mut layers: Vec<(u8, &HudHitRegion, &'static str, Takes)> = out
+            .frame_layers
+            .iter()
+            .rev()
+            .map(|layer| {
+                let kind = self.layer_kind(output_id, layer.layer_id);
+                let (rank, takes) = routing_of(kind);
+                (rank, layer, kind, takes)
+            })
+            .collect();
+        // Stable: layers of one rank stay topmost first.
+        layers.sort_by_key(|(rank, ..)| *rank);
+        layers
+            .into_iter()
+            .map(|(_, layer, kind, takes)| (layer, kind, takes))
+            .collect()
     }
 
     /// The name of the layer `layer_id` on `output_id`, as `elements` and `tree` report it.
@@ -403,7 +453,7 @@ impl StageApp {
             return Vec::new();
         };
         let mut elements = Vec::new();
-        for layer in out.frame_layers.iter().rev() {
+        for (layer, ..) in self.layers_in_routing_order(output_id) {
             elements.extend(self.layer_elements(output_id, layer));
         }
         for bar in out.frame_title_bars.iter().rev() {
@@ -446,46 +496,65 @@ impl StageApp {
         hit_boxes_json(&bar.draw_list, |r| proj.as_ref()?.rect(r))
     }
 
-    /// What is under `pt` on `output_id` in the newest frame: the topmost HUD layer there
-    /// (with the hit box, if `pt` is on one), else the title bar or window the camera's ray
-    /// meets. A layer that only draws cards over the viewport passes a point off its hit boxes.
+    /// What a left press at `pt` on `output_id` lands on, by the stored tables: the first
+    /// layer in routing's order ([`routing_of`]) that takes the point, with the hit box if
+    /// `pt` is on one, else the title bar or window the camera's ray meets.
+    ///
+    /// This is a reading of the tables in routing's order, not a run of routing. It agrees
+    /// with it for a plain left press with nothing captured. It does not know what routing
+    /// decides from state outside the tables: a capture in progress (a drag, a dock resize, a
+    /// press an overlay took, whose release goes to the capturer), a right press (the context
+    /// menu opening on a title bar or a terminal), held modifiers (`Alt` orbit, the WM chord's
+    /// move and resize, a `Ctrl` click on a terminal link), the resize border around a window
+    /// (a press there starts a resize and reads here as the window), and whether the dock or a
+    /// floating window declines a press inside its rect.
     pub(super) fn element_at(&self, output_id: OutputId, pt: Vec2) -> Option<UiElement> {
-        let out = self.outputs.get(&output_id)?;
-        for layer in out.frame_layers.iter().rev() {
-            if !layer.rect.contains(pt) {
-                continue;
-            }
-            let kind = self.layer_kind(output_id, layer.layer_id);
+        for (layer, kind, takes) in self.layers_in_routing_order(output_id) {
+            let inside = layer.rect.contains(pt);
             let local = (pt.x - layer.rect.x, pt.y - layer.rect.y);
-            let hit = layer
-                .draw_list
-                .hit_boxes
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, hb)| rect_contains(hb.rect, local.0, local.1));
-            match hit {
-                Some((idx, hb)) => {
-                    let label = hit_box_labels(&layer.draw_list).swap_remove(idx);
-                    return Some(self.hud_element(output_id, layer, hb, label));
+            let hit = inside
+                .then(|| {
+                    layer
+                        .draw_list
+                        .hit_boxes
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, hb)| rect_contains(hb.rect, local.0, local.1))
+                })
+                .flatten();
+            if let Some((idx, hb)) = hit {
+                let label = hit_box_labels(&layer.draw_list).swap_remove(idx);
+                return Some(self.hud_element(output_id, layer, hb, label));
+            }
+            let takes_it = match takes {
+                Takes::Output => true,
+                Takes::Rect => inside,
+                Takes::Card => {
+                    inside
+                        && layer
+                            .draw_list
+                            .rects
+                            .first()
+                            .is_some_and(|card| rect_contains(card.rect, local.0, local.1))
                 }
-                None if layer_is_solid(kind) => {
-                    return Some(UiElement {
-                        output: output_id.0,
-                        layer: kind,
-                        layer_id: Some(layer.layer_id.0),
-                        window: None,
-                        id: None,
-                        rect: [
-                            layer.rect.x,
-                            layer.rect.y,
-                            layer.rect.width,
-                            layer.rect.height,
-                        ],
-                        label: None,
-                    });
-                }
-                None => {}
+                Takes::HitBoxes => false,
+            };
+            if takes_it {
+                return Some(UiElement {
+                    output: output_id.0,
+                    layer: kind,
+                    layer_id: Some(layer.layer_id.0),
+                    window: None,
+                    id: None,
+                    rect: [
+                        layer.rect.x,
+                        layer.rect.y,
+                        layer.rect.width,
+                        layer.rect.height,
+                    ],
+                    label: None,
+                });
             }
         }
         self.window_element_at(output_id, pt)
@@ -573,8 +642,8 @@ impl StageApp {
             }
             false
         };
-        // HUD layers, topmost first.
-        for layer in out.frame_layers.iter().rev() {
+        // HUD layers, in the order routing offers them a press.
+        for (layer, ..) in self.layers_in_routing_order(output_id) {
             let labels = hit_box_labels(&layer.draw_list);
             for (hb, label) in layer.draw_list.hit_boxes.iter().zip(labels).rev() {
                 if hb.id != id {
@@ -657,11 +726,10 @@ impl StageApp {
                 "pointer": self.pointer_position(id).map(|p| [p.x, p.y]),
                 "frame_pending": self.screens.needs_redraw(id),
             }));
-            let stored = self.outputs.get(&id).map(|o| o.frame_layers.as_slice());
-            for layer in stored.unwrap_or_default().iter().rev() {
+            for (layer, kind, _) in self.layers_in_routing_order(id) {
                 layers.push(serde_json::json!({
                     "output": id.0,
-                    "layer": self.layer_kind(id, layer.layer_id),
+                    "layer": kind,
                     "layer_id": layer.layer_id.0,
                     "rect": [layer.rect.x, layer.rect.y, layer.rect.width, layer.rect.height],
                     "elements": layer.draw_list.hit_boxes.len(),
