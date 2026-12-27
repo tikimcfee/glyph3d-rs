@@ -80,9 +80,10 @@ pub use markdown::{
     StyledRunKind, TableAlign, WrappedStyleSpan,
 };
 pub use palette::{
-    build_palette, palette_height_for_rows, palette_list_metrics, PaletteEntry, PaletteListMetrics,
-    PaletteModel, PALETTE_DEFAULT_HEIGHT, PALETTE_DEFAULT_WIDTH, PALETTE_MAX_HEIGHT,
-    PALETTE_MAX_WIDTH, PALETTE_MIN_HEIGHT, PALETTE_MIN_WIDTH,
+    build_palette, palette_height_for_rows, palette_list_metrics, shortcut_keys, PaletteEntry,
+    PaletteListMetrics, PaletteModel, PaletteScopeChip, PALETTE_DEFAULT_HEIGHT,
+    PALETTE_DEFAULT_WIDTH, PALETTE_MAX_HEIGHT, PALETTE_MAX_WIDTH, PALETTE_MIN_HEIGHT,
+    PALETTE_MIN_WIDTH, PALETTE_SCOPE_HIT_PREFIX,
 };
 pub use plugin_wire::{
     validate_draw_list, MinimapInput, MinimapInputRef, PaletteInput, PaletteInputRef, PerfHudInput,

@@ -47,6 +47,168 @@ impl PaletteCategory {
     }
 }
 
+/// One scope of the palette's scope row: which commands the list shows. Each but `All` is one
+/// [`PaletteCategory`]; four have a query prefix that selects them while typed (`@`, `#`, `/`,
+/// `>`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PaletteScope {
+    /// Every command; browsing groups them by category.
+    #[default]
+    All,
+    Recent,
+    Fleet,
+    Layout,
+    View,
+    Repos,
+    Run,
+}
+
+impl PaletteScope {
+    /// The scope row, left to right: `Tab` walks it, `Alt+1`..`Alt+7` jump into it.
+    pub const ORDER: [Self; 7] = [
+        Self::All,
+        Self::Recent,
+        Self::Fleet,
+        Self::Layout,
+        Self::View,
+        Self::Repos,
+        Self::Run,
+    ];
+
+    /// Stable id in the chip's hit box (`palette:scope:<id>`).
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Recent => "recent",
+            Self::Fleet => "fleet",
+            Self::Layout => "layout",
+            Self::View => "view",
+            Self::Repos => "repos",
+            Self::Run => "run",
+        }
+    }
+
+    /// The chip's label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Recent => "Recent",
+            Self::Fleet => "Fleet",
+            Self::Layout => "Layout",
+            Self::View => "View",
+            Self::Repos => "Repos",
+            Self::Run => "Run",
+        }
+    }
+
+    /// The query prefix that selects this scope while typed, if it has one.
+    #[must_use]
+    pub const fn prefix(self) -> Option<char> {
+        match self {
+            Self::Fleet => Some('@'),
+            Self::View => Some('#'),
+            Self::Repos => Some('/'),
+            Self::Run => Some('>'),
+            Self::All | Self::Recent | Self::Layout => None,
+        }
+    }
+
+    /// The category this scope shows; `None` for `All`, which shows every one.
+    #[must_use]
+    pub const fn category(self) -> Option<PaletteCategory> {
+        match self {
+            Self::All => None,
+            Self::Recent => Some(PaletteCategory::Recent),
+            Self::Fleet => Some(PaletteCategory::FleetAndTerminals),
+            Self::Layout => Some(PaletteCategory::WindowsAndLayout),
+            Self::View => Some(PaletteCategory::ViewAndWorkspaces),
+            Self::Repos => Some(PaletteCategory::ReposAndDocs),
+            Self::Run => Some(PaletteCategory::AppsAndStage),
+        }
+    }
+
+    /// The scope whose chip has `id`.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ORDER.into_iter().find(|s| s.id() == id)
+    }
+
+    /// The scope a query's first character selects (`@`, `#`, `/`, `>`), and the query after it.
+    #[must_use]
+    pub fn from_query(query: &str) -> Option<(Self, &str)> {
+        let first = query.chars().next()?;
+        let scope = Self::ORDER
+            .into_iter()
+            .find(|s| s.prefix() == Some(first))?;
+        Some((scope, &query[first.len_utf8()..]))
+    }
+
+    /// The `n`th scope of the row, counted from 1.
+    #[must_use]
+    pub fn nth(n: usize) -> Option<Self> {
+        n.checked_sub(1).and_then(|i| Self::ORDER.get(i).copied())
+    }
+
+    fn position(self) -> usize {
+        Self::ORDER.iter().position(|s| *s == self).unwrap_or(0)
+    }
+
+    /// The next scope to the right, wrapping round.
+    #[must_use]
+    pub fn next(self) -> Self {
+        Self::ORDER[(self.position() + 1) % Self::ORDER.len()]
+    }
+
+    /// The next scope to the left, wrapping round.
+    #[must_use]
+    pub fn prev(self) -> Self {
+        Self::ORDER[(self.position() + Self::ORDER.len() - 1) % Self::ORDER.len()]
+    }
+}
+
+/// The glyph drawn before a command in the palette's list: what it acts on at a glance.
+#[must_use]
+pub fn command_glyph(command: &HostKeyCommand, label: &str) -> &'static str {
+    match command {
+        HostKeyCommand::SpawnTerminal | HostKeyCommand::TogglePalette => "›",
+        HostKeyCommand::RenameTerminal => "✎",
+        HostKeyCommand::SplitTerminalVertical => "◧",
+        HostKeyCommand::SplitTerminalHorizontal => "⬓",
+        HostKeyCommand::OpenSpawnModal { .. } | HostKeyCommand::SpawnInGroup(_) => "◆",
+        HostKeyCommand::ConnectRemoteStream(_) => "⇄",
+        HostKeyCommand::ToggleRemoteAudioMute => "◔",
+        HostKeyCommand::StopGroup(_) => "■",
+        HostKeyCommand::Wm(WmAction::FocusWindow(_)) if label.starts_with("Agent:") => "◆",
+        HostKeyCommand::Wm(WmAction::FocusWindow(_)) => "→",
+        HostKeyCommand::Wm(WmAction::ToggleProjection) => "◐",
+        HostKeyCommand::Wm(WmAction::ToggleOverview | WmAction::SwitchWorkspace(_)) => "▦",
+        HostKeyCommand::Wm(WmAction::ToggleFitAllOverview) => "⊞",
+        HostKeyCommand::Wm(WmAction::ToggleTabbed) => "▤",
+        HostKeyCommand::Wm(WmAction::ToggleFullscreen) => "▢",
+        HostKeyCommand::Wm(WmAction::ToggleFloating) => "❐",
+        HostKeyCommand::Wm(WmAction::CloseFocused) => "×",
+        HostKeyCommand::Wm(_) => "▭",
+        HostKeyCommand::KillFocused | HostKeyCommand::KillApp(_) => "⊗",
+        HostKeyCommand::ResetCamera | HostKeyCommand::ContentZoomReset => "◎",
+        HostKeyCommand::ContentZoomIn => "⊕",
+        HostKeyCommand::ContentZoomOut => "⊖",
+        HostKeyCommand::ToggleNavigationMode => "↔",
+        HostKeyCommand::AddOutputWindow | HostKeyCommand::Copy | HostKeyCommand::Paste => "⧉",
+        HostKeyCommand::ToggleDock => "▥",
+        HostKeyCommand::ToggleMinimap => "◫",
+        // `⑂` is in no bundled font; `⎇` is (DejaVu Sans).
+        HostKeyCommand::SpawnRepoScene | HostKeyCommand::SpawnRepoAt(_) => "⎇",
+        HostKeyCommand::ToggleGuide => "≡",
+        HostKeyCommand::LaunchApp(_) | HostKeyCommand::LaunchTerminalApp { .. } => "▣",
+        HostKeyCommand::ToggleSettings => "⚙",
+        HostKeyCommand::TogglePerfHud => "◔",
+        HostKeyCommand::SaveState => "↓",
+        HostKeyCommand::RefreshAppCache => "↻",
+    }
+}
+
 /// Classify a palette command into its canonical [`PaletteCategory`].
 #[must_use]
 pub fn categorize_command(command: &HostKeyCommand, label: &str) -> PaletteCategory {
@@ -298,7 +460,7 @@ pub fn expand_tilde_path_with_home(raw: &str, home: Option<&Path>) -> PathBuf {
 }
 
 /// Parse a `glyph_ui::build_palette` hit id (`palette:<idx>` or `palette:<idx>:name|hint`)
-/// into the executable item index.
+/// into the executable item index (`palette:scope:<id>` is a scope chip, not an item).
 #[must_use]
 pub fn parse_palette_hit(hit_id: &str) -> Option<usize> {
     let rest = hit_id.strip_prefix("palette:")?;
@@ -414,6 +576,10 @@ impl PaletteCatalog {
             items.push((c, categorize_command(&c.command, &c.label), blob));
         }
         items
+    }
+
+    pub(super) fn is_recent(&self, label: &str) -> bool {
+        self.recent_labels.iter().any(|r| r == label)
     }
 
     pub(super) fn find_by_label(&self, label: &str) -> Option<(&PaletteCommand, PaletteCategory)> {

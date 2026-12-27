@@ -272,6 +272,7 @@ mod tests {
                         label: format!("Terminal command {i}"),
                         shortcut: "Mod+T".to_owned(),
                         category: "Terminals".to_owned(),
+                        glyph: String::new(),
                     })
                     .collect();
                 st.scroll.set_bounds(12.0 * 32.0, 200.0);

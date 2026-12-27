@@ -866,3 +866,360 @@ fn the_rename_prompt_starts_at_the_label_and_enter_returns_the_trimmed_text() {
         .iter()
         .any(|(l, _)| l == "Rename Terminal…"));
 }
+
+fn key_with(key: &str, code: &str, mods: Modifiers) -> SurfaceInput {
+    SurfaceInput::Key {
+        key: key.to_owned(),
+        code: Some(code.to_owned()),
+        text: None,
+        pressed: true,
+        repeat: false,
+        mods,
+    }
+}
+
+fn tab(shift: bool) -> SurfaceInput {
+    key_with(
+        "Tab",
+        "Tab",
+        Modifiers {
+            shift,
+            ..Modifiers::default()
+        },
+    )
+}
+
+fn active_scope_id(model: &PaletteModel) -> String {
+    let active: Vec<&str> = model
+        .scopes
+        .iter()
+        .filter(|c| c.active)
+        .map(|c| c.id.as_str())
+        .collect();
+    assert_eq!(active.len(), 1, "one scope is shown: {active:?}");
+    active[0].to_owned()
+}
+
+fn item_categories(model: &PaletteModel) -> Vec<String> {
+    model
+        .entries
+        .iter()
+        .filter_map(|e| match e {
+            PaletteEntry::Item { category, .. } => Some(category.clone()),
+            PaletteEntry::Header(_) => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_model_carries_the_scope_row_glyphs_and_the_keycap_footer() {
+    let mut p = CommandPalette::new(StageModKey::Super);
+    p.open();
+    let m = p.model();
+    let row: Vec<(&str, &str, &str)> = m
+        .scopes
+        .iter()
+        .map(|c| (c.id.as_str(), c.prefix.as_str(), c.label.as_str()))
+        .collect();
+    assert_eq!(
+        row,
+        [
+            ("all", "", "All"),
+            ("recent", "", "Recent"),
+            ("fleet", "@", "Fleet"),
+            ("layout", "", "Layout"),
+            ("view", "#", "View"),
+            ("repos", "/", "Repos"),
+            ("run", ">", "Run"),
+        ]
+    );
+    assert_eq!(active_scope_id(&m), "all");
+    assert_eq!(
+        m.placeholder,
+        "Search commands, @agents, #workspaces, /repos, > run"
+    );
+    assert!(m.footer_hint.is_empty(), "the keycap footer");
+    // Every command has a glyph; a few the eye looks for first.
+    let glyph_of = |label: &str| {
+        m.entries
+            .iter()
+            .find_map(|e| match e {
+                PaletteEntry::Item {
+                    label: l, glyph, ..
+                } if l == label => Some(glyph.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no {label}"))
+    };
+    assert!(m.entries.iter().all(|e| match e {
+        PaletteEntry::Item { glyph, .. } => !glyph.is_empty(),
+        PaletteEntry::Header(_) => true,
+    }));
+    assert_eq!(glyph_of("New Terminal"), "›");
+    assert_eq!(glyph_of("Rename Terminal…"), "✎");
+    assert_eq!(glyph_of("Split Terminal Down (Horizontal)"), "⬓");
+    assert_eq!(glyph_of("Open 3D Repo"), "⎇");
+    assert_eq!(glyph_of("Open Settings"), "⚙");
+
+    // The rename prompt has no scope row and keeps its own footer.
+    p.open_rename(RenamePrompt {
+        key: "dev/t3".to_owned(),
+        current: "x".to_owned(),
+    });
+    let m = p.model();
+    assert!(m.scopes.is_empty());
+    assert_eq!(m.footer_hint, "↵ save  ·  Esc cancel");
+    assert_eq!(p.handle_key(&tab(false)), PaletteOutcome::Ignored);
+    assert_eq!(p.click_hit("palette:scope:fleet"), PaletteOutcome::Ignored);
+}
+
+#[test]
+fn a_chip_click_shows_its_scope_from_the_top() {
+    let mut p = CommandPalette::new(StageModKey::Super);
+    let theme = ThemeTokens::default();
+    p.open();
+    p.sync_layout((1280.0, 800.0), (580.0, 520.0), &theme);
+    assert_eq!(
+        p.handle_key(&press("ArrowDown", None)),
+        PaletteOutcome::Updated
+    );
+    assert!(p.on_pixel_scroll(60.0));
+
+    assert_eq!(p.click_hit("palette:scope:fleet"), PaletteOutcome::Updated);
+    let m = p.model();
+    assert_eq!(active_scope_id(&m), "fleet");
+    assert_eq!(model_headers(&m), ["Fleet & Terminals"]);
+    let cats = item_categories(&m);
+    assert!(!cats.is_empty());
+    assert!(cats.iter().all(|c| c == "Fleet & Terminals"), "{cats:?}");
+    assert_eq!((m.selected, m.scroll_px), (0, 0.0));
+    assert_eq!(m.filtered_count, cats.len());
+    assert_eq!(m.total_count, p.commands().len());
+    // `Enter` runs the scope's first row.
+    let first = model_items(&m)[0].0.clone();
+    assert_eq!(first, "New Terminal");
+
+    // A chip is a pointer target and no row; an unknown chip does nothing.
+    let (_, cursor) = p.on_pointer_move(Vec2::new(10.0, 10.0), Some("palette:scope:view"));
+    assert_eq!(cursor, CursorIcon::Pointer);
+    assert_eq!(p.model().hovered, None);
+    assert_eq!(p.click_hit("palette:scope:nope"), PaletteOutcome::Ignored);
+    assert_eq!(active_scope_id(&p.model()), "fleet");
+
+    // Closing and opening again shows every scope.
+    p.close();
+    p.open();
+    assert_eq!(active_scope_id(&p.model()), "all");
+    assert!(model_headers(&p.model()).len() > 1);
+}
+
+#[test]
+fn tab_walks_the_scope_row_and_alt_or_ctrl_digits_jump_into_it() {
+    let mut p = CommandPalette::new(StageModKey::Super);
+    p.open();
+    let order = ["all", "recent", "fleet", "layout", "view", "repos", "run"];
+    for want in order.iter().cycle().skip(1).take(7) {
+        assert_eq!(p.handle_key(&tab(false)), PaletteOutcome::Updated);
+        assert_eq!(active_scope_id(&p.model()), *want);
+    }
+    for want in order.iter().rev().cycle().take(7) {
+        assert_eq!(p.handle_key(&tab(true)), PaletteOutcome::Updated);
+        assert_eq!(active_scope_id(&p.model()), *want);
+    }
+    // Tab never types a tab.
+    assert_eq!(p.query(), "");
+
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    };
+    for (n, want) in order.iter().enumerate() {
+        let digit = (n + 1).to_string();
+        let code = format!("Digit{digit}");
+        assert_eq!(
+            p.handle_key(&key_with(&digit, &code, alt)),
+            PaletteOutcome::Updated
+        );
+        assert_eq!(active_scope_id(&p.model()), *want, "Alt+{digit}");
+        p.set_scope(PaletteScope::All);
+        assert_eq!(
+            p.handle_key(&key_with(&digit, &code, ctrl)),
+            PaletteOutcome::Updated
+        );
+        assert_eq!(active_scope_id(&p.model()), *want, "Ctrl+{digit}");
+    }
+    // macOS gives `Alt+3` the text `£`: the physical key decides.
+    assert_eq!(
+        p.handle_key(&key_with("£", "Digit3", alt)),
+        PaletteOutcome::Updated
+    );
+    assert_eq!(active_scope_id(&p.model()), "fleet");
+    // There is no eighth scope, and other chords are not scope keys.
+    assert_eq!(
+        p.handle_key(&key_with("8", "Digit8", alt)),
+        PaletteOutcome::Ignored
+    );
+    let ctrl_alt = Modifiers {
+        ctrl: true,
+        alt: true,
+        ..Modifiers::default()
+    };
+    assert_eq!(
+        p.handle_key(&key_with("1", "Digit1", ctrl_alt)),
+        PaletteOutcome::Ignored
+    );
+    assert_eq!(active_scope_id(&p.model()), "fleet");
+}
+
+#[test]
+fn a_typed_prefix_shows_its_scope_until_it_is_gone() {
+    let mut p = CommandPalette::new(StageModKey::Super);
+    p.set_dynamic_commands(vec![PaletteCommand {
+        label: "Agent: reviewer (build)".to_owned(),
+        shortcut: String::new(),
+        command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(9))),
+    }]);
+    p.open();
+    assert_eq!(p.click_hit("palette:scope:view"), PaletteOutcome::Updated);
+
+    // `@` shows Fleet, browsing it while nothing follows.
+    type_str(&mut p, "@");
+    let m = p.model();
+    assert_eq!(active_scope_id(&m), "fleet");
+    assert_eq!(model_headers(&m), ["Fleet & Terminals"]);
+    // `@rev` searches Fleet alone: the agent, not `Toggle 3D Perspective` or the like.
+    type_str(&mut p, "rev");
+    let m = p.model();
+    let items = model_items(&m);
+    assert_eq!(items[0].0, "Agent: reviewer (build)");
+    assert!(item_categories(&m).iter().all(|c| c == "Fleet & Terminals"));
+    assert_eq!(m.query, "@rev", "the query is what was typed");
+
+    // Clearing it returns to the scope chosen.
+    assert_eq!(p.clear_query(), PaletteOutcome::Updated);
+    assert_eq!(active_scope_id(&p.model()), "view");
+
+    // `#` is View; `/` is Repos.
+    type_str(&mut p, "#");
+    assert_eq!(active_scope_id(&p.model()), "view");
+    p.clear_query();
+    type_str(&mut p, "/");
+    let m = p.model();
+    assert_eq!(active_scope_id(&m), "repos");
+    assert!(model_items(&m).iter().any(|(l, _)| l == "Open 3D Repo"));
+    assert!(item_categories(&m).iter().all(|c| c == "Repos & Docs"));
+
+    // Tab from a typed prefix moves on from the scope it shows, dropping the prefix.
+    p.clear_query();
+    type_str(&mut p, "@new");
+    assert_eq!(p.handle_key(&tab(false)), PaletteOutcome::Updated);
+    assert_eq!(active_scope_id(&p.model()), "layout");
+    assert_eq!(p.query(), "new");
+    // A chip does the same.
+    p.clear_query();
+    type_str(&mut p, "#zoom");
+    assert_eq!(p.click_hit("palette:scope:all"), PaletteOutcome::Updated);
+    assert_eq!(p.query(), "zoom");
+    assert_eq!(active_scope_id(&p.model()), "all");
+
+    // Nothing in a scope matches: a hint that runs nothing.
+    p.set_scope(PaletteScope::Layout);
+    p.clear_query();
+    type_str(&mut p, "settings");
+    let items = model_items(&p.model());
+    assert_eq!(
+        items,
+        [(
+            "No match in Layout — Tab for the next scope".to_owned(),
+            "hint".to_owned()
+        )]
+    );
+    assert_eq!(p.handle_key(&press("Enter", None)), PaletteOutcome::Ignored);
+}
+
+#[test]
+fn a_slash_path_opens_a_repo_and_gt_still_runs() {
+    let mut p = CommandPalette::new(StageModKey::Super);
+    p.set_app_commands(vec![PaletteCommand {
+        label: "App: Firefox".to_owned(),
+        shortcut: "app".to_owned(),
+        command: HostKeyCommand::LaunchApp(vec!["firefox".to_owned()]),
+    }]);
+
+    p.open();
+    type_str(&mut p, "/tmp/demo-repo");
+    let m = p.model();
+    assert_eq!(active_scope_id(&m), "repos");
+    assert_eq!(
+        model_items(&m)[0],
+        ("Open 3D Repo: /tmp/demo-repo".to_owned(), "repo".to_owned())
+    );
+    assert_eq!(
+        p.handle_key(&press("Enter", None)),
+        PaletteOutcome::Execute(HostKeyCommand::SpawnRepoAt(PathBuf::from("/tmp/demo-repo")))
+    );
+
+    // `/word` searches Repos.
+    p.open();
+    type_str(&mut p, "/guide");
+    assert_eq!(model_items(&p.model())[0].0, "Open User Guide");
+
+    // `> firefox` is the Run scope, its freeform row first, then what Run matches.
+    p.open();
+    type_str(&mut p, "> firefox");
+    let m = p.model();
+    assert_eq!(active_scope_id(&m), "run");
+    let items = model_items(&m);
+    assert_eq!(items[0], ("Run: firefox".to_owned(), "exec".to_owned()));
+    assert_eq!(items[1], ("App: Firefox".to_owned(), "app".to_owned()));
+}
+
+#[test]
+fn the_recent_scope_lists_what_was_run() {
+    let mut p = CommandPalette::new(StageModKey::Super);
+    p.open();
+    assert_eq!(p.set_scope(PaletteScope::Recent), PaletteOutcome::Updated);
+    let items = model_items(&p.model());
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].0, "Nothing run yet: what you run shows here");
+    assert_eq!(p.handle_key(&press("Enter", None)), PaletteOutcome::Ignored);
+
+    p.record_recent("Reset Camera");
+    p.record_recent("Open Settings");
+    p.open();
+    p.set_scope(PaletteScope::Recent);
+    let m = p.model();
+    assert_eq!(model_headers(&m), ["Recent"]);
+    let labels: Vec<String> = model_items(&m).into_iter().map(|(l, _)| l).collect();
+    assert_eq!(labels, ["Open Settings", "Reset Camera"]);
+    type_str(&mut p, "camera");
+    let labels: Vec<String> = model_items(&p.model())
+        .into_iter()
+        .map(|(l, _)| l)
+        .collect();
+    assert_eq!(labels, ["Reset Camera"]);
+}
+
+#[test]
+fn the_scope_row_and_scope_order_agree() {
+    assert_eq!(PaletteScope::ORDER.len(), 7);
+    for (i, scope) in PaletteScope::ORDER.into_iter().enumerate() {
+        assert_eq!(PaletteScope::nth(i + 1), Some(scope));
+        assert_eq!(PaletteScope::from_id(scope.id()), Some(scope));
+        assert_eq!(scope.next().prev(), scope);
+        if let Some(prefix) = scope.prefix() {
+            let q = format!("{prefix}x");
+            assert_eq!(PaletteScope::from_query(&q), Some((scope, "x")));
+        }
+    }
+    assert_eq!(PaletteScope::nth(0), None);
+    assert_eq!(PaletteScope::nth(8), None);
+    assert_eq!(PaletteScope::Run.next(), PaletteScope::All);
+    assert_eq!(PaletteScope::All.prev(), PaletteScope::Run);
+    assert_eq!(PaletteScope::from_query("tog"), None);
+    assert_eq!(PaletteScope::from_query(""), None);
+}

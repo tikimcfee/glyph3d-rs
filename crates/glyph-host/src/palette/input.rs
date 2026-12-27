@@ -2,7 +2,17 @@
 
 use glyph_port::SurfaceInput;
 
+use super::catalog::PaletteScope;
 use super::controller::{CommandPalette, PaletteOutcome};
+
+/// The scope a `Digit1`..`Digit7` (or numpad, or `1`..`7`) key jumps to.
+fn digit_scope(key: &str, code: Option<&str>) -> Option<PaletteScope> {
+    let digit = code
+        .and_then(|c| c.strip_prefix("Digit").or_else(|| c.strip_prefix("Numpad")))
+        .and_then(|d| d.parse::<usize>().ok())
+        .or_else(|| key.parse::<usize>().ok())?;
+    PaletteScope::nth(digit)
+}
 
 impl CommandPalette {
     /// Current palette query text (for Copy/Cut).
@@ -68,6 +78,8 @@ impl CommandPalette {
 
     /// Handle one key event while open:
     /// - Selection: `Up`/`Down`, `Ctrl+N`/`Ctrl+P`, `Ctrl+J`/`Ctrl+K` (wrap-around), `PageUp`/`PageDown`
+    /// - Scopes: `Tab` / `Shift+Tab` walk the scope row, `Alt+1`..`Alt+7` or `Ctrl+1`..`Ctrl+7`
+    ///   jump to one (not in the rename prompt)
     /// - Cursor & editing: `Left`/`Right`/`Home`/`End`, `Backspace`, `Delete`, `Ctrl+U`, `Ctrl+W`, typing
     /// - Actions: `Enter` runs, `Escape` closes
     pub fn handle_key(&mut self, input: &SurfaceInput) -> PaletteOutcome {
@@ -100,6 +112,22 @@ impl CommandPalette {
         }
         if named("Enter") || named("NumpadEnter") {
             return self.execute_selected();
+        }
+
+        // Scopes: `Tab` / `Shift+Tab` from the one shown; `Alt+<n>` / `Ctrl+<n>` straight to one.
+        let no_other_mods = !mods.ctrl && !mods.alt && !mods.super_key;
+        if named("Tab") && no_other_mods {
+            let shown = self.effective_scope();
+            return self.set_scope(if mods.shift {
+                shown.prev()
+            } else {
+                shown.next()
+            });
+        }
+        if (mods.alt != mods.ctrl) && !mods.super_key && !mods.shift {
+            if let Some(scope) = digit_scope(key, code.as_deref()) {
+                return self.set_scope(scope);
+            }
         }
 
         let count = self.resolve_view().rows.len();

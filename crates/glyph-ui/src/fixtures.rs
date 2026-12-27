@@ -14,7 +14,7 @@ use crate::dock::{
     DockAgent, DockAgentState, DockHiddenTerminalEntry, DockLiveAppEntry, DockLiveSummary,
     DockSidebarModel, DockSurfaceEntry, DockTab,
 };
-use crate::palette::{PaletteEntry, PaletteModel};
+use crate::palette::{PaletteEntry, PaletteModel, PaletteScopeChip};
 use crate::spawn_modal::{
     SpawnField, SpawnHarnessChoice, SpawnHostChoice, SpawnModalModel, SpawnMode, SpawnModelChoice,
 };
@@ -355,21 +355,25 @@ pub fn dock_apps_model() -> DockSidebarModel {
     }
 }
 
-/// Entries from `(category, [(label, shortcut)])` sections; `grouped` adds each section's
-/// header, as the palette does while browsing.
-fn palette_entries(sections: &[(&str, &[(&str, &str)])], grouped: bool) -> Vec<PaletteEntry> {
+/// One fixture section of the palette: its category and its `(glyph, label, shortcut)` items.
+type PaletteSection<'a> = (&'a str, &'a [(&'a str, &'a str, &'a str)]);
+
+/// Entries from sections; `grouped` adds each section's header, as the palette does while
+/// browsing.
+fn palette_entries(sections: &[PaletteSection<'_>], grouped: bool) -> Vec<PaletteEntry> {
     let mut entries = Vec::new();
     let mut index = 0;
     for (category, items) in sections {
         if grouped {
             entries.push(PaletteEntry::Header((*category).to_owned()));
         }
-        for (label, shortcut) in *items {
+        for (glyph, label, shortcut) in *items {
             entries.push(PaletteEntry::Item {
                 index,
                 label: (*label).to_owned(),
                 category: (*category).to_owned(),
                 shortcut: (*shortcut).to_owned(),
+                glyph: (*glyph).to_owned(),
             });
             index += 1;
         }
@@ -380,83 +384,112 @@ fn palette_entries(sections: &[(&str, &[(&str, &str)])], grouped: bool) -> Vec<P
 /// How many commands the fixture palette holds in all.
 const PALETTE_TOTAL: usize = 41;
 
-/// The palette as it opens: grouped sections, nothing typed, the first item selected and one
-/// further down under the pointer. Longer than its card, so the list scrolls.
+/// What the palette's query row says before anything is typed: the prefixes it knows.
+pub const PALETTE_PLACEHOLDER: &str = "Search commands, @agents, #workspaces, /repos, > run";
+
+/// The palette's seven scopes as `glyph-host` sends them, `active` the one shown.
+#[must_use]
+pub fn palette_scopes(active: &str) -> Vec<PaletteScopeChip> {
+    [
+        ("all", "", "All"),
+        ("recent", "", "Recent"),
+        ("fleet", "@", "Fleet"),
+        ("layout", "", "Layout"),
+        ("view", "#", "View"),
+        ("repos", "/", "Repos"),
+        ("run", ">", "Run"),
+    ]
+    .into_iter()
+    .map(|(id, prefix, label)| PaletteScopeChip {
+        id: id.to_owned(),
+        prefix: prefix.to_owned(),
+        label: label.to_owned(),
+        active: id == active,
+    })
+    .collect()
+}
+
+/// The palette as it opens: every scope, grouped sections, nothing typed, the first item
+/// selected and one further down under the pointer. Longer than its card, so the list scrolls.
 #[must_use]
 pub fn palette_browse_model() -> PaletteModel {
-    let sections: &[(&str, &[(&str, &str)])] = &[
+    let sections: &[PaletteSection<'_>] = &[
         (
             "Recent",
             &[
-                ("New Terminal", "Super+T"),
-                ("Toggle Overview", "Super+O"),
-                ("Spawn Agent…", ""),
+                ("›", "New Terminal", "Super+T"),
+                ("▦", "Toggle Overview", "Super+O"),
+                ("◆", "Spawn Agent…", ""),
             ],
         ),
         (
             "Fleet & Terminals",
             &[
-                ("New Terminal", "Super+T"),
-                ("Rename Terminal…", ""),
-                ("Split Terminal Right (Vertical)", "Super+D"),
-                ("Split Terminal Down (Horizontal)", "Shift+Super+D"),
-                ("Spawn Agent…", ""),
+                ("›", "New Terminal", "Super+T"),
+                ("✎", "Rename Terminal…", ""),
+                ("◧", "Split Terminal Right (Vertical)", "Super+D"),
+                ("⬓", "Split Terminal Down (Horizontal)", "Shift+Super+D"),
+                ("◆", "Spawn Agent…", ""),
             ],
         ),
         (
             "Windows & Layout",
             &[
-                ("Toggle Tabbed Column", "Super+E"),
-                ("Toggle Fullscreen", "Super+Enter"),
-                ("Toggle Floating", "Shift+Super+F"),
-                ("Equalize Split Sizes", "Ctrl+Super+="),
-                ("Close Window", "Super+W"),
-                ("Kill Focused (Permanent)", "Super+X"),
+                ("▤", "Toggle Tabbed Column", "Super+E"),
+                ("▢", "Toggle Fullscreen", "Super+Enter"),
+                ("❐", "Toggle Floating", "Shift+Super+F"),
+                ("▭", "Equalize Split Sizes", "Ctrl+Super+="),
+                ("×", "Close Window", "Super+W"),
+                ("⊗", "Kill Focused (Permanent)", "Super+X"),
             ],
         ),
         (
             "View & Workspaces",
             &[
-                ("Toggle 3D Perspective", "Super+3"),
-                ("Fit-All Overview", "Super+G"),
-                ("Toggle Navigation Mode (Camera Pan / Row Slide)", ""),
+                ("◐", "Toggle 3D Perspective", "Super+3"),
+                ("⊞", "Fit-All Overview", "Super+G"),
+                ("↔", "Toggle Navigation Mode (Camera Pan / Row Slide)", ""),
             ],
         ),
     ];
     PaletteModel {
-        placeholder: "Type a command, category, or '> cmd'…".to_owned(),
+        placeholder: PALETTE_PLACEHOLDER.to_owned(),
         query_cursor: Some(0),
         entries: palette_entries(sections, true),
         selected: 0,
         hovered: Some(5),
         filtered_count: PALETTE_TOTAL,
         total_count: PALETTE_TOTAL,
-        footer_hint: "↑↓ move  ·  ↵ run  ·  Esc close".to_owned(),
+        scopes: palette_scopes("all"),
         ..PaletteModel::default()
     }
 }
 
-/// The palette while searching: `tog` typed, eight ranked hits with their category tags and
-/// shortcuts, the second one selected.
+/// The palette while searching: `tog` typed in every scope, eight ranked hits with their glyphs
+/// and shortcuts, the second one selected. The scope row says what a tag would, so there are
+/// no tags.
 #[must_use]
 pub fn palette_search_model() -> PaletteModel {
-    let hits: &[(&str, &[(&str, &str)])] = &[
-        ("View & Workspaces", &[("Toggle Overview", "Super+O")]),
+    let hits: &[PaletteSection<'_>] = &[
+        ("View & Workspaces", &[("▦", "Toggle Overview", "Super+O")]),
         (
             "Windows & Layout",
             &[
-                ("Toggle Fullscreen", "Super+Enter"),
-                ("Toggle Floating", "Shift+Super+F"),
-                ("Toggle Tabbed Column", "Super+E"),
+                ("▢", "Toggle Fullscreen", "Super+Enter"),
+                ("❐", "Toggle Floating", "Shift+Super+F"),
+                ("▤", "Toggle Tabbed Column", "Super+E"),
             ],
         ),
-        ("View & Workspaces", &[("Toggle 3D Perspective", "Super+3")]),
+        (
+            "View & Workspaces",
+            &[("◐", "Toggle 3D Perspective", "Super+3")],
+        ),
         (
             "Apps & Stage",
             &[
-                ("Toggle Dock Sidebar", "Super+B"),
-                ("Toggle Minimap", "Super+M"),
-                ("Toggle Perf HUD", "Super+F1"),
+                ("▥", "Toggle Dock Sidebar", "Super+B"),
+                ("◫", "Toggle Minimap", "Super+M"),
+                ("◔", "Toggle Perf HUD", "Super+F1"),
             ],
         ),
     ];
@@ -464,13 +497,13 @@ pub fn palette_search_model() -> PaletteModel {
     PaletteModel {
         query: query.to_owned(),
         query_cursor: Some(query.chars().count()),
-        placeholder: "Type a command, category, or '> cmd'…".to_owned(),
+        placeholder: PALETTE_PLACEHOLDER.to_owned(),
         entries: palette_entries(hits, false),
         selected: 1,
         filtered_count: 8,
         total_count: PALETTE_TOTAL,
         show_category_tags: true,
-        footer_hint: "↑↓ move  ·  ↵ run  ·  Esc close".to_owned(),
+        scopes: palette_scopes("all"),
         ..PaletteModel::default()
     }
 }
@@ -489,12 +522,14 @@ pub fn palette_rename_model() -> PaletteModel {
                 label: format!("Rename default/1 to “{label}”"),
                 category: String::new(),
                 shortcut: "enter".to_owned(),
+                glyph: String::new(),
             },
             PaletteEntry::Item {
                 index: 1,
                 label: "Esc cancels · an empty name shows the program's own title".to_owned(),
                 category: String::new(),
                 shortcut: String::new(),
+                glyph: String::new(),
             },
         ],
         selected: 0,

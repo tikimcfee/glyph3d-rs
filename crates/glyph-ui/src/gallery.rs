@@ -91,8 +91,8 @@ impl GalleryScene {
                 "dock, Workspace tab, the pointer on an idle agent's row (the quiet row styles show it)"
             }
             Self::DockApps => "dock, Apps tab: running, paused and faulted resident apps",
-            Self::PaletteBrowse => "command palette, grouped browsing, over the dock",
-            Self::PaletteSearch => "command palette, `tog` typed: 8 hits with category tags",
+            Self::PaletteBrowse => "command palette, every scope, grouped browsing, over the dock",
+            Self::PaletteSearch => "command palette, `tog` typed: 8 hits with glyphs and keycaps",
             Self::PaletteRename => "command palette as a terminal's rename prompt",
             Self::SpawnAgent => "spawn modal, Agent mode, roster loaded, over the dock",
             Self::ContextMenu => "right-click menu of an agent's dock row",

@@ -478,7 +478,9 @@ fn the_wheel_scrolls_the_palette_list_under_the_pointer() {
         InputEvent::Scroll {
             x: None,
             y: None,
-            id: Some("palette:scroll_area".to_owned()),
+            // A row of the list: rows cover the scroll area, and the wheel scrolls the list
+            // wherever over the palette it is.
+            id: Some("palette:0".to_owned()),
             dx: 0.0,
             dy: -120.0,
             unit: ScrollUnit::Pixels,

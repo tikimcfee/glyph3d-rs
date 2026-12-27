@@ -1,13 +1,20 @@
-//! Query resolution, grouped browsing, freeform command synthesis (`>`, `run `, `repo `),
-//! fuzzy-ranked search results, and [`PaletteModel`] projection for [`CommandPalette`].
+//! Query resolution, scopes (`@`, `#`, `/`, `>` prefixes and the scope row), grouped browsing,
+//! freeform command synthesis (`>`, `run `, `repo `, `/<path>`), fuzzy-ranked search results,
+//! and [`PaletteModel`] projection for [`CommandPalette`].
 
-use glyph_ui::{PaletteEntry, PaletteModel};
+use glyph_ui::{PaletteEntry, PaletteModel, PaletteScopeChip};
 
 use crate::input::HostKeyCommand;
 use crate::launcher::parse_command_line;
 
-use super::catalog::{expand_tilde_path, PaletteCategory, PaletteCommand, PALETTE_MAX_RECENT};
+use super::catalog::{
+    command_glyph, expand_tilde_path, PaletteCategory, PaletteCommand, PaletteScope,
+    PALETTE_MAX_RECENT,
+};
 use super::controller::{CommandPalette, RenamePrompt};
+
+/// What the empty query row says: the prefixes it knows.
+pub const PALETTE_PLACEHOLDER: &str = "Search commands, @agents, #workspaces, /repos, > run";
 
 fn score_catalog_match(
     query_lower: &str,
@@ -34,7 +41,69 @@ pub(super) struct ResolvedRow {
     pub(super) label: String,
     pub(super) category: String,
     pub(super) shortcut: String,
+    pub(super) glyph: &'static str,
     pub(super) action: ResolvedAction,
+}
+
+impl ResolvedRow {
+    /// A catalog command's row, under `category`.
+    fn command(c: &PaletteCommand, category: PaletteCategory) -> Self {
+        Self {
+            label: c.label.clone(),
+            category: category.label().to_owned(),
+            shortcut: c.shortcut.clone(),
+            glyph: command_glyph(&c.command, &c.label),
+            action: ResolvedAction::Execute {
+                command: c.command.clone(),
+                record_label: Some(c.label.clone()),
+            },
+        }
+    }
+
+    /// A row that explains and runs nothing.
+    fn hint(label: String, category: PaletteCategory, shortcut: &str) -> Self {
+        Self {
+            label,
+            category: category.label().to_owned(),
+            shortcut: shortcut.to_owned(),
+            glyph: "",
+            action: ResolvedAction::HintOnly,
+        }
+    }
+
+    /// Opens the repository at `raw` (`~` expanded).
+    fn open_repo(raw: &str) -> Self {
+        let expanded = expand_tilde_path(raw);
+        Self {
+            label: format!("Open 3D Repo: {}", expanded.display()),
+            category: PaletteCategory::ReposAndDocs.label().to_owned(),
+            shortcut: "repo".to_owned(),
+            glyph: "⎇",
+            action: ResolvedAction::Execute {
+                command: HostKeyCommand::SpawnRepoAt(expanded),
+                record_label: None,
+            },
+        }
+    }
+
+    fn entry(&self, index: usize) -> PaletteEntry {
+        PaletteEntry::Item {
+            index,
+            label: self.label.clone(),
+            category: self.category.clone(),
+            shortcut: self.shortcut.clone(),
+            glyph: self.glyph.to_owned(),
+        }
+    }
+}
+
+/// Whether `scope` shows a command of `category` (`recent`: it was run this session).
+fn scope_admits(scope: PaletteScope, category: PaletteCategory, recent: bool) -> bool {
+    match scope.category() {
+        None => true,
+        Some(PaletteCategory::Recent) => recent,
+        Some(c) => c == category,
+    }
 }
 
 pub(super) struct ResolvedView {
@@ -46,25 +115,22 @@ pub(super) struct ResolvedView {
 }
 
 impl CommandPalette {
-    fn append_ranked_matches(&self, query_str: &str, out: &mut Vec<ResolvedRow>) {
+    /// Every command `scope` shows that matches `query_str`, best first.
+    fn append_ranked_matches(
+        &self,
+        query_str: &str,
+        scope: PaletteScope,
+        out: &mut Vec<ResolvedRow>,
+    ) {
         let q_lower = query_str.trim().to_lowercase();
         let words: Vec<String> = q_lower.split_whitespace().map(str::to_owned).collect();
         let mut scored: Vec<(i32, usize, ResolvedRow)> = Vec::new();
         for (ord, (c, cat, blob)) in self.catalog.all_items().into_iter().enumerate() {
+            if !scope_admits(scope, cat, self.catalog.is_recent(&c.label)) {
+                continue;
+            }
             if let Some(score) = score_catalog_match(&q_lower, &words, &c.label, cat, blob) {
-                scored.push((
-                    score,
-                    ord,
-                    ResolvedRow {
-                        label: c.label.clone(),
-                        category: cat.label().to_owned(),
-                        shortcut: c.shortcut.clone(),
-                        action: ResolvedAction::Execute {
-                            command: c.command.clone(),
-                            record_label: Some(c.label.clone()),
-                        },
-                    },
-                ));
+                scored.push((score, ord, ResolvedRow::command(c, cat)));
             }
         }
         scored.sort_by(|a, b| {
@@ -76,28 +142,20 @@ impl CommandPalette {
     }
 
     fn synthesize_run_row(cmd_str: &str) -> ResolvedRow {
+        let apps = PaletteCategory::AppsAndStage;
         match parse_command_line(cmd_str) {
             Ok(argv) if !argv.is_empty() => ResolvedRow {
                 label: format!("Run: {cmd_str}"),
-                category: PaletteCategory::AppsAndStage.label().to_owned(),
+                category: apps.label().to_owned(),
                 shortcut: "exec".to_owned(),
+                glyph: "›",
                 action: ResolvedAction::Execute {
                     command: HostKeyCommand::LaunchApp(argv),
                     record_label: None,
                 },
             },
-            Ok(_) => ResolvedRow {
-                label: "Run: <command>".to_owned(),
-                category: PaletteCategory::AppsAndStage.label().to_owned(),
-                shortcut: "hint".to_owned(),
-                action: ResolvedAction::HintOnly,
-            },
-            Err(err) => ResolvedRow {
-                label: format!("Run: {cmd_str} ({err})"),
-                category: PaletteCategory::AppsAndStage.label().to_owned(),
-                shortcut: "hint".to_owned(),
-                action: ResolvedAction::HintOnly,
-            },
+            Ok(_) => ResolvedRow::hint("Run: <command>".to_owned(), apps, "hint"),
+            Err(err) => ResolvedRow::hint(format!("Run: {cmd_str} ({err})"), apps, "hint"),
         }
     }
 
@@ -113,12 +171,7 @@ impl CommandPalette {
         let entries = rows
             .iter()
             .enumerate()
-            .map(|(index, r)| PaletteEntry::Item {
-                index,
-                label: r.label.clone(),
-                category: r.category.clone(),
-                shortcut: r.shortcut.clone(),
-            })
+            .map(|(index, r)| r.entry(index))
             .collect();
         ResolvedView {
             entries,
@@ -147,22 +200,9 @@ impl CommandPalette {
                 PaletteCategory::Recent.label().to_owned(),
             ));
             for (c, _) in recent_cmds {
-                let index = rows.len();
-                entries.push(PaletteEntry::Item {
-                    index,
-                    label: c.label.clone(),
-                    category: PaletteCategory::Recent.label().to_owned(),
-                    shortcut: c.shortcut.clone(),
-                });
-                rows.push(ResolvedRow {
-                    label: c.label.clone(),
-                    category: PaletteCategory::Recent.label().to_owned(),
-                    shortcut: c.shortcut.clone(),
-                    action: ResolvedAction::Execute {
-                        command: c.command.clone(),
-                        record_label: Some(c.label.clone()),
-                    },
-                });
+                let row = ResolvedRow::command(c, PaletteCategory::Recent);
+                entries.push(row.entry(rows.len()));
+                rows.push(row);
             }
         }
 
@@ -179,22 +219,9 @@ impl CommandPalette {
             }
             entries.push(PaletteEntry::Header(cat.label().to_owned()));
             for c in group {
-                let index = rows.len();
-                entries.push(PaletteEntry::Item {
-                    index,
-                    label: c.label.clone(),
-                    category: cat.label().to_owned(),
-                    shortcut: c.shortcut.clone(),
-                });
-                rows.push(ResolvedRow {
-                    label: c.label.clone(),
-                    category: cat.label().to_owned(),
-                    shortcut: c.shortcut.clone(),
-                    action: ResolvedAction::Execute {
-                        command: c.command.clone(),
-                        record_label: Some(c.label.clone()),
-                    },
-                });
+                let row = ResolvedRow::command(c, cat);
+                entries.push(row.entry(rows.len()));
+                rows.push(row);
             }
         }
 
@@ -207,103 +234,163 @@ impl CommandPalette {
         }
     }
 
+    /// One scope's commands under its heading, nothing typed: the recent ones for `Recent`.
+    fn scoped_browse_view(&self, scope: PaletteScope) -> ResolvedView {
+        let total_count = self.catalog.total_count();
+        let Some(category) = scope.category() else {
+            return self.grouped_browse_view();
+        };
+        let rows: Vec<ResolvedRow> = if category == PaletteCategory::Recent {
+            self.catalog
+                .recent_labels()
+                .iter()
+                .filter_map(|lbl| self.catalog.find_by_label(lbl))
+                .take(PALETTE_MAX_RECENT)
+                .map(|(c, _)| ResolvedRow::command(c, category))
+                .collect()
+        } else {
+            self.catalog
+                .all_items()
+                .into_iter()
+                .filter(|(_, cat, _)| *cat == category)
+                .map(|(c, cat, _)| ResolvedRow::command(c, cat))
+                .collect()
+        };
+        if rows.is_empty() {
+            let hint = if category == PaletteCategory::Recent {
+                "Nothing run yet: what you run shows here".to_owned()
+            } else {
+                format!("Nothing in {} yet", scope.label())
+            };
+            return Self::flat_view(
+                vec![ResolvedRow::hint(hint, category, "")],
+                total_count,
+                false,
+            );
+        }
+        let mut entries = Vec::with_capacity(rows.len() + 1);
+        entries.push(PaletteEntry::Header(category.label().to_owned()));
+        entries.extend(rows.iter().enumerate().map(|(i, r)| r.entry(i)));
+        ResolvedView {
+            entries,
+            filtered_count: rows.len(),
+            rows,
+            total_count,
+            show_category_tags: false,
+        }
+    }
+
+    /// The scope the list shows, and the query without the prefix that chose it (`true` when it
+    /// had one).
+    pub(super) fn scoped_query(&self) -> (PaletteScope, &str, bool) {
+        let query = self.query.as_str();
+        match PaletteScope::from_query(query.trim_start()) {
+            Some((scope, rest)) => (scope, rest, true),
+            None => (self.active_scope, query, false),
+        }
+    }
+
     pub(super) fn resolve_view(&self) -> ResolvedView {
         if let Some(prompt) = &self.prompt {
             let rows = Self::rename_rows(prompt, self.query.as_str().trim());
             return Self::flat_view(rows, 1, false);
         }
         let total_count = self.catalog.total_count();
-        let trimmed_start = self.query.as_str().trim_start();
+        let (scope, rest, prefixed) = self.scoped_query();
+        let trimmed_start = rest.trim_start();
         let trimmed = trimmed_start.trim();
 
-        // Empty query -> grouped browsing view (`Recent` + categorized sections).
-        if trimmed.is_empty() {
-            return self.grouped_browse_view();
-        }
-
-        // Explicit `> <cmd>` prefix.
-        if let Some(after_gt) = trimmed_start.strip_prefix('>') {
-            let rest = after_gt.trim();
-            if rest.is_empty() {
+        // `> <cmd>`: an explicit freeform run, ahead of what the Run scope matches.
+        if prefixed && scope == PaletteScope::Run {
+            if trimmed.is_empty() {
                 return Self::flat_view(
-                    vec![ResolvedRow {
-                        label: "Run: <command>".to_owned(),
-                        category: PaletteCategory::AppsAndStage.label().to_owned(),
-                        shortcut: "hint".to_owned(),
-                        action: ResolvedAction::HintOnly,
-                    }],
+                    vec![ResolvedRow::hint(
+                        "Run: <command>".to_owned(),
+                        PaletteCategory::AppsAndStage,
+                        "hint",
+                    )],
                     total_count,
                     false,
                 );
             }
-            let mut rows = vec![Self::synthesize_run_row(rest)];
-            self.append_ranked_matches(rest, &mut rows);
+            let mut rows = vec![Self::synthesize_run_row(trimmed)];
+            self.append_ranked_matches(trimmed, scope, &mut rows);
             return Self::flat_view(rows, total_count, true);
         }
 
+        // `/<dir>/…`: a path (a second `/` says it is one) opens as a repo; `/word` searches
+        // the Repos scope.
+        if prefixed && scope == PaletteScope::Repos && trimmed.contains('/') {
+            let path = self.query.as_str().trim();
+            let mut rows = vec![ResolvedRow::open_repo(path)];
+            self.append_ranked_matches(trimmed, scope, &mut rows);
+            return Self::flat_view(rows, total_count, true);
+        }
+
+        // Nothing typed (past a prefix): browse the scope, every scope grouped by category.
+        if trimmed.is_empty() {
+            return match scope {
+                PaletteScope::All => self.grouped_browse_view(),
+                scope => self.scoped_browse_view(scope),
+            };
+        }
+
         // Explicit `repo <path>` prefix (case-insensitive `repo `, UTF-8 boundary safe).
-        if trimmed_start
-            .get(..5)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("repo "))
+        if !prefixed
+            && trimmed_start
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("repo "))
         {
             let rest = trimmed_start[5..].trim();
             if !rest.is_empty() {
-                let expanded = expand_tilde_path(rest);
-                return Self::flat_view(
-                    vec![ResolvedRow {
-                        label: format!("Open 3D Repo: {}", expanded.display()),
-                        category: PaletteCategory::ReposAndDocs.label().to_owned(),
-                        shortcut: "repo".to_owned(),
-                        action: ResolvedAction::Execute {
-                            command: HostKeyCommand::SpawnRepoAt(expanded),
-                            record_label: None,
-                        },
-                    }],
-                    total_count,
-                    true,
-                );
+                return Self::flat_view(vec![ResolvedRow::open_repo(rest)], total_count, true);
             }
             return Self::flat_view(
-                vec![ResolvedRow {
-                    label: "Open 3D Repo: <path> (e.g. ~/dev/my-repo)".to_owned(),
-                    category: PaletteCategory::ReposAndDocs.label().to_owned(),
-                    shortcut: "hint".to_owned(),
-                    action: ResolvedAction::HintOnly,
-                }],
+                vec![ResolvedRow::hint(
+                    "Open 3D Repo: <path> (e.g. ~/dev/my-repo)".to_owned(),
+                    PaletteCategory::ReposAndDocs,
+                    "hint",
+                )],
                 total_count,
                 false,
             );
         }
 
         // Explicit `run <cmd>` prefix (case-insensitive `run `, UTF-8 boundary safe).
-        if trimmed_start
-            .get(..4)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("run "))
+        if !prefixed
+            && trimmed_start
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("run "))
         {
             let rest = trimmed_start[4..].trim();
             if !rest.is_empty() {
                 let mut rows = vec![Self::synthesize_run_row(rest)];
-                self.append_ranked_matches(rest, &mut rows);
+                self.append_ranked_matches(rest, scope, &mut rows);
                 return Self::flat_view(rows, total_count, true);
             }
             // `"run "` with nothing typed after it yet: match catalog items containing "run"
             // without synthesizing a bogus `Run: run` command.
             let mut rows = Vec::new();
-            self.append_ranked_matches("run", &mut rows);
+            self.append_ranked_matches("run", scope, &mut rows);
             return Self::flat_view(rows, total_count, true);
         }
 
-        // Standard non-empty query -> flat fuzzy-ranked list with category tags.
+        // Standard non-empty query -> flat fuzzy-ranked list within the scope.
         let mut rows = Vec::new();
-        self.append_ranked_matches(trimmed, &mut rows);
+        self.append_ranked_matches(trimmed, scope, &mut rows);
 
         // Never execute arbitrary unmatched queries on accidental Enter (e.g. typos or
         // "shutdown"): require an explicit `>` or `run ` prefix and show a safe hint instead.
         if rows.is_empty() {
+            let label = match scope {
+                PaletteScope::All => format!("No match — type '> {trimmed}' to run"),
+                scope => format!("No match in {} — Tab for the next scope", scope.label()),
+            };
             rows.push(ResolvedRow {
-                label: format!("No match — type '> {trimmed}' to run"),
+                label,
                 category: String::new(),
                 shortcut: "hint".to_owned(),
+                glyph: "",
                 action: ResolvedAction::HintOnly,
             });
         }
@@ -326,12 +413,14 @@ impl CommandPalette {
                 label: first,
                 category: String::new(),
                 shortcut: "enter".to_owned(),
+                glyph: "",
                 action: ResolvedAction::Rename,
             },
             ResolvedRow {
                 label: "Esc cancels · an empty name shows the program's own title".to_owned(),
                 category: String::new(),
                 shortcut: String::new(),
+                glyph: "",
                 action: ResolvedAction::HintOnly,
             },
         ]
@@ -346,12 +435,27 @@ impl CommandPalette {
         let placeholder = if rename_mode {
             "New terminal label (empty clears)…".to_owned()
         } else {
-            "Type a command, category, or '> cmd'…".to_owned()
+            PALETTE_PLACEHOLDER.to_owned()
         };
+        // Empty outside the rename prompt: the keycap footer.
         let footer_hint = if rename_mode {
             "↵ save  ·  Esc cancel".to_owned()
         } else {
-            "↑↓ move  ·  ↵ run  ·  Esc close".to_owned()
+            String::new()
+        };
+        let shown = self.effective_scope();
+        let scopes = if rename_mode {
+            Vec::new()
+        } else {
+            PaletteScope::ORDER
+                .into_iter()
+                .map(|scope| PaletteScopeChip {
+                    id: scope.id().to_owned(),
+                    prefix: scope.prefix().map(String::from).unwrap_or_default(),
+                    label: scope.label().to_owned(),
+                    active: scope == shown,
+                })
+                .collect()
         };
         PaletteModel {
             query: self.query.as_str().to_owned(),
@@ -368,6 +472,7 @@ impl CommandPalette {
             rename_mode,
             card_width: self.card_size.0,
             card_height: self.card_size.1,
+            scopes,
         }
     }
 }

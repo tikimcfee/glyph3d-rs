@@ -6,7 +6,7 @@ use glam::Vec2;
 use glyph_ui::scroll::ScrollState;
 use glyph_ui::{
     palette_list_metrics, PaletteListMetrics, TextInputState, ThemeTokens, PALETTE_DEFAULT_HEIGHT,
-    PALETTE_DEFAULT_WIDTH,
+    PALETTE_DEFAULT_WIDTH, PALETTE_SCOPE_HIT_PREFIX,
 };
 use winit::window::CursorIcon;
 
@@ -16,7 +16,7 @@ use crate::StageModKey;
 
 use super::catalog::{
     builtin_commands, builtin_commands_with_dmabuf, parse_palette_hit, PaletteCatalog,
-    PaletteCommand,
+    PaletteCommand, PaletteScope,
 };
 use super::resolve::{ResolvedAction, ResolvedRow};
 
@@ -92,6 +92,7 @@ impl PalettePointerHover {
     fn on_move(&mut self, pt: Vec2, hit_id: Option<&str>) -> (bool, CursorIcon) {
         let cursor = match hit_id {
             Some(id) if parse_palette_hit(id).is_some() => CursorIcon::Pointer,
+            Some(id) if id.starts_with(PALETTE_SCOPE_HIT_PREFIX) => CursorIcon::Pointer,
             Some("palette:query") => CursorIcon::Text,
             _ => CursorIcon::Default,
         };
@@ -109,8 +110,9 @@ impl PalettePointerHover {
     }
 }
 
-/// Palette state: open flag, Unicode-aware query + caret, grouped browsing + session MRU
-/// `recent_labels`, multi-tier fuzzy ranking, move-only hover, and native [`ScrollState`].
+/// Palette state: open flag, Unicode-aware query + caret, the chosen scope, grouped browsing +
+/// session MRU `recent_labels`, multi-tier fuzzy ranking, move-only hover, and native
+/// [`ScrollState`].
 #[derive(Clone, Debug)]
 pub struct CommandPalette {
     pub(super) open: bool,
@@ -124,6 +126,9 @@ pub struct CommandPalette {
     pub(super) catalog: PaletteCatalog,
     /// Open as the rename prompt: the query is the new label.
     pub(super) prompt: Option<RenamePrompt>,
+    /// The scope chosen with a chip, `Tab` or `Alt+<n>`; a typed prefix overrides it while it
+    /// is there ([`Self::effective_scope`]). `All` whenever the palette opens.
+    pub(super) active_scope: PaletteScope,
 }
 
 impl CommandPalette {
@@ -150,6 +155,7 @@ impl CommandPalette {
             last_metrics: PaletteListMetrics::default(),
             catalog: PaletteCatalog::new(commands),
             prompt: None,
+            active_scope: PaletteScope::All,
         }
     }
 
@@ -206,12 +212,13 @@ impl CommandPalette {
         self.hover.seed(pt);
     }
 
-    /// Open with an empty query.
+    /// Open with an empty query, every scope shown.
     pub fn open(&mut self) {
         self.open = true;
         self.query.clear();
         self.reset_query_navigation();
         self.prompt = None;
+        self.active_scope = PaletteScope::All;
     }
 
     /// Opens as the rename prompt for `prompt`, its query the current label.
@@ -220,6 +227,7 @@ impl CommandPalette {
         self.query.set_text(prompt.current.clone());
         self.reset_query_navigation();
         self.prompt = Some(prompt);
+        self.active_scope = PaletteScope::All;
     }
 
     /// The rename it is prompting for, while open as the rename prompt.
@@ -234,6 +242,7 @@ impl CommandPalette {
         self.query.set_text(prefix);
         self.reset_query_navigation();
         self.prompt = None;
+        self.active_scope = PaletteScope::All;
     }
 
     pub fn close(&mut self) {
@@ -243,6 +252,31 @@ impl CommandPalette {
         self.hover.reset();
         self.scroll.reset();
         self.prompt = None;
+        self.active_scope = PaletteScope::All;
+    }
+
+    /// The scope the list shows: the one a typed prefix (`@`, `#`, `/`, `>`) selects while it
+    /// is there, else the one chosen.
+    #[must_use]
+    pub fn effective_scope(&self) -> PaletteScope {
+        self.scoped_query().0
+    }
+
+    /// Show `scope`: the list starts over at its top. A typed scope prefix goes, so the scope
+    /// chosen is the one shown; what follows it stays as the query. `Updated` unless the
+    /// palette is closed or prompting for a rename.
+    pub fn set_scope(&mut self, scope: PaletteScope) -> PaletteOutcome {
+        if !self.open || self.prompt.is_some() {
+            return PaletteOutcome::Ignored;
+        }
+        let query = self.query.as_str();
+        if let Some((_, rest)) = PaletteScope::from_query(query.trim_start()) {
+            let rest = rest.trim_start().to_owned();
+            self.query.set_text(rest);
+        }
+        self.active_scope = scope;
+        self.reset_query_navigation();
+        PaletteOutcome::Updated
     }
 
     /// Synchronize shared `glyph-ui` layout metrics (`card_rect`, `viewport_rect`,
@@ -379,11 +413,16 @@ impl CommandPalette {
     }
 
     /// Handle a click on a `build_palette` hit box (`palette:backdrop` closes, `palette:<idx>`
-    /// executes that row, interior `palette:card` / `palette:query` / `palette:scroll_area` absorb).
+    /// executes that row, `palette:scope:<id>` shows that scope, interior `palette:card` /
+    /// `palette:query` / `palette:scroll_area` absorb).
     pub fn click_hit(&mut self, hit_id: &str) -> PaletteOutcome {
         if hit_id == "palette:backdrop" {
             self.close();
             return PaletteOutcome::Closed;
+        }
+        if let Some(id) = hit_id.strip_prefix(PALETTE_SCOPE_HIT_PREFIX) {
+            return PaletteScope::from_id(id)
+                .map_or(PaletteOutcome::Ignored, |scope| self.set_scope(scope));
         }
         match parse_palette_hit(hit_id) {
             Some(row) => self.execute_row(row),

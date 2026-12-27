@@ -405,6 +405,7 @@ fn palette_height_for_rows_fits_exactly_that_many_rows() {
                     label: format!("Row {i}"),
                     category: String::new(),
                     shortcut: String::new(),
+                    glyph: String::new(),
                 })
                 .collect(),
             selected: 0,
@@ -435,18 +436,21 @@ fn palette_renders_query_selected_row_shortcuts_and_scroll_window() {
                 label: "Split Horizontal".into(),
                 category: "Windows & Layout".into(),
                 shortcut: "Mod+H".into(),
+                glyph: String::new(),
             },
             PaletteEntry::Item {
                 index: 1,
                 label: "Split Vertical".into(),
                 category: "Windows & Layout".into(),
                 shortcut: "Mod+V".into(),
+                glyph: String::new(),
             },
             PaletteEntry::Item {
                 index: 2,
                 label: "Toggle Overview".into(),
                 category: "View & Workspaces".into(),
                 shortcut: "Mod+O".into(),
+                glyph: String::new(),
             },
         ],
         selected: 1,
@@ -461,7 +465,9 @@ fn palette_renders_query_selected_row_shortcuts_and_scroll_window() {
     assert!(dl.texts.iter().any(|t| t.text == "split"));
     assert_eq!(dl.clips.len(), 1);
     assert!(dl.clips[0].texts.iter().any(|t| t.text == "Split Vertical"));
-    assert!(dl.clips[0].texts.iter().any(|t| t.text == "Mod+V"));
+    // One keycap per key of `Mod+V`.
+    assert!(dl.clips[0].texts.iter().any(|t| t.text == "Mod"));
+    assert!(dl.clips[0].texts.iter().any(|t| t.text == "V"));
 
     // Selected row highlighted with borderless tonal `bg_selected` + left accent pip.
     let selected_rows: Vec<&UiRect> = dl.clips[0]
@@ -488,6 +494,7 @@ fn palette_renders_query_selected_row_shortcuts_and_scroll_window() {
                 label: format!("Command {i}"),
                 category: "Apps & Stage".into(),
                 shortcut: format!("Alt+{i}"),
+                glyph: String::new(),
             })
             .collect(),
         selected: 10,
@@ -543,6 +550,7 @@ fn tiny_and_degenerate_viewports_never_emit_nan_or_negative_rects() {
             label: "Run".into(),
             category: String::new(),
             shortcut: "Enter".into(),
+            glyph: String::new(),
         }],
         selected: 0,
         ..PaletteModel::default()
@@ -742,6 +750,7 @@ fn chrome_models_and_layout_types_round_trip_through_json() {
             label: "a".into(),
             category: "cat".into(),
             shortcut: "b".into(),
+            glyph: String::new(),
         }],
         selected: 0,
         ..PaletteModel::default()

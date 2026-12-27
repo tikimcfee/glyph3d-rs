@@ -349,6 +349,7 @@ mod tests {
                     label: "split right".into(),
                     category: "Windows & Layout".into(),
                     shortcut: "⌘D".into(),
+                    glyph: String::new(),
                 }],
                 selected: 0,
                 filtered_count: 1,

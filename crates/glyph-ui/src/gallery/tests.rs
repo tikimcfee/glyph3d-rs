@@ -614,9 +614,29 @@ fn the_busy_day_is_what_the_fixtures_say_it_is() {
     assert!(search.show_category_tags && !search.query.is_empty());
     assert!(search.entries.iter().all(|e| matches!(
         e,
-        crate::palette::PaletteEntry::Item { category, shortcut, .. }
-            if !category.is_empty() && !shortcut.is_empty()
+        crate::palette::PaletteEntry::Item { category, shortcut, glyph, .. }
+            if !category.is_empty() && !shortcut.is_empty() && !glyph.is_empty()
     )));
+    // Both show Stage's seven scopes, every scope chosen; every browsed item has a glyph.
+    for model in [&browse, &search] {
+        let ids: Vec<&str> = model.scopes.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["all", "recent", "fleet", "layout", "view", "repos", "run"]
+        );
+        let active: Vec<&str> = model
+            .scopes
+            .iter()
+            .filter(|c| c.active)
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(active, ["all"]);
+        assert!(model.footer_hint.is_empty(), "the keycap footer");
+    }
+    assert!(browse.entries.iter().all(|e| match e {
+        crate::palette::PaletteEntry::Item { glyph, .. } => !glyph.is_empty(),
+        crate::palette::PaletteEntry::Header(_) => true,
+    }));
     assert!(fixtures::palette_rename_model().rename_mode);
 
     let spawn = fixtures::spawn_agent_model();
@@ -644,11 +664,12 @@ fn no_scene_shows_a_home_directory_or_an_address() {
             for home in &homes {
                 assert!(!text.contains(home.as_str()), "{}: {text:?}", scene.name());
             }
-            assert!(
-                !text.contains('@') || text.starts_with('@'),
-                "{}: {text:?}",
-                scene.name()
-            );
+            // An address is `user@host`: an `@` right after a name. One that starts a word
+            // (`@build`, the palette's `@agents`) is not.
+            let address = text.char_indices().any(|(i, c)| {
+                c == '@' && text[..i].chars().last().is_some_and(char::is_alphanumeric)
+            });
+            assert!(!address, "{}: {text:?}", scene.name());
             seen += 1;
         }
     }
@@ -756,12 +777,15 @@ fn a_label_is_centred_in_its_pill() {
         (
             GalleryScene::PaletteBrowse,
             "palette",
-            &["Super+T", "Shift+Super+D", "Super+Enter"],
+            &[
+                "Super", "T", "Shift", "D", "Enter", "All", "Recent", "Layout", "↑↓", "↵", "⇥",
+                "esc",
+            ],
         ),
         (
             GalleryScene::PaletteSearch,
             "palette",
-            &["Super+O", "Shift+Super+F", "Super+Enter"],
+            &["Super", "O", "Shift", "F", "Enter", "F1", "All", "Recent"],
         ),
         (
             GalleryScene::SpawnAgent,
@@ -837,7 +861,7 @@ fn right_aligned_text_reaches_its_edge() {
     // The palette's count ends where the keycaps under it end.
     let rep = scene_report(GalleryScene::PaletteSearch);
     let palette = layer(&rep, "palette");
-    let keycap = text(palette, "Super+O");
+    let keycap = text(palette, "O");
     let keycap_box = palette
         .box_at([keycap.pos[0] + 1.0, keycap.pos[1] + 1.0])
         .expect("the keycap")
@@ -1082,51 +1106,69 @@ fn the_groups_tree_indents_with_depth_and_each_depth_has_one_left_edge() {
 }
 
 #[test]
-fn the_palettes_tags_are_one_column_and_its_keycaps_share_an_edge() {
+fn the_palettes_keycaps_share_an_edge_and_its_glyphs_a_column() {
     let rep = scene_report(GalleryScene::PaletteSearch);
     let palette = layer(&rep, "palette");
-    let categories = ["View & Workspaces", "Windows & Layout", "Apps & Stage"];
-    let tags: Vec<_> = palette
-        .texts
-        .iter()
-        .filter(|t| categories.contains(&t.text.as_str()))
-        .collect();
-    let keycaps: Vec<_> = palette
-        .texts
-        .iter()
-        .filter(|t| t.text.starts_with("Super+") || t.text.starts_with("Shift+"))
-        .collect();
-    assert_eq!((tags.len(), keycaps.len()), (8, 8));
+    // A scope row says what a category tag would: there are none.
+    for category in ["View & Workspaces", "Windows & Layout", "Apps & Stage"] {
+        assert!(
+            !palette.texts.iter().any(|t| t.text == category),
+            "{category}"
+        );
+    }
+    let row_of = |t: &TextElement| {
+        rep.layers
+            .iter()
+            .find(|l| l.name == "palette")
+            .and_then(|l| {
+                l.hit_boxes.iter().find(|h| {
+                    h.id.strip_prefix("palette:")
+                        .is_some_and(|i| i.chars().all(|c| c.is_ascii_digit()))
+                        && t.pos[1] >= h.rect[1]
+                        && t.pos[1] <= h.rect[1] + h.rect[3]
+                })
+            })
+            .map(|h| h.rect)
+    };
     let pill = |t: &TextElement| {
         palette
             .box_at([t.pos[0] + 1.0, t.pos[1] + 1.0])
-            .expect("a pill")
+            .expect("a keycap")
             .rect
     };
-    // Every tag: the same box, left to right, and its text at the same inset.
-    let first = pill(tags[0]);
-    for tag in &tags {
-        let r = pill(tag);
-        assert_eq!((r[0], r[2]), (first[0], first[2]), "{:?}", tag.text);
-        assert_eq!(tag.pos[0], tags[0].pos[0], "{:?}", tag.text);
+    // Each row's last keycap (`O`, `Enter`, `F`, `E`, `3`, `B`, `M`, `F1`) ends at one edge.
+    let last_keys = ["O", "Enter", "F", "E", "3", "B", "M", "F1"];
+    let ends: Vec<f32> = last_keys
+        .iter()
+        .map(|k| {
+            let t = text(palette, k);
+            assert!(row_of(t).is_some(), "{k} is on a row");
+            let r = pill(t);
+            r[0] + r[2]
+        })
+        .collect();
+    for (k, end) in last_keys.iter().zip(&ends) {
+        assert!(
+            (end - ends[0]).abs() <= 0.01,
+            "{k} ends at {end}, not {}",
+            ends[0]
+        );
     }
-    // The column is as wide as its widest tag needs: that one's text is 6 px from both sides.
-    let widest = tags.iter().map(|t| drawn_width(t)).fold(0.0_f32, f32::max);
-    assert!(
-        (first[2] - widest - 12.0).abs() <= 0.1,
-        "{first:?} for {widest}"
-    );
-    // Every keycap ends at one edge, and no tag reaches the widest keycap.
-    let edge = pill(keycaps[0])[0] + pill(keycaps[0])[2];
-    let leftmost = keycaps.iter().map(|k| pill(k)[0]).fold(f32::MAX, f32::min);
-    for keycap in &keycaps {
-        let r = pill(keycap);
-        assert!((r[0] + r[2] - edge).abs() <= 0.01, "{:?}", keycap.text);
+    // The glyphs share a centre, and the labels one left edge after them.
+    let glyphs = ["▦", "▢", "❐", "▤", "◐", "▥", "◫", "◔"];
+    let centre = |t: &TextElement| t.pos[0] + drawn_width(t) * 0.5;
+    let c0 = centre(text(palette, glyphs[0]));
+    for g in glyphs {
+        assert!((centre(text(palette, g)) - c0).abs() <= 0.01, "{g}");
     }
-    assert!(
-        first[0] + first[2] + 5.9 <= leftmost,
-        "{first:?} then {leftmost}"
-    );
+    let labels = ["Toggle Overview", "Toggle Fullscreen", "Toggle Perf HUD"];
+    let x0 = text(palette, labels[0]).pos[0];
+    for l in labels {
+        assert_eq!(text(palette, l).pos[0], x0, "{l}");
+    }
+    assert!(x0 > c0 + 9.0);
+    // And the query starts where the labels do.
+    assert_eq!(text(palette, "tog").pos[0], x0);
 }
 
 #[test]
@@ -1144,7 +1186,7 @@ fn the_palettes_card_is_as_tall_as_what_it_lists() {
     let model = fixtures::palette_search_model();
     let search = card(&model);
     assert!(
-        search.card_rect[3] < PALETTE_DEFAULT_HEIGHT - 150.0,
+        search.card_rect[3] < PALETTE_DEFAULT_HEIGHT - 120.0,
         "{:?}",
         search.card_rect
     );
@@ -1171,12 +1213,14 @@ fn the_palettes_card_is_as_tall_as_what_it_lists() {
                 label,
                 category,
                 shortcut,
+                glyph,
                 ..
             } => crate::palette::PaletteEntry::Item {
                 index,
                 label: label.clone(),
                 category: category.clone(),
                 shortcut: shortcut.clone(),
+                glyph: glyph.clone(),
             },
             header => header.clone(),
         })
@@ -1200,7 +1244,7 @@ fn the_palettes_placeholder_starts_after_its_caret() {
     let placeholder = palette
         .texts
         .iter()
-        .find(|t| t.text.starts_with("Type a command"))
+        .find(|t| t.text.starts_with("Search commands, @agents"))
         .expect("the placeholder");
     let gap = placeholder.pos[0] - (caret[0] + caret[2]);
     assert!(
