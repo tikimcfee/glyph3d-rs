@@ -98,8 +98,8 @@ enum Cmd {
         /// Explicit `<bus_dir>/data.sock` path (defaults to `~/.local/bin/.rmuxai/bus/data.sock`).
         #[arg(long)]
         data_sock: Option<PathBuf>,
-        /// Video codec (`h264`, `hevc`, or `raw`).
-        #[arg(long, value_enum, default_value_t = CodecArg::H264)]
+        /// Video codec (`hevc`, `h264`, or `raw`).
+        #[arg(long, value_enum, default_value_t = CodecArg::Hevc)]
         codec: CodecArg,
         /// Target capture/encode FPS.
         #[arg(long, default_value_t = 60)]
@@ -136,7 +136,7 @@ enum Cmd {
         data_sock: PathBuf,
         #[arg(long)]
         caller: String,
-        #[arg(long, value_enum, default_value_t = CodecArg::H264)]
+        #[arg(long, value_enum, default_value_t = CodecArg::Hevc)]
         codec: CodecArg,
         #[arg(long, default_value_t = 60)]
         fps: u16,
@@ -449,5 +449,37 @@ mod tests {
         }
         let plain = format_version(false);
         assert!(plain.starts_with("g3d-desk "));
+    }
+
+    #[test]
+    fn serve_and_worker_default_to_hevc_codec() {
+        let cli = Cli::try_parse_from(["g3d-desk", "serve"]).expect("parse serve");
+        match cli.cmd {
+            Some(Cmd::Serve { codec, .. }) => {
+                assert_eq!(codec.to_codec_id(), CodecId::HevcAnnexB);
+                assert_eq!(codec.as_str(), "hevc");
+            }
+            other => panic!("unexpected cmd: {other:?}"),
+        }
+
+        let cli_w = Cli::try_parse_from([
+            "g3d-desk",
+            "worker",
+            "--mode",
+            "screen",
+            "--ipc-fd",
+            "3",
+            "--data-sock",
+            "/tmp/d.sock",
+            "--caller",
+            "viewer",
+        ])
+        .expect("parse worker");
+        match cli_w.cmd {
+            Some(Cmd::Worker { codec, .. }) => {
+                assert_eq!(codec.to_codec_id(), CodecId::HevcAnnexB);
+            }
+            other => panic!("unexpected cmd: {other:?}"),
+        }
     }
 }

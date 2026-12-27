@@ -10,7 +10,6 @@
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
 
 use glyph_media::{base64_encode, bgra_to_rgba, MediaColorInfo, MediaFrameInput, PairedControlMsg};
 use pipewire as pw;
@@ -20,6 +19,24 @@ use spa::param::video::VideoFormat;
 use spa::pod::Pod;
 
 use crate::session::FrameMailbox;
+
+/// Kernel `CLOCK_MONOTONIC` timestamp in microseconds so separate `g3d-desk` worker processes
+/// (video `screen` and audio `rt`) share one cross-stream OS monotonic clock.
+#[must_use]
+fn monotonic_clock_us() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `CLOCK_MONOTONIC` is always valid on Linux and `ts` is writable stack storage.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) };
+    if rc != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0 {
+        return 0;
+    }
+    (ts.tv_sec as u64)
+        .saturating_mul(1_000_000)
+        .saturating_add((ts.tv_nsec as u64) / 1_000)
+}
 
 /// Bitmask of `SPA_CHUNK_FLAG_CORRUPTED | SPA_CHUNK_FLAG_EMPTY` from `spa/buffer/buffer.h`.
 ///
@@ -212,7 +229,6 @@ struct StreamState {
     format: spa::param::video::VideoInfoRaw,
     has_format: bool,
     last_cursor_hash: Option<u64>,
-    start: Instant,
     mailbox: Arc<FrameMailbox>,
 }
 
@@ -281,7 +297,6 @@ fn run_pw_loop(
             format: spa::param::video::VideoInfoRaw::default(),
             has_format: false,
             last_cursor_hash: None,
-            start: Instant::now(),
             mailbox: target.mailbox,
         };
 
@@ -361,7 +376,7 @@ fn run_pw_loop(
                 if w == 0 || h == 0 || w > u32::from(u16::MAX) || h > u32::from(u16::MAX) {
                     return;
                 }
-                let pts_us = st.start.elapsed().as_micros() as u64;
+                let pts_us = monotonic_clock_us();
                 let datas = buffer.datas_mut();
                 if datas.is_empty() {
                     return;
@@ -877,5 +892,17 @@ mod tests {
         );
         assert!(sel3.newest_pixel_buf.is_none());
         assert_eq!(sel3.latest_cursor, Some("wait"));
+    }
+
+    #[test]
+    fn monotonic_clock_us_is_positive_and_non_decreasing() {
+        let t0 = monotonic_clock_us();
+        assert!(t0 > 0, "CLOCK_MONOTONIC must be positive on Linux");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let t1 = monotonic_clock_us();
+        assert!(
+            t1 >= t0.saturating_add(1_000),
+            "expected monotonic advance >= 1000 us: t0={t0}, t1={t1}"
+        );
     }
 }

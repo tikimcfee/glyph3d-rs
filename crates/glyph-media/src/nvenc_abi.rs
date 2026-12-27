@@ -14,6 +14,7 @@ pub(crate) const fn nvenc_struct_ver(ver: u32, hi_bit: bool) -> u32 {
 
 pub(crate) const NV_ENCODE_API_FUNCTION_LIST_VER: u32 = nvenc_struct_ver(2, false);
 pub(crate) const NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER: u32 = nvenc_struct_ver(1, false);
+pub(crate) const NV_ENC_CAPS_PARAM_VER: u32 = nvenc_struct_ver(1, false);
 pub(crate) const NV_ENC_PRESET_CONFIG_VER: u32 = nvenc_struct_ver(5, true);
 pub(crate) const NV_ENC_CONFIG_VER: u32 = nvenc_struct_ver(9, true);
 pub(crate) const NV_ENC_INITIALIZE_PARAMS_VER: u32 = nvenc_struct_ver(7, true);
@@ -36,6 +37,8 @@ pub(crate) const NV_ENC_PIC_STRUCT_FRAME: u32 = 0x01;
 pub(crate) const NV_ENC_PIC_TYPE_I: u32 = 0x02;
 pub(crate) const NV_ENC_PIC_TYPE_IDR: u32 = 0x03;
 pub(crate) const NVENC_INFINITE_GOPLENGTH: u32 = 0xffff_ffff;
+pub(crate) const NV_ENC_CAPS_SUPPORT_INTRA_REFRESH: u32 = 25;
+pub(crate) const NV_ENC_CAPS_SINGLE_SLICE_INTRA_REFRESH: u32 = 50;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +73,7 @@ pub(crate) const NV_ENC_PRESET_P2_GUID: Guid = Guid {
 
 // Exact byte sizes & offsets verified by C compiler probe against nvEncodeAPI.h 12.2 on x86_64.
 pub(crate) const SZ_FN_LIST: usize = 2552;
+pub(crate) const OFF_FN_GET_ENCODE_CAPS: usize = 64;
 pub(crate) const OFF_FN_INITIALIZE_ENCODER: usize = 96;
 pub(crate) const OFF_FN_CREATE_INPUT_BUFFER: usize = 104;
 pub(crate) const OFF_FN_DESTROY_INPUT_BUFFER: usize = 112;
@@ -91,6 +95,9 @@ pub(crate) const OFF_OPEN_DEVICE_TYPE: usize = 4;
 pub(crate) const OFF_OPEN_DEVICE: usize = 8;
 pub(crate) const OFF_OPEN_API_VERSION: usize = 24;
 
+pub(crate) const SZ_CAPS_PARAM: usize = 256;
+pub(crate) const OFF_CAPS_TO_QUERY: usize = 4;
+
 pub(crate) const SZ_PRESET_CONFIG: usize = 5128;
 pub(crate) const OFF_PRESET_CFG: usize = 8;
 
@@ -104,17 +111,28 @@ pub(crate) const OFF_RC_MAX_BITRATE: usize = 24;
 pub(crate) const OFF_RC_VBV_BUF_SIZE: usize = 28;
 pub(crate) const OFF_RC_VBV_INIT_DELAY: usize = 32;
 pub(crate) const OFF_RC_FLAGS: usize = 36;
+pub(crate) const MASK_RC_ENABLE_AQ: u32 = 0x0000_0008;
 pub(crate) const MASK_RC_ZERO_REORDER_DELAY: u32 = 0x0000_0200;
+pub(crate) const MASK_RC_AQ_STRENGTH: u32 = 0x0000_f000;
+pub(crate) const SHIFT_RC_AQ_STRENGTH: u32 = 12;
 pub(crate) const OFF_CFG_CODEC_CONFIG: usize = 168;
 pub(crate) const OFF_H264_FLAGS0: usize = 0;
+pub(crate) const MASK_H264_ENABLE_INTRA_REFRESH: u32 = 0x0000_0400;
 pub(crate) const MASK_H264_REPEAT_SPSPPS: u32 = 0x0000_1000;
+pub(crate) const MASK_H264_SINGLE_SLICE_INTRA_REFRESH: u32 = 0x0010_0000;
 pub(crate) const OFF_H264_IDR_PERIOD: usize = 8;
+pub(crate) const OFF_H264_INTRA_REFRESH_PERIOD: usize = 52;
+pub(crate) const OFF_H264_INTRA_REFRESH_CNT: usize = 56;
 pub(crate) const OFF_H264_SLICE_MODE: usize = 64;
 pub(crate) const OFF_H264_SLICE_MODE_DATA: usize = 68;
 pub(crate) const OFF_H264_VUI_BS_RESTRICTION: usize = 120;
 pub(crate) const OFF_HEVC_FLAGS4: usize = 16;
 pub(crate) const MASK_HEVC_REPEAT_SPSPPS: u32 = 0x0000_0080;
+pub(crate) const MASK_HEVC_ENABLE_INTRA_REFRESH: u32 = 0x0000_0100;
+pub(crate) const MASK_HEVC_SINGLE_SLICE_INTRA_REFRESH: u32 = 0x0002_0000;
 pub(crate) const OFF_HEVC_IDR_PERIOD: usize = 20;
+pub(crate) const OFF_HEVC_INTRA_REFRESH_PERIOD: usize = 24;
+pub(crate) const OFF_HEVC_INTRA_REFRESH_CNT: usize = 28;
 pub(crate) const OFF_HEVC_SLICE_MODE: usize = 52;
 pub(crate) const OFF_HEVC_SLICE_MODE_DATA: usize = 56;
 pub(crate) const OFF_HEVC_VUI_BS_RESTRICTION: usize = 112;
@@ -191,6 +209,11 @@ impl<const N: usize> AlignedBuf<N> {
     pub(crate) fn or_u32(&mut self, off: usize, mask: u32) {
         let cur = self.read_u32(off);
         self.write_u32(off, cur | mask);
+    }
+
+    pub(crate) fn set_masked_u32(&mut self, off: usize, mask: u32, val_shifted: u32) {
+        let cur = self.read_u32(off);
+        self.write_u32(off, (cur & !mask) | (val_shifted & mask));
     }
 
     pub(crate) fn write_u64(&mut self, off: usize, val: u64) {

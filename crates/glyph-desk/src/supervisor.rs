@@ -884,7 +884,11 @@ fn run_test_pattern_worker(
             max_bitrate_kbps: opts.max_bitrate_kbps,
             min_bitrate_kbps: opts.min_bitrate_kbps,
             virtual_output: mode == WorkerMode::Virtual,
-            max_virtual_dim: 4096,
+            max_virtual_dim: if codec_id == glyph_media::CodecId::HevcAnnexB {
+                7680
+            } else {
+                4096
+            },
             sibling_monitors: Vec::new(),
         },
         encoder,

@@ -4,35 +4,43 @@
 //! [`crate::nvenc_abi`] struct offsets verified against NVIDIA Video Codec SDK 12.2 (`nvEncodeAPI.h`)
 //! on x86_64 Linux:
 //! - Ultra-low-latency tuning (`NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY`), `frameIntervalP = 1`
-//!   (zero B-frames), single-frame VBV CBR, single slice, infinite GOP, `repeatSPSPPS = 1`.
+//!   (zero B-frames), single-frame VBV CBR, Spatial AQ (`enableAQ = 1`, `aqStrength = 8`),
+//!   periodic rolling Intra-Refresh (eliminating giant periodic IDR bitrate spikes while preserving
+//!   immediate on-demand `NV_ENC_PIC_FLAG_FORCEIDR` on `StreamNew`/PLI/stall-shed), single slice,
+//!   infinite GOP, `repeatSPSPPS = 1`.
 //! - Direct `NV_ENC_BUFFER_FORMAT_ARGB` (LE `[B, G, R, A]`) and `NV_ENC_BUFFER_FORMAT_NV12`
 //!   input upload (zero CPU RGB->YUV conversion).
 
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
 use super::linux_cuda::{CudaCtxLease, DynLib};
 use super::nvenc_abi::{
-    AlignedBuf, Guid, MASK_H264_REPEAT_SPSPPS, MASK_HEVC_REPEAT_SPSPPS, MASK_RC_ZERO_REORDER_DELAY,
-    NVENCAPI_VERSION_12_2, NVENC_INFINITE_GOPLENGTH, NV_ENCODE_API_FUNCTION_LIST_VER,
-    NV_ENC_BUFFER_FORMAT_ARGB, NV_ENC_BUFFER_FORMAT_NV12, NV_ENC_CODEC_H264_GUID,
-    NV_ENC_CODEC_HEVC_GUID, NV_ENC_CONFIG_VER, NV_ENC_CREATE_BITSTREAM_BUFFER_VER,
-    NV_ENC_CREATE_INPUT_BUFFER_VER, NV_ENC_DEVICE_TYPE_CUDA, NV_ENC_INITIALIZE_PARAMS_VER,
-    NV_ENC_LOCK_BITSTREAM_VER, NV_ENC_LOCK_INPUT_BUFFER_VER,
-    NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER, NV_ENC_PARAMS_RC_CBR, NV_ENC_PIC_FLAG_FORCEIDR,
-    NV_ENC_PIC_FLAG_OUTPUT_SPSPPS, NV_ENC_PIC_PARAMS_VER, NV_ENC_PIC_STRUCT_FRAME,
-    NV_ENC_PIC_TYPE_I, NV_ENC_PIC_TYPE_IDR, NV_ENC_PRESET_CONFIG_VER, NV_ENC_PRESET_P2_GUID,
-    NV_ENC_RECONFIGURE_PARAMS_VER, NV_ENC_SUCCESS, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
-    OFF_CBS_HANDLE, OFF_CFG_CODEC_CONFIG, OFF_CFG_FRAME_INTERVAL_P, OFF_CFG_GOP_LENGTH,
-    OFF_CFG_RC_PARAMS, OFF_CIN_FMT, OFF_CIN_HANDLE, OFF_CIN_HEIGHT, OFF_CIN_WIDTH,
-    OFF_FN_CREATE_BITSTREAM_BUFFER, OFF_FN_CREATE_INPUT_BUFFER, OFF_FN_DESTROY_BITSTREAM_BUFFER,
-    OFF_FN_DESTROY_ENCODER, OFF_FN_DESTROY_INPUT_BUFFER, OFF_FN_ENCODE_PICTURE,
-    OFF_FN_GET_ENCODE_PRESET_CONFIG_EX, OFF_FN_GET_LAST_ERROR_STRING, OFF_FN_INITIALIZE_ENCODER,
-    OFF_FN_LOCK_BITSTREAM, OFF_FN_LOCK_INPUT_BUFFER, OFF_FN_OPEN_ENCODE_SESSION_EX,
-    OFF_FN_RECONFIGURE_ENCODER, OFF_FN_UNLOCK_BITSTREAM, OFF_FN_UNLOCK_INPUT_BUFFER,
-    OFF_H264_FLAGS0, OFF_H264_IDR_PERIOD, OFF_H264_SLICE_MODE, OFF_H264_SLICE_MODE_DATA,
-    OFF_H264_VUI_BS_RESTRICTION, OFF_HEVC_FLAGS4, OFF_HEVC_IDR_PERIOD, OFF_HEVC_SLICE_MODE,
+    AlignedBuf, Guid, MASK_H264_ENABLE_INTRA_REFRESH, MASK_H264_REPEAT_SPSPPS,
+    MASK_H264_SINGLE_SLICE_INTRA_REFRESH, MASK_HEVC_ENABLE_INTRA_REFRESH, MASK_HEVC_REPEAT_SPSPPS,
+    MASK_HEVC_SINGLE_SLICE_INTRA_REFRESH, MASK_RC_AQ_STRENGTH, MASK_RC_ENABLE_AQ,
+    MASK_RC_ZERO_REORDER_DELAY, NVENCAPI_VERSION_12_2, NVENC_INFINITE_GOPLENGTH,
+    NV_ENCODE_API_FUNCTION_LIST_VER, NV_ENC_BUFFER_FORMAT_ARGB, NV_ENC_BUFFER_FORMAT_NV12,
+    NV_ENC_CAPS_PARAM_VER, NV_ENC_CAPS_SINGLE_SLICE_INTRA_REFRESH,
+    NV_ENC_CAPS_SUPPORT_INTRA_REFRESH, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID,
+    NV_ENC_CONFIG_VER, NV_ENC_CREATE_BITSTREAM_BUFFER_VER, NV_ENC_CREATE_INPUT_BUFFER_VER,
+    NV_ENC_DEVICE_TYPE_CUDA, NV_ENC_INITIALIZE_PARAMS_VER, NV_ENC_LOCK_BITSTREAM_VER,
+    NV_ENC_LOCK_INPUT_BUFFER_VER, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER, NV_ENC_PARAMS_RC_CBR,
+    NV_ENC_PIC_FLAG_FORCEIDR, NV_ENC_PIC_FLAG_OUTPUT_SPSPPS, NV_ENC_PIC_PARAMS_VER,
+    NV_ENC_PIC_STRUCT_FRAME, NV_ENC_PIC_TYPE_I, NV_ENC_PIC_TYPE_IDR, NV_ENC_PRESET_CONFIG_VER,
+    NV_ENC_PRESET_P2_GUID, NV_ENC_RECONFIGURE_PARAMS_VER, NV_ENC_SUCCESS,
+    NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, OFF_CAPS_TO_QUERY, OFF_CBS_HANDLE, OFF_CFG_CODEC_CONFIG,
+    OFF_CFG_FRAME_INTERVAL_P, OFF_CFG_GOP_LENGTH, OFF_CFG_RC_PARAMS, OFF_CIN_FMT, OFF_CIN_HANDLE,
+    OFF_CIN_HEIGHT, OFF_CIN_WIDTH, OFF_FN_CREATE_BITSTREAM_BUFFER, OFF_FN_CREATE_INPUT_BUFFER,
+    OFF_FN_DESTROY_BITSTREAM_BUFFER, OFF_FN_DESTROY_ENCODER, OFF_FN_DESTROY_INPUT_BUFFER,
+    OFF_FN_ENCODE_PICTURE, OFF_FN_GET_ENCODE_CAPS, OFF_FN_GET_ENCODE_PRESET_CONFIG_EX,
+    OFF_FN_GET_LAST_ERROR_STRING, OFF_FN_INITIALIZE_ENCODER, OFF_FN_LOCK_BITSTREAM,
+    OFF_FN_LOCK_INPUT_BUFFER, OFF_FN_OPEN_ENCODE_SESSION_EX, OFF_FN_RECONFIGURE_ENCODER,
+    OFF_FN_UNLOCK_BITSTREAM, OFF_FN_UNLOCK_INPUT_BUFFER, OFF_H264_FLAGS0, OFF_H264_IDR_PERIOD,
+    OFF_H264_INTRA_REFRESH_CNT, OFF_H264_INTRA_REFRESH_PERIOD, OFF_H264_SLICE_MODE,
+    OFF_H264_SLICE_MODE_DATA, OFF_H264_VUI_BS_RESTRICTION, OFF_HEVC_FLAGS4, OFF_HEVC_IDR_PERIOD,
+    OFF_HEVC_INTRA_REFRESH_CNT, OFF_HEVC_INTRA_REFRESH_PERIOD, OFF_HEVC_SLICE_MODE,
     OFF_HEVC_SLICE_MODE_DATA, OFF_HEVC_VUI_BS_RESTRICTION, OFF_INIT_DAR_HEIGHT, OFF_INIT_DAR_WIDTH,
     OFF_INIT_ENABLE_PTD, OFF_INIT_ENCODE_CONFIG, OFF_INIT_ENCODE_GUID, OFF_INIT_FPS_DEN,
     OFF_INIT_FPS_NUM, OFF_INIT_HEIGHT, OFF_INIT_MAX_HEIGHT, OFF_INIT_MAX_WIDTH,
@@ -42,14 +50,18 @@ use super::nvenc_abi::{
     OFF_PIC_FLAGS, OFF_PIC_FRAME_IDX, OFF_PIC_HEIGHT, OFF_PIC_INPUT_BUF, OFF_PIC_OUTPUT_BS,
     OFF_PIC_PITCH, OFF_PIC_STRUCT, OFF_PIC_TIMESTAMP, OFF_PIC_WIDTH, OFF_PRESET_CFG,
     OFF_RC_AVG_BITRATE, OFF_RC_FLAGS, OFF_RC_MAX_BITRATE, OFF_RC_MODE, OFF_RC_VBV_BUF_SIZE,
-    OFF_RC_VBV_INIT_DELAY, OFF_RECONF_INIT_PARAMS, SZ_CREATE_BS_BUF, SZ_CREATE_INPUT_BUF,
-    SZ_ENC_CONFIG, SZ_FN_LIST, SZ_INIT_PARAMS, SZ_LOCK_BS, SZ_LOCK_INPUT_BUF, SZ_OPEN_SESSION_EX,
-    SZ_PIC_PARAMS, SZ_PRESET_CONFIG, SZ_RECONF_PARAMS,
+    OFF_RC_VBV_INIT_DELAY, OFF_RECONF_INIT_PARAMS, SHIFT_RC_AQ_STRENGTH, SZ_CAPS_PARAM,
+    SZ_CREATE_BS_BUF, SZ_CREATE_INPUT_BUF, SZ_ENC_CONFIG, SZ_FN_LIST, SZ_INIT_PARAMS, SZ_LOCK_BS,
+    SZ_LOCK_INPUT_BUF, SZ_OPEN_SESSION_EX, SZ_PIC_PARAMS, SZ_PRESET_CONFIG, SZ_RECONF_PARAMS,
 };
 use super::{CodecId, EncodedUnit, MediaEncoderConfig, MediaFrameInput, UnitFlags};
 
+/// Default NVENC Spatial AQ strength (`1..=15`; `8` = balanced text-edge / flat-region clarity).
+const NVENC_SPATIAL_AQ_STRENGTH: u32 = 8;
+
 type PfnCreateInstance = unsafe extern "C" fn(*mut c_void) -> i32;
 type PfnOpenSessionEx = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32;
+type PfnGetEncodeCaps = unsafe extern "C" fn(*mut c_void, Guid, *mut c_void, *mut c_int) -> i32;
 type PfnGetPresetCfgEx = unsafe extern "C" fn(*mut c_void, Guid, Guid, u32, *mut c_void) -> i32;
 type PfnInitEncoder = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
 type PfnReconfEncoder = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
@@ -68,6 +80,7 @@ type PfnGetLastErrorStr = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 struct NvencApi {
     _nvenc_lib: DynLib,
     open_session_ex: PfnOpenSessionEx,
+    get_encode_caps: PfnGetEncodeCaps,
     get_preset_cfg_ex: PfnGetPresetCfgEx,
     init_encoder: PfnInitEncoder,
     reconf_encoder: PfnReconfEncoder,
@@ -121,6 +134,9 @@ fn load_nvenc_api() -> Result<Arc<NvencApi>, String> {
                         _nvenc_lib: nvenc_lib,
                         open_session_ex: std::mem::transmute::<*mut c_void, PfnOpenSessionEx>(
                             read_fn(OFF_FN_OPEN_ENCODE_SESSION_EX, "nvEncOpenEncodeSessionEx")?,
+                        ),
+                        get_encode_caps: std::mem::transmute::<*mut c_void, PfnGetEncodeCaps>(
+                            read_fn(OFF_FN_GET_ENCODE_CAPS, "nvEncGetEncodeCaps")?,
                         ),
                         get_preset_cfg_ex: std::mem::transmute::<*mut c_void, PfnGetPresetCfgEx>(
                             read_fn(
@@ -181,6 +197,13 @@ fn load_nvenc_api() -> Result<Arc<NvencApi>, String> {
         .clone()
 }
 
+/// Runtime-probed NVENC codec capabilities used to gate optional encoder features safely.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NvencCodecCaps {
+    pub(crate) intra_refresh: bool,
+    pub(crate) single_slice_intra_refresh: bool,
+}
+
 /// Active Linux NVENC 12.2 hardware encoder session (H.264 / HEVC Annex-B).
 pub(crate) struct NvencSession {
     api: Arc<NvencApi>,
@@ -190,6 +213,7 @@ pub(crate) struct NvencSession {
     input_fmt: u32,
     bs_buf: *mut c_void,
     cfg: MediaEncoderConfig,
+    caps: NvencCodecCaps,
     enc_cfg_buf: AlignedBuf<SZ_ENC_CONFIG>,
     init_params_buf: AlignedBuf<SZ_INIT_PARAMS>,
     frame_idx: u32,
@@ -241,11 +265,19 @@ impl NvencSession {
             input_fmt: 0,
             bs_buf: ptr::null_mut(),
             cfg: cfg.clone(),
+            caps: NvencCodecCaps::default(),
             enc_cfg_buf: AlignedBuf::zeroed(),
             init_params_buf: AlignedBuf::zeroed(),
             frame_idx: 0,
             gop_id: 0,
             force_idr: true,
+        };
+
+        sess.caps = NvencCodecCaps {
+            intra_refresh: sess.query_cap(codec_guid, NV_ENC_CAPS_SUPPORT_INTRA_REFRESH) > 0,
+            single_slice_intra_refresh: sess
+                .query_cap(codec_guid, NV_ENC_CAPS_SINGLE_SLICE_INTRA_REFRESH)
+                > 0,
         };
 
         // Query NVIDIA's preset defaults for ULTRA_LOW_LATENCY so internal tuning fields stay valid.
@@ -299,8 +331,24 @@ impl NvencSession {
         Ok(sess)
     }
 
+    fn query_cap(&self, codec_guid: Guid, cap_id: u32) -> i32 {
+        let mut param = AlignedBuf::<SZ_CAPS_PARAM>::zeroed();
+        param.write_u32(0, NV_ENC_CAPS_PARAM_VER);
+        param.write_u32(OFF_CAPS_TO_QUERY, cap_id);
+        let mut val: c_int = 0;
+        // SAFETY: `self.encoder` is open and `param` matches NVENC 12.2 `NV_ENC_CAPS_PARAM`.
+        let st = unsafe {
+            (self.api.get_encode_caps)(self.encoder, codec_guid, param.as_mut_ptr(), &mut val)
+        };
+        if st == NV_ENC_SUCCESS {
+            val
+        } else {
+            0
+        }
+    }
+
     fn apply_enc_cfg(&mut self, cfg: &MediaEncoderConfig) {
-        apply_enc_cfg_into_buf(&mut self.enc_cfg_buf, cfg);
+        apply_enc_cfg_into_buf(&mut self.enc_cfg_buf, cfg, self.caps);
     }
 
     fn fill_init_params(&mut self, codec_guid: Guid, cfg: &MediaEncoderConfig) {
@@ -538,10 +586,25 @@ impl Drop for NvencSession {
     }
 }
 
-fn apply_enc_cfg_into_buf(enc_cfg_buf: &mut AlignedBuf<SZ_ENC_CONFIG>, cfg: &MediaEncoderConfig) {
+/// Compute `(intraRefreshPeriod, intraRefreshCnt)` from `max_gop_frames`, enforcing NVENC's
+/// contract `intraRefreshCnt < intraRefreshPeriod` so rolling intra-refresh sweeps smoothly
+/// across `~25%` of each refresh interval without emitting periodic IDR bitrate spikes.
+#[must_use]
+fn intra_refresh_schedule(max_gop_frames: u32) -> (u32, u32) {
+    let period = max_gop_frames.max(60);
+    let cnt = (period / 4).clamp(15, 60).min(period.saturating_sub(1));
+    (period, cnt)
+}
+
+fn apply_enc_cfg_into_buf(
+    enc_cfg_buf: &mut AlignedBuf<SZ_ENC_CONFIG>,
+    cfg: &MediaEncoderConfig,
+    caps: NvencCodecCaps,
+) {
     let bps = cfg.bitrate_kbps.saturating_mul(1_000).max(250_000);
     let fps = u32::from(cfg.target_fps.max(1));
     let vbv = (bps / fps).max(32_000);
+    let (ir_period, ir_cnt) = intra_refresh_schedule(cfg.max_gop_frames);
 
     enc_cfg_buf.write_u32(0, NV_ENC_CONFIG_VER);
     enc_cfg_buf.write_u32(OFF_CFG_GOP_LENGTH, NVENC_INFINITE_GOPLENGTH);
@@ -554,8 +617,17 @@ fn apply_enc_cfg_into_buf(enc_cfg_buf: &mut AlignedBuf<SZ_ENC_CONFIG>, cfg: &Med
     enc_cfg_buf.write_u32(rc + OFF_RC_VBV_BUF_SIZE, vbv);
     enc_cfg_buf.write_u32(rc + OFF_RC_VBV_INIT_DELAY, vbv);
     // Signal zero reordering delay (`num_reorder_frames = 0`) so hardware decoders such as
-    // VideoToolbox emit frames immediately with zero DPB buffering delay.
-    enc_cfg_buf.or_u32(rc + OFF_RC_FLAGS, MASK_RC_ZERO_REORDER_DELAY);
+    // VideoToolbox emit frames immediately with zero DPB buffering delay, and enable Spatial AQ
+    // (`enableAQ = 1`, `aqStrength = 8`) so the ASIC lowers QP on crisp text/UI edges at 0 CPU.
+    enc_cfg_buf.or_u32(
+        rc + OFF_RC_FLAGS,
+        MASK_RC_ZERO_REORDER_DELAY | MASK_RC_ENABLE_AQ,
+    );
+    enc_cfg_buf.set_masked_u32(
+        rc + OFF_RC_FLAGS,
+        MASK_RC_AQ_STRENGTH,
+        NVENC_SPATIAL_AQ_STRENGTH << SHIFT_RC_AQ_STRENGTH,
+    );
 
     let cc = OFF_CFG_CODEC_CONFIG;
     match cfg.codec_id {
@@ -565,6 +637,14 @@ fn apply_enc_cfg_into_buf(enc_cfg_buf: &mut AlignedBuf<SZ_ENC_CONFIG>, cfg: &Med
             enc_cfg_buf.write_u32(cc + OFF_H264_SLICE_MODE, 0);
             enc_cfg_buf.write_u32(cc + OFF_H264_SLICE_MODE_DATA, 0);
             enc_cfg_buf.write_u32(cc + OFF_H264_VUI_BS_RESTRICTION, 1);
+            if caps.intra_refresh {
+                enc_cfg_buf.or_u32(cc + OFF_H264_FLAGS0, MASK_H264_ENABLE_INTRA_REFRESH);
+                if caps.single_slice_intra_refresh {
+                    enc_cfg_buf.or_u32(cc + OFF_H264_FLAGS0, MASK_H264_SINGLE_SLICE_INTRA_REFRESH);
+                }
+                enc_cfg_buf.write_u32(cc + OFF_H264_INTRA_REFRESH_PERIOD, ir_period);
+                enc_cfg_buf.write_u32(cc + OFF_H264_INTRA_REFRESH_CNT, ir_cnt);
+            }
         }
         CodecId::HevcAnnexB => {
             enc_cfg_buf.or_u32(cc + OFF_HEVC_FLAGS4, MASK_HEVC_REPEAT_SPSPPS);
@@ -572,6 +652,14 @@ fn apply_enc_cfg_into_buf(enc_cfg_buf: &mut AlignedBuf<SZ_ENC_CONFIG>, cfg: &Med
             enc_cfg_buf.write_u32(cc + OFF_HEVC_SLICE_MODE, 0);
             enc_cfg_buf.write_u32(cc + OFF_HEVC_SLICE_MODE_DATA, 0);
             enc_cfg_buf.write_u32(cc + OFF_HEVC_VUI_BS_RESTRICTION, 1);
+            if caps.intra_refresh {
+                enc_cfg_buf.or_u32(cc + OFF_HEVC_FLAGS4, MASK_HEVC_ENABLE_INTRA_REFRESH);
+                if caps.single_slice_intra_refresh {
+                    enc_cfg_buf.or_u32(cc + OFF_HEVC_FLAGS4, MASK_HEVC_SINGLE_SLICE_INTRA_REFRESH);
+                }
+                enc_cfg_buf.write_u32(cc + OFF_HEVC_INTRA_REFRESH_PERIOD, ir_period);
+                enc_cfg_buf.write_u32(cc + OFF_HEVC_INTRA_REFRESH_CNT, ir_cnt);
+            }
         }
         _ => {}
     }
@@ -711,6 +799,7 @@ mod tests {
         assert_eq!(NVENCAPI_VERSION_12_2, 0x0200_000c);
         assert_eq!(NV_ENCODE_API_FUNCTION_LIST_VER, 0x7202_000c);
         assert_eq!(NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER, 0x7201_000c);
+        assert_eq!(NV_ENC_CAPS_PARAM_VER, 0x7201_000c);
         assert_eq!(NV_ENC_PRESET_CONFIG_VER, 0xf205_000c);
         assert_eq!(NV_ENC_CONFIG_VER, 0xf209_000c);
         assert_eq!(NV_ENC_INITIALIZE_PARAMS_VER, 0xf207_000c);
@@ -745,8 +834,18 @@ mod tests {
     }
 
     #[test]
-    fn nvenc_enc_cfg_sets_zero_reorder_delay_and_vui_bitstream_restriction_for_h264_and_hevc() {
+    fn nvenc_enc_cfg_sets_spatial_aq_intra_refresh_and_zero_reorder_delay_for_h264_and_hevc() {
+        let full_caps = NvencCodecCaps {
+            intra_refresh: true,
+            single_slice_intra_refresh: true,
+        };
+        // Seed a non-zero preset `aqStrength` (e.g. 15) to verify `set_masked_u32` replaces the
+        // 4-bit field cleanly instead of ORing into stale preset bits.
         let mut h264_buf = AlignedBuf::<SZ_ENC_CONFIG>::zeroed();
+        h264_buf.write_u32(
+            OFF_CFG_RC_PARAMS + OFF_RC_FLAGS,
+            0xf << SHIFT_RC_AQ_STRENGTH,
+        );
         apply_enc_cfg_into_buf(
             &mut h264_buf,
             &MediaEncoderConfig {
@@ -755,13 +854,37 @@ mod tests {
                 height: 1080,
                 target_fps: 60,
                 bitrate_kbps: 12_000,
+                max_gop_frames: 120,
                 ..MediaEncoderConfig::default()
             },
+            full_caps,
         );
+        let h264_rc = h264_buf.read_u32(OFF_CFG_RC_PARAMS + OFF_RC_FLAGS);
         assert_ne!(
-            h264_buf.read_u32(OFF_CFG_RC_PARAMS + OFF_RC_FLAGS) & MASK_RC_ZERO_REORDER_DELAY,
+            h264_rc & MASK_RC_ZERO_REORDER_DELAY,
             0,
             "H.264 NV_ENC_RC_PARAMS::zeroReorderDelay must be set"
+        );
+        assert_ne!(
+            h264_rc & MASK_RC_ENABLE_AQ,
+            0,
+            "H.264 NV_ENC_RC_PARAMS::enableAQ must be set"
+        );
+        assert_eq!(
+            (h264_rc & MASK_RC_AQ_STRENGTH) >> SHIFT_RC_AQ_STRENGTH,
+            NVENC_SPATIAL_AQ_STRENGTH,
+            "H.264 aqStrength must be exact 4-bit value 8"
+        );
+        let h264_flags0 = h264_buf.read_u32(OFF_CFG_CODEC_CONFIG + OFF_H264_FLAGS0);
+        assert_ne!(h264_flags0 & MASK_H264_ENABLE_INTRA_REFRESH, 0);
+        assert_ne!(h264_flags0 & MASK_H264_SINGLE_SLICE_INTRA_REFRESH, 0);
+        assert_eq!(
+            h264_buf.read_u32(OFF_CFG_CODEC_CONFIG + OFF_H264_INTRA_REFRESH_PERIOD),
+            120
+        );
+        assert_eq!(
+            h264_buf.read_u32(OFF_CFG_CODEC_CONFIG + OFF_H264_INTRA_REFRESH_CNT),
+            30
         );
         assert_eq!(
             h264_buf.read_u32(OFF_CFG_CODEC_CONFIG + OFF_H264_VUI_BS_RESTRICTION),
@@ -778,19 +901,62 @@ mod tests {
                 height: 1440,
                 target_fps: 60,
                 bitrate_kbps: 16_000,
+                max_gop_frames: 120,
                 ..MediaEncoderConfig::default()
             },
+            full_caps,
         );
-        assert_ne!(
-            hevc_buf.read_u32(OFF_CFG_RC_PARAMS + OFF_RC_FLAGS) & MASK_RC_ZERO_REORDER_DELAY,
-            0,
-            "HEVC NV_ENC_RC_PARAMS::zeroReorderDelay must be set"
+        let hevc_rc = hevc_buf.read_u32(OFF_CFG_RC_PARAMS + OFF_RC_FLAGS);
+        assert_ne!(hevc_rc & MASK_RC_ZERO_REORDER_DELAY, 0);
+        assert_ne!(hevc_rc & MASK_RC_ENABLE_AQ, 0);
+        assert_eq!(
+            (hevc_rc & MASK_RC_AQ_STRENGTH) >> SHIFT_RC_AQ_STRENGTH,
+            NVENC_SPATIAL_AQ_STRENGTH
+        );
+        let hevc_flags4 = hevc_buf.read_u32(OFF_CFG_CODEC_CONFIG + OFF_HEVC_FLAGS4);
+        assert_ne!(hevc_flags4 & MASK_HEVC_ENABLE_INTRA_REFRESH, 0);
+        assert_ne!(hevc_flags4 & MASK_HEVC_SINGLE_SLICE_INTRA_REFRESH, 0);
+        assert_eq!(
+            hevc_buf.read_u32(OFF_CFG_CODEC_CONFIG + OFF_HEVC_INTRA_REFRESH_PERIOD),
+            120
+        );
+        assert_eq!(
+            hevc_buf.read_u32(OFF_CFG_CODEC_CONFIG + OFF_HEVC_INTRA_REFRESH_CNT),
+            30
         );
         assert_eq!(
             hevc_buf.read_u32(OFF_CFG_CODEC_CONFIG + OFF_HEVC_VUI_BS_RESTRICTION),
             1,
             "HEVC hevcVUIParameters.bitstreamRestrictionFlag must be 1"
         );
+
+        // When hardware caps report no intra-refresh support, leave intra-refresh bits clear.
+        let mut no_ir = AlignedBuf::<SZ_ENC_CONFIG>::zeroed();
+        apply_enc_cfg_into_buf(
+            &mut no_ir,
+            &MediaEncoderConfig {
+                codec_id: CodecId::HevcAnnexB,
+                ..MediaEncoderConfig::default()
+            },
+            NvencCodecCaps::default(),
+        );
+        assert_eq!(
+            no_ir.read_u32(OFF_CFG_CODEC_CONFIG + OFF_HEVC_FLAGS4)
+                & (MASK_HEVC_ENABLE_INTRA_REFRESH | MASK_HEVC_SINGLE_SLICE_INTRA_REFRESH),
+            0
+        );
+    }
+
+    #[test]
+    fn intra_refresh_schedule_always_keeps_count_strictly_below_period() {
+        for gop in [0, 1, 10, 60, 120, 240, 600] {
+            let (period, cnt) = intra_refresh_schedule(gop);
+            assert!(period >= 60, "period={period} for gop={gop}");
+            assert!(
+                cnt >= 15 && cnt < period,
+                "cnt={cnt} must satisfy 15 <= cnt < period ({period}) for gop={gop}"
+            );
+        }
     }
 
     #[test]

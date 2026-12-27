@@ -734,4 +734,82 @@ mod tests {
             assert!(units[0].payload.starts_with(&[0, 0, 0, 1]));
         }
     }
+
+    #[test]
+    #[ignore = "verifies live NVENC Spatial AQ + Intra-Refresh smooths periodic refreshes while preserving forced IDR"]
+    fn linux_hw_live_nvenc_intra_refresh_preserves_forced_idr_and_avoids_periodic_idr_spikes() {
+        let mut enc = LinuxHwEncoder::new(CodecId::HevcAnnexB);
+        enc.configure(MediaEncoderConfig {
+            codec_id: CodecId::HevcAnnexB,
+            width: 1280,
+            height: 720,
+            color_info: MediaColorInfo::Bt709Limited,
+            target_fps: 60,
+            bitrate_kbps: 8_000,
+            max_gop_frames: 60,
+        })
+        .expect("HEVC NVENC configure");
+
+        let mut bgra = vec![0u8; 1280 * 720 * 4];
+        let mut idr0_len = 0usize;
+        let mut max_periodic_p_len = 0usize;
+        let mut saw_periodic_idr = false;
+        let mut forced_idr_ok = false;
+
+        for i in 0..95u32 {
+            for (px_idx, chunk) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let x = px_idx % 1280;
+                let y = px_idx / 1280;
+                chunk[0] = ((x + i as usize * 5) & 0xff) as u8;
+                chunk[1] = ((y + i as usize * 3) & 0xff) as u8;
+                chunk[2] = (((x ^ y) + i as usize * 7) & 0xff) as u8;
+                chunk[3] = 0xff;
+            }
+            if i == 90 {
+                enc.request_idr();
+            }
+            let frame = MediaFrameInput::BgraCpu {
+                width: 1280,
+                height: 720,
+                stride: 1280 * 4,
+                pts_us: u64::from(i) * 16_666,
+                data: bgra.clone(),
+            };
+            let units = enc.encode(&frame).expect("NVENC encode");
+            assert_eq!(units.len(), 1);
+            let u = &units[0];
+            assert!(u.payload.starts_with(&[0, 0, 0, 1]));
+            if i == 0 {
+                assert!(u.flags.is_idr(), "frame 0 must be IDR");
+                idr0_len = u.payload.len();
+            } else if i == 90 {
+                assert!(
+                    u.flags.is_idr(),
+                    "explicit request_idr() must still emit a real IDR with intra-refresh enabled"
+                );
+                let params =
+                    crate::vt_common::extract_parameter_sets(CodecId::HevcAnnexB, &u.payload);
+                assert!(
+                    params.len() >= 3,
+                    "forced HEVC IDR must repeat VPS/SPS/PPS (got {} param sets)",
+                    params.len()
+                );
+                forced_idr_ok = true;
+            } else {
+                if u.flags.is_idr() {
+                    saw_periodic_idr = true;
+                }
+                max_periodic_p_len = max_periodic_p_len.max(u.payload.len());
+            }
+        }
+        assert!(idr0_len > 0 && forced_idr_ok);
+        assert!(
+            !saw_periodic_idr,
+            "periodic intra-refresh must not emit periodic IDR bursts during normal streaming"
+        );
+        assert!(
+            max_periodic_p_len > 0,
+            "expected non-empty intra-refresh P-frames"
+        );
+    }
 }
