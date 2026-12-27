@@ -1,6 +1,7 @@
 //! What a `ui_drive` script says: steps of synthetic input, waits, expectations on what is on
 //! screen, and named screenshots. Plain data and its checks; the example runs it, and
-//! `tests/ui_drive_scripts.rs` holds the shipped scripts to it.
+//! `crates/glyph-host/src/app/input/tests_inject.rs` includes this file, holds its checks and
+//! replays the shipped scripts of `tools/ui-drive/` against a headless Stage.
 
 use std::collections::BTreeSet;
 

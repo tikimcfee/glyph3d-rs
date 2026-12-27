@@ -418,35 +418,62 @@ hook). A Stage takes input only when started with `--stage-allow-input-injection
 replays the scripts below against it.
 
 ```sh
-cargo build -p glyph-host --bin glyph3d-stage --example ui_drive
-target/debug/examples/ui_drive --script tools/ui-drive/palette-tour.json --check   # no Stage
+cargo build -p glyph-host --example ui_drive
+cargo build -p glyph-host --bin glyph3d-stage    # by itself, and last
 cargo glyph gpu-run timeout 170 dbus-run-session kwin_wayland --virtual --no-lockscreen \
   --width 1600 --height 1000 --socket ui-drive-1 --exit-with-session \
-  "'$PWD/target/debug/examples/ui_drive' --script $PWD/tools/ui-drive/palette-tour.json --out $PWD/target/ui-drive/palette-tour"
+  "'$PWD/target/debug/examples/ui_drive' --wayland-display ui-drive-1 --script $PWD/tools/ui-drive/palette-tour.json --out $PWD/target/ui-drive/palette-tour"
 ```
 
-`ui_drive` boots a Stage of its own with every path private (the recipe below, plus the surface
-socket, the session log and `XDG_DATA_HOME`; a script with `"fleet": true` gets a
-`fleet_client::fake_bus::FakeBus` with one host, three agents and a roster instead of
-`GLYPH_NO_FLEET=1`), runs the script's steps (`input`, `control`, `wait_still`, `expect` on
-elements, layers, labels and tree fields, `shot`), writes one PNG per shot and `report.json`, and
-stops what it started: Stage by PID, the terminal daemon of its own directory, the fake bus, the
-directory. KWin's exit status is KWin's: read `report.json`. The shell of the window Stage opens
-at boot is the user's login shell in the user's home, whatever `HOME` Stage was given, so the run
-stops that terminal before its first step unless the script keeps it. `tools/ui-drive/` holds a
-palette tour and a dock tour.
+The binary is built by itself because one `cargo build` naming it and the example together, or
+a `cargo test` / `cargo nextest` of `glyph-host` (which rebuilds `target/debug/glyph3d-stage`
+for the integration tests), unifies the example's dev-dependency features into it
+(`glyph-ui`'s `test-support`): not the Stage a person runs.
+
+`ui_drive` starts a Stage only on the display named with `--wayland-display`, which must be a
+socket that is there (the one given to `kwin_wayland --virtual --socket`); Stage gets that
+`WAYLAND_DISPLAY` and no `DISPLAY`. Without the flag it exits 2 and starts nothing, so run from
+a shell that carries a desktop's display it cannot open a window there. Never start it, or
+`glyph3d-stage`, outside such a session to try something: `--check` reads a script and starts
+nothing, and the argument rules are tested in `app/input/tests_inject.rs`.
+
+It boots a Stage of its own with every path private (the recipe below, plus the surface
+socket, the session log and `XDG_DATA_HOME`, in a scratch directory `/tmp/ui-drive-<pid>-<n>`
+no later run reuses; a script with `"fleet": true` gets a `fleet_client::fake_bus::FakeBus`
+with one host, three agents and a roster instead of `GLYPH_NO_FLEET=1`), runs the script's
+steps (`input`, `control`, `wait_still`, `expect` on elements, layers, labels and tree fields,
+`shot`), and writes one PNG per shot and `report.json`. KWin's exit status is KWin's: read
+`report.json`. `tools/ui-drive/` holds a palette tour and a dock tour.
+
+- **The boot shell.** The shell of the window Stage opens at boot is the user's login shell in
+  the user's home, whatever `HOME` Stage was given, and Stage has no way to boot without it. The
+  run waits for that terminal, stops it, and only then sends input; if it does not see it
+  appear and go, it fails and tears down having sent nothing. `"keep_boot_terminal": true`
+  keeps the shell, and then what the script types while no modal has the keyboard is typed
+  into it.
+- **Waits.** `wait_still` and `expect` read `elements` and `tree`, which are the last frame's:
+  still is two equal looks with no frame pending, and an expectation counts once the pending
+  frame is drawn.
+- **Teardown.** It stops what it started (Stage by PID, the terminal daemon of its own
+  directory, the fake bus) and removes the directory, after a pass, a failure, a panic, the
+  deadline or a signal (a signal skips the last readings). If the daemon cannot be stopped the
+  directory is left for it, the report says how to clear it, and the run fails. A SIGKILL of
+  `ui_drive` cannot be torn down after: the kernel ends Stage with it, and the scratch
+  directory, its terminal daemon if one was up, and a fake bus's empty `/tmp/wfb-*` stay
+  (`G3D_TERMD_DIR=<dir>/td g3d --ns <name of dir> stop`, then remove the directory).
 
 `--hold SECS` instead of `--script` boots the same private Stage and keeps it up for an outside
-client: it writes `<out>/hold.json` (the control socket, this program's PID, Stage's PID) once
-Stage answers, and tears down when the time is up or on SIGINT or SIGTERM to that PID.
-`--no-input-injection` starts that Stage without the flag, to see it refuse; `--fleet` and
-`--keep-boot-terminal` are a script's `"fleet"` and `"keep_boot_terminal"`.
+client: it writes `<out>/hold.json` (the control socket, this program's PID, Stage's PID, the
+scratch directory) once Stage answers, and tears down when the time is up or on SIGINT or
+SIGTERM to that PID. `--no-input-injection` starts that Stage without the flag, to see it
+refuse; `--fleet` and `--keep-boot-terminal` are a script's `"fleet"` and
+`"keep_boot_terminal"`.
 
 ```sh
-cargo build -p glyph-host --bin glyph3d-stage --example ui_drive && cargo build -p glyph-port --bin stagectl
+cargo build -p glyph-port --bin stagectl
 cargo glyph gpu-run dbus-run-session kwin_wayland --virtual --no-lockscreen --width 1600 \
   --height 1000 --socket ui-hold-1 --exit-with-session \
-  "'$PWD/target/debug/examples/ui_drive' --hold 600 --out $PWD/target/ui-drive/hold" &
+  "'$PWD/target/debug/examples/ui_drive' --wayland-display ui-hold-1 --hold 600 --out $PWD/target/ui-drive/hold" &
 # once target/ui-drive/hold/hold.json is there:
 S="target/debug/stagectl --socket $(sed -E 's/.*"socket":"([^"]+)".*/\1/' target/ui-drive/hold/hold.json)"
 $S elements

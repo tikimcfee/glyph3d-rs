@@ -3,40 +3,67 @@
 //! screenshots, run against a Stage this program starts and stops.
 //!
 //! ```sh
-//! cargo build -p glyph-host --bin glyph3d-stage --example ui_drive
-//! cargo run -p glyph-host --example ui_drive -- --script tools/ui-drive/palette-tour.json --check
-//! # Stage opens a window and a GPU device: on Linux, hide the window in a virtual KWin session,
-//! # and on a host that shares its GPU go through `cargo glyph gpu-run`.
+//! cargo build -p glyph-host --example ui_drive
+//! cargo build -p glyph-host --bin glyph3d-stage   # by itself, and last: see below
+//! # Stage opens a window and a GPU device. The window goes on the display named with
+//! # --wayland-display and nowhere else: a virtual KWin session's, so nothing shows on a desk.
+//! # On a host that shares its GPU go through `cargo glyph gpu-run`.
 //! cargo glyph gpu-run timeout 170 dbus-run-session kwin_wayland --virtual --width 1600 \
 //!     --height 1000 --no-lockscreen --socket ui-drive-1 --exit-with-session \
-//!     "target/debug/examples/ui_drive --script tools/ui-drive/palette-tour.json --out target/ui-drive/palette-tour"
+//!     "'$PWD/target/debug/examples/ui_drive' --wayland-display ui-drive-1 --script $PWD/tools/ui-drive/palette-tour.json --out $PWD/target/ui-drive/palette-tour"
 //! ```
 //!
-//! Everything the Stage touches is this run's own: a `0700` directory under `/tmp` holding its
-//! control and surface sockets, state file, `stage.json`, session log, `HOME`, the `XDG_*`
-//! directories and `G3D_TERMD_DIR`; a terminal group named after this process; no nested
+//! The two builds are two commands on purpose. One `cargo build` naming both the example and
+//! the binary gives the binary the example's dev-dependency features (`glyph-ui`'s
+//! `test-support`), which is not the Stage a person runs; so does `cargo test` or
+//! `cargo nextest` on `glyph-host`, which rebuilds `target/debug/glyph3d-stage` for the
+//! integration tests. Build the binary by itself after either.
+//!
+//! **The display.** Without `--wayland-display NAME` nothing is started (exit 2), and NAME
+//! must be a socket that is there. Stage gets `WAYLAND_DISPLAY=NAME` and no `DISPLAY`: the
+//! display of the shell this is run from is never used, so a run cannot put a window on a
+//! desktop by accident. `--check` reads a script and starts nothing.
+//!
+//! Everything the Stage touches is this run's own: a `0700` directory `/tmp/ui-drive-<pid>-<n>`
+//! holding its control and surface sockets, state file, `stage.json`, session log, `HOME`, the
+//! `XDG_*` directories and `G3D_TERMD_DIR`; a terminal group of the same name; no nested
 //! Wayland display; and either no fleet (`GLYPH_NO_FLEET=1`) or, for a script with
 //! `"fleet": true`, a fake bus (`fleet_client::fake_bus::FakeBus`) with one local host. Stage
 //! is started with `--stage-allow-input-injection`, which is what lets the script's input in.
 //!
 //! One thing in a private Stage is not private: the shell of the window it opens at boot.
-//! `g3d-termd` starts it as the user's own login shell in the user's own home, and whatever the
-//! script types while no palette or modal has the keyboard is typed into it. So the run stops
-//! that terminal before the first step, unless the script says `"keep_boot_terminal": true`.
+//! `g3d-termd` starts it as the user's own login shell in the user's own home, and whatever a
+//! script types while no palette or modal has the keyboard would be typed into it. Stage has
+//! no way to boot without it, so the run waits for that terminal, stops it, and only then
+//! sends its first input; a run that does not see the terminal appear, or go, fails and tears
+//! down having sent nothing. A script that says `"keep_boot_terminal": true` (or
+//! `--keep-boot-terminal` with `--hold`) keeps the shell, and owns what it types.
 //!
 //! `--hold SECS` instead of `--script` keeps that Stage up for an outside client, with no steps:
-//! once Stage answers it writes `<out>/hold.json` (`socket`, `driver_pid`, `stage_pid`), so
-//! `stagectl --socket <socket> ...` can be typed at it from another shell, and it tears down
-//! when the time is up or on SIGINT or SIGTERM to `driver_pid`. `--no-input-injection` starts
-//! it without the flag, to see `stagectl input` refused.
+//! once Stage answers it writes `<out>/hold.json` (`socket`, `driver_pid`, `stage_pid`,
+//! `scratch_dir`), so `stagectl --socket <socket> ...` can be typed at it from another shell,
+//! and it tears down when the time is up or on SIGINT or SIGTERM to `driver_pid`.
+//! `--no-input-injection` starts it without the flag, to see `stagectl input` refused.
 //!
 //! `<out>/<name>.png` is one picture per `shot` step, `<out>/report.json` every step with what
 //! Stage answered (for a pointer event: the point and the element that was hit), the pictures,
 //! Stage's own memory figures, and what the teardown stopped. `<out>/stage.log` is the Stage's
-//! output. The run ends by stopping the Stage it started (by PID), stopping the terminal daemon
-//! of its own directory if one came up, and removing the directory, whether the script passed,
-//! failed, panicked, ran out of time or was interrupted. Exit status: 0 passed, 1 failed, 2
-//! usage.
+//! output. Waits read `stagectl elements` and `tree`, which are the last frame's: "still" is
+//! two equal looks with no frame pending.
+//!
+//! **Teardown.** The run ends by stopping the Stage it started (by PID), stopping the terminal
+//! daemon of its own directory if one is up, and removing the directory, whether the script
+//! passed, failed, panicked, ran out of time or was interrupted; a signal skips the last
+//! readings and goes straight to it. If the daemon could not be stopped the directory is left
+//! (the daemon lives in it), the report names it, and the run fails. Exit status: 0 passed, 1
+//! failed or left something behind, 2 usage.
+//!
+//! A SIGKILL of this program cannot be torn down after. The kernel ends Stage with it (Linux),
+//! and the fake bus is part of this process. What stays: the scratch directory, the terminal
+//! daemon of that directory if Stage had started one (with the boot shell, if the kill came
+//! before the run stopped it), and a fake bus's empty `/tmp/wfb-<pid>-<n>`. The run prints its
+//! scratch directory when it starts; to clear up, `G3D_TERMD_DIR=<dir>/td g3d --ns <name> stop`
+//! (the name is the directory's) and remove the directory. A later run never reuses the name.
 
 #[cfg(unix)]
 mod plan;
