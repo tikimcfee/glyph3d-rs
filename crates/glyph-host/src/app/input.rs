@@ -5,6 +5,7 @@
 //! - `clipboard`: host clipboard I/O, UI text-field chords, and terminal selection/OSC 52 drain.
 //! - `keyboard`: keyboard & IME routing into overlays, world field, and focused surfaces.
 //! - `pointer`: cursor motion, mouse buttons, and scroll wheel handling.
+//! - `inject`: synthetic input from the control socket, fed to `handle_window_event_for_output`.
 //! - `route`: pure read-only routing tables for keyboard and pointer events.
 
 mod clipboard;

@@ -205,11 +205,25 @@ stagectl shader reset shapes
 
 # Watch live WmEvent NDJSON events
 stagectl watch
+
+# What is on screen that a pointer can act on: layer, id, rect in output pixels, label
+stagectl elements
+stagectl --json elements --output 1
+
+# Synthetic input (only on a Stage started with --stage-allow-input-injection)
+stagectl input click --id dock:tab:apps        # move onto the element, press, release
+stagectl input click 640 420 --button right
+stagectl input move --id palette:query
+stagectl input scroll 0 -3 --id palette:scroll_area
+stagectl input key Mod+K                        # Mod is this Stage's WM modifier
+stagectl input key Shift --press; stagectl input click 300 200; stagectl input key Shift --release
+stagectl input text "spawn agent"               # committed text, as an input method commits it
 ```
 
 - **Interactive Tour (`stagectl tour`)**: Run `stagectl tour` (or `stagectl tour --step N`) to display a live, non-destructive HUD walkthrough card anchored in the top-right corner (`[Try It]`, `[Back]`, `[Next]`/`[Finish]`, `[Close]`). The tour reacts live as you try actions and removes its overlay cleanly on `[Close]`, `[Finish]`, or `Ctrl+C`.
 - **Templates & probes**: Attach custom declarative JSON HUD cards with `stagectl template set <FILE|->` (clicks on custom hit boxes emit `WmEvent::TemplateClicked`) and live telemetry alert rules with `stagectl probe set ...` (evaluating expressions over `inspect` fields).
 - **Live shaders & config safety**: Both `stage.json` and WGSL shaders are validated before taking effect; an invalid edit reports an error notice in the dock notice banner while leaving the running compositor intact.
+- **Synthetic input (`stagectl input`, `stagectl elements`)**: `input` makes the window events a hand would make (pointer motion, button down and up, the wheel, key down and up with the modifier keys and their reports around it, committed text) and hands them to the same entry real window events arrive at, so what they reach is decided by Stage's own routing: the palette, a modal, the dock, a title bar, or the focused terminal. **It is off unless Stage was started with `--stage-allow-input-injection`** (a flag only: no environment variable or `stage.json` key turns it on), because a synthetic key reaches a focused terminal exactly as a typed one does; without the flag every `input` is refused with an error naming it, and `stagectl ports` reports `input_injection`. It is meant for UI tests on a private Stage (`cargo run -p glyph-host --example ui_drive`, `docs/stage.md` § Test). A pointer event names a point in the output's logical pixels or the `--id` of an element; Stage resolves the id when it runs the event, against tables it rebuilds from its state at that moment, picks a point of the element that is not under something else, and refuses with what covers it when there is none. The reply says what was delivered, where, and which element was under the pointer (`layer`, `id`, `rect`, `label`). `elements` lists every hit box of every layer drawn (the dock, the minimap, the palette, Settings, the Guide, the File Viewer, the spawn modal, the context menu, cards) and of every title bar, topmost first, with its rect in output pixels and the text drawn in it; `stagectl --json tree` carries the same `abs_rect` and `label` on each layer's `hit_boxes` and `title_bar_hit_boxes` on each window. On the wire one request is one line, for example `{"id":1,"command":{"type":"input","event":{"kind":"click","id":"dock:tab:apps"}}}`; the events are `pointer_move`, `pointer_down`, `pointer_up`, `click`, `scroll`, `key` and `text` (`crates/glyph-port/src/input.rs`), with the names `glyph_ui::inspect::UiEvent` uses.
 - **Scripting & agent notes**: Global `--group` before a subcommand selects which Stage socket to connect to, while `--group` after `attach` selects which terminal group to search (for example `stagectl --group work attach <ID> --group sidecar`). In `stagectl --json tree`, unfolded groups list every terminal while groups folded in the dock list only open terminals.
 
 ### Fleet & Multi-Host Terminals
@@ -221,7 +235,7 @@ stagectl watch
 ### Automated Verification & Benchmarking
 
 - Run `cargo test -p glyph-host --test stage_perf -- --ignored --nocapture` to boot an isolated Stage (it opens a window) and print its frame timings.
-- For headless visual verification on Linux, run Stage inside a virtual Wayland session (`kwin_wayland --virtual ...`) with private `0700` `HOME`, `XDG_*`, `G3D_TERMD_DIR`, and `GLYPH_NO_FLEET=1`, then drive checks with `stagectl shot`, `stagectl --json tree`, and `stagectl --json inspect`.
+- For headless visual verification on Linux, run Stage inside a virtual Wayland session (`kwin_wayland --virtual ...`) with private `0700` `HOME`, `XDG_*`, `G3D_TERMD_DIR`, and `GLYPH_NO_FLEET=1`, then drive checks with `stagectl shot`, `stagectl --json tree`, and `stagectl --json inspect`. The `ui_drive` example does all of it for a JSON script of input, expectations and screenshots (`docs/stage.md` § Test).
 
 ## Companion: TinyTab
 

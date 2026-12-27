@@ -270,6 +270,9 @@ glyph or a cluster (a letter under combining marks, an emoji sequence) is drawn,
   still waiting for its terminal in `glyph-host/src/terminal_plan.rs`.
 - **A control command:** a `ControlCommand` variant (`glyph-port/src/control.rs`), one method
   in `glyph-host/src/app/control.rs`, and a verb in `glyph-port/src/bin/stagectl.rs`.
+- **A kind of synthetic input:** an `InputEvent` variant (`glyph-port/src/input.rs`), the window
+  events it becomes in `glyph-host/src/app/input/inject.rs`, and its form in
+  `glyph-port/src/bin/stagectl/parse_input.rs`.
 - **A key:** a `KeybindAction` (`glyph-host/src/keybinds/mod.rs`: add it to `ALL`,
   `to_host_command`, and its `id`, `label`, `description` and `group`). If it needs a new `HostKeyCommand` (`glyph-host/src/input.rs`), handle
   it in `dispatch_host_key_command` (`glyph-host/src/app/input.rs`).
@@ -400,6 +403,38 @@ audits and element table; a later run into the same directory adds to it. `--lab
 variant, `--font-family`, `--font-weight` and `--font-px` change the type, so two looks of the
 same scene land side by side. The scenes show fixture data: what a painter draws for it, not
 what a live Stage's state would make of it.
+
+**The UI driven from outside.** `stagectl input` (`ControlCommand::Input`, `glyph-port/src/input.rs`)
+sends a pointer move, a button, the wheel, a key chord or committed text, by point or by the id
+of an element of `stagectl elements`. `app/input/inject.rs` makes the `WindowEvent`s winit would
+deliver and hands them to `handle_window_event_for_output`, where real ones arrive (a key enters
+at `on_key_parts`, which is all `on_key` does with a real `KeyEvent`'s parts, because winit's
+`KeyEvent` cannot be built outside winit); `app/elements.rs` is the element table, read off the
+frame's draw lists. A Stage takes input only when started with `--stage-allow-input-injection`.
+`app/input/tests_inject.rs` drives a headless `StageApp` this way (no GPU, no display), and
+replays the scripts below against it.
+
+```sh
+cargo build -p glyph-host --bin glyph3d-stage --example ui_drive
+target/debug/examples/ui_drive --script tools/ui-drive/palette-tour.json --check   # no Stage
+cargo glyph gpu-run timeout 170 dbus-run-session kwin_wayland --virtual --no-lockscreen \
+  --width 1600 --height 1000 --socket ui-drive-1 --exit-with-session \
+  "'$PWD/target/debug/examples/ui_drive' --script $PWD/tools/ui-drive/palette-tour.json --out $PWD/target/ui-drive/palette-tour"
+```
+
+`ui_drive` boots a Stage of its own with every path private (the recipe below, plus the surface
+socket, the session log and `XDG_DATA_HOME`; a script with `"fleet": true` gets a
+`fleet_client::fake_bus::FakeBus` with one host, three agents and a roster instead of
+`GLYPH_NO_FLEET=1`), runs the script's steps (`input`, `control`, `wait_still`, `expect` on
+elements, layers, labels and tree fields, `shot`), writes one PNG per shot and `report.json`, and
+stops what it started: Stage by PID, the terminal daemon of its own directory, the fake bus, the
+directory. KWin's exit status is KWin's: read `report.json`. The shell of the window Stage opens
+at boot is the user's login shell in the user's home, whatever `HOME` Stage was given, so the run
+stops that terminal before its first step unless the script keeps it. `tools/ui-drive/` holds a
+palette tour and a dock tour. Measured 2026-12-26 on a Linux workstation (Vulkan, a 1600x1000
+virtual output, debug build): a tour takes 5 to 6 s, Stage reports about 216 MiB of GPU memory
+in use (`stagectl inspect`, `vram_usage_bytes`), and the GPU's free memory drops by about 360 MiB
+while the session is up, KWin's share included.
 
 **On a hidden display.** Run Stage inside a virtual KWin session so nothing shows on screen,
 with every path private, then read pixels with `stagectl shot`:
