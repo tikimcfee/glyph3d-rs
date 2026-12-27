@@ -235,6 +235,9 @@ pub struct StageApp {
     remote_scenes: HashMap<SurfaceId, crate::remote_scene::RemoteSceneBridge>,
     /// Per-host `stage.desk.rt/v1` 2.5 ms Opus audio receivers (one per active remote `desk://` host).
     desk_audio: HashMap<String, crate::media::DeskAudioClient>,
+    /// Per-host P2-3 receiver-driven RF-canary ABR state joining `DeskAudioClient` queuing
+    /// excess into `RemoteMediaProvider`'s `Configure { max_kbps }` ceiling.
+    desk_rf_abr: HashMap<String, remote_stream::RfCanaryAbrController>,
     /// Whether active remote desktop audio sessions are muted.
     desk_audio_muted: bool,
     /// Bounded LRU cache (`<= 32` entries) of compiled OS hardware cursors keyed by `(host, hash)` (`m7`).
@@ -453,6 +456,7 @@ impl StageApp {
             providers: HashMap::new(),
             remote_scenes: HashMap::new(),
             desk_audio: HashMap::new(),
+            desk_rf_abr: HashMap::new(),
             desk_audio_muted: false,
             remote_custom_cursors: input::BoundedLruCache::new(input::REMOTE_CURSOR_CACHE_CAP),
             #[cfg(test)]

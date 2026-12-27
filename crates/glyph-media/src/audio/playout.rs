@@ -86,6 +86,9 @@ pub struct AudioPlayoutStats {
     pub plc_frames: u64,
     pub red_recovered: u64,
     pub packets_dropped: u64,
+    /// Current producer-observed one-way RF queuing excess in microseconds (`0..=100_000`),
+    /// updated lock-free by [`AudioJitterFeeder`] and cleared on burst drain / pause re-anchor.
+    pub transit_excess_us: u32,
 }
 
 /// Lock-free single-producer / single-consumer (SPSC) stereo `f32` audio playout ring designed
@@ -141,6 +144,13 @@ pub struct AudioPlayoutBuffer {
     plc_frames: AtomicU64,
     red_recovered: AtomicU64,
     packets_dropped: AtomicU64,
+    /// Current one-way RF queuing excess (`us`, `0..=100_000`) written exclusively by the
+    /// producer (`AudioJitterFeeder`, `Ordering::Relaxed`); never touched by `read_interleaved_rt`.
+    transit_excess_us: AtomicU32,
+    /// Peak one-way RF queuing excess (`us`) observed since the last [`Self::take_rf_queue_excess_us`]
+    /// poll, latched via `fetch_max` on the producer so slower readers (e.g. 60 Hz frame ticks)
+    /// do not miss sub-millisecond post-stall burst drains.
+    transit_excess_peak_us: AtomicU32,
 }
 
 // SAFETY: SPSC protocol guarantees the producer writes exclusively to indices `[write_pos..]`
@@ -188,16 +198,22 @@ impl AudioPlayoutBuffer {
             plc_frames: AtomicU64::new(0),
             red_recovered: AtomicU64::new(0),
             packets_dropped: AtomicU64::new(0),
+            transit_excess_us: AtomicU32::new(0),
+            transit_excess_peak_us: AtomicU32::new(0),
         })
     }
 
     /// Enable or disable local mute (drains cleanly at 0.0 amplitude without ratcheting target).
     pub fn set_muted(&self, muted: bool) {
         if muted {
+            self.transit_excess_us.store(0, Ordering::Relaxed);
+            self.transit_excess_peak_us.store(0, Ordering::Relaxed);
             self.muted.store(true, Ordering::Release);
         } else if self.muted.load(Ordering::Acquire) {
-            // Re-prime cleanly BEFORE clearing `muted` so the RT callback never observes
-            // `!muted && primed` across the remote-host unmute RTT (D-lat-4).
+            // Re-prime cleanly and clear any stale pre-mute RF queuing telemetry BEFORE clearing
+            // `muted` so neither the RT callback nor ABR observes stale state across unmute RTT.
+            self.transit_excess_us.store(0, Ordering::Relaxed);
+            self.transit_excess_peak_us.store(0, Ordering::Relaxed);
             self.primed.store(false, Ordering::Release);
             self.muted.store(false, Ordering::Release);
         }
@@ -213,6 +229,32 @@ impl AudioPlayoutBuffer {
     pub fn set_jitter_floor_frames(&self, floor: u32) {
         let clamped = floor.clamp(DEFAULT_TARGET_FILL_FRAMES, MAX_TARGET_FILL_FRAMES);
         self.jitter_floor_frames.store(clamped, Ordering::Relaxed);
+    }
+
+    /// Producer hint: publish the current one-way RF queuing excess (`us`, clamped to `100_000`)
+    /// and latch the inter-poll peak without touching the real-time audio callback path.
+    pub fn set_transit_excess_us(&self, excess_us: u32) {
+        let clamped = excess_us.min(MAX_TRANSIT_EXCESS_US as u32);
+        self.transit_excess_us.store(clamped, Ordering::Relaxed);
+        self.transit_excess_peak_us
+            .fetch_max(clamped, Ordering::Relaxed);
+    }
+
+    /// Producer hint: clear both active and inter-poll peak RF queuing excess (e.g. on pause
+    /// re-anchor or large sequence resync).
+    pub fn reset_transit_excess_us(&self) {
+        self.transit_excess_us.store(0, Ordering::Relaxed);
+        self.transit_excess_peak_us.store(0, Ordering::Relaxed);
+    }
+
+    /// Consume and return the peak one-way RF queuing excess (`us`) observed since the previous
+    /// call (floored at the currently active `transit_excess_us`), resetting the inter-poll peak
+    /// latch to `0`. Lock-free (`Relaxed` atomics only; zero RT audio callback impact).
+    #[must_use]
+    pub fn take_rf_queue_excess_us(&self) -> u32 {
+        let peak = self.transit_excess_peak_us.swap(0, Ordering::Relaxed);
+        let active = self.transit_excess_us.load(Ordering::Relaxed);
+        peak.max(active)
     }
 
     /// Snapshot current lock-free telemetry counters.
@@ -241,6 +283,7 @@ impl AudioPlayoutBuffer {
             plc_frames: self.plc_frames.load(Ordering::Relaxed),
             red_recovered: self.red_recovered.load(Ordering::Relaxed),
             packets_dropped: self.packets_dropped.load(Ordering::Relaxed),
+            transit_excess_us: self.transit_excess_us.load(Ordering::Relaxed),
         }
     }
 
@@ -786,6 +829,8 @@ impl AudioJitterFeeder {
         }
         self.rx_count += 1;
         let Some(expected) = self.next_seq else {
+            self.transit_excess_us = 0.0;
+            self.playout.reset_transit_excess_us();
             self.last_arrival = Some(now);
             self.decode_and_push(payload);
             self.next_seq = Some(seq.wrapping_add(1));
@@ -803,6 +848,7 @@ impl AudioJitterFeeder {
         // and re-anchor the delay baseline so pauses are never mistaken for jitter bursts.
         if delta > MAX_PLC_GAP {
             self.transit_excess_us = 0.0;
+            self.playout.reset_transit_excess_us();
             self.last_arrival = Some(now);
             self.decode_and_push(payload);
             self.next_seq = Some(seq.wrapping_add(1));
@@ -819,6 +865,7 @@ impl AudioJitterFeeder {
                     // Stream pause (e.g. mute/unmute or PipeWire idle-suspend with `delta == 0`):
                     // re-anchor transit baseline without mistaking silence for a 40 ms stall.
                     self.transit_excess_us = 0.0;
+                    self.playout.reset_transit_excess_us();
                 } else {
                     let actual_f = actual_us as f64;
                     let expected_f = expected_us as f64;
@@ -831,6 +878,8 @@ impl AudioJitterFeeder {
                     let baseline_bleed_us = (actual_f * BASELINE_BLEED_RATE).min(500.0);
                     self.transit_excess_us = (prev_excess + delta_delay_us - baseline_bleed_us)
                         .clamp(0.0, MAX_TRANSIT_EXCESS_US);
+                    self.playout
+                        .set_transit_excess_us(self.transit_excess_us.round() as u32);
 
                     // Back-to-back burst drain right after a stall (`actual_us ~ 0`, or catching
                     // up an existing positive transit backlog) is NOT fresh jitter and must
@@ -2460,5 +2509,115 @@ mod tests {
         assert_eq!(st_k2.target_frames, st_k0.target_frames);
         assert_eq!(st_k2.frames_pushed, st_k0.frames_pushed);
         assert_eq!(st_k2.frames_played, st_k0.frames_played);
+    }
+
+    /// Counterfactual P2-3 test: verifies `AudioJitterFeeder` publishes active RF queuing
+    /// (`stats().transit_excess_us`) accurately on queuing, clears it cleanly on back-to-back
+    /// burst drain (while `take_rf_queue_excess_us()` latches the inter-poll peak once so 60 Hz
+    /// Stage does not alias past sub-ms burst drains), and resets both cleanly on pause re-anchor,
+    /// large sequence jump, and mute.
+    #[test]
+    fn jitter_feeder_publishes_transit_excess_us_and_clears_on_burst_drain_and_pause_reanchor() {
+        let playout = AudioPlayoutBuffer::new();
+        let mut feeder = AudioJitterFeeder::new(Arc::clone(&playout)).expect("feeder");
+        let mut enc = OpusLowDelayEncoder::new(AUDIO_DEFAULT_BITRATE_BPS).expect("enc");
+        let mut pcm_in = vec![0.0f32; AUDIO_FRAME_FLOATS];
+        let mut pkt = vec![0u8; 256];
+        let mut sample_idx = 0usize;
+        let pkt_len = encode_sine_frame(&mut enc, &mut sample_idx, &mut pcm_in, &mut pkt);
+
+        let t0 = Instant::now();
+        let mut seq = 0u32;
+        let mut now_us = 0u64;
+
+        // 1. Clean warmup & steady packets stay at 0 us excess.
+        for _ in 0..24 {
+            feeder.on_opus_packet_at(seq, &pkt[..pkt_len], t0 + Duration::from_micros(now_us));
+            seq += 1;
+            now_us += AUDIO_FRAME_US;
+        }
+        assert_eq!(playout.stats().transit_excess_us, 0);
+        assert_eq!(playout.take_rf_queue_excess_us(), 0);
+
+        // 2. Inject a +20 ms RF queuing stall: `stats().transit_excess_us` reflects ~20_000 us.
+        now_us += 20_000;
+        feeder.on_opus_packet_at(seq, &pkt[..pkt_len], t0 + Duration::from_micros(now_us));
+        seq += 1;
+        let during_queue = playout.stats().transit_excess_us;
+        assert!(
+            (19_500..=20_000).contains(&during_queue),
+            "expected ~20 ms transit_excess_us after stall, got {during_queue} us"
+        );
+
+        // 3. Deliver 8 back-to-back burst-drain packets (`actual_us == 0`):
+        // active `stats().transit_excess_us` clears cleanly to 0, while `take_rf_queue_excess_us()`
+        // still returns the ~20 ms inter-poll peak once and then clears to 0.
+        for _ in 0..8 {
+            feeder.on_opus_packet_at(seq, &pkt[..pkt_len], t0 + Duration::from_micros(now_us));
+            seq += 1;
+        }
+        assert_eq!(
+            playout.stats().transit_excess_us,
+            0,
+            "burst drain must clear active stats().transit_excess_us to 0"
+        );
+        let latched_peak = playout.take_rf_queue_excess_us();
+        assert_eq!(
+            latched_peak, during_queue,
+            "inter-poll peak latch must preserve burst-drained spike for 60 Hz consumers"
+        );
+        assert_eq!(
+            playout.take_rf_queue_excess_us(),
+            0,
+            "subsequent poll after burst drain must return 0"
+        );
+
+        // 4. Multi-step queuing buildup (+8 ms then +9 ms -> ~17 ms) followed by a `>= 250 ms`
+        // pause re-anchor (`delta == 0`) clears BOTH active and peak excess cleanly to 0.
+        now_us += AUDIO_FRAME_US + 8_000;
+        feeder.on_opus_packet_at(seq, &pkt[..pkt_len], t0 + Duration::from_micros(now_us));
+        seq += 1;
+        now_us += AUDIO_FRAME_US + 9_000;
+        feeder.on_opus_packet_at(seq, &pkt[..pkt_len], t0 + Duration::from_micros(now_us));
+        seq += 1;
+        let multi_step = playout.stats().transit_excess_us;
+        assert!(
+            (16_500..=17_200).contains(&multi_step),
+            "expected ~17 ms cumulative transit_excess_us, got {multi_step} us"
+        );
+        // Pause re-anchor (500 ms gap, delta == 0).
+        now_us += 500_000;
+        feeder.on_opus_packet_at(seq, &pkt[..pkt_len], t0 + Duration::from_micros(now_us));
+        seq += 1;
+        assert_eq!(
+            playout.stats().transit_excess_us,
+            0,
+            "pause re-anchor must clear stats().transit_excess_us"
+        );
+        assert_eq!(
+            playout.take_rf_queue_excess_us(),
+            0,
+            "pause re-anchor must clear inter-poll peak latch"
+        );
+
+        // 5. Large sequence jump (`delta > MAX_PLC_GAP`) also clears both active and peak excess.
+        now_us += AUDIO_FRAME_US + 15_000;
+        feeder.on_opus_packet_at(seq, &pkt[..pkt_len], t0 + Duration::from_micros(now_us));
+        seq += 1;
+        assert!(playout.stats().transit_excess_us >= 14_500);
+        seq += (MAX_PLC_GAP as u32) + 2;
+        now_us += AUDIO_FRAME_US * u64::from((MAX_PLC_GAP as u32) + 2);
+        feeder.on_opus_packet_at(seq, &pkt[..pkt_len], t0 + Duration::from_micros(now_us));
+        assert_eq!(playout.stats().transit_excess_us, 0);
+        assert_eq!(playout.take_rf_queue_excess_us(), 0);
+
+        // 6. Muting clears active and peak excess cleanly.
+        seq += 1;
+        now_us += AUDIO_FRAME_US + 16_000;
+        feeder.on_opus_packet_at(seq, &pkt[..pkt_len], t0 + Duration::from_micros(now_us));
+        assert!(playout.stats().transit_excess_us >= 15_500);
+        playout.set_muted(true);
+        assert_eq!(playout.stats().transit_excess_us, 0);
+        assert_eq!(playout.take_rf_queue_excess_us(), 0);
     }
 }

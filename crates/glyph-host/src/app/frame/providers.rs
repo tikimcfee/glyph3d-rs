@@ -268,6 +268,7 @@ impl StageApp {
         if any {
             self.sync_desk_audio_sessions();
         }
+        self.poll_desk_rf_canary_abr(self.last_tick);
         RemoteStreamDrainOutcome {
             changed: any,
             hovered_cursors_refreshed,

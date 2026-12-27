@@ -339,16 +339,45 @@ impl DeskAudioClient {
         });
     }
 
+    /// Whether local playout is muted.
+    #[must_use]
+    pub fn is_muted(&self) -> bool {
+        self.playout.is_muted()
+    }
+
     /// Whether the audio session has terminated.
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.ctl.is_closed()
     }
 
-    /// Snapshot lock-free audio playout stats (underruns, PLC frames, buffer fill).
+    /// Snapshot lock-free audio playout stats (underruns, PLC frames, buffer fill, RF transit
+    /// excess).
     #[must_use]
     pub fn stats(&self) -> AudioPlayoutStats {
         self.playout.stats()
+    }
+
+    /// Current producer-observed one-way RF queuing excess in milliseconds (`0.0` while muted or
+    /// closed). Non-destructive snapshot of [`AudioPlayoutStats::transit_excess_us`].
+    #[must_use]
+    pub fn rf_queue_delay_ms(&self) -> f32 {
+        if self.is_closed() || self.is_muted() {
+            return 0.0;
+        }
+        self.playout.stats().transit_excess_us as f32 / 1000.0
+    }
+
+    /// Peak one-way RF queuing excess in milliseconds observed since the previous call (floored at
+    /// active `transit_excess_us`), resetting the inter-poll peak latch. Always drains the latch
+    /// and returns `0.0` while muted or closed so stale pre-mute spikes never leak on unmute.
+    #[must_use]
+    pub fn take_rf_queue_delay_ms(&self) -> f32 {
+        let excess_us = self.playout.take_rf_queue_excess_us();
+        if self.is_closed() || self.is_muted() {
+            return 0.0;
+        }
+        excess_us as f32 / 1000.0
     }
 }
 
@@ -479,6 +508,7 @@ mod tests {
             plc_frames: 5,
             red_recovered: 9,
             packets_dropped: 3,
+            transit_excess_us: 0,
         };
         let summary = format_playout_close_summary("host-b", &stats);
         assert!(
@@ -493,5 +523,53 @@ mod tests {
         assert!(summary.contains("packets_dropped=3"), "{summary}");
         assert!(summary.contains("mean_ring_ms=7.5"), "{summary}");
         assert!(summary.contains("target_ms=10.0"), "{summary}");
+    }
+
+    #[test]
+    fn desk_audio_client_rf_queue_delay_respects_mute_and_closed_states() {
+        let playout = AudioPlayoutBuffer::new();
+        let (ctrl_tx, _ctrl_rx) = mpsc::sync_channel::<PairedControlMsg>(8);
+        let ctl = SplitStreamCtl::new();
+        let client = DeskAudioClient {
+            host: "workstation".to_owned(),
+            playout: Arc::clone(&playout),
+            ctrl_tx,
+            ctl: Arc::clone(&ctl),
+            _thread: None,
+        };
+
+        // Active unmuted client reflects live transit excess and inter-poll peak.
+        assert_eq!(client.rf_queue_delay_ms(), 0.0);
+        playout.set_transit_excess_us(16_500);
+        assert!((client.rf_queue_delay_ms() - 16.5).abs() < 1e-3);
+        assert!((client.take_rf_queue_delay_ms() - 16.5).abs() < 1e-3);
+
+        // Post-stall burst drain clears active snapshot while take_rf_queue_delay_ms() catches
+        // the peak once for 60 Hz callers, then returns 0.0.
+        playout.set_transit_excess_us(14_000);
+        playout.set_transit_excess_us(0);
+        assert_eq!(client.rf_queue_delay_ms(), 0.0);
+        assert!((client.take_rf_queue_delay_ms() - 14.0).abs() < 1e-3);
+        assert_eq!(client.take_rf_queue_delay_ms(), 0.0);
+
+        // Muting suppresses RF queue reporting even if an in-flight packet arrives while muted,
+        // and unmuting clears stale pre-unmute excess cleanly.
+        client.set_muted(true);
+        assert!(client.is_muted());
+        playout.set_transit_excess_us(22_000);
+        assert_eq!(client.rf_queue_delay_ms(), 0.0);
+        assert_eq!(client.take_rf_queue_delay_ms(), 0.0);
+        playout.set_transit_excess_us(19_000);
+        client.set_muted(false);
+        assert!(!client.is_muted());
+        assert_eq!(client.rf_queue_delay_ms(), 0.0);
+        assert_eq!(client.take_rf_queue_delay_ms(), 0.0);
+
+        // Closed client always reports 0.0.
+        playout.set_transit_excess_us(25_000);
+        ctl.mark_closed();
+        assert!(client.is_closed());
+        assert_eq!(client.rf_queue_delay_ms(), 0.0);
+        assert_eq!(client.take_rf_queue_delay_ms(), 0.0);
     }
 }

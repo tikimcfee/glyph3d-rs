@@ -222,6 +222,10 @@ impl CtrlQueuePolicy<PairedControlMsg> for MediaCtrlPolicy {
 type MediaCtrlChannel = PriorityCtrlQueue<PairedControlMsg, MediaCtrlPolicy>;
 type MediaDataChannel = BoundedQueue<DataFrame>;
 
+/// Default maximum video bitrate ceiling (`20 Mbps`) requested from remote media hosts in
+/// `PairedControlMsg::Configure { max_kbps }`.
+pub const DEFAULT_MEDIA_MAX_KBPS: u32 = 20_000;
+
 /// Remote per-GOP media provider bridging split `(ctrl_fd, data_fd)` + [`MediaDecoder`] into
 /// Stage's render pipeline with 1-slot latest-wins mailbox and GPU fence retirement.
 pub struct RemoteMediaProvider {
@@ -830,7 +834,7 @@ impl RemoteMediaProvider {
             last_configure_serial: 0,
             last_configure_logical: (0.0, 0.0),
             scale_factor: 1.0,
-            max_kbps: 20_000,
+            max_kbps: DEFAULT_MEDIA_MAX_KBPS,
             lifecycle: SurfaceLifecycle::new(),
             close_reason: None,
             _session_thread: Some(session_thread),
@@ -935,6 +939,38 @@ impl RemoteMediaProvider {
                 scale_pct: self.scale_pct(),
             });
         }
+    }
+
+    /// Current video bitrate ceiling (`kbps`) advertised to the remote host in
+    /// `PairedControlMsg::Configure { max_kbps }`.
+    #[must_use]
+    pub const fn max_kbps(&self) -> u32 {
+        self.max_kbps
+    }
+
+    /// Update the requested maximum video bitrate ceiling (`kbps`) and re-send
+    /// `PairedControlMsg::Configure` **only** when the value actually changed and the stream
+    /// already has a known layout size (`pw > 0 && ph > 0`, `m10`).
+    ///
+    /// Returns `true` iff `self.max_kbps` changed.
+    pub fn set_max_kbps(&mut self, max_kbps: u32) -> bool {
+        let clamped = max_kbps.max(1);
+        if clamped == self.max_kbps {
+            return false;
+        }
+        self.max_kbps = clamped;
+        let (pw, ph) = self.physical_configure_dims();
+        if !self.lifecycle.is_closed() && pw > 0 && ph > 0 {
+            self.send_ctrl(PairedControlMsg::Configure {
+                serial: self.last_configure_serial,
+                width: pw,
+                height: ph,
+                target_hz: self.last_pace_hz_sent.unwrap_or(60),
+                max_kbps: self.max_kbps,
+                scale_pct: self.scale_pct(),
+            });
+        }
+        true
     }
 
     /// Compute the aspect-preserving fitted logical sub-rectangle `(fit_w, fit_h)` and matching
@@ -2019,5 +2055,91 @@ mod tests {
                 Err(_) => break,
             }
         }
+    }
+
+    #[test]
+    fn remote_media_provider_set_max_kbps_emits_configure_only_on_change_and_after_layout() {
+        let (peer_ctrl, host_ctrl) = UnixStream::pair().expect("ctrl pair");
+        let (_peer_data, host_data) = UnixStream::pair().expect("data pair");
+        let mut peer_ctrl_r = peer_ctrl.try_clone().expect("clone");
+        peer_ctrl_r
+            .set_read_timeout(Some(Duration::from_millis(120)))
+            .unwrap();
+
+        let mut provider = RemoteMediaProvider::from_split_streams(
+            SurfaceId(5),
+            15,
+            host_ctrl,
+            host_data,
+            Box::new(RawBgraCodec::new()),
+            "media:workstation/stage.desk.screen/v1".to_owned(),
+            None,
+            Arc::new(|| {}),
+        )
+        .expect("provider");
+
+        assert_eq!(provider.max_kbps(), DEFAULT_MEDIA_MAX_KBPS);
+        // Setting the same cap is a no-op.
+        assert!(!provider.set_max_kbps(DEFAULT_MEDIA_MAX_KBPS));
+        // Updating cap before initial layout Configure records the cap without emitting a 0x0 Configure.
+        assert!(provider.set_max_kbps(16_000));
+        assert_eq!(provider.max_kbps(), 16_000);
+        assert!(
+            read_ctrl_msg(&mut peer_ctrl_r).is_err(),
+            "set_max_kbps before initial layout must not send a 0x0 Configure"
+        );
+
+        // Initial layout Configure advertises the updated 16_000 kbps cap.
+        peer_ctrl_r
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        provider.handle_message(CompositorMessage::Configure {
+            surface: SurfaceId(5),
+            configure: WindowConfigure {
+                serial: ConfigureSerial(11),
+                width: 1280.0,
+                height: 720.0,
+                depth: 0.0,
+                flags: WindowStateFlags::default(),
+            },
+        });
+        assert_eq!(
+            read_ctrl_msg(&mut peer_ctrl_r).expect("initial Configure"),
+            PairedControlMsg::Configure {
+                serial: 11,
+                width: 1280,
+                height: 720,
+                target_hz: 60,
+                max_kbps: 16_000,
+                scale_pct: 100,
+            }
+        );
+
+        // Re-setting 16_000 emits zero wire traffic.
+        assert!(!provider.set_max_kbps(16_000));
+        peer_ctrl_r
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        assert!(
+            read_ctrl_msg(&mut peer_ctrl_r).is_err(),
+            "unchanged max_kbps must not emit duplicate Configure"
+        );
+
+        // Stepping down to 12_800 emits exactly one Configure preserving current geometry & scale.
+        peer_ctrl_r
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert!(provider.set_max_kbps(12_800));
+        assert_eq!(
+            read_ctrl_msg(&mut peer_ctrl_r).expect("backoff Configure"),
+            PairedControlMsg::Configure {
+                serial: 11,
+                width: 1280,
+                height: 720,
+                target_hz: 60,
+                max_kbps: 12_800,
+                scale_pct: 100,
+            }
+        );
     }
 }
