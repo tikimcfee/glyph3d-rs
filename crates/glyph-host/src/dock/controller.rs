@@ -107,6 +107,8 @@ pub struct DockController {
     pub(super) scroll: DockScrollSet,
     pub(super) anim: DockAnimator,
     group_folds: BTreeMap<String, bool>,
+    /// Ephemeral per-output hidden-only group peeks while `Hidden` is OFF (never persisted).
+    pub(super) group_peeks: BTreeSet<String>,
     collapsed_machines: BTreeSet<String>,
     pub(super) drag: DockDragState,
     /// The hit id under the pointer, kept only while the row style draws hover.
@@ -130,13 +132,13 @@ impl DockController {
             scroll: DockScrollSet::new(),
             anim: DockAnimator::new(collapsed),
             group_folds: BTreeMap::new(),
+            group_peeks: BTreeSet::new(),
             collapsed_machines: BTreeSet::new(),
             drag: DockDragState::Idle,
             hovered: None,
         }
     }
 
-    /// Draw the lists' rows in `style`. A style that draws no hover forgets the pointer.
     /// The dock hit id under the pointer, for the row styles that draw hover.
     #[must_use]
     pub fn hovered(&self) -> Option<&str> {
@@ -163,7 +165,17 @@ impl DockController {
 
     /// Set the explicit fold override for group `key` on this output's dock.
     pub fn set_group_fold(&mut self, key: impl Into<String>, folded: bool) {
-        self.group_folds.insert(key.into(), folded);
+        let key = key.into();
+        if folded {
+            self.group_peeks.remove(&key);
+        }
+        self.group_folds.insert(key, folded);
+    }
+
+    /// Remove any explicit fold override (and active peek) for group `key`, restoring default rules.
+    pub fn clear_group_fold(&mut self, key: &str) {
+        self.group_folds.remove(key);
+        self.group_peeks.remove(key);
     }
 
     /// Persisted map of per-group fold overrides on this output's dock.
@@ -175,6 +187,29 @@ impl DockController {
     /// Restore per-group fold overrides from session state or default seeds.
     pub fn set_group_folds(&mut self, folds: BTreeMap<String, bool>) {
         self.group_folds = folds;
+        self.group_peeks.clear();
+    }
+
+    /// Whether group `key` currently has an ephemeral per-group peek revealing its hidden rows.
+    #[must_use]
+    pub fn is_group_peeked(&self, key: &str) -> bool {
+        self.group_peeks.contains(key)
+    }
+
+    /// Set or clear an ephemeral per-group peek for `key`.
+    pub fn set_group_peek(&mut self, key: impl Into<String>, peeked: bool) {
+        let key = key.into();
+        if peeked {
+            self.group_peeks.insert(key);
+        } else {
+            self.group_peeks.remove(&key);
+        }
+    }
+
+    /// Active ephemeral per-group peeks on this output's dock (used for dock cache invalidation).
+    #[must_use]
+    pub fn group_peeks(&self) -> &BTreeSet<String> {
+        &self.group_peeks
     }
 
     /// Normalize a host name for case-insensitive collapsed-machine lookup.
@@ -247,6 +282,9 @@ impl DockController {
         }
         if config.group_sort != self.config.group_sort {
             let _ = self.anim.snap_lists();
+        }
+        if config.show_hidden_terminals != self.config.show_hidden_terminals {
+            self.group_peeks.clear();
         }
         if config.row_style == glyph_ui::DockRowStyle::Classic {
             self.hovered = None;

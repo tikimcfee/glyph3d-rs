@@ -149,20 +149,7 @@ impl DockRowStyle {
         }
     }
 
-    /// Next style in [`Self::ALL`] cycle order
-    /// (`Cards -> TwoLine -> Adaptive -> Compact -> Classic -> Cards`).
-    #[must_use]
-    pub const fn next(self) -> Self {
-        match self {
-            Self::Cards => Self::TwoLine,
-            Self::TwoLine => Self::Adaptive,
-            Self::Adaptive => Self::Compact,
-            Self::Compact => Self::Classic,
-            Self::Classic => Self::Cards,
-        }
-    }
-
-    /// Compact display label shown in Settings and UI controls.
+    /// Compact display label shown in Settings.
     #[must_use]
     pub const fn short_label(self) -> &'static str {
         match self {

@@ -498,6 +498,10 @@ impl StageApp {
                 k.hash(&mut h);
                 v.hash(&mut h);
             }
+            dock.group_peeks().len().hash(&mut h);
+            for k in dock.group_peeks() {
+                k.hash(&mut h);
+            }
         } else {
             self.default_dock_machine_folds.len().hash(&mut h);
             for host in &self.default_dock_machine_folds {

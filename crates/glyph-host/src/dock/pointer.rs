@@ -243,6 +243,7 @@ impl DockController {
             }
             DockAction::ToggleHiddenTerminals => {
                 self.config.show_hidden_terminals = !self.config.show_hidden_terminals;
+                self.group_peeks.clear();
                 true
             }
             DockAction::CycleGroupSort => {

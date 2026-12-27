@@ -291,6 +291,28 @@ impl StageApp {
         }
     }
 
+    /// Untouched default folded state for `target`: when the `Hidden` toggle is OFF, groups with
+    /// no open panes default to folded (`▸`) if they are non-start groups or hold hidden
+    /// terminals; an empty or connecting start group stays expanded (`▾`), as does any untouched
+    /// group when `Hidden` is ON or when it has open panes.
+    fn default_group_folded(
+        &self,
+        target: &Target,
+        show_hidden_terminals: bool,
+        has_open: bool,
+        has_hidden: bool,
+    ) -> bool {
+        !show_hidden_terminals && !has_open && (has_hidden || *target != self.terms.local)
+    }
+
+    /// Whether group `target` currently has an ephemeral per-group peek in `output_id`'s dock.
+    fn is_group_peeked_for(&self, output_id: Option<OutputId>, target: &Target) -> bool {
+        let key = group_key(target);
+        output_id
+            .and_then(|id| self.dock_for(id))
+            .is_some_and(|dock| dock.is_group_peeked(&key))
+    }
+
     /// Whether group `target` is currently folded in `output_id`'s dock.
     pub(in crate::app) fn is_group_folded_for(
         &self,
@@ -300,15 +322,16 @@ impl StageApp {
         has_open: bool,
         has_hidden: bool,
     ) -> bool {
+        if self.is_group_peeked_for(output_id, target) {
+            return false;
+        }
         match self.group_fold_override(output_id, target) {
-            Some(folded) => folded,
-            // When the `Hidden` toggle is OFF, untouched groups with no open panes default to
-            // folded (`▸`) if they are non-start groups or hold hidden terminals; an empty or
-            // connecting start group stays expanded (`▾`), as does any untouched group when
-            // `Hidden` is ON or when it has open panes.
-            None => {
-                !show_hidden_terminals && !has_open && (has_hidden || *target != self.terms.local)
-            }
+            Some(true) => true,
+            // A stale persisted `false` on a hidden-only group under `Hidden` OFF (without an
+            // active in-memory peek) must not render an expanded `▾` over zero visible rows.
+            Some(false) if !show_hidden_terminals && !has_open && has_hidden => true,
+            Some(false) => false,
+            None => self.default_group_folded(target, show_hidden_terminals, has_open, has_hidden),
         }
     }
 
@@ -459,7 +482,7 @@ impl StageApp {
                 });
             }
 
-            let explicit_fold = self.group_fold_override(output_id, &target);
+            let peeked = self.is_group_peeked_for(output_id, &target);
             let is_folded = self.is_group_folded_for(
                 output_id,
                 &target,
@@ -467,11 +490,7 @@ impl StageApp {
                 open_count > 0,
                 hidden_count > 0,
             );
-            // Explicitly unfolding a hidden-only group while `Hidden` is OFF acts as a per-group
-            // peek so clicking `▸ group  N hidden` reveals its N hidden terminals instead of
-            // flipping the chevron over zero rows.
-            let explicit_unfold = explicit_fold == Some(false);
-            let reveal_hidden = !is_folded && (show_hidden || (explicit_unfold && open_count == 0));
+            let reveal_hidden = !is_folded && (show_hidden || peeked);
             total_hidden_terminals += hidden_count;
             let tucked_hidden = if reveal_hidden { 0 } else { hidden_count };
 
@@ -657,6 +676,8 @@ impl StageApp {
                 _ => false,
             };
             let show_hidden = self.dock_config_for(output_id).show_hidden_terminals;
+            let default_folded =
+                self.default_group_folded(&target, show_hidden, has_open, has_hidden);
             let folded = self.is_group_folded_for(
                 Some(output_id),
                 &target,
@@ -667,10 +688,30 @@ impl StageApp {
             let next = !folded;
             let is_primary = self.is_primary_output(output_id);
             if let Some(dock) = self.dock_for_mut(output_id) {
-                dock.set_group_fold(key.to_owned(), next);
-                if is_primary {
-                    self.default_dock_folds.insert(key.to_owned(), next);
+                if !next && !show_hidden && !has_open && has_hidden {
+                    // Unfolding a hidden-only group while `Hidden` is OFF opens an ephemeral
+                    // per-group peek without persisting `false` into `state.json`.
+                    dock.clear_group_fold(key);
+                    dock.set_group_peek(key.to_owned(), true);
+                    if is_primary {
+                        self.default_dock_folds.remove(key);
+                    }
+                } else {
+                    dock.set_group_peek(key.to_owned(), false);
+                    if next == default_folded {
+                        dock.clear_group_fold(key);
+                        if is_primary {
+                            self.default_dock_folds.remove(key);
+                        }
+                    } else {
+                        dock.set_group_fold(key.to_owned(), next);
+                        if is_primary {
+                            self.default_dock_folds.insert(key.to_owned(), next);
+                        }
+                    }
                 }
+            } else if next == default_folded {
+                self.default_dock_folds.remove(key);
             } else {
                 self.default_dock_folds.insert(key.to_owned(), next);
             }

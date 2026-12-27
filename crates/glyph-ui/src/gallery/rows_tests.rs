@@ -77,25 +77,8 @@ fn row_style_names_parse_back_and_serialize_as_they_are_named() {
         Some(DockRowStyle::TwoLine)
     );
     assert_eq!(DockRowStyle::parse("ledger"), None);
-
-    // 1-click density cycle visits every style in order and wraps back to `Cards`.
-    let mut cur = DockRowStyle::Cards;
-    let mut visited = Vec::new();
-    for _ in 0..DockRowStyle::ALL.len() {
-        visited.push((cur, cur.short_label()));
-        cur = cur.next();
-    }
-    assert_eq!(cur, DockRowStyle::Cards);
-    assert_eq!(
-        visited,
-        [
-            (DockRowStyle::Cards, "Cards"),
-            (DockRowStyle::TwoLine, "2-line"),
-            (DockRowStyle::Adaptive, "Adapt"),
-            (DockRowStyle::Compact, "Compact"),
-            (DockRowStyle::Classic, "Classic"),
-        ]
-    );
+    let labels: Vec<&str> = DockRowStyle::ALL.iter().map(|s| s.short_label()).collect();
+    assert_eq!(labels, ["Cards", "2-line", "Adapt", "Compact", "Classic"]);
 }
 
 #[test]

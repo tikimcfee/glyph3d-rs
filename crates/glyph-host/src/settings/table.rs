@@ -975,23 +975,23 @@ pub static SETTINGS: &[Setting] = &[
         kind: Kind::Enum {
             choices: &[
                 Choice {
-                    label: "Cards",
+                    label: DockRowStyle::Cards.short_label(),
                     search: "Cards cards",
                 },
                 Choice {
-                    label: "2-line",
+                    label: DockRowStyle::TwoLine.short_label(),
                     search: "2-line two-line twoline ledger",
                 },
                 Choice {
-                    label: "Adapt",
+                    label: DockRowStyle::Adaptive.short_label(),
                     search: "Adapt adaptive",
                 },
                 Choice {
-                    label: "Compact",
+                    label: DockRowStyle::Compact.short_label(),
                     search: "Compact compact grid dense",
                 },
                 Choice {
-                    label: "Classic",
+                    label: DockRowStyle::Classic.short_label(),
                     search: "Classic classic",
                 },
             ],

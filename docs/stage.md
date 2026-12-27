@@ -124,7 +124,8 @@ No crate here depends on `egui`. `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-co
   reports the list as the dock shows it, as `groups`: each group's state (its terminal count,
   `connecting`, `not running` or `not reachable`) and its visible terminals, each with `open`; a
   folded group keeps its count and omits its terminals, while unfolding a hidden-only group peeks
-  at its hidden terminals even when the global `Hidden` toggle is off.
+  at its hidden terminals for the session (until folded or the global `Hidden` toggle changes) even
+  when `Hidden` is off.
 - The dock lists every group, local and on linked machines, live, with its terminals; a group's header folds it, and
   its kill button stops the whole group (`stagectl stop-group GROUP`: the first call arms it
   for 3 s, a second stops it). A terminal made outside Stage in Stage's group opens a window

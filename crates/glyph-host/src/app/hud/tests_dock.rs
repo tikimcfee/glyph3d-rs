@@ -1323,3 +1323,211 @@ fn stage_app_group_fold_collapses_open_and_hidden_terminals_smoothly_and_peeks_h
     assert_eq!(group_header(&app, &agents_key).subtitle, "3");
     assert!(group_children(&app, &format!("{agents_key}/")).is_empty());
 }
+
+#[test]
+fn dock_group_peek_is_ephemeral_and_fold_unfold_clears_back_to_default() {
+    use glyph_port::MouseButton;
+
+    let dir = private_dir("dock-group-peek-ephemeral");
+    let mut app = test_app(&dir.0);
+    let out_id = *app.wm.outputs.keys().next().expect("output");
+    app.install_output_hud_layers(out_id);
+    app.screens.register_test_output(out_id, (1440, 900));
+
+    let agents = Target::NamespaceIn {
+        dir: dir.0.clone(),
+        ns: "agents".into(),
+    };
+    let bus = Target::NamespaceIn {
+        dir: dir.0.clone(),
+        ns: "rmux-bus".into(),
+    };
+    let (w_a1, _) = app
+        .open_terminal_window(
+            agents.clone(),
+            "a1".into(),
+            Some("agent-one".into()),
+            "running",
+            SplitPlacement::Default,
+            true,
+        )
+        .expect("open a1");
+    app.terms.set_snapshot_for_test(Snapshot {
+        version: 1,
+        namespaces: [
+            (
+                agents.clone(),
+                NsState::Live(vec![fake_term("a1"), fake_term("a2")]),
+            ),
+            (
+                bus.clone(),
+                NsState::Live(vec![fake_term("b1"), fake_term("b2"), fake_term("b3")]),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    });
+
+    let agents_key = terminals::group_key(&agents);
+    let bus_key = terminals::group_key(&bus);
+    let dock_id = app.outputs[&out_id].hud.dock;
+    let build_dock = |app: &mut StageApp| {
+        app.build_hud_for_output(out_id, None)
+            .into_iter()
+            .find(|(id, _, _)| *id == dock_id)
+            .expect("dock")
+    };
+    let children_of = |app: &StageApp, prefix: &str| -> Vec<String> {
+        let cfg = app.dock_config_for(out_id).clone();
+        let windows =
+            crate::dock::collect_dock_surfaces(&app.wm, out_id, |_| ("TERM".to_owned(), None));
+        app.build_dock_group_entries_for(Some(out_id), Instant::now(), &windows, &cfg)
+            .0
+            .into_iter()
+            .filter(|e| e.machine.is_none() && e.group.is_none() && e.termd_id.starts_with(prefix))
+            .map(|e| e.termd_id)
+            .collect()
+    };
+    let header_of = |app: &StageApp, key: &str| -> DockHiddenTerminalEntry {
+        let cfg = app.dock_config_for(out_id).clone();
+        let windows =
+            crate::dock::collect_dock_surfaces(&app.wm, out_id, |_| ("TERM".to_owned(), None));
+        app.build_dock_group_entries_for(Some(out_id), Instant::now(), &windows, &cfg)
+            .0
+            .into_iter()
+            .find(|e| e.group.is_some() && e.termd_id == key)
+            .expect("group header")
+    };
+
+    // D1 path 1: under Hidden ON, fold then unfold a hidden-only group -> override returns to
+    // `None`, so switching Hidden OFF collapses `rmux-bus` back cleanly.
+    let mut cfg_on = app.dock_config_for(out_id).clone();
+    cfg_on.show_hidden_terminals = true;
+    app.dock_for_mut(out_id).unwrap().set_config(cfg_on);
+    app.toggle_group_fold(out_id, &bus_key);
+    assert_eq!(
+        app.dock_for(out_id).unwrap().group_fold(&bus_key),
+        Some(true)
+    );
+    app.toggle_group_fold(out_id, &bus_key);
+    assert_eq!(
+        app.dock_for(out_id).unwrap().group_fold(&bus_key),
+        None,
+        "unfolding back to default must clear the explicit override"
+    );
+    let mut cfg_off = app.dock_config_for(out_id).clone();
+    cfg_off.show_hidden_terminals = false;
+    app.dock_for_mut(out_id).unwrap().set_config(cfg_off);
+    assert_eq!(header_of(&app, &bus_key).group, Some(true));
+    assert_eq!(header_of(&app, &bus_key).subtitle, "3 hidden");
+    assert!(children_of(&app, &format!("{bus_key}/")).is_empty());
+
+    // D1 path 2: under Hidden OFF, fold then unfold active `agents` -> override returns to `None`;
+    // later closing its last open window collapses `agents` cleanly instead of dumping hidden rows.
+    app.toggle_group_fold(out_id, &agents_key);
+    app.toggle_group_fold(out_id, &agents_key);
+    assert_eq!(app.dock_for(out_id).unwrap().group_fold(&agents_key), None);
+    app.dispatch_wm_action(WmAction::CloseWindow(w_a1));
+    app.drain_wm_effects();
+    assert_eq!(header_of(&app, &agents_key).group, Some(true));
+    assert_eq!(header_of(&app, &agents_key).subtitle, "2 hidden");
+    assert!(children_of(&app, &format!("{agents_key}/")).is_empty());
+
+    // D1 path 3 (upgrade): a stale persisted `false` override on a hidden-only group without an
+    // active peek must not render `▾` over zero rows or leak hidden terminals; one click peeks.
+    app.dock_for_mut(out_id)
+        .unwrap()
+        .set_group_fold(bus_key.clone(), false);
+    assert_eq!(header_of(&app, &bus_key).group, Some(true));
+    assert!(children_of(&app, &format!("{bus_key}/")).is_empty());
+
+    // Peeking invalidates `cached_dock` and never persists `false` into `group_folds`.
+    let (_, _, dl_before_peek) = build_dock(&mut app);
+    app.toggle_group_fold(out_id, &bus_key);
+    assert_eq!(app.dock_for(out_id).unwrap().group_fold(&bus_key), None);
+    assert!(app.dock_for(out_id).unwrap().is_group_peeked(&bus_key));
+    assert_eq!(children_of(&app, &format!("{bus_key}/")).len(), 3);
+    let (_, dock_rect, dl_peeked) = build_dock(&mut app);
+    assert!(
+        !Arc::ptr_eq(&dl_before_peek, &dl_peeked),
+        "DockCacheKey must invalidate when group_peeks changes"
+    );
+
+    // J1: attaching one row (`b1`) from a peeked group keeps sibling rows visible under the
+    // pointer until the group is folded or `Hidden` is toggled.
+    let _ = app
+        .open_terminal_window(
+            bus.clone(),
+            "b1".into(),
+            Some("bus-one".into()),
+            "running",
+            SplitPlacement::Default,
+            true,
+        )
+        .expect("open b1");
+    assert_eq!(children_of(&app, &format!("{bus_key}/")).len(), 3);
+    assert_eq!(header_of(&app, &bus_key).subtitle, "3");
+
+    // Clicking the `Hidden` header pill clears the ephemeral peek (`Hidden` ON -> OFF folds back
+    // to only open `b1`).
+    let hb = dl_peeked
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:toggle_hidden_terminals")
+        .expect("hidden pill");
+    let pt = Vec2::new(
+        dock_rect.x + hb.rect[0] + hb.rect[2] * 0.5,
+        dock_rect.y + hb.rect[1] + hb.rect[3] * 0.5,
+    );
+    let ev_on = app.dock_for_mut(out_id).unwrap().on_mouse_press(
+        out_id,
+        pt,
+        (1440.0, 900.0),
+        Some(dock_rect),
+        Some(&dl_peeked),
+        MouseButton::Left,
+    );
+    let _ = app
+        .dock_for_mut(out_id)
+        .unwrap()
+        .on_mouse_release(MouseButton::Left);
+    assert!(ev_on.consumed);
+    assert!(
+        !app.dock_for(out_id).unwrap().is_group_peeked(&bus_key),
+        "ToggleHiddenTerminals must clear ephemeral peeks"
+    );
+    let (_, _, dl_on) = build_dock(&mut app);
+    let ev_off = app.dock_for_mut(out_id).unwrap().on_mouse_press(
+        out_id,
+        pt,
+        (1440.0, 900.0),
+        Some(dock_rect),
+        Some(&dl_on),
+        MouseButton::Left,
+    );
+    let _ = app
+        .dock_for_mut(out_id)
+        .unwrap()
+        .on_mouse_release(MouseButton::Left);
+    assert!(ev_off.consumed);
+    assert!(!app.dock_config_for(out_id).show_hidden_terminals);
+    assert_eq!(
+        children_of(&app, &format!("{bus_key}/")),
+        vec![format!("{bus_key}/b1")],
+        "after Hidden ON -> OFF, only open b1 stays visible and b2/b3 tuck back cleanly"
+    );
+
+    // Changing `show_hidden_terminals` via `set_config` (Settings / `stagectl config patch`) also
+    // clears ephemeral peeks.
+    app.toggle_group_fold(out_id, &agents_key);
+    assert!(app.dock_for(out_id).unwrap().is_group_peeked(&agents_key));
+    let mut cfg_via_settings = app.dock_config_for(out_id).clone();
+    cfg_via_settings.show_hidden_terminals = true;
+    app.dock_for_mut(out_id)
+        .unwrap()
+        .set_config(cfg_via_settings);
+    assert!(
+        !app.dock_for(out_id).unwrap().is_group_peeked(&agents_key),
+        "set_config changing show_hidden_terminals must clear ephemeral peeks"
+    );
+}
