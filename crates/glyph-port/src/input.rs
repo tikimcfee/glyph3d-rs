@@ -101,9 +101,10 @@ fn is_default<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
 }
 
-/// One synthetic input event.
+/// One synthetic input event. A field an event does not have is an error, not a field
+/// ignored: `{"kind":"click","idd":"x"}` must not click wherever the pointer happens to be.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InputEvent {
     /// Move the pointer to a point or onto an element.
     PointerMove {
@@ -499,6 +500,25 @@ mod tests {
             r#"{"x":1.0,"y":2.0}"#,
         ] {
             assert!(serde_json::from_str::<InputEvent>(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_field_an_event_does_not_have_is_refused() {
+        for raw in [
+            // A misspelt `id` would otherwise click where the pointer is.
+            r#"{"kind":"click","idd":"dock:tab:apps"}"#,
+            r#"{"kind":"pointer_move","x":1.0,"y":2.0,"z":3.0}"#,
+            r#"{"kind":"pointer_down","buton":"right"}"#,
+            r#"{"kind":"scroll","dx":0.0,"dy":1.0,"lines":true}"#,
+            r#"{"kind":"key","key":"A","repeat":true}"#,
+            r#"{"kind":"text","text":"a","id":"palette:query"}"#,
+            // A field of another kind is unknown to this one.
+            r#"{"kind":"pointer_move","x":1.0,"y":2.0,"button":"left"}"#,
+            r#"{"kind":"key","key":"A","x":1.0}"#,
+        ] {
+            let err = serde_json::from_str::<InputEvent>(raw).expect_err(raw);
+            assert!(err.to_string().contains("unknown field"), "{raw}: {err}");
         }
     }
 
