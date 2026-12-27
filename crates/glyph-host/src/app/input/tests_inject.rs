@@ -66,10 +66,27 @@ fn delivered(reply: &serde_json::Value) -> Vec<&str> {
         .collect()
 }
 
-fn elements(app: &mut StageApp) -> Vec<serde_json::Value> {
+/// Draw a frame on every output, as far as a Stage without a GPU draws one: the presentation
+/// pass runs and stores its tables.
+fn frame(app: &mut StageApp) {
+    let outputs: Vec<OutputId> = app.wm.outputs.keys().copied().collect();
+    for out in outputs {
+        app.screens.mark_redraw(out);
+        app.render_output(out);
+    }
+}
+
+/// The `ListElements` reply as it stands: what the last frame stored.
+fn list_elements(app: &mut StageApp) -> serde_json::Value {
     let (resp, mutated) = send(app, ControlCommand::ListElements { output_id: None });
     assert!(resp.ok && !mutated, "{:?}", resp.error);
-    resp.result.expect("a table")["elements"]
+    resp.result.expect("a table")
+}
+
+/// The element table after a frame.
+fn elements(app: &mut StageApp) -> Vec<serde_json::Value> {
+    frame(app);
+    list_elements(app)["elements"]
         .as_array()
         .expect("elements")
         .clone()
@@ -652,6 +669,137 @@ fn the_table_lists_modal_layers_the_context_menu_and_title_bars_in_output_pixels
     );
 }
 
+/// The identity of every draw list in a table: a rebuilt table has new ones.
+fn table_identity(
+    regions: &[crate::input::HudHitRegion],
+) -> Vec<(u64, *const glyph_ui::UiDrawList)> {
+    regions
+        .iter()
+        .map(|r| (r.layer_id.0, std::sync::Arc::as_ptr(&r.draw_list)))
+        .collect()
+}
+
+fn layer_names(reply: &serde_json::Value) -> Vec<String> {
+    reply["layers"]
+        .as_array()
+        .expect("layers")
+        .iter()
+        .map(|l| l["layer"].as_str().expect("a name").to_owned())
+        .collect()
+}
+
+#[test]
+fn listing_elements_reads_the_last_frame_and_runs_nothing() {
+    // No opt-in: this is the command an unflagged, live Stage answers.
+    let dir = private_dir("elements-read-only");
+    let mut app = test_app(&dir.0);
+    let out = *app.wm.outputs.keys().next().unwrap();
+    app.install_output_hud_layers(out);
+    frame(&mut app);
+    let before = list_elements(&mut app);
+    assert!(layer_names(&before).contains(&"dock".to_owned()));
+    assert_eq!(before["outputs"][0]["frame_pending"], false);
+
+    // State moves on (the palette opens) and no frame has drawn it yet.
+    let (resp, mutated) = send(&mut app, ControlCommand::TogglePalette { prefix: None });
+    assert!(resp.ok && mutated);
+    app.screens.mark_redraw_all();
+    assert!(app.palette_open_on(out));
+
+    // What a presentation pass, or any rebuild, would leave its mark on.
+    let hit_regions = table_identity(&app.outputs[&out].hit_regions);
+    let frame_layers = table_identity(&app.outputs[&out].frame_layers);
+    let title_bars = app.window_titlebars.len();
+    let arrange_clock = std::time::Instant::now();
+    // The pass that takes a frame's dt (the arrange clock here, the world field's beside it)
+    // rewrites this on every run, guests or none.
+    app.live_last_arrange = Some(arrange_clock);
+    let redraws = app.screens.redraw_requests(out);
+
+    for _ in 0..3 {
+        let stale = list_elements(&mut app);
+        assert!(
+            !layer_names(&stale).contains(&"palette".to_owned()),
+            "the table is the last frame's: {:?}",
+            layer_names(&stale)
+        );
+        assert_eq!(stale["elements"], before["elements"]);
+        assert_eq!(
+            stale["outputs"][0]["frame_pending"], true,
+            "and it says a frame is still to come"
+        );
+    }
+    assert_eq!(
+        table_identity(&app.outputs[&out].hit_regions),
+        hit_regions,
+        "the table pointer routing reads is untouched"
+    );
+    assert_eq!(
+        table_identity(&app.outputs[&out].frame_layers),
+        frame_layers
+    );
+    assert_eq!(app.window_titlebars.len(), title_bars);
+    assert_eq!(
+        app.live_last_arrange,
+        Some(arrange_clock),
+        "no presentation pass ran: the frame's dt is the frame's"
+    );
+    assert_eq!(app.screens.redraw_requests(out), redraws, "no redraw asked");
+    assert!(app.screens.needs_redraw(out), "the pending frame still is");
+
+    // The frame draws the palette, and then the table has it.
+    frame(&mut app);
+    let after = list_elements(&mut app);
+    assert!(layer_names(&after).contains(&"palette".to_owned()));
+    assert_eq!(after["outputs"][0]["frame_pending"], false);
+    assert_ne!(
+        table_identity(&app.outputs[&out].frame_layers),
+        frame_layers
+    );
+}
+
+#[test]
+fn pointer_input_acts_on_the_state_as_it_is_without_a_frame_or_a_guest_pass() {
+    let (_dir, mut app, out) = injecting_app("inject-no-pass");
+    frame(&mut app);
+    // The palette opens by a command; no frame draws it before the click.
+    let (resp, _) = send(&mut app, ControlCommand::TogglePalette { prefix: None });
+    assert!(resp.ok);
+    let arrange_clock = std::time::Instant::now();
+    app.live_last_arrange = Some(arrange_clock);
+    // A guest's card from the last frame: the rebuild must neither drop nor redraw it.
+    let card = std::sync::Arc::new(glyph_ui::UiDrawList::new(40.0, 20.0));
+    let live_layer = glyph_wm::LayerSurfaceId(StageApp::LIVE_HUD_LAYER_BASE | 1);
+    app.outputs.get_mut(&out).unwrap().live_hud_cards =
+        vec![crate::app::output::RenderedLiveHudCard {
+            name: "clock".to_owned(),
+            layer_id: live_layer,
+            rect: glyph_wm::Rect2D::new(900.0, 700.0, 40.0, 20.0),
+            draw_list: std::sync::Arc::clone(&card),
+        }];
+    app.live_hud_wants_tick = true;
+
+    let reply = input(&mut app, InputEvent::move_to_id("palette:query")).unwrap();
+    assert_eq!(reply["hit"]["id"], "palette:query");
+    assert_eq!(
+        app.live_last_arrange,
+        Some(arrange_clock),
+        "the rebuild for input is not a presentation pass"
+    );
+    let state = &app.outputs[&out];
+    assert_eq!(state.live_hud_cards.len(), 1, "the guest's card is kept");
+    assert!(std::sync::Arc::ptr_eq(
+        &state.live_hud_cards[0].draw_list,
+        &card
+    ));
+    assert!(app.live_hud_wants_tick, "and the tick it asked for");
+    // It is in the table, under the palette and over the dock, and not in routing's.
+    let order: Vec<u64> = state.frame_layers.iter().map(|l| l.layer_id.0).collect();
+    let at = |id: glyph_wm::LayerSurfaceId| order.iter().position(|l| *l == id.0).unwrap();
+    assert!(at(state.hud.dock) < at(live_layer) && at(live_layer) < at(app.palette_layer));
+    assert!(!state.hit_regions.iter().any(|r| r.layer_id == live_layer));
+}
+
 #[test]
 fn a_ui_tape_event_is_an_input_event_as_serialized() {
     let mut tape = glyph_ui::UiTape::new();
@@ -948,8 +1096,9 @@ fn replay(script_json: &str, tag: &str) -> (usize, usize) {
                 inputs += 1;
             }
             Step::Expect(want) => {
-                let (resp, _) = send(&mut app, ControlCommand::ListElements { output_id: None });
-                let table = resp.result.expect("elements");
+                // The example waits for a frame; here one is drawn.
+                frame(&mut app);
+                let table = list_elements(&mut app);
                 let tree = app.build_surface_tree();
                 let unmet = want.unmet(&table, &tree);
                 assert!(
@@ -1049,8 +1198,8 @@ fn an_expectation_names_each_condition_that_does_not_hold() {
     use ui_drive_script::Expect;
 
     let (_dir, mut app, _out) = injecting_app("expect-unmet");
-    let (resp, _) = send(&mut app, ControlCommand::ListElements { output_id: None });
-    let table = resp.result.unwrap();
+    frame(&mut app);
+    let table = list_elements(&mut app);
     let tree = app.build_surface_tree();
     let want: Expect = serde_json::from_value(serde_json::json!({
         "elements": ["dock:tab:apps", "palette:query"],

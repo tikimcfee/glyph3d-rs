@@ -410,7 +410,10 @@ of an element of `stagectl elements`. `app/input/inject.rs` makes the `WindowEve
 deliver and hands them to `handle_window_event_for_output`, where real ones arrive (a key enters
 at `on_key_parts`, which is all `on_key` does with a real `KeyEvent`'s parts, because winit's
 `KeyEvent` cannot be built outside winit); `app/elements.rs` is the element table, read off the
-frame's draw lists. A Stage takes input only when started with `--stage-allow-input-injection`.
+frame's draw lists. `elements` and `tree` read what the last frame stored and nothing else; a
+pointer event first rebuilds the tables from the state as it is
+(`rebuild_frame_tables_without_guests`: Stage's own chrome, no presentation pass, no live guest
+hook). A Stage takes input only when started with `--stage-allow-input-injection`.
 `app/input/tests_inject.rs` drives a headless `StageApp` this way (no GPU, no display), and
 replays the scripts below against it.
 
