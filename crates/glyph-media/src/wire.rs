@@ -925,6 +925,12 @@ impl MediaGopSender {
         self.visible
     }
 
+    /// Current active target presentation pace in Hz (`0` = paused).
+    #[must_use]
+    pub const fn target_hz(&self) -> u16 {
+        self.target_hz
+    }
+
     /// Build the initial [`PairedControlMsg::Hello`] matching this sender's active config.
     #[must_use]
     pub fn hello_msg(&self, meta: SurfaceMeta) -> PairedControlMsg {
@@ -963,6 +969,9 @@ impl MediaGopSender {
                 ..
             } => {
                 self.target_hz = target_hz;
+                if target_hz > 0 {
+                    self.cfg.target_fps = target_hz;
+                }
                 let dims_changed = width > 0
                     && height > 0
                     && (width != self.cfg.width || height != self.cfg.height);
@@ -972,7 +981,6 @@ impl MediaGopSender {
                     if max_kbps > 0 {
                         self.cfg.bitrate_kbps = max_kbps;
                     }
-                    self.cfg.target_fps = target_hz;
                     self.encoder.configure(self.cfg.clone())?;
                     self.encoder.request_idr();
                     self.pending_new_gop = true;
@@ -1056,6 +1064,10 @@ impl MediaGopSender {
     /// bytes** when `Visibility(false)`, `target_hz == 0`, or when the in-flight cap during a
     /// stall episode (`max_inflight_frames = 2`) is already reached and the bounded probe window
     /// (`clamp(max(250 ms, 2 * srtt), ..=1 s)`) has not yet elapsed.
+    ///
+    /// Non-zero [`Self::target_hz`] frame-interval pacing (trailing-edge latest-wins) is enforced
+    /// by the session/capture driver loop (`g3d-desk`), keeping [`Self::submit_frame_at`]
+    /// deterministic and free of hidden frame drops for callers that drive it directly.
     ///
     /// Mutates `current_gop_id`, `next_frame_seq`, `pending_new_gop`, and `frames_encoded` only
     /// AFTER every unit frames cleanly; on any framing failure (e.g. AU > 2 MiB), re-arms an IDR
@@ -2254,5 +2266,75 @@ mod tests {
             assert!(outcome.surface.is_some(), "frame {i} must decode cleanly");
             assert!(outcome.reset_frame.is_none(), "frame {i} must not reset");
         }
+    }
+
+    #[test]
+    fn media_gop_sender_tracks_target_hz_and_preserves_nonzero_encoder_fps_on_pause_resize() {
+        let mut sender = MediaGopSender::new(
+            11,
+            Box::new(RawBgraCodec::new()),
+            MediaEncoderConfig {
+                codec_id: CodecId::Raw,
+                width: 8,
+                height: 8,
+                color_info: MediaColorInfo::Srgb,
+                target_fps: 60,
+                bitrate_kbps: 4_000,
+                max_gop_frames: 60,
+            },
+        )
+        .expect("sender");
+        assert_eq!(sender.target_hz(), 60);
+
+        sender
+            .handle_control(PairedControlMsg::Configure {
+                serial: 1,
+                width: 0,
+                height: 0,
+                target_hz: 30,
+                max_kbps: 0,
+                scale_pct: 0,
+            })
+            .expect("set 30 Hz");
+        assert_eq!(sender.target_hz(), 30);
+
+        // Pausing (`target_hz == 0`) suppresses encodes and never corrupts `cfg.target_fps` to 0
+        // even if a resize Configure arrives while paused.
+        sender
+            .handle_control(PairedControlMsg::Configure {
+                serial: 2,
+                width: 16,
+                height: 16,
+                target_hz: 0,
+                max_kbps: 0,
+                scale_pct: 0,
+            })
+            .expect("pause + resize");
+        assert_eq!(sender.target_hz(), 0);
+        assert!(sender.cfg.target_fps >= 1);
+        assert!(sender
+            .submit_frame(&test_frame(16, 16, [1, 2, 3, 255], 100))
+            .expect("paused submit")
+            .is_empty());
+
+        sender
+            .handle_control(PairedControlMsg::Configure {
+                serial: 3,
+                width: 0,
+                height: 0,
+                target_hz: 120,
+                max_kbps: 0,
+                scale_pct: 0,
+            })
+            .expect("resume 120 Hz");
+        assert_eq!(sender.target_hz(), 120);
+        assert_eq!(sender.cfg.target_fps, 120);
+        assert_eq!(
+            sender
+                .submit_frame(&test_frame(16, 16, [4, 5, 6, 255], 200))
+                .expect("resumed submit")
+                .len(),
+            1
+        );
     }
 }

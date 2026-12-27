@@ -149,6 +149,55 @@ fn compute_abr_target_kbps(
     )
 }
 
+/// Maximum merged `SPA_META_VideoDamage` rectangles retained across overwritten unencoded
+/// `DmaBuf` frames (matches `pw_capture::MAX_DAMAGE_RECTS`); exceeding this cap clears
+/// `damage_rects` to empty (`[]` = full-frame / pure Spatial AQ) so dropped rectangles never
+/// misclassify active regions as static.
+#[cfg(target_os = "linux")]
+const MAX_MERGED_DAMAGE_RECTS: usize = 64;
+
+/// Union `SPA_META_VideoDamage` rectangles when an unencoded `MediaFrameInput::DmaBuf` is
+/// overwritten by a newer frame before encoding (inside [`FrameMailbox::push_frame`] or inside
+/// `run_desk_session` while pacing or stall-capping defers encode).
+///
+/// - Empty `damage_rects` means full-frame (disable ROI bias): if either `prev` or `next` is
+///   empty, `next.damage_rects` clears to empty (`[]`) so a subsequent partial-damage commit
+///   never masks an earlier full-frame redraw.
+/// - Mismatched dimensions or a non-`DmaBuf` predecessor also clear `next.damage_rects` to
+///   full-frame; non-`DmaBuf` `next` frames are untouched.
+/// - Unioned rectangles are deduplicated and capped at [`MAX_MERGED_DAMAGE_RECTS`], falling back
+///   to full-frame (`[]`) on overflow.
+#[cfg(target_os = "linux")]
+fn merge_unencoded_dmabuf_damage(prev: &MediaFrameInput, next: &mut MediaFrameInput) {
+    let MediaFrameInput::DmaBuf(next_db) = next else {
+        return;
+    };
+    let MediaFrameInput::DmaBuf(prev_db) = prev else {
+        next_db.damage_rects.clear();
+        return;
+    };
+    if prev_db.width != next_db.width || prev_db.height != next_db.height {
+        next_db.damage_rects.clear();
+        return;
+    }
+    if prev_db.damage_rects.is_empty() || next_db.damage_rects.is_empty() {
+        next_db.damage_rects.clear();
+        return;
+    }
+    for rect in &prev_db.damage_rects {
+        if !next_db.damage_rects.contains(rect) {
+            if next_db.damage_rects.len() >= MAX_MERGED_DAMAGE_RECTS {
+                next_db.damage_rects.clear();
+                return;
+            }
+            next_db.damage_rects.push(*rect);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn merge_unencoded_dmabuf_damage(_prev: &MediaFrameInput, _next: &mut MediaFrameInput) {}
+
 /// Latest-wins 1-slot capture mailbox: overwrites any un-encoded frame immediately so capture
 /// latency never builds a queue behind NVENC or the network.
 #[derive(Default)]
@@ -180,11 +229,15 @@ impl FrameMailbox {
         Self::default()
     }
 
-    /// Store the newest captured frame (dropping any un-encoded older frame immediately).
-    pub fn push_frame(&self, frame: MediaFrameInput) {
+    /// Store the newest captured frame (dropping any un-encoded older frame immediately after
+    /// unioning any Linux `DmaBuf` `SPA_META_VideoDamage` rectangles).
+    pub fn push_frame(&self, mut frame: MediaFrameInput) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.closed {
             return;
+        }
+        if let Some(ref prev) = s.latest {
+            merge_unencoded_dmabuf_damage(prev, &mut frame);
         }
         s.latest = Some(frame);
         self.ready.notify_one();
@@ -426,6 +479,152 @@ impl VirtualResizeDebouncer {
     }
 }
 
+/// Trailing-edge latest-wins frame-interval pacer enforcing the active `target_hz`.
+///
+/// Tracks pacing timing and whether the caller's SINGLE retained `last_frame` slot holds an
+/// unencoded fresh frame (`pending_unencoded`), WITHOUT owning a second [`MediaFrameInput`] —
+/// keeping at most 1 captured buffer alive in `session.rs` so KWin's 3-buffer persistent DMA-BUF
+/// pool is never starved.
+///
+/// Invariants:
+/// - **Zero added latency after idle:** the first frame, and any frame arriving once
+///   `now >= next_encode_at`, encodes immediately (`0 ms` delay).
+/// - **Immediate bypass:** explicit IDR/PLI, capture geometry change, visibility resume, or due
+///   stall probe bypasses the pacing wait and re-anchors `next_encode_at = now + interval`.
+/// - **Steady phase-locked cadence:** when a regular paced encode fires on or slightly after its
+///   scheduled deadline (`now - due < interval / 2`, absorbing OS timer or capture arrival
+///   jitter), `next_encode_at` advances monotonically by `due + interval` so a high-refresh
+///   display (e.g. 165 Hz) outputs steady 60.0 FPS without drifting to ~55 FPS, while idle gaps
+///   (`>= interval / 2` past `due`) re-anchor at `now + interval` to prevent catch-up bursts.
+/// - **Zero idle wakeups / zero spin:** [`Self::next_deadline`] returns `Some(...)` ONLY when
+///   `pending_unencoded` is `true` and `target_hz > 0`.
+/// - **Clean pause:** `target_hz == 0` suppresses all encodes and returns `None` from
+///   [`Self::next_deadline`].
+#[derive(Debug, Clone)]
+struct FramePacer {
+    target_hz: u16,
+    last_encode_at: Option<Instant>,
+    next_encode_at: Option<Instant>,
+    pending_unencoded: bool,
+}
+
+impl FramePacer {
+    fn new(target_hz: u16) -> Self {
+        Self {
+            target_hz,
+            last_encode_at: None,
+            next_encode_at: None,
+            pending_unencoded: false,
+        }
+    }
+
+    const fn target_hz(&self) -> u16 {
+        self.target_hz
+    }
+
+    const fn is_paused(&self) -> bool {
+        self.target_hz == 0
+    }
+
+    const fn has_pending(&self) -> bool {
+        self.pending_unencoded
+    }
+
+    fn frame_interval(target_hz: u16) -> Option<Duration> {
+        if target_hz == 0 {
+            return None;
+        }
+        // Rounded nanosecond period: 60 Hz -> 16_666_667 ns, 30 Hz -> 33_333_333 ns,
+        // 120 Hz -> 8_333_333 ns.
+        let hz = u64::from(target_hz);
+        Some(Duration::from_nanos((1_000_000_000 + hz / 2) / hz))
+    }
+
+    /// Dynamically update the active `target_hz` (e.g. from `PairedControlMsg::Configure`).
+    ///
+    /// - Unchanged `target_hz` is a no-op (preserves phase-lock across ABR `max_kbps` updates).
+    /// - `target_hz == 0` pauses cleanly (`next_deadline` returns `None`).
+    /// - Resuming from `0` to `> 0` permits immediate encode (`0 ms` delay).
+    /// - Switching between non-zero rates (e.g. `60 -> 30` or `60 -> 120`) recomputes
+    ///   `next_encode_at` immediately from `last_encode_at + new_interval`.
+    fn set_target_hz(&mut self, target_hz: u16) {
+        if target_hz == self.target_hz {
+            return;
+        }
+        let was_paused = self.target_hz == 0;
+        self.target_hz = target_hz;
+        let Some(new_interval) = Self::frame_interval(target_hz) else {
+            self.next_encode_at = None;
+            return;
+        };
+        if was_paused {
+            self.next_encode_at = None;
+        } else if let Some(last) = self.last_encode_at {
+            self.next_encode_at = Some(last + new_interval);
+        }
+    }
+
+    /// Mark that a fresh unencoded frame was stored into the caller's single `last_frame` slot.
+    fn mark_pending(&mut self) {
+        self.pending_unencoded = true;
+    }
+
+    /// Consume the pending flag up front before attempting an encode so zero-output/error paths
+    /// can never busy-spin on a past pacing deadline.
+    fn clear_pending(&mut self) {
+        self.pending_unencoded = false;
+    }
+
+    /// Remaining wait duration until a pending unencoded frame is due for trailing-edge encode,
+    /// or `None` when idle (`!pending_unencoded`) or paused (`target_hz == 0`). Returns
+    /// `Some(Duration::ZERO)` if already due so `wait_batch` never blocks on an overdue frame.
+    fn next_deadline(&self, now: Instant) -> Option<Duration> {
+        if !self.pending_unencoded || self.target_hz == 0 {
+            return None;
+        }
+        Some(
+            self.next_encode_at
+                .map_or(Duration::ZERO, |due| due.saturating_duration_since(now)),
+        )
+    }
+
+    /// Whether an encode is permitted at `now` (`bypass = true` for IDR/PLI, geometry resize,
+    /// visibility resume, or due stall probe). Always returns `false` when paused (`target_hz == 0`).
+    fn should_encode_now(&self, now: Instant, bypass: bool) -> bool {
+        if self.target_hz == 0 {
+            return false;
+        }
+        if bypass {
+            return true;
+        }
+        if !self.pending_unencoded {
+            return false;
+        }
+        self.next_encode_at.is_none_or(|due| now >= due)
+    }
+
+    /// Advance the pacing deadline after an encode emits frames at `now`.
+    fn record_encode(&mut self, now: Instant, bypass: bool) {
+        self.pending_unencoded = false;
+        self.last_encode_at = Some(now);
+        let Some(interval) = Self::frame_interval(self.target_hz) else {
+            self.next_encode_at = None;
+            return;
+        };
+        let next = if !bypass {
+            match self.next_encode_at {
+                Some(due) if now >= due && now.saturating_duration_since(due) < interval / 2 => {
+                    due + interval
+                }
+                _ => now + interval,
+            }
+        } else {
+            now + interval
+        };
+        self.next_encode_at = Some(next);
+    }
+}
+
 struct EncodeWakeBatch {
     frame: Option<MediaFrameInput>,
     controls: Vec<PairedControlMsg>,
@@ -660,7 +859,13 @@ pub fn run_desk_session(
     let mut prev_queue_delay_ms: Option<u16> = None;
     let mut last_bitrate_adjust = Instant::now();
     let mut frames_sent: u64 = 0;
+    // CRITICAL DMA-BUF POOL SAFETY: KWin allocates only 3 persistent DMA-BUF pool buffers.
+    // `session.rs` MUST NEVER retain more than 1 `MediaFrameInput` at a time (at most 1 here + 1
+    // in `FrameMailbox` leaves KWin >= 1 free buffer). Early frames overwrite `last_frame`
+    // immediately (freeing the prior DMA-BUF fd) while `pacer` tracks `pending_unencoded`.
     let mut last_frame: Option<MediaFrameInput> = None;
+    let mut pacer = FramePacer::new(gop_sender.target_hz());
+    let mut pending_idr = false;
     let mut stall_resend_pending = false;
     let mut resize_debouncer = VirtualResizeDebouncer::new(
         cfg.initial_width,
@@ -676,10 +881,14 @@ pub fn run_desk_session(
             .then(|| gop_sender.next_stall_probe_deadline())
             .flatten()
             .map(|d| d.saturating_duration_since(now_wait));
-        let wait_deadline = match (resize_deadline, stall_deadline) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        let pace_deadline = gop_sender
+            .is_visible()
+            .then(|| pacer.next_deadline(now_wait))
+            .flatten();
+        let wait_deadline = [resize_deadline, stall_deadline, pace_deadline]
+            .into_iter()
+            .flatten()
+            .min();
         let Some(batch) = mailbox.wait_batch(wait_deadline) else {
             break;
         };
@@ -742,6 +951,7 @@ pub fn run_desk_session(
             } else if is_pli || (!was_visible && gop_sender.is_visible()) {
                 idr_trigger = true;
             }
+            pacer.set_target_hz(gop_sender.target_hz());
         }
         if cfg.virtual_output {
             if let Some((rw, rh, rs)) = resize_debouncer.poll_due(Instant::now()) {
@@ -784,7 +994,7 @@ pub fn run_desk_session(
                             serial: 0,
                             width: 0,
                             height: 0,
-                            target_hz: cfg.target_fps,
+                            target_hz: pacer.target_hz(),
                             max_kbps: target_kbps,
                             scale_pct: 0,
                         })
@@ -807,13 +1017,35 @@ pub fn run_desk_session(
         if stop.load(Ordering::Acquire) {
             break;
         }
+        if idr_trigger {
+            pending_idr = true;
+        }
         if !gop_sender.is_visible() {
             stall_resend_pending = false;
+            pending_idr = false;
+        }
+        // Store the newest valid captured frame directly into the single `last_frame` slot so any
+        // previous unencoded DMA-BUF fd drops immediately (never pinning > 1 buffer here), while
+        // preserving unioned `SPA_META_VideoDamage` across unencoded overwrites so NVENC ROI
+        // never treats skipped-frame changes as static (`!pacer.has_pending() && !stall_resend_pending`
+        // skips merging so already-encoded damage never bleeds into the next fresh frame).
+        if let Some(mut fresh) = batch.frame {
+            let (fw, fh) = fresh.size();
+            if fw > 0 && fh > 0 {
+                if pacer.has_pending() || stall_resend_pending {
+                    if let Some(ref prev) = last_frame {
+                        merge_unencoded_dmabuf_damage(prev, &mut fresh);
+                    }
+                }
+                last_frame = Some(fresh);
+                pacer.mark_pending();
+            }
         }
         // Cache the latest valid captured frame so `Visibility(false -> true)`, `Pli`, or a
         // stall-cap silence deadline on an idle KWin screen re-encodes instead of freezing stale.
         let stall_probe_due = stall_resend_pending
             && gop_sender.is_visible()
+            && !pacer.is_paused()
             && gop_sender
                 .next_stall_probe_deadline()
                 .is_none_or(|d| Instant::now() >= d);
@@ -823,37 +1055,45 @@ pub fn run_desk_session(
             // deadline.
             stall_resend_pending = false;
         }
-        let had_fresh_frame = batch.frame.is_some();
-        let frame_to_encode = if let Some(fresh) = batch.frame {
-            let (fw, fh) = fresh.size();
-            if fw == 0 || fh == 0 {
-                continue;
-            }
-            last_frame = Some(fresh);
-            last_frame.as_ref()
-        } else if (idr_trigger || stall_probe_due) && gop_sender.is_visible() {
+        if !gop_sender.is_visible() || pacer.is_paused() {
+            continue;
+        }
+        let Some((fw, fh)) = last_frame.as_ref().map(MediaFrameInput::size) else {
+            continue;
+        };
+        if fw == 0 || fh == 0 {
+            pacer.clear_pending();
+            continue;
+        }
+        let geom_changed = fw != cur_w || fh != cur_h;
+        let bypass = pending_idr || stall_probe_due || (pacer.has_pending() && geom_changed);
+        let encode_now = Instant::now();
+        if !pacer.should_encode_now(encode_now, bypass) {
+            continue;
+        }
+        let encoding_unencoded = pacer.has_pending();
+        // Consume pending flags up front so any early `continue` (resize or encode error) never
+        // busy-spins on an already-due pacing deadline.
+        pacer.clear_pending();
+        pending_idr = false;
+        if !encoding_unencoded {
+            // Re-encoding an already-encoded cached frame (reveal / PLI / stall probe): advance
+            // `pts_us` by 1 us so downstream timestamp monotonicity holds.
             if let Some(ref mut cached) = last_frame {
                 let pts = cached.pts_us_mut();
                 *pts = pts.saturating_add(1);
             }
-            last_frame.as_ref()
-        } else {
-            None
-        };
-        let Some(frame) = frame_to_encode else {
-            continue;
-        };
-        let (fw, fh) = frame.size();
-        if fw == 0 || fh == 0 {
-            continue;
         }
-        if fw != cur_w || fh != cur_h {
+        let Some(frame) = last_frame.as_ref() else {
+            continue;
+        };
+        if geom_changed {
             log::info!("g3d-desk: capture geometry changed {cur_w}x{cur_h} -> {fw}x{fh}");
             if let Err(err) = gop_sender.handle_control(PairedControlMsg::Configure {
                 serial: 0,
                 width: fw,
                 height: fh,
-                target_hz: cfg.target_fps,
+                target_hz: pacer.target_hz(),
                 max_kbps: cur_bitrate_kbps,
                 scale_pct: 0,
             }) {
@@ -881,7 +1121,7 @@ pub fn run_desk_session(
         match gop_sender.submit_frame(frame) {
             Ok(out_frames) => {
                 if out_frames.is_empty() {
-                    if had_fresh_frame
+                    if encoding_unencoded
                         && gop_sender.is_visible()
                         && gop_sender
                             .next_stall_probe_deadline()
@@ -890,6 +1130,7 @@ pub fn run_desk_session(
                         stall_resend_pending = true;
                     }
                 } else {
+                    pacer.record_encode(encode_now, bypass);
                     stall_resend_pending = false;
                     for df in out_frames {
                         if let Err(err) = write_data_frame(&mut data_writer, &df) {
@@ -2295,5 +2536,791 @@ mod tests {
 
         let seen = bitrates.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(seen, vec![14_000]);
+    }
+
+    /// Simulate the event-driven `session.rs` pacing loop (single retained slot + `FramePacer` +
+    /// `wait_batch(next_deadline)`) over `[0, duration)` for an input stream arriving every
+    /// `input_interval` with optional simulated OS timer wakeup jitter (`wakeup_jitter`).
+    ///
+    /// Returns `(encoded_frame_indices, peak_live_slots)` proving both exact output FPS/latest-wins
+    /// selection AND single-slot DMA-BUF pool safety (`peak_live_slots <= 1`).
+    fn simulate_paced_stream(
+        target_hz: u16,
+        input_interval: Duration,
+        duration: Duration,
+        wakeup_jitter: Duration,
+    ) -> (Vec<u64>, usize) {
+        let t0 = Instant::now();
+        let end = t0 + duration;
+        let mut pacer = FramePacer::new(target_hz);
+        let live_slots = Arc::new(AtomicUsize::new(0));
+        let mut peak_live_slots = 0usize;
+
+        struct SlotGuard {
+            id: u64,
+            live: Arc<AtomicUsize>,
+        }
+        impl Drop for SlotGuard {
+            fn drop(&mut self) {
+                self.live.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        let mut last_frame: Option<SlotGuard> = None;
+        let mut encoded = Vec::new();
+        let mut next_capture_at = t0;
+        let mut next_frame_id: u64 = 0;
+
+        loop {
+            let next_timer_at = last_frame
+                .as_ref()
+                .and_then(|_| pacer.next_deadline(next_capture_at))
+                .and_then(|_| {
+                    pacer
+                        .next_encode_at
+                        .map(|due| due + wakeup_jitter)
+                        .or(Some(next_capture_at))
+                });
+
+            let (now, is_capture) = match next_timer_at {
+                Some(timer_t) if timer_t < next_capture_at => (timer_t, false),
+                _ => (next_capture_at, true),
+            };
+            if now >= end {
+                break;
+            }
+
+            if is_capture {
+                // Overwrite the SINGLE `last_frame` slot so the prior guard drops immediately;
+                // `live_slots` must never exceed 1 after assignment.
+                let guard = SlotGuard {
+                    id: next_frame_id,
+                    live: Arc::clone(&live_slots),
+                };
+                live_slots.fetch_add(1, Ordering::AcqRel);
+                last_frame = Some(guard);
+                peak_live_slots = peak_live_slots.max(live_slots.load(Ordering::Acquire));
+                pacer.mark_pending();
+                next_frame_id += 1;
+                next_capture_at += input_interval;
+            }
+
+            if pacer.should_encode_now(now, false) {
+                let frame_id = last_frame.as_ref().expect("slot populated").id;
+                // Must encode strictly the newest captured frame (latest-wins!).
+                assert_eq!(
+                    frame_id + 1,
+                    next_frame_id,
+                    "pacer must always encode the latest captured frame"
+                );
+                pacer.clear_pending();
+                pacer.record_encode(now, false);
+                encoded.push(frame_id);
+            }
+        }
+
+        drop(last_frame);
+        assert_eq!(live_slots.load(Ordering::Acquire), 0);
+        (encoded, peak_live_slots)
+    }
+
+    #[test]
+    fn frame_pacer_caps_165hz_input_to_steady_60fps_latest_wins_with_single_slot_safety() {
+        // 165 Hz input (`6_060_606 ns` spacing) at `target_hz = 60`:
+        // 1. Clean trailing-edge wakeup loop.
+        let step_165hz = Duration::from_nanos(6_060_606);
+        let (encoded_1s, peak_slots) =
+            simulate_paced_stream(60, step_165hz, Duration::from_secs(1), Duration::ZERO);
+        assert!(
+            (58..=62).contains(&encoded_1s.len()) && encoded_1s.len() <= 61,
+            "165 Hz -> 60 Hz must emit 58..=61 FPS (got {})",
+            encoded_1s.len()
+        );
+        assert_eq!(
+            peak_slots, 1,
+            "session must never retain more than 1 frame slot (DMA-BUF pool safety)"
+        );
+
+        // 2. Realistic +0.5 ms OS timer wakeup jitter: phase-lock must hold ~60.0 FPS instead of
+        //    drifting down to ~55 FPS!
+        let (encoded_jitter, _) = simulate_paced_stream(
+            60,
+            step_165hz,
+            Duration::from_secs(1),
+            Duration::from_micros(500),
+        );
+        assert!(
+            (58..=61).contains(&encoded_jitter.len()),
+            "165 Hz -> 60 Hz with +0.5 ms wakeup jitter must stay phase-locked at ~60 FPS (got {})",
+            encoded_jitter.len()
+        );
+
+        // 3. Even discrete 165 Hz arrival-only ticks (without timer wakeups) must hold 58..=61 FPS
+        //    instead of drifting to 55 FPS (`1000 / 18.18`).
+        let t0 = Instant::now();
+        let mut pacer = FramePacer::new(60);
+        let mut discrete_count = 0usize;
+        for i in 0..165u32 {
+            let now = t0 + step_165hz * i;
+            pacer.mark_pending();
+            if pacer.should_encode_now(now, false) {
+                pacer.clear_pending();
+                pacer.record_encode(now, false);
+                discrete_count += 1;
+            }
+        }
+        assert!(
+            (58..=61).contains(&discrete_count),
+            "discrete 165 Hz arrivals must phase-lock to 58..=61 FPS (got {discrete_count})"
+        );
+    }
+
+    #[test]
+    fn frame_pacer_encodes_immediately_after_idle_with_zero_idle_wakeups() {
+        let t0 = Instant::now();
+        let mut pacer = FramePacer::new(60);
+
+        // First frame encodes immediately (`0 ms` delay) and leaves zero idle wakeup deadlines.
+        assert_eq!(pacer.next_deadline(t0), None);
+        pacer.mark_pending();
+        assert!(pacer.should_encode_now(t0, false));
+        pacer.record_encode(t0, false);
+        assert_eq!(
+            pacer.next_deadline(t0 + Duration::from_millis(5)),
+            None,
+            "idle pacer with no pending frame must return None (zero idle wakeups)"
+        );
+
+        // After an idle pause of 17 ms (`>= 16.67 ms`), the next frame encodes IMMEDIATELY (`0 ms`).
+        let t_idle_short = t0 + Duration::from_millis(17);
+        pacer.mark_pending();
+        assert!(
+            pacer.should_encode_now(t_idle_short, false),
+            "frame arriving after >= 16.67 ms idle pause must encode immediately"
+        );
+        pacer.record_encode(t_idle_short, false);
+
+        // After a 32 ms pause (~1.9 intervals), the next frame encodes IMMEDIATELY, AND a second
+        // frame 2 ms later must NOT burst-encode (re-anchored cleanly to `now + interval`).
+        let t_idle_32 = t_idle_short + Duration::from_millis(32);
+        pacer.mark_pending();
+        assert!(pacer.should_encode_now(t_idle_32, false));
+        pacer.record_encode(t_idle_32, false);
+
+        let t_burst = t_idle_32 + Duration::from_millis(2);
+        pacer.mark_pending();
+        assert!(
+            !pacer.should_encode_now(t_burst, false),
+            "frame 2 ms after post-idle encode must pace instead of bursting"
+        );
+        assert!(pacer
+            .next_deadline(t_burst)
+            .is_some_and(|d| d >= Duration::from_millis(14)));
+
+        // Overdue pending frame returns `Some(Duration::ZERO)` (never `None` which would block!).
+        assert_eq!(
+            pacer.next_deadline(t_idle_32 + Duration::from_millis(20)),
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn frame_pacer_bypasses_wait_on_idr_pli_geometry_and_updates_dynamic_target_hz() {
+        let t0 = Instant::now();
+        let mut pacer = FramePacer::new(60);
+
+        // Encode initial frame at t0.
+        pacer.mark_pending();
+        assert!(pacer.should_encode_now(t0, false));
+        pacer.record_encode(t0, false);
+
+        // At t0 + 4 ms (inside 16.67 ms interval): normal frame waits, but IDR / PLI / geometry
+        // change (`bypass = true`) encodes IMMEDIATELY and re-anchors `next_encode_at`.
+        let t_early = t0 + Duration::from_millis(4);
+        pacer.mark_pending();
+        assert!(!pacer.should_encode_now(t_early, false));
+        assert!(pacer.should_encode_now(t_early, true));
+        pacer.record_encode(t_early, true);
+        // Next normal frame at t_early + 10 ms waits; at t_early + 17 ms encodes.
+        pacer.mark_pending();
+        assert!(!pacer.should_encode_now(t_early + Duration::from_millis(10), false));
+        assert!(pacer.should_encode_now(t_early + Duration::from_millis(17), false));
+
+        // Dynamic `Configure { target_hz: 120 }` mid-interval (10 ms since last encode >= 8.33 ms)
+        // takes effect immediately!
+        pacer.set_target_hz(120);
+        assert!(
+            pacer.should_encode_now(t_early + Duration::from_millis(10), false),
+            "raising target_hz 60 -> 120 must make frame due at >= 8.33 ms immediately"
+        );
+        // Dynamic `Configure { target_hz: 30 }` mid-interval extends wait to 33.33 ms immediately!
+        pacer.set_target_hz(30);
+        assert!(
+            !pacer.should_encode_now(t_early + Duration::from_millis(20), false),
+            "lowering target_hz to 30 must hold frame until 33.33 ms"
+        );
+        assert!(pacer.should_encode_now(t_early + Duration::from_millis(34), false));
+
+        // Unchanged `set_target_hz(30)` (e.g. ABR Configure updating max_kbps) preserves phase-lock.
+        let due_before = pacer.next_encode_at;
+        pacer.set_target_hz(30);
+        assert_eq!(pacer.next_encode_at, due_before);
+
+        // Dynamic `Configure { target_hz: 0 }` pauses cleanly (zero deadlines, even bypass blocked),
+        // and resuming to `60` immediately allows encoding the pending frame (`0 ms` delay).
+        pacer.set_target_hz(0);
+        assert!(pacer.is_paused());
+        assert_eq!(
+            pacer.next_deadline(t_early + Duration::from_millis(100)),
+            None
+        );
+        assert!(!pacer.should_encode_now(t_early + Duration::from_millis(100), false));
+        assert!(!pacer.should_encode_now(t_early + Duration::from_millis(100), true));
+        pacer.set_target_hz(60);
+        assert!(!pacer.is_paused());
+        assert!(pacer.should_encode_now(t_early + Duration::from_millis(100), false));
+
+        // Sustained 165 Hz streams at 30 Hz and 120 Hz emit ~30 FPS and ~120 FPS respectively.
+        let step_165hz = Duration::from_nanos(6_060_606);
+        let (enc_30, _) =
+            simulate_paced_stream(30, step_165hz, Duration::from_secs(1), Duration::ZERO);
+        assert!(
+            (29..=31).contains(&enc_30.len()),
+            "target_hz=30 on 165 Hz feed must emit 29..=31 FPS (got {})",
+            enc_30.len()
+        );
+        let (enc_120, _) =
+            simulate_paced_stream(120, step_165hz, Duration::from_secs(1), Duration::ZERO);
+        assert!(
+            (118..=121).contains(&enc_120.len()),
+            "target_hz=120 on 165 Hz feed must emit 118..=121 FPS (got {})",
+            enc_120.len()
+        );
+    }
+
+    #[test]
+    fn desk_session_enforces_configure_target_hz_trailing_edge_and_pause_across_abr() {
+        struct SyncBitrateEncoder {
+            inner: RawBgraCodec,
+            reconfig_tx: std::sync::mpsc::SyncSender<u32>,
+        }
+        impl glyph_media::MediaEncoder for SyncBitrateEncoder {
+            fn codec_id(&self) -> CodecId {
+                self.inner.codec_id()
+            }
+            fn configure(&mut self, cfg: glyph_media::MediaEncoderConfig) -> Result<(), String> {
+                self.inner.configure(cfg)
+            }
+            fn reconfigure_bitrate(&mut self, bitrate_kbps: u32) -> Result<(), String> {
+                let _ = self.reconfig_tx.try_send(bitrate_kbps);
+                self.inner.reconfigure_bitrate(bitrate_kbps)
+            }
+            fn request_idr(&mut self) {
+                self.inner.request_idr();
+            }
+            fn encode(
+                &mut self,
+                frame: &MediaFrameInput,
+            ) -> Result<Vec<glyph_media::EncodedUnit>, String> {
+                self.inner.encode(frame)
+            }
+        }
+
+        let (host_ctrl, mut peer_ctrl) = UnixStream::pair().expect("ctrl pair");
+        let (host_data, mut peer_data) = UnixStream::pair().expect("data pair");
+        peer_ctrl
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        peer_data
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let (reconfig_tx, reconfig_rx) = std::sync::mpsc::sync_channel::<u32>(16);
+        let mailbox = Arc::new(FrameMailbox::new());
+        let mb_tx = Arc::clone(&mailbox);
+        let worker = thread::spawn(move || {
+            run_desk_session(
+                host_ctrl,
+                host_data,
+                DeskSessionConfig {
+                    title: "pacer session test".to_owned(),
+                    codec_id: CodecId::Raw,
+                    initial_width: 16,
+                    initial_height: 16,
+                    target_fps: 60,
+                    initial_bitrate_kbps: 8_000,
+                    max_bitrate_kbps: 20_000,
+                    min_bitrate_kbps: 2_000,
+                    virtual_output: false,
+                    max_virtual_dim: 4096,
+                    sibling_monitors: Vec::new(),
+                },
+                Box::new(SyncBitrateEncoder {
+                    inner: RawBgraCodec::new(),
+                    reconfig_tx,
+                }),
+                mailbox,
+                Box::new(NullInputSink),
+                None,
+            )
+            .expect("run_desk_session");
+        });
+
+        let _hello = read_ctrl_msg(&mut peer_ctrl).expect("Hello");
+        let mk = |w: u16, h: u16, pts_us: u64, byte: u8| MediaFrameInput::BgraCpu {
+            width: w,
+            height: h,
+            stride: u32::from(w) * 4,
+            pts_us,
+            data: vec![byte; usize::from(w) * usize::from(h) * 4],
+        };
+
+        // Switch pace to 10 Hz (100 ms interval) and synchronize deterministically via
+        // `reconfigure_bitrate` before pushing any frames (zero sleep races).
+        write_ctrl_msg(
+            &mut peer_ctrl,
+            &PairedControlMsg::Configure {
+                serial: 1,
+                width: 0,
+                height: 0,
+                target_hz: 10,
+                max_kbps: 7_500,
+                scale_pct: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            reconfig_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(7_500),
+            "Configure(target_hz=10, max_kbps=7500) must apply before frame 1"
+        );
+
+        mb_tx.push_frame(mk(16, 16, 100, 0x01));
+        let DataFrame::StreamNew(f1_bytes) = read_data_frame(&mut peer_data).expect("frame 1")
+        else {
+            panic!("expected StreamNew for frame 1");
+        };
+        let (_, f1_unit) = glyph_media::parse_gop_stream_new(&f1_bytes).expect("parse f1");
+        assert_eq!(f1_unit.pts_us, 100);
+
+        // Immediately burst frames 2..=6 inside the 100 ms interval: only the newest frame (600)
+        // must arrive on the trailing edge!
+        for n in 2..=6u64 {
+            mb_tx.push_frame(mk(16, 16, n * 100, n as u8));
+        }
+        let DataFrame::StreamAppend(f_latest_bytes) =
+            read_data_frame(&mut peer_data).expect("trailing-edge latest frame")
+        else {
+            panic!("expected StreamAppend for trailing-edge frame");
+        };
+        let f_latest = glyph_media::parse_au(&f_latest_bytes, CodecId::Raw, 1).expect("parse au");
+        assert_eq!(
+            f_latest.pts_us, 600,
+            "trailing-edge pacer must drop intermediate burst frames and encode newest frame (600), got {}",
+            f_latest.pts_us
+        );
+
+        // Pause with `target_hz == 0` (synchronized via max_kbps 7_500 -> 7_000).
+        write_ctrl_msg(
+            &mut peer_ctrl,
+            &PairedControlMsg::Configure {
+                serial: 2,
+                width: 0,
+                height: 0,
+                target_hz: 0,
+                max_kbps: 7_000,
+                scale_pct: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            reconfig_rx.recv_timeout(Duration::from_secs(2)),
+            Ok(7_000),
+            "Configure(target_hz=0) must apply deterministically"
+        );
+
+        // Push frame 700 while paused, AND trigger a real ABR PathTelemetry step after
+        // `ABR_ADJUST_INTERVAL`: ABR must adjust bitrate WITHOUT clobbering `target_hz == 0`
+        // back to `cfg.target_fps` (60), so ZERO frames emit while paused!
+        mb_tx.push_frame(mk(16, 16, 700, 0x07));
+        let high_delay_telemetry = PathTelemetry {
+            srtt_us: 50_000,
+            cwnd_bytes: 32_768,
+            lost_packets: 0,
+            max_datagram_payload: 1_200,
+            tx_queue_age_ms: 10,
+            flags: 0,
+            pacing_rate_kbps: 10_000,
+        }
+        .with_factored_metrics(agent_dp_wire::FactoredPathMetrics {
+            queue_delay_ms: 40,
+            loss_permille: 0,
+            cc_events_delta: 0,
+        });
+        let abr_deadline = Instant::now() + ABR_ADJUST_INTERVAL + Duration::from_millis(50);
+        let mut abr_stepped = None;
+        while Instant::now() < abr_deadline + Duration::from_secs(1) {
+            write_data_frame(
+                &mut peer_data,
+                &DataFrame::PathTelemetry(high_delay_telemetry),
+            )
+            .unwrap();
+            if let Ok(kbps) = reconfig_rx.recv_timeout(Duration::from_millis(50)) {
+                abr_stepped = Some(kbps);
+                break;
+            }
+        }
+        assert!(
+            abr_stepped.is_some_and(|k| k < 7_000),
+            "expected ABR PathTelemetry to step bitrate below 7_000 while paused, got {abr_stepped:?}"
+        );
+
+        peer_data
+            .set_read_timeout(Some(Duration::from_millis(120)))
+            .unwrap();
+        assert!(
+            read_data_frame(&mut peer_data).is_err(),
+            "target_hz == 0 must stay paused even after ABR bitrate reconfiguration"
+        );
+
+        // Resume with `target_hz == 2` (500 ms interval): pending frame 700 must encode
+        // immediately (`0 ms` delay)!
+        peer_data
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write_ctrl_msg(
+            &mut peer_ctrl,
+            &PairedControlMsg::Configure {
+                serial: 3,
+                width: 0,
+                height: 0,
+                target_hz: 2,
+                max_kbps: 0,
+                scale_pct: 0,
+            },
+        )
+        .unwrap();
+        let DataFrame::StreamAppend(resumed_bytes) =
+            read_data_frame(&mut peer_data).expect("resumed pending frame 700")
+        else {
+            panic!("expected StreamAppend after resuming from target_hz=0");
+        };
+        let resumed_unit =
+            glyph_media::parse_au(&resumed_bytes, CodecId::Raw, 1).expect("parse resumed au");
+        assert_eq!(resumed_unit.pts_us, 700);
+
+        // Immediately push a capture geometry resize (`16x16 -> 32x32`) inside the 500 ms pace
+        // window: geometry change must bypass the wait and emit immediately!
+        let resize_t0 = Instant::now();
+        mb_tx.push_frame(mk(32, 32, 800, 0x08));
+        let geom_msg = read_ctrl_msg(&mut peer_ctrl).expect("DeskGeometry on resize");
+        assert!(matches!(
+            geom_msg,
+            PairedControlMsg::DeskGeometry {
+                width: 32,
+                height: 32,
+                ..
+            }
+        ));
+        let DataFrame::StreamNew(resized_bytes) =
+            read_data_frame(&mut peer_data).expect("immediate resized frame")
+        else {
+            panic!("expected StreamNew on capture geometry resize");
+        };
+        let (_, resized_unit) =
+            glyph_media::parse_gop_stream_new(&resized_bytes).expect("parse resized");
+        assert_eq!(resized_unit.pts_us, 800);
+        assert!(
+            resize_t0.elapsed() < Duration::from_millis(350),
+            "capture geometry resize must bypass 500 ms pace wait (took {:?})",
+            resize_t0.elapsed()
+        );
+
+        write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::Close).unwrap();
+        worker.join().expect("worker joined cleanly");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dmabuf_damage_merges_across_unencoded_overwrites_without_bleeding_encoded_frames() {
+        use std::os::fd::OwnedFd;
+        use std::sync::Weak;
+
+        use glyph_media::linux_cuda::{DamageRect, LinuxDmaBufFrame, DRM_FORMAT_ARGB8888};
+        use glyph_media::{EncodedUnit, UnitFlags};
+
+        fn mk_dmabuf(
+            w: u16,
+            h: u16,
+            pts_us: u64,
+            damage_rects: Vec<DamageRect>,
+        ) -> (MediaFrameInput, Weak<OwnedFd>) {
+            let (sock, _peer) = UnixStream::pair().expect("dummy fd pair");
+            let fd = Arc::new(OwnedFd::from(sock));
+            let weak = Arc::downgrade(&fd);
+            let frame = MediaFrameInput::DmaBuf(LinuxDmaBufFrame {
+                width: w,
+                height: h,
+                drm_fourcc: DRM_FORMAT_ARGB8888,
+                drm_modifier: 0,
+                offset: 0,
+                stride: u32::from(w) * 4,
+                pts_us,
+                dev_id: 1,
+                inode: pts_us,
+                fd,
+                damage_rects,
+            });
+            (frame, weak)
+        }
+
+        let rect = |x: u16, y: u16, w: u16, h: u16| DamageRect {
+            x,
+            y,
+            width: w,
+            height: h,
+        };
+
+        // 1. Partial + partial union (deduplicated), including via `FrameMailbox::push_frame`
+        //    with immediate drop of the overwritten DMA-BUF fd.
+        let r1 = rect(0, 0, 64, 64);
+        let r2 = rect(100, 100, 32, 32);
+        let r3 = rect(200, 200, 48, 48);
+        let mb = FrameMailbox::new();
+        let (f1, weak1) = mk_dmabuf(1920, 1080, 10, vec![r1, r2]);
+        let (f2, weak2) = mk_dmabuf(1920, 1080, 20, vec![r2, r3]);
+        mb.push_frame(f1);
+        assert_eq!(weak1.strong_count(), 1);
+        mb.push_frame(f2);
+        assert_eq!(
+            weak1.strong_count(),
+            0,
+            "overwritten mailbox DmaBuf fd must drop immediately"
+        );
+        assert_eq!(weak2.strong_count(), 1);
+        let batch = mb
+            .wait_batch(Some(Duration::ZERO))
+            .expect("mailbox has merged frame");
+        let Some(MediaFrameInput::DmaBuf(merged)) = batch.frame else {
+            panic!("expected DmaBuf from mailbox");
+        };
+        assert_eq!(merged.pts_us, 20);
+        assert_eq!(merged.damage_rects, vec![r2, r3, r1]);
+
+        // 2. Full-frame (`[]`) + partial -> full-frame (`[]`), and partial + full-frame -> `[]`.
+        let (full, _) = mk_dmabuf(1920, 1080, 30, Vec::new());
+        let (mut partial, _) = mk_dmabuf(1920, 1080, 40, vec![r2]);
+        merge_unencoded_dmabuf_damage(&full, &mut partial);
+        let MediaFrameInput::DmaBuf(ref partial_db) = partial else {
+            unreachable!()
+        };
+        assert!(
+            partial_db.damage_rects.is_empty(),
+            "full-frame overwritten by partial damage must stay full-frame ([])"
+        );
+
+        let (partial_prev, _) = mk_dmabuf(1920, 1080, 50, vec![r1]);
+        let (mut full_next, _) = mk_dmabuf(1920, 1080, 60, Vec::new());
+        merge_unencoded_dmabuf_damage(&partial_prev, &mut full_next);
+        let MediaFrameInput::DmaBuf(ref full_next_db) = full_next else {
+            unreachable!()
+        };
+        assert!(full_next_db.damage_rects.is_empty());
+
+        // 3. Exact 64-rect boundary preserved; > 64 overflow falls back to full-frame (`[]`).
+        let prev_40: Vec<_> = (0..40u16).map(|i| rect(i * 10, 0, 8, 8)).collect();
+        let next_24: Vec<_> = (40..64u16).map(|i| rect(i * 10, 0, 8, 8)).collect();
+        let (f_40, _) = mk_dmabuf(1920, 1080, 70, prev_40);
+        let (mut f_24, _) = mk_dmabuf(1920, 1080, 80, next_24);
+        merge_unencoded_dmabuf_damage(&f_40, &mut f_24);
+        let MediaFrameInput::DmaBuf(ref exact64) = f_24 else {
+            unreachable!()
+        };
+        assert_eq!(exact64.damage_rects.len(), MAX_MERGED_DAMAGE_RECTS);
+
+        let (mut f_extra, _) = mk_dmabuf(1920, 1080, 90, vec![rect(999, 999, 8, 8)]);
+        merge_unencoded_dmabuf_damage(&f_24, &mut f_extra);
+        let MediaFrameInput::DmaBuf(ref overflowed) = f_extra else {
+            unreachable!()
+        };
+        assert!(
+            overflowed.damage_rects.is_empty(),
+            "union exceeding MAX_MERGED_DAMAGE_RECTS (64) must fall back to full-frame ([])"
+        );
+
+        // 4. End-to-end in `run_desk_session`:
+        //    - `!pacer.has_pending()` does NOT bleed already-encoded frame 1's damage into frame 2;
+        //    - `pacer.has_pending()` merges partial+partial across paced overwrite (dropping old fd
+        //      immediately!) AND preserves full-frame (`[]`) when overwritten by a partial rect.
+        struct RecordingDamageEncoder {
+            reconfig_tx: std::sync::mpsc::SyncSender<u32>,
+            encoded_tx: std::sync::mpsc::SyncSender<(u64, Vec<DamageRect>)>,
+            force_idr: bool,
+        }
+        impl glyph_media::MediaEncoder for RecordingDamageEncoder {
+            fn codec_id(&self) -> CodecId {
+                CodecId::Raw
+            }
+            fn configure(&mut self, _cfg: glyph_media::MediaEncoderConfig) -> Result<(), String> {
+                self.force_idr = true;
+                Ok(())
+            }
+            fn reconfigure_bitrate(&mut self, bitrate_kbps: u32) -> Result<(), String> {
+                let _ = self.reconfig_tx.try_send(bitrate_kbps);
+                Ok(())
+            }
+            fn request_idr(&mut self) {
+                self.force_idr = true;
+            }
+            fn encode(&mut self, frame: &MediaFrameInput) -> Result<Vec<EncodedUnit>, String> {
+                let MediaFrameInput::DmaBuf(db) = frame else {
+                    return Err("expected DmaBuf".to_owned());
+                };
+                let _ = self
+                    .encoded_tx
+                    .try_send((db.pts_us, db.damage_rects.clone()));
+                let flags = if std::mem::replace(&mut self.force_idr, false) {
+                    UnitFlags::IDR
+                } else {
+                    UnitFlags::EMPTY
+                };
+                Ok(vec![EncodedUnit {
+                    codec_id: CodecId::Raw,
+                    gop_id: 0,
+                    frame_seq: 0,
+                    pts_us: db.pts_us,
+                    flags,
+                    payload: vec![0u8; 4],
+                }])
+            }
+        }
+
+        let (host_ctrl, mut peer_ctrl) = UnixStream::pair().expect("ctrl pair");
+        let (host_data, mut peer_data) = UnixStream::pair().expect("data pair");
+        peer_ctrl
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        peer_data
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let (reconfig_tx, reconfig_rx) = std::sync::mpsc::sync_channel::<u32>(8);
+        let (encoded_tx, encoded_rx) = std::sync::mpsc::sync_channel::<(u64, Vec<DamageRect>)>(16);
+        let mailbox = Arc::new(FrameMailbox::new());
+        let mb_tx = Arc::clone(&mailbox);
+        let worker = thread::spawn(move || {
+            run_desk_session(
+                host_ctrl,
+                host_data,
+                DeskSessionConfig {
+                    title: "dmabuf damage pacing test".to_owned(),
+                    codec_id: CodecId::Raw,
+                    initial_width: 1920,
+                    initial_height: 1080,
+                    target_fps: 60,
+                    initial_bitrate_kbps: 8_000,
+                    max_bitrate_kbps: 20_000,
+                    min_bitrate_kbps: 2_000,
+                    virtual_output: false,
+                    max_virtual_dim: 4096,
+                    sibling_monitors: Vec::new(),
+                },
+                Box::new(RecordingDamageEncoder {
+                    reconfig_tx,
+                    encoded_tx,
+                    force_idr: true,
+                }),
+                mailbox,
+                Box::new(NullInputSink),
+                None,
+            )
+            .expect("run_desk_session");
+        });
+
+        let _hello = read_ctrl_msg(&mut peer_ctrl).expect("Hello");
+        // Set 10 Hz (100 ms interval) and synchronize deterministically before pushing frames.
+        write_ctrl_msg(
+            &mut peer_ctrl,
+            &PairedControlMsg::Configure {
+                serial: 1,
+                width: 0,
+                height: 0,
+                target_hz: 10,
+                max_kbps: 7_500,
+                scale_pct: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(reconfig_rx.recv_timeout(Duration::from_secs(2)), Ok(7_500));
+
+        // Frame 1 encodes immediately with `[r1]` -> `pacer.has_pending()` is now `false`.
+        let (df1, weak_df1) = mk_dmabuf(1920, 1080, 100, vec![r1]);
+        mb_tx.push_frame(df1);
+        assert_eq!(
+            encoded_rx.recv_timeout(Duration::from_secs(2)),
+            Ok((100, vec![r1]))
+        );
+        let _ = read_data_frame(&mut peer_data).expect("frame 1 wire");
+        assert_eq!(weak_df1.strong_count(), 1);
+
+        // Inside the 100 ms pace window, push frame 2 (`[r2]`), wait deterministically until
+        // `run_desk_session` moves frame 2 into `last_frame` (evicting frame 1 so `weak_df1 == 0`
+        // and `pacer.has_pending() == true`), then push frame 3 (`[r3]`): frame 1's `[r1]` MUST
+        // NOT bleed into frame 2/3, frame 2's `[r2]` MUST union with frame 3's `[r3]` inside
+        // `run_desk_session`'s `last_frame` overwrite path, and frame 2's fd MUST drop immediately!
+        let (df2, weak_df2) = mk_dmabuf(1920, 1080, 200, vec![r2]);
+        mb_tx.push_frame(df2);
+        let wait_df2 = Instant::now() + Duration::from_secs(2);
+        while weak_df1.strong_count() > 0 && Instant::now() < wait_df2 {
+            thread::yield_now();
+        }
+        assert_eq!(
+            weak_df1.strong_count(),
+            0,
+            "session must drop encoded frame 1 immediately when storing paced frame 2"
+        );
+
+        let (df3, weak_df3) = mk_dmabuf(1920, 1080, 300, vec![r3]);
+        mb_tx.push_frame(df3);
+        let (pts_23, dmg_23) = encoded_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("paced merged frame 3");
+        let _ = read_data_frame(&mut peer_data).expect("frame 3 wire");
+        assert_eq!(pts_23, 300);
+        assert_eq!(
+            dmg_23,
+            vec![r3, r2],
+            "paced overwrite must union unencoded [r2]+[r3] WITHOUT bleeding already-encoded [r1]"
+        );
+        assert_eq!(weak_df1.strong_count(), 0);
+        assert_eq!(weak_df2.strong_count(), 0);
+        assert_eq!(weak_df3.strong_count(), 1);
+
+        // Next 100 ms pace window: full-frame (`[]`) frame 4 moved into `last_frame` (evicting
+        // frame 3 -> `weak_df3 == 0`), then overwritten by partial (`[r2]`) frame 5 MUST encode
+        // as full-frame (`[]`)!
+        let (df4, weak_df4) = mk_dmabuf(1920, 1080, 400, Vec::new());
+        mb_tx.push_frame(df4);
+        let wait_df4 = Instant::now() + Duration::from_secs(2);
+        while weak_df3.strong_count() > 0 && Instant::now() < wait_df4 {
+            thread::yield_now();
+        }
+        assert_eq!(weak_df3.strong_count(), 0);
+
+        let (df5, _weak_df5) = mk_dmabuf(1920, 1080, 500, vec![r2]);
+        mb_tx.push_frame(df5);
+        let (pts_45, dmg_45) = encoded_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("paced full-frame overwrite");
+        let _ = read_data_frame(&mut peer_data).expect("frame 5 wire");
+        assert_eq!(pts_45, 500);
+        assert!(
+            dmg_45.is_empty(),
+            "unencoded full-frame ([]) overwritten by partial [r2] must remain full-frame ([])"
+        );
+        assert_eq!(weak_df4.strong_count(), 0);
+
+        write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::Close).unwrap();
+        worker.join().expect("worker joined cleanly");
     }
 }
