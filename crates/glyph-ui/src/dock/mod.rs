@@ -64,6 +64,20 @@ impl DockSide {
     }
 }
 
+/// Optional active expand/collapse reveal state for a dock row (`None` = fully visible at rest).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DockRowReveal {
+    /// Visible progress in `0.0..=1.0` (`0.0` = fully collapsed, `1.0` = fully open).
+    pub progress: f32,
+    /// Non-zero ID grouping contiguous rows that slide together as one clipped drawer block
+    /// (e.g. a folding machine or group's children). `0` animates this row as a 1-row block.
+    #[serde(default)]
+    pub group: u32,
+    /// True while the row is a retained exiting ghost collapsing out (suppresses hit boxes).
+    #[serde(default)]
+    pub exiting: bool,
+}
+
 /// One open Stage window/surface displayed in the dock sidebar's open-content list.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DockSurfaceEntry {
@@ -85,6 +99,9 @@ pub struct DockSurfaceEntry {
     /// Remaining permanent-kill arm progress (`1.0` freshly armed -> `0.0` expired/unarmed).
     #[serde(default)]
     pub kill_armed_progress: f32,
+    /// Active expand/collapse animation state (`None` = fully visible at rest).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reveal: Option<DockRowReveal>,
 }
 
 /// How the dock draws the rows of its lists.
@@ -278,6 +295,9 @@ pub struct DockHiddenTerminalEntry {
     /// instead of killing the terminal.
     #[serde(default)]
     pub window: Option<DockSurfaceEntry>,
+    /// Active expand/collapse animation state (`None` = fully visible at rest).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reveal: Option<DockRowReveal>,
 }
 
 /// Which sidebar tab is active in the expanded Stage dock.

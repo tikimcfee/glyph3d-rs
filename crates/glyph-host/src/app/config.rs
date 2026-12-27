@@ -278,6 +278,9 @@ impl StageApp {
         if !self.live_config.anim.enabled {
             self.wm.snap_views();
             self.animator.snap_all(&self.wm);
+            for out in self.outputs.values_mut() {
+                let _ = out.dock.snap_all_animations();
+            }
         }
         self.sync_cameras_all();
         if let Some(srv) = self.control_server.as_ref() {

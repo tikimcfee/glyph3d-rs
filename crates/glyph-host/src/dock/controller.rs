@@ -4,11 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use glam::Vec2;
 use glyph_port::MouseButton;
-use glyph_ui::{DockListScrollBounds, DockSide, DockTab, DockViewportBounds, ScrollState};
+use glyph_ui::{
+    DockListScrollBounds, DockSide, DockSidebarModel, DockTab, DockViewportBounds, ScrollState,
+};
 use glyph_wm::OutputId;
 use winit::window::CursorIcon;
 
 use super::actions::DockAction;
+use super::anim::DockAnimator;
 use super::config::DockConfig;
 
 /// Default discrete wheel steps (logical px per notch) for each dock list viewport.
@@ -102,6 +105,7 @@ pub struct DockController {
     pub(super) config: DockConfig,
     pub(super) active_tab: DockTab,
     pub(super) scroll: DockScrollSet,
+    pub(super) anim: DockAnimator,
     group_folds: BTreeMap<String, bool>,
     collapsed_machines: BTreeSet<String>,
     pub(super) drag: DockDragState,
@@ -119,10 +123,12 @@ impl DockController {
     /// Construct a dock controller from initial validated [`DockConfig`].
     #[must_use]
     pub fn new(config: DockConfig) -> Self {
+        let collapsed = config.collapsed;
         Self {
             config,
             active_tab: DockTab::Workspace,
             scroll: DockScrollSet::new(),
+            anim: DockAnimator::new(collapsed),
             group_folds: BTreeMap::new(),
             collapsed_machines: BTreeSet::new(),
             drag: DockDragState::Idle,
@@ -229,12 +235,23 @@ impl DockController {
     }
 
     pub fn set_active_tab(&mut self, tab: DockTab) {
-        self.active_tab = tab;
+        if self.active_tab != tab {
+            self.active_tab = tab;
+            let _ = self.anim.snap_lists();
+        }
     }
 
     pub fn set_config(&mut self, config: DockConfig) {
         if config != self.config {
             self.drag = DockDragState::Idle;
+        }
+        if config.collapsed != self.config.collapsed {
+            self.anim.set_collapsed(config.collapsed);
+        } else if config.side != self.config.side && config.collapsed {
+            let _ = self.anim.snap_drawer(true);
+        }
+        if config.group_sort != self.config.group_sort {
+            let _ = self.anim.snap_lists();
         }
         if config.row_style == glyph_ui::DockRowStyle::Classic {
             self.hovered = None;
@@ -298,6 +315,41 @@ impl DockController {
         self.scroll.is_animating()
     }
 
+    /// Whether the whole-sidebar collapse/expand drawer slide spring is currently moving.
+    #[must_use]
+    pub fn is_drawer_animating(&self) -> bool {
+        self.anim.is_drawer_animating()
+    }
+
+    /// Current normalized sidebar drawer open fraction (`0.0` = collapsed, `1.0` = expanded).
+    #[must_use]
+    pub fn drawer_open_progress(&self) -> f32 {
+        self.anim.drawer_open_progress()
+    }
+
+    /// Whether any sidebar list disclosure or card enter/exit spring is currently moving.
+    #[must_use]
+    pub fn is_list_animating(&self) -> bool {
+        self.anim.is_list_animating()
+    }
+
+    /// Whether any dock animation (drawer slide, list reveal, or smooth scroll) is active.
+    #[must_use]
+    pub fn is_animating(&self) -> bool {
+        self.anim.is_animating() || self.scroll.is_animating()
+    }
+
+    /// Reconcile `model`'s `surfaces` and `hidden_terminals` against previous rendered slots so
+    /// newly revealed rows glide open and disappeared rows collapse smoothly out as ghosts.
+    pub fn reconcile_list_animations(&mut self, model: &mut DockSidebarModel, anim_enabled: bool) {
+        self.anim.reconcile_lists(model, anim_enabled);
+    }
+
+    /// Snap only in-flight list reveal animations (dropping ghosts, setting live rows to `1.0`).
+    pub fn snap_list_animations(&mut self) -> bool {
+        self.anim.snap_lists()
+    }
+
     /// Start a deterministic discrete-wheel smooth scroll ease on `hidden_scroll` (`GROUPS` list)
     /// for unit tests.
     #[cfg(test)]
@@ -315,13 +367,30 @@ impl DockController {
     }
 
     /// Advance all active dock scroll eases by `dt_secs`, returning `(moved, still_animating)`.
+    #[cfg(test)]
     pub fn step_scroll(&mut self, dt_secs: f32) -> (bool, bool) {
         self.scroll.step(dt_secs)
     }
 
-    /// Snap any in-flight dock scroll eases immediately (used when `anim.enabled == false`).
-    pub fn snap_scroll(&mut self) -> bool {
-        self.scroll.snap()
+    /// Advance all active dock animations (drawer slide, list reveals, and smooth scroll) by
+    /// `dt_secs`, returning `(changed, still_animating)`.
+    pub fn step_animations(&mut self, dt_secs: f32) -> (bool, bool) {
+        let (a_changed, a_anim) = self.anim.step(dt_secs);
+        let (s_changed, s_anim) = if !self.config.collapsed
+            || self.anim.drawer_open_progress() > super::anim::DRAWER_TAB_HANDOFF
+        {
+            self.scroll.step(dt_secs)
+        } else {
+            (false, false)
+        };
+        (a_changed || s_changed, a_anim || s_anim)
+    }
+
+    /// Snap all dock animations (drawer slide, list reveals, and scroll eases) immediately.
+    pub fn snap_all_animations(&mut self) -> bool {
+        let s = self.scroll.snap();
+        let a = self.anim.snap_all(self.config.collapsed);
+        s || a
     }
 
     /// Whether a dock pointer capture, resize drag, or side-move drag is active.
@@ -357,6 +426,7 @@ impl DockController {
     pub fn toggle_collapsed(&mut self) -> bool {
         self.config.collapsed = !self.config.collapsed;
         self.drag = DockDragState::Idle;
+        self.anim.set_collapsed(self.config.collapsed);
         self.config.collapsed
     }
 

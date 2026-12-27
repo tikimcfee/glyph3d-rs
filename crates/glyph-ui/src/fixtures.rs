@@ -77,6 +77,7 @@ impl Win {
             inactive_tab: false,
             status_badge,
             kill_armed_progress: 0.0,
+            reveal: None,
         }
     }
 }

@@ -16,8 +16,8 @@
 use std::borrow::Cow;
 
 use super::lists::{
-    armed_progress, clean_scroll_offset, is_hidden_only_group, shorten_path, status_word, Row,
-    DEPTH_STEP, HAZARD, HAZARD_BAR, LIST_PAD_Y, URGENT_TINT,
+    animated_list_height, armed_progress, clean_scroll_offset, is_hidden_only_group, shorten_path,
+    status_word, RevealListLayout, Row, DEPTH_STEP, HAZARD, HAZARD_BAR, LIST_PAD_Y, URGENT_TINT,
 };
 use super::painter::{BoxStyle, Painter, TextStyle};
 use super::{
@@ -254,34 +254,32 @@ impl Painter<'_> {
 
     /// Content height of `OTHER WINDOWS`.
     pub(super) fn quiet_windows_height(&self) -> f32 {
-        let n = self.model.surfaces.len().max(1) as f32;
-        n * self.quiet_window_row_h() + (n - 1.0) * self.quiet_row_gap() + LIST_PAD_Y * 2.0
+        let row_h = self.quiet_window_row_h();
+        let gap = self.quiet_row_gap();
+        animated_list_height(
+            self.model.surfaces.len(),
+            gap,
+            |_| (0.0, row_h),
+            |i| self.model.surfaces[i].reveal,
+        )
     }
 
     /// Content height of `GROUPS`.
     pub(super) fn quiet_groups_height(&self) -> f32 {
-        let n = self.model.hidden_terminals.len();
-        if n == 0 {
-            return 0.0;
-        }
-        let rows: f32 = (0..n)
-            .map(|idx| {
-                let (above, h) = self.quiet_entry_height(idx);
-                above + h
-            })
-            .sum();
-        rows + (n - 1) as f32 * self.quiet_row_gap() + LIST_PAD_Y * 2.0
+        let gap = self.quiet_row_gap();
+        animated_list_height(
+            self.model.hidden_terminals.len(),
+            gap,
+            |idx| self.quiet_entry_height(idx),
+            |idx| self.model.hidden_terminals[idx].reveal,
+        )
     }
 
     /// `OTHER WINDOWS` as cards or quiet one-line rows (its heading is already drawn).
     pub(super) fn quiet_window_list(&mut self, h: f32) -> DockViewportBounds {
         let model = self.model;
         let total = model.surfaces.len();
-        let content_height = if total == 0 {
-            0.0
-        } else {
-            self.quiet_windows_height()
-        };
+        let content_height = self.quiet_windows_height();
         let row_h = self.quiet_window_row_h();
         let gap = self.quiet_row_gap();
         let cards = self.is_cards();
@@ -292,20 +290,27 @@ impl Painter<'_> {
             let scroll = clean_scroll_offset(model.surface_scroll_px, max_scroll);
             let has_sb = max_scroll > 0.5 && vp[2] > SCROLLBAR_GUTTER_PX + 40.0;
             let row_w = (vp[2] - if has_sb { SCROLLBAR_GUTTER_PX } else { 0.0 }).max(0.0);
-            self.begin_clip(vp, total.min((vp[3] / row_h) as usize + 2));
-            let mut y = LIST_PAD_Y;
-            for entry in &model.surfaces {
-                if y + row_h > scroll && y < scroll + vp[3] {
-                    let rect = [vp[0], vp[1] + y - scroll, row_w, row_h];
+            let est = total.min((vp[3] / row_h) as usize + 2);
+            self.paint_reveal_list(
+                RevealListLayout {
+                    vp,
+                    row_w,
+                    scroll,
+                    total,
+                    gap,
+                    est_visible: est,
+                },
+                |_| (0.0, row_h),
+                |i| model.surfaces[i].reveal,
+                |painter, i, rect, _| {
+                    let entry = &painter.model.surfaces[i];
                     if cards {
-                        self.card_window_row(rect, entry);
+                        painter.card_window_row(rect, entry);
                     } else {
-                        self.quiet_window_row(rect, entry);
+                        painter.quiet_window_row(rect, entry);
                     }
-                }
-                y += row_h + gap;
-            }
-            self.end_clip();
+                },
+            );
             if has_sb {
                 let _ = self
                     .canvas
@@ -334,37 +339,58 @@ impl Painter<'_> {
             let scroll = clean_scroll_offset(model.hidden_scroll_px, max_scroll);
             let has_sb = max_scroll > 0.5 && vp[2] > SCROLLBAR_GUTTER_PX + 40.0;
             let row_w = (vp[2] - if has_sb { SCROLLBAR_GUTTER_PX } else { 0.0 }).max(0.0);
-            self.begin_clip(vp, total.min((vp[3] / GROUP_H) as usize + 2));
-            let mut y = LIST_PAD_Y;
-            for idx in 0..total {
-                let (above, row_h) = self.quiet_entry_height(idx);
-                let top = y + above;
-                y = top + row_h + gap;
-                if top + row_h <= scroll - above || top - above >= scroll + vp[3] {
-                    continue;
-                }
-                let rect = [vp[0], vp[1] + top - scroll, row_w, row_h];
-                let entry = &model.hidden_terminals[idx];
-                if entry.machine.is_some() {
-                    if above > 0.0 {
-                        let line_y = (rect[1] - (above + gap) * 0.5).floor();
-                        let fill = self.theme.border_subtle.with_alpha(0.32);
-                        self.boxed(
-                            [rect[0], line_y, rect[2], 1.0],
-                            BoxStyle::flat(fill, 0.0, 0.08),
-                        );
+            let est = total.min((vp[3] / GROUP_H) as usize + 2);
+            let row_style = model.row_style;
+            let hidden = &model.hidden_terminals;
+            self.paint_reveal_list(
+                RevealListLayout {
+                    vp,
+                    row_w,
+                    scroll,
+                    total,
+                    gap,
+                    est_visible: est,
+                },
+                |idx| {
+                    let entry = &hidden[idx];
+                    if entry.machine.is_some() {
+                        (if idx > 0 { SECTION_GAP } else { 0.0 }, MACHINE_H)
+                    } else if entry.group.is_some() {
+                        (0.0, GROUP_H)
+                    } else if row_style == DockRowStyle::Cards {
+                        (0.0, CARD_H)
+                    } else if matches!(row_style, DockRowStyle::TwoLine)
+                        || (matches!(row_style, DockRowStyle::Adaptive) && entry.agent.is_some())
+                    {
+                        (0.0, TWO_LINE_H)
+                    } else {
+                        (0.0, COMPACT_H)
                     }
-                    self.machine_row(rect, entry);
-                } else if entry.group.is_some() {
-                    let hidden_only = is_hidden_only_group(&model.hidden_terminals, idx, entry);
-                    self.group_row(rect, entry, hidden_only);
-                } else if cards {
-                    self.card_terminal_row(rect, entry);
-                } else {
-                    self.quiet_terminal_row(rect, entry);
-                }
-            }
-            self.end_clip();
+                },
+                |idx| hidden[idx].reveal,
+                |painter, idx, rect, above| {
+                    let entry = &painter.model.hidden_terminals[idx];
+                    if entry.machine.is_some() {
+                        if above > 0.0 {
+                            let line_y = (rect[1] - (above + gap) * 0.5).floor();
+                            let fill = painter.theme.border_subtle.with_alpha(0.32);
+                            painter.boxed(
+                                [rect[0], line_y, rect[2], 1.0],
+                                BoxStyle::flat(fill, 0.0, 0.08),
+                            );
+                        }
+                        painter.machine_row(rect, entry);
+                    } else if entry.group.is_some() {
+                        let hidden_only =
+                            is_hidden_only_group(&painter.model.hidden_terminals, idx, entry);
+                        painter.group_row(rect, entry, hidden_only);
+                    } else if cards {
+                        painter.card_terminal_row(rect, entry);
+                    } else {
+                        painter.quiet_terminal_row(rect, entry);
+                    }
+                },
+            );
             if has_sb {
                 let _ = self
                     .canvas

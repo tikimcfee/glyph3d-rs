@@ -89,6 +89,7 @@ where
                 inactive_tab: !win.visible,
                 status_badge,
                 kill_armed_progress: 0.0,
+                reveal: None,
             });
         });
 
@@ -113,6 +114,7 @@ where
                 inactive_tab: false,
                 status_badge,
                 kill_armed_progress: 0.0,
+                reveal: None,
             });
         }
     }

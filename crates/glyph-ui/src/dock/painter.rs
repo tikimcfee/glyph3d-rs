@@ -72,6 +72,10 @@ pub(super) struct Painter<'a> {
     pub caption_h: f32,
     /// Active hardware-clipped scroll viewport, used to cull off-viewport child draws cleanly.
     clip_vp: Option<[f32; 4]>,
+    /// Multiplier applied to shape and text alpha during animated row/section reveals (`1.0` at rest).
+    alpha_mul: f32,
+    /// Suppresses hit-box registration while painting exiting or nearly-collapsed rows.
+    suppress_hits: bool,
 }
 
 impl<'a> Painter<'a> {
@@ -128,7 +132,25 @@ impl<'a> Painter<'a> {
             caption_px,
             caption_h: caption_px + 4.0,
             clip_vp: None,
+            alpha_mul: 1.0,
+            suppress_hits: false,
         }
+    }
+
+    /// Set temporary alpha scaling and hit-box suppression for an animated reveal block.
+    pub fn set_reveal_paint(&mut self, alpha_mul: f32, suppress_hits: bool) {
+        self.alpha_mul = if alpha_mul.is_finite() {
+            alpha_mul.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.suppress_hits = suppress_hits;
+    }
+
+    /// Restore resting paint state (`alpha_mul = 1.0`, hit boxes active).
+    pub fn clear_reveal_paint(&mut self) {
+        self.alpha_mul = 1.0;
+        self.suppress_hits = false;
     }
 
     /// Open a hardware-clipped scroll viewport so subsequent boxes/texts route into `UiClipRegion`
@@ -159,17 +181,25 @@ impl<'a> Painter<'a> {
         if let Some(vp) = self.clip_vp {
             intersect_rects(rect, vp)?;
         }
+        let mut fill = style.fill;
+        let mut border = style.border;
+        if self.alpha_mul < 1.0 {
+            fill = fill.with_alpha(fill.0[3] * self.alpha_mul);
+            border = border.with_alpha(border.0[3] * self.alpha_mul);
+        }
         self.canvas.boxed(
             rect,
-            style.fill,
-            (style.border, style.border_width),
+            fill,
+            (border, style.border_width),
             style.radius,
             style.z,
         )
     }
 
     pub fn hit(&mut self, id: impl Into<String>, rect: [f32; 4]) {
-        self.canvas.hit(id, rect);
+        if !self.suppress_hits {
+            self.canvas.hit(id, rect);
+        }
     }
 
     pub fn text(
@@ -195,8 +225,13 @@ impl<'a> Painter<'a> {
                 return;
             }
         }
+        let color = if self.alpha_mul < 1.0 {
+            style.color.with_alpha(style.color.0[3] * self.alpha_mul)
+        } else {
+            style.color
+        };
         self.canvas
-            .text(pos, text, style.color, style.px, max_width, style.z);
+            .text(pos, text, color, style.px, max_width, style.z);
     }
 
     /// Text at `x`, centered vertically in `rect`.

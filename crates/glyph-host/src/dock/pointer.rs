@@ -227,11 +227,14 @@ impl DockController {
     fn apply_click_action(&mut self, action: &DockAction) -> bool {
         match action {
             DockAction::ToggleCollapse => {
-                self.config.collapsed = !self.config.collapsed;
+                self.toggle_collapsed();
                 true
             }
             DockAction::FlipSide => {
                 self.config.side = self.config.side.flipped();
+                if self.config.collapsed {
+                    let _ = self.anim.snap_drawer(true);
+                }
                 true
             }
             DockAction::ToggleMinimap => {
@@ -244,6 +247,7 @@ impl DockController {
             }
             DockAction::CycleGroupSort => {
                 self.config.group_sort = self.config.group_sort.next();
+                let _ = self.anim.snap_lists();
                 true
             }
             DockAction::CycleRowStyle => {
@@ -255,7 +259,7 @@ impl DockController {
                 false
             }
             DockAction::SetTab(tab) => {
-                self.active_tab = *tab;
+                self.set_active_tab(*tab);
                 false
             }
             _ => false,

@@ -2,12 +2,13 @@
 
 use super::painter::{BoxStyle, Ink, Painter, TextStyle, SECTION_GAP};
 use super::{
-    DockAgentState, DockHiddenTerminalEntry, DockListScrollBounds, DockSurfaceEntry,
+    DockAgentState, DockHiddenTerminalEntry, DockListScrollBounds, DockRowReveal, DockSurfaceEntry,
     DockViewportBounds,
 };
 use crate::display_width::display_width;
 use crate::draw::{
-    clean_color, clip_to_bounds, decimal_digits, join_prefix_str, join_prefix_u64, join_u64_suffix,
+    clean_color, clip_to_bounds, decimal_digits, intersect_rects, join_prefix_str, join_prefix_u64,
+    join_u64_suffix,
 };
 use crate::scroll::SCROLLBAR_GUTTER_PX;
 use crate::theme::Color;
@@ -84,17 +85,6 @@ pub(super) fn clean_scroll_offset(raw: f32, max_scroll: f32) -> f32 {
     }
 }
 
-/// O(1) visible index range `[first, end)` for uniform-pitch rows inside a clipped viewport.
-fn visible_index_range(total: usize, scroll: f32, vp_h: f32, row_h: f32) -> (usize, usize) {
-    if total == 0 || vp_h <= 0.0 {
-        return (0, 0);
-    }
-    let pitch = row_h + ROW_GAP;
-    let first = (((scroll - LIST_PAD_Y - 2.0) / pitch).floor().max(0.0) as usize).min(total);
-    let end = (((scroll + vp_h - LIST_PAD_Y + 2.0) / pitch).ceil().max(0.0) as usize).min(total);
-    (first, end.max(first))
-}
-
 /// `path` in at most `max_cols` display columns: whole, or its last folders behind a `…`.
 /// Returns `(shortened, display_cols)` so the caller does not re-measure a non-ASCII `"…"` prefix.
 /// `None` when not even the last folder fits.
@@ -121,6 +111,160 @@ pub(super) fn shorten_path(path: &str, max_cols: usize) -> Option<(String, usize
         }
     }
     None
+}
+
+/// Minimum reveal progress at which an entering row accepts pointer clicks (exiting ghosts never
+/// accept clicks).
+const REVEAL_HIT_THRESHOLD: f32 = 0.35;
+
+/// Normalized reveal progress in `[0.0, 1.0]` (`1.0` at rest; non-finite sanitizes to `0.0`).
+#[inline]
+pub(super) fn reveal_progress(reveal: Option<DockRowReveal>) -> f32 {
+    match reveal {
+        None => 1.0,
+        Some(r) if !r.progress.is_finite() => 0.0,
+        Some(r) => r.progress.clamp(0.0, 1.0),
+    }
+}
+
+/// True when `reveal` is actively expanding or collapsing (`progress < 0.999`).
+#[inline]
+pub(super) fn is_animating_reveal(reveal: Option<DockRowReveal>) -> bool {
+    reveal.is_some_and(|r| !r.progress.is_finite() || r.progress < 0.999)
+}
+
+/// One contiguous run in a dock list: either a single resting row (`reveal: None`) or a clipped
+/// drawer block of one or more animating rows sharing the same non-zero `reveal.group`.
+pub(super) struct ListRun {
+    pub start: usize,
+    pub end: usize,
+    pub reveal: Option<DockRowReveal>,
+    pub leading_gap: bool,
+    pub full_span: f32,
+    pub visible_span: f32,
+}
+
+/// Partition `0..total` into resting rows and contiguous animating drawer runs.
+pub(super) fn collect_list_runs(
+    total: usize,
+    gap: f32,
+    metrics_at: impl Fn(usize) -> (f32, f32),
+    reveal_at: impl Fn(usize) -> Option<DockRowReveal>,
+) -> Vec<ListRun> {
+    let mut runs = Vec::with_capacity(total);
+    let mut idx = 0;
+    let mut prev_absorbed_gap = false;
+    while idx < total {
+        let rev = reveal_at(idx);
+        if !is_animating_reveal(rev) {
+            let leading_gap = idx > 0 && !prev_absorbed_gap;
+            let (above, h) = metrics_at(idx);
+            let span = (if leading_gap { gap } else { 0.0 }) + above + h;
+            runs.push(ListRun {
+                start: idx,
+                end: idx + 1,
+                reveal: None,
+                leading_gap,
+                full_span: span,
+                visible_span: span,
+            });
+            prev_absorbed_gap = false;
+            idx += 1;
+            continue;
+        }
+        let r = rev.expect("checked animating");
+        let mut end = idx + 1;
+        if r.group != 0 {
+            let p0 = reveal_progress(Some(r));
+            while end < total {
+                if let Some(next) = reveal_at(end) {
+                    if is_animating_reveal(Some(next))
+                        && next.group == r.group
+                        && next.exiting == r.exiting
+                        && (reveal_progress(Some(next)) - p0).abs() < 1e-3
+                    {
+                        end += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+        let p = reveal_progress(Some(r));
+        let leading_gap = idx > 0 && !prev_absorbed_gap;
+        let absorbs_trailing_gap = !leading_gap && end < total;
+        let mut full_span = if leading_gap { gap } else { 0.0 };
+        for k in idx..end {
+            if k > idx {
+                full_span += gap;
+            }
+            let (above, h) = metrics_at(k);
+            full_span += above + h;
+        }
+        if absorbs_trailing_gap {
+            full_span += gap;
+        }
+        runs.push(ListRun {
+            start: idx,
+            end,
+            reveal: Some(r),
+            leading_gap,
+            full_span,
+            visible_span: full_span * p,
+        });
+        prev_absorbed_gap = absorbs_trailing_gap;
+        idx = end;
+    }
+    runs
+}
+
+/// Top/bottom padding scale for a list (`1.0` whenever any row is at rest, else the max reveal so
+/// an all-exiting list collapses cleanly to `0.0`).
+pub(super) fn list_pad_scale(runs: &[ListRun]) -> f32 {
+    if runs.is_empty() {
+        return 0.0;
+    }
+    let mut max_p = 0.0_f32;
+    for run in runs {
+        if run.reveal.is_none() {
+            return 1.0;
+        }
+        max_p = max_p.max(reveal_progress(run.reveal));
+    }
+    max_p
+}
+
+/// Total vertical content height of a partitioned list (including top/bottom `LIST_PAD_Y`).
+pub(super) fn runs_content_height(runs: &[ListRun]) -> f32 {
+    if runs.is_empty() {
+        return 0.0;
+    }
+    let body: f32 = runs.iter().map(|r| r.visible_span).sum();
+    body + LIST_PAD_Y * 2.0 * list_pad_scale(runs)
+}
+
+/// Total vertical content height for `total` items with `gap`, handling both resting and animated
+/// lists with zero heap allocation when no item is animating.
+pub(super) fn animated_list_height(
+    total: usize,
+    gap: f32,
+    metrics_at: impl Fn(usize) -> (f32, f32),
+    reveal_at: impl Fn(usize) -> Option<DockRowReveal>,
+) -> f32 {
+    if total == 0 {
+        return 0.0;
+    }
+    if !(0..total).any(|i| is_animating_reveal(reveal_at(i))) {
+        let rows: f32 = (0..total)
+            .map(|i| {
+                let (above, h) = metrics_at(i);
+                above + h
+            })
+            .sum();
+        return rows + (total - 1) as f32 * gap + LIST_PAD_Y * 2.0;
+    }
+    let runs = collect_list_runs(total, gap, metrics_at, reveal_at);
+    runs_content_height(&runs)
 }
 
 /// How much of a kill's confirm time is left, `0.0` when it isn't armed.
@@ -155,6 +299,16 @@ pub(super) fn is_hidden_only_group(
             .strip_suffix(" hidden")
             .and_then(|n| n.parse::<usize>().ok())
             == Some(entry.hidden_count)
+}
+
+/// Shared geometry parameters for [`Painter::paint_reveal_list`].
+pub(super) struct RevealListLayout {
+    pub vp: [f32; 4],
+    pub row_w: f32,
+    pub scroll: f32,
+    pub total: usize,
+    pub gap: f32,
+    pub est_visible: usize,
 }
 
 impl Painter<'_> {
@@ -192,14 +346,40 @@ impl Painter<'_> {
         let model = self.model;
         let has_windows = !model.surfaces.is_empty();
         let has_groups = !model.hidden_terminals.is_empty();
-        let heading_h = self.caption_h + 4.0;
+        let windows_heading_scale = self.surfaces_heading_scale();
+        let heading_h = (self.caption_h + 4.0) * windows_heading_scale;
         let groups_heading_h = GROUPS_HEADER_H + 4.0;
-        let groups_chrome_h = 13.0 + groups_heading_h;
+        let groups_chrome_h = 13.0 * windows_heading_scale + groups_heading_h;
         let quiet = self.quiet();
-        let (min_windows, min_groups) = if quiet {
+        let (windows, groups) = if quiet {
+            (self.quiet_windows_height(), self.quiet_groups_height())
+        } else {
+            (
+                animated_list_height(
+                    model.surfaces.len(),
+                    ROW_GAP,
+                    |_| (0.0, WINDOW_ROW_H),
+                    |i| model.surfaces[i].reveal,
+                ),
+                animated_list_height(
+                    model.hidden_terminals.len(),
+                    ROW_GAP,
+                    |_| (0.0, GROUP_ROW_H),
+                    |i| model.hidden_terminals[i].reveal,
+                ),
+            )
+        };
+        let (base_min_windows, min_groups) = if quiet {
             (self.quiet_min_list_height(), self.quiet_min_list_height())
         } else {
             (box_height(1, WINDOW_ROW_H), box_height(1, GROUP_ROW_H))
+        };
+        // When all surfaces are collapsing/entering, let `OTHER WINDOWS` shrink smoothly below one
+        // full row so `GROUPS` glides up without a sudden snap when the last window closes.
+        let min_windows = if windows_heading_scale < 1.0 {
+            base_min_windows.min(windows)
+        } else {
+            base_min_windows
         };
         let avail = (self.max_y - self.y).max(0.0);
 
@@ -218,14 +398,6 @@ impl Painter<'_> {
                     return (Some((avail - heading_h).max(0.0)), None);
                 }
                 let budget = (avail - heading_h - groups_chrome_h).max(0.0);
-                let (windows, groups) = if quiet {
-                    (self.quiet_windows_height(), self.quiet_groups_height())
-                } else {
-                    (
-                        box_height(model.surfaces.len().max(1), WINDOW_ROW_H),
-                        box_height(model.hidden_terminals.len(), GROUP_ROW_H),
-                    )
-                };
                 let max_groups = (budget - min_windows).max(min_groups);
                 let spare = budget - windows.max(min_windows);
                 let wanted = if windows + groups <= budget {
@@ -240,15 +412,158 @@ impl Painter<'_> {
         }
     }
 
+    /// Heading visibility scale for `OTHER WINDOWS` (`1.0` whenever any non-exiting surface exists,
+    /// else the max reveal of its exiting ghosts so closing the last window glides smoothly to 0).
+    fn surfaces_heading_scale(&self) -> f32 {
+        let surfaces = &self.model.surfaces;
+        if surfaces.is_empty() {
+            return 0.0;
+        }
+        if surfaces
+            .iter()
+            .any(|s| !s.reveal.is_some_and(|r| r.exiting))
+        {
+            return 1.0;
+        }
+        surfaces
+            .iter()
+            .map(|s| reveal_progress(s.reveal))
+            .fold(0.0_f32, f32::max)
+    }
+
+    /// Paint a vertical list inside `layout.vp` using a single scroll clip at rest, or intersected
+    /// clipped-drawer sub-regions with alpha fade and hit suppression for animating runs.
+    pub(super) fn paint_reveal_list(
+        &mut self,
+        layout: RevealListLayout,
+        metrics_at: impl Fn(usize) -> (f32, f32),
+        reveal_at: impl Fn(usize) -> Option<DockRowReveal>,
+        mut draw_item: impl FnMut(&mut Self, usize, [f32; 4], f32),
+    ) {
+        let RevealListLayout {
+            vp,
+            row_w,
+            scroll,
+            total,
+            gap,
+            est_visible,
+        } = layout;
+        if total == 0 {
+            return;
+        }
+        let any_animating = (0..total).any(|i| is_animating_reveal(reveal_at(i)));
+        if !any_animating {
+            self.begin_clip(vp, est_visible);
+            let mut y = LIST_PAD_Y;
+            for idx in 0..total {
+                let (above, row_h) = metrics_at(idx);
+                let top = y + above;
+                y = top + row_h + gap;
+                if top + row_h <= scroll - above || top - above >= scroll + vp[3] {
+                    continue;
+                }
+                let rect = [vp[0], vp[1] + top - scroll, row_w, row_h];
+                draw_item(self, idx, rect, above);
+            }
+            self.end_clip();
+            return;
+        }
+
+        let runs = collect_list_runs(total, gap, &metrics_at, &reveal_at);
+        let pad_scale = list_pad_scale(&runs);
+        let mut y = LIST_PAD_Y * pad_scale;
+        let mut vp_clip_open = false;
+
+        for run in &runs {
+            let run_top = y;
+            y += run.visible_span;
+            if run_top + run.visible_span <= scroll || run_top >= scroll + vp[3] {
+                continue;
+            }
+            match run.reveal {
+                None => {
+                    if !vp_clip_open {
+                        self.begin_clip(vp, est_visible);
+                        vp_clip_open = true;
+                    }
+                    let idx = run.start;
+                    let (above, row_h) = metrics_at(idx);
+                    let lead = if run.leading_gap { gap } else { 0.0 };
+                    let item_y = run_top + lead + above;
+                    let rect = [vp[0], vp[1] + item_y - scroll, row_w, row_h];
+                    draw_item(self, idx, rect, above);
+                }
+                Some(rev) => {
+                    let progress = reveal_progress(Some(rev));
+                    if progress <= 1e-4 || run.visible_span <= 0.5 {
+                        continue;
+                    }
+                    if vp_clip_open {
+                        self.end_clip();
+                        vp_clip_open = false;
+                    }
+                    let clip_y = vp[1] + run_top - scroll;
+                    let raw_clip = [vp[0], clip_y, row_w, run.visible_span];
+                    if let Some(drawer_clip) = intersect_rects(raw_clip, vp) {
+                        self.begin_clip(drawer_clip, run.end - run.start);
+                        let suppress_hits = rev.exiting || progress < REVEAL_HIT_THRESHOLD;
+                        self.set_reveal_paint(progress, suppress_hits);
+                        let mut item_cursor = run_top + run.visible_span - run.full_span;
+                        for idx in run.start..run.end {
+                            let (above, row_h) = metrics_at(idx);
+                            let lead = if idx == run.start {
+                                if run.leading_gap {
+                                    gap
+                                } else {
+                                    0.0
+                                }
+                            } else {
+                                gap
+                            };
+                            let item_y = item_cursor + lead + above;
+                            item_cursor = item_y + row_h;
+                            let rect = [vp[0], vp[1] + item_y - scroll, row_w, row_h];
+                            draw_item(self, idx, rect, above);
+                        }
+                        self.clear_reveal_paint();
+                        self.end_clip();
+                    }
+                }
+            }
+        }
+        if vp_clip_open {
+            self.end_clip();
+        }
+    }
+
     fn window_list(&mut self, h: f32) -> DockViewportBounds {
         let model = self.model;
         let total = model.surfaces.len();
-        self.heading("OTHER WINDOWS", &total.to_string());
-        self.y += self.caption_h + 4.0;
+        let live_count = model
+            .surfaces
+            .iter()
+            .filter(|s| !s.reveal.is_some_and(|r| r.exiting))
+            .count();
+        let heading_scale = self.surfaces_heading_scale();
+        if heading_scale > 1e-4 {
+            if heading_scale < 1.0 {
+                self.set_reveal_paint(heading_scale, true);
+            }
+            self.heading("OTHER WINDOWS", &live_count.to_string());
+            if heading_scale < 1.0 {
+                self.clear_reveal_paint();
+            }
+        }
+        self.y += (self.caption_h + 4.0) * heading_scale;
         if self.quiet() {
             return self.quiet_window_list(h);
         }
-        let content_height = box_height(total, WINDOW_ROW_H);
+        let content_height = animated_list_height(
+            total,
+            ROW_GAP,
+            |_| (0.0, WINDOW_ROW_H),
+            |i| model.surfaces[i].reveal,
+        );
         let mut viewport_height = 0.0;
         if let Some(vp) = self.list_region(h, "dock:surface_list") {
             viewport_height = vp[3];
@@ -256,14 +571,22 @@ impl Painter<'_> {
             let scroll = clean_scroll_offset(model.surface_scroll_px, max_scroll);
             let has_sb = max_scroll > 0.5 && vp[2] > SCROLLBAR_GUTTER_PX + 40.0;
             let row_w = (vp[2] - if has_sb { SCROLLBAR_GUTTER_PX } else { 0.0 }).max(0.0);
-            let (first, end) = visible_index_range(total, scroll, vp[3], WINDOW_ROW_H);
-            let pitch = WINDOW_ROW_H + ROW_GAP;
-            self.begin_clip(vp, end.saturating_sub(first));
-            for i in first..end {
-                let ry = vp[1] + LIST_PAD_Y + i as f32 * pitch - scroll;
-                self.window_row([vp[0], ry, row_w, WINDOW_ROW_H], &model.surfaces[i]);
-            }
-            self.end_clip();
+            let est = total.min((vp[3] / WINDOW_ROW_H) as usize + 2);
+            self.paint_reveal_list(
+                RevealListLayout {
+                    vp,
+                    row_w,
+                    scroll,
+                    total,
+                    gap: ROW_GAP,
+                    est_visible: est,
+                },
+                |_| (0.0, WINDOW_ROW_H),
+                |i| model.surfaces[i].reveal,
+                |painter, i, rect, _| {
+                    painter.window_row(rect, &painter.model.surfaces[i]);
+                },
+            );
             if has_sb {
                 let _ = self
                     .canvas
@@ -281,15 +604,29 @@ impl Painter<'_> {
         let model = self.model;
         let total = model.hidden_terminals.len();
         if draw_top_divider {
-            self.y += 6.0;
-            self.divider();
-            self.y += 7.0;
+            let scale = self.surfaces_heading_scale();
+            self.y += 6.0 * scale;
+            if scale > 1e-4 {
+                if scale < 1.0 {
+                    self.set_reveal_paint(scale, true);
+                }
+                self.divider();
+                if scale < 1.0 {
+                    self.clear_reveal_paint();
+                }
+            }
+            self.y += 7.0 * scale;
         }
         self.groups_header();
         if self.quiet() {
             return self.quiet_group_list(h);
         }
-        let content_height = box_height(total, GROUP_ROW_H);
+        let content_height = animated_list_height(
+            total,
+            ROW_GAP,
+            |_| (0.0, GROUP_ROW_H),
+            |i| model.hidden_terminals[i].reveal,
+        );
         let mut viewport_height = 0.0;
         if let Some(vp) = self.list_region(h, "dock:hidden_list") {
             viewport_height = vp[3];
@@ -297,21 +634,29 @@ impl Painter<'_> {
             let scroll = clean_scroll_offset(model.hidden_scroll_px, max_scroll);
             let has_sb = max_scroll > 0.5 && vp[2] > SCROLLBAR_GUTTER_PX + 40.0;
             let row_w = (vp[2] - if has_sb { SCROLLBAR_GUTTER_PX } else { 0.0 }).max(0.0);
-            let (first, end) = visible_index_range(total, scroll, vp[3], GROUP_ROW_H);
-            let pitch = GROUP_ROW_H + ROW_GAP;
-            self.begin_clip(vp, end.saturating_sub(first));
-            for idx in first..end {
-                let ry = vp[1] + LIST_PAD_Y + idx as f32 * pitch - scroll;
-                let rect = [vp[0], ry, row_w, GROUP_ROW_H];
-                let entry = &model.hidden_terminals[idx];
-                if entry.machine.is_some() {
-                    self.machine_row(rect, entry);
-                } else {
-                    let hidden_only = is_hidden_only_group(&model.hidden_terminals, idx, entry);
-                    self.group_row(rect, entry, hidden_only);
-                }
-            }
-            self.end_clip();
+            let est = total.min((vp[3] / GROUP_ROW_H) as usize + 2);
+            self.paint_reveal_list(
+                RevealListLayout {
+                    vp,
+                    row_w,
+                    scroll,
+                    total,
+                    gap: ROW_GAP,
+                    est_visible: est,
+                },
+                |_| (0.0, GROUP_ROW_H),
+                |i| model.hidden_terminals[i].reveal,
+                |painter, idx, rect, _| {
+                    let entry = &painter.model.hidden_terminals[idx];
+                    if entry.machine.is_some() {
+                        painter.machine_row(rect, entry);
+                    } else {
+                        let hidden_only =
+                            is_hidden_only_group(&painter.model.hidden_terminals, idx, entry);
+                        painter.group_row(rect, entry, hidden_only);
+                    }
+                },
+            );
             if has_sb {
                 let _ = self
                     .canvas

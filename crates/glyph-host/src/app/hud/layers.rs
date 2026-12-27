@@ -126,11 +126,21 @@ impl StageApp {
         }
 
         let now = Instant::now();
+        let anim_enabled = self.live_config.anim.enabled;
+        if !anim_enabled {
+            if let Some(dock) = self.dock_for_mut(output_id) {
+                let _ = dock.snap_all_animations();
+            }
+        }
         let dock_cfg = self.dock_config_for(output_id).clone();
         let dock_active_tab = self
             .dock_for(output_id)
             .map_or(DockTab::Workspace, crate::dock::DockController::active_tab);
+        let dock_animating_before = self
+            .dock_for(output_id)
+            .is_some_and(crate::dock::DockController::is_animating);
         let dock_cache_allowed = !self.kill_arm.is_active(now)
+            && !dock_animating_before
             && dock_active_tab != DockTab::Apps
             && self.live.loaded_count() == 0;
 
@@ -138,10 +148,24 @@ impl StageApp {
             if !matches!(placed.layer, LayerZ::Top | LayerZ::Overlay) {
                 continue;
             }
+            let mut layer_rect = placed.rect;
             let dl = if hud_ids.is_some_and(|ids| ids.dock == placed.id) {
+                let (open_t, drawer_anim) = self.dock_for(output_id).map_or_else(
+                    || (if dock_cfg.collapsed { 0.0 } else { 1.0 }, false),
+                    |d| (d.drawer_open_progress(), d.is_drawer_animating()),
+                );
+                let drawer_frame = crate::dock::dock_drawer_frame(
+                    dock_cfg.side,
+                    dock_cfg.width,
+                    logical_size,
+                    placed.rect,
+                    open_t,
+                    drawer_anim && anim_enabled,
+                );
+                layer_rect = drawer_frame.rect();
                 let dock_key =
                     self.wm.outputs.get(&output_id).map(|out| {
-                        self.compute_dock_cache_key(out, output_id, &dock_cfg, placed.rect)
+                        self.compute_dock_cache_key(out, output_id, &dock_cfg, layer_rect)
                     });
                 let cached_hit = dock_cache_allowed.then_some(()).and_then(|()| {
                     let key = dock_key.as_ref()?;
@@ -159,30 +183,46 @@ impl StageApp {
                         continue;
                     };
                     let fleet_view = self.fleet.view();
-                    let dock_model =
+                    let mut dock_model =
                         self.dock_sidebar_model_with_fleet(out, output_id, &dock_cfg, &fleet_view);
-                    let (dl, scroll_bounds) = if dock_cfg.collapsed {
-                        let dl = Arc::new(build_dock_collapsed_tab(
-                            dock_cfg.side,
-                            dock_model.notice.is_some(),
-                            (placed.rect.width, placed.rect.height),
-                            &self.live_config.theme,
-                        ));
-                        (dl, glyph_ui::DockListScrollBounds::default())
-                    } else {
-                        let (dl, bounds) = build_dock_sidebar_with_bounds(
-                            &dock_model,
-                            (placed.rect.width, placed.rect.height),
-                            &self.live_config.theme,
-                        );
-                        if let Some(dock) = self.dock_for_mut(output_id) {
-                            dock.sync_scroll_bounds(bounds);
+                    let (dl, scroll_bounds) = match drawer_frame {
+                        crate::dock::DockDrawerFrame::CollapsedTab { rect, settling } => {
+                            if !settling {
+                                if let Some(dock) = self.dock_for_mut(output_id) {
+                                    let _ = dock.snap_list_animations();
+                                }
+                            }
+                            let dl = Arc::new(build_dock_collapsed_tab(
+                                dock_cfg.side,
+                                dock_model.notice.is_some(),
+                                (rect.width, rect.height),
+                                &self.live_config.theme,
+                            ));
+                            (dl, glyph_ui::DockListScrollBounds::default())
                         }
-                        (Arc::new(dl), bounds)
+                        crate::dock::DockDrawerFrame::Sidebar { rect, .. } => {
+                            if dock_active_tab == DockTab::Workspace {
+                                if let Some(dock) = self.dock_for_mut(output_id) {
+                                    dock.reconcile_list_animations(&mut dock_model, anim_enabled);
+                                }
+                            }
+                            let (dl, bounds) = build_dock_sidebar_with_bounds(
+                                &dock_model,
+                                (rect.width, rect.height),
+                                &self.live_config.theme,
+                            );
+                            if let Some(dock) = self.dock_for_mut(output_id) {
+                                dock.sync_scroll_bounds(bounds);
+                            }
+                            (Arc::new(dl), bounds)
+                        }
                     };
+                    let dock_animating_after = self
+                        .dock_for(output_id)
+                        .is_some_and(crate::dock::DockController::is_animating);
                     if let Some(out_state) = self.outputs.get_mut(&output_id) {
                         out_state.dock_scroll_bounds = scroll_bounds;
-                        out_state.cached_dock = if dock_cache_allowed {
+                        out_state.cached_dock = if dock_cache_allowed && !dock_animating_after {
                             dock_key.map(|mut key| {
                                 // Stamp post-clamp scroll offsets so shrinking a list does not
                                 // cause a redundant cache miss on the next frame.
@@ -234,7 +274,7 @@ impl StageApp {
             } else {
                 Arc::new(UiDrawList::new(placed.rect.width, placed.rect.height))
             };
-            built.push((placed.id, placed.rect, dl));
+            built.push((placed.id, layer_rect, dl));
         }
 
         self.push_overlays(output_id, logical_size, frame_snapshot, &mut built);

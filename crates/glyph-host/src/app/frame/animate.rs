@@ -172,10 +172,11 @@ impl StageApp {
             || self.screens.camera_needs_step(output_id)
             || self.empty_cue_needs_step(output_id)
             || self.overlay_scroll_animating_on(output_id)
-            || (self.output_has_expanded_dock(output_id)
-                && self
-                    .dock_for(output_id)
-                    .is_some_and(DockController::is_scroll_animating))
+            || self.dock_for(output_id).is_some_and(|dock| {
+                dock.is_drawer_animating()
+                    || (self.output_has_expanded_dock(output_id)
+                        && (dock.is_scroll_animating() || dock.is_list_animating()))
+            })
     }
 
     /// Whether any shown provider on `output_id` is currently animating (e.g. 3D Repo scene).
@@ -249,7 +250,7 @@ impl StageApp {
             let _ = self.step_empty_cue_for_output(output_id, 0.0, false);
             let _ = self.snap_open_overlay_scrolls_on(output_id);
             if let Some(dock) = self.dock_for_mut(output_id) {
-                let _ = dock.snap_scroll();
+                let _ = dock.snap_all_animations();
             }
             if let Some(out) = self.outputs.get_mut(&output_id) {
                 out.last_anim_step = None;
@@ -336,10 +337,10 @@ impl StageApp {
 
         self.step_open_overlay_scrolls_on(output_id, output_dt);
 
-        if self.output_has_expanded_dock(output_id) && output_dt > 0.0 {
+        if output_dt > 0.0 {
             if let Some(dock) = self.dock_for_mut(output_id) {
-                if dock.is_scroll_animating() {
-                    let _ = dock.step_scroll(output_dt);
+                if dock.is_animating() {
+                    let _ = dock.step_animations(output_dt);
                 }
             }
         }
@@ -444,9 +445,9 @@ impl StageApp {
                 continue;
             };
             let (moved, still_anim) = if anim_enabled {
-                dock.step_scroll(dt)
+                dock.step_animations(dt)
             } else {
-                (dock.snap_scroll(), false)
+                (dock.snap_all_animations(), false)
             };
             if moved || still_anim {
                 self.screens.mark_redraw(out_id);

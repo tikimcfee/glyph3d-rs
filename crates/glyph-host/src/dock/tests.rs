@@ -1038,3 +1038,279 @@ fn dock_config_validate_covers_all_ranged_dock_settings_in_table() {
     .validate()
     .is_err());
 }
+
+#[test]
+fn drawer_slide_glides_between_sidebar_and_collapsed_tab_with_c0_handoff_both_sides() {
+    for side in [DockSide::Left, DockSide::Right] {
+        let cfg = DockConfig {
+            side,
+            width: 260.0,
+            collapsed: false,
+            ..DockConfig::default()
+        };
+        let mut ctrl = DockController::new(cfg);
+        assert!(!ctrl.is_drawer_animating());
+        assert_eq!(ctrl.drawer_open_progress(), 1.0);
+
+        // Toggle collapse starts a critically damped glide from 1.0 -> 0.0 with zero overshoot.
+        assert!(ctrl.toggle_collapsed());
+        assert!(ctrl.is_drawer_animating());
+        let mut prev = ctrl.drawer_open_progress();
+        let mut saw_sidebar_slide = false;
+        let mut saw_tab_slide = false;
+        let placed_collapsed = Rect2D::new(
+            if side == DockSide::Left {
+                0.0
+            } else {
+                1440.0 - DOCK_COLLAPSED_TAB_SIZE.0
+            },
+            (900.0 - DOCK_COLLAPSED_TAB_SIZE.1) * 0.5,
+            DOCK_COLLAPSED_TAB_SIZE.0,
+            DOCK_COLLAPSED_TAB_SIZE.1,
+        );
+        for _ in 0..60 {
+            let (_, anim) = ctrl.step_animations(1.0 / 60.0);
+            let p = ctrl.drawer_open_progress();
+            assert!(
+                p <= prev + 1e-5,
+                "{side:?}: drawer must decrease monotonically"
+            );
+            prev = p;
+            if anim {
+                match dock_drawer_frame(side, 260.0, (1440.0, 900.0), placed_collapsed, p, true) {
+                    DockDrawerFrame::Sidebar { rect, settling } => {
+                        assert!(settling);
+                        if side == DockSide::Left {
+                            assert!(rect.x <= 0.0 && rect.x + rect.width >= 0.0);
+                        } else {
+                            assert!(rect.x >= 1440.0 - 260.0 && rect.x <= 1440.0);
+                        }
+                        saw_sidebar_slide = true;
+                    }
+                    DockDrawerFrame::CollapsedTab { rect, settling } => {
+                        assert!(settling);
+                        if side == DockSide::Left {
+                            assert!(rect.x <= 0.0 && rect.x + rect.width >= 0.0);
+                        } else {
+                            assert!(
+                                rect.x >= 1440.0 - DOCK_COLLAPSED_TAB_SIZE.0 && rect.x <= 1440.0
+                            );
+                        }
+                        saw_tab_slide = true;
+                    }
+                }
+            }
+            if !anim {
+                break;
+            }
+        }
+        assert!(
+            !ctrl.is_drawer_animating(),
+            "{side:?}: drawer must settle within 1s"
+        );
+        assert_eq!(ctrl.drawer_open_progress(), 0.0);
+        assert!(
+            saw_sidebar_slide && saw_tab_slide,
+            "{side:?}: must cross both sidebar and tab phases"
+        );
+
+        // Exact C0 continuity at DRAWER_TAB_HANDOFF (0 px visible on both sides).
+        let just_above = dock_drawer_frame(
+            side,
+            260.0,
+            (1440.0, 900.0),
+            placed_collapsed,
+            DRAWER_TAB_HANDOFF + 1e-6,
+            true,
+        );
+        let at_handoff = dock_drawer_frame(
+            side,
+            260.0,
+            (1440.0, 900.0),
+            placed_collapsed,
+            DRAWER_TAB_HANDOFF,
+            true,
+        );
+        let visible_w = |r: Rect2D| -> f32 {
+            let x0 = r.x.max(0.0);
+            let x1 = (r.x + r.width).min(1440.0);
+            (x1 - x0).max(0.0)
+        };
+        assert!(visible_w(just_above.rect()) < 0.05);
+        assert!(visible_w(at_handoff.rect()) < 0.05);
+
+        // Mid-flight reversal preserves position with zero jump.
+        assert!(!ctrl.toggle_collapsed());
+        for _ in 0..8 {
+            let _ = ctrl.step_animations(1.0 / 60.0);
+        }
+        let mid_p = ctrl.drawer_open_progress();
+        assert!(mid_p > 0.1 && mid_p < 0.9, "mid-expand progress {mid_p}");
+        assert!(ctrl.toggle_collapsed());
+        assert!((ctrl.drawer_open_progress() - mid_p).abs() < 1e-5);
+        for _ in 0..60 {
+            if !ctrl.step_animations(1.0 / 60.0).1 {
+                break;
+            }
+        }
+        assert!(!ctrl.is_drawer_animating());
+        assert_eq!(ctrl.drawer_open_progress(), 0.0);
+    }
+}
+
+#[test]
+fn list_reconciliation_retains_exiting_ghosts_groups_contiguous_runs_and_reverses_mid_flight() {
+    let mut ctrl = DockController::new(DockConfig::default());
+    let make_model = |include_children: bool, subset_t1_only: bool| {
+        let mut entries = vec![glyph_ui::DockHiddenTerminalEntry {
+            termd_id: "local".into(),
+            title: "local".into(),
+            machine: Some(!include_children),
+            ..glyph_ui::DockHiddenTerminalEntry::default()
+        }];
+        if include_children {
+            entries.push(glyph_ui::DockHiddenTerminalEntry {
+                termd_id: "default".into(),
+                title: "default".into(),
+                group: Some(false),
+                indented: true,
+                ..glyph_ui::DockHiddenTerminalEntry::default()
+            });
+            for i in 0..3 {
+                entries.push(glyph_ui::DockHiddenTerminalEntry {
+                    termd_id: format!("default/t{i}"),
+                    title: format!("t{i}"),
+                    indented: true,
+                    ..glyph_ui::DockHiddenTerminalEntry::default()
+                });
+            }
+        } else if subset_t1_only {
+            entries.push(glyph_ui::DockHiddenTerminalEntry {
+                termd_id: "default/t1".into(),
+                title: "t1".into(),
+                indented: true,
+                ..glyph_ui::DockHiddenTerminalEntry::default()
+            });
+        }
+        DockSidebarModel {
+            hidden_terminals: entries,
+            ..DockSidebarModel::default()
+        }
+    };
+
+    // Initial seed starts at rest with reveal == None (no startup pop).
+    let mut m0 = make_model(true, false);
+    ctrl.reconcile_list_animations(&mut m0, true);
+    assert!(!ctrl.is_list_animating());
+    assert!(m0.hidden_terminals.iter().all(|e| e.reveal.is_none()));
+
+    // Folding machine retains all 4 disappeared rows as one grouped exiting drawer.
+    let mut m1 = make_model(false, false);
+    ctrl.reconcile_list_animations(&mut m1, true);
+    assert!(ctrl.is_list_animating());
+    assert_eq!(m1.hidden_terminals.len(), 5);
+    assert!(m1.hidden_terminals[0].reveal.is_none());
+    let g0 = m1.hidden_terminals[1]
+        .reveal
+        .expect("exiting group header")
+        .group;
+    assert_ne!(g0, 0);
+    for row in &m1.hidden_terminals[1..] {
+        let rev = row.reveal.expect("exiting ghost");
+        assert!(rev.exiting);
+        assert_eq!(
+            rev.group, g0,
+            "contiguous disappeared run must share one drawer group"
+        );
+    }
+
+    // Step mid-way, then partially reverse ONLY t1 back to live: t1 must get a fresh group ID so
+    // it never merges with still-exiting siblings, and must preserve its mid-flight progress.
+    for _ in 0..6 {
+        let _ = ctrl.step_animations(1.0 / 60.0);
+    }
+    let mut m_mid = make_model(false, false);
+    ctrl.reconcile_list_animations(&mut m_mid, true);
+    let mid_prog = m_mid.hidden_terminals[3].reveal.unwrap().progress;
+    assert!(mid_prog > 0.05 && mid_prog < 0.95);
+
+    let mut m_rev = make_model(false, true);
+    ctrl.reconcile_list_animations(&mut m_rev, true);
+    let t1 = m_rev
+        .hidden_terminals
+        .iter()
+        .find(|e| e.termd_id == "default/t1")
+        .expect("reversed t1")
+        .reveal
+        .expect("t1 reversing");
+    assert!(!t1.exiting);
+    assert!((t1.progress - mid_prog).abs() < 1e-4);
+    assert_ne!(
+        t1.group, g0,
+        "reversed live row must not share group id with still-exiting ghosts"
+    );
+
+    // Stepping to rest prunes all exiting ghosts and clears reveal on live rows.
+    for _ in 0..60 {
+        if !ctrl.step_animations(1.0 / 60.0).1 {
+            break;
+        }
+    }
+    let mut m_done = make_model(false, true);
+    ctrl.reconcile_list_animations(&mut m_done, true);
+    assert!(!ctrl.is_list_animating());
+    assert_eq!(m_done.hidden_terminals.len(), 2);
+    assert!(m_done.hidden_terminals.iter().all(|e| e.reveal.is_none()));
+}
+
+#[test]
+fn list_reconciliation_animates_individual_surface_card_enter_and_exit_and_snaps_on_sort_or_tab() {
+    let mut ctrl = DockController::new(DockConfig::default());
+    let win = |id: u64| DockSurfaceEntry {
+        window_id: id,
+        workspace_id: 1,
+        workspace_name: "1".into(),
+        on_active_workspace: true,
+        title: format!("win-{id}"),
+        kind_badge: "REPO".into(),
+        ..DockSurfaceEntry::default()
+    };
+
+    let mut m0 = DockSidebarModel {
+        surfaces: vec![win(1)],
+        ..DockSidebarModel::default()
+    };
+    ctrl.reconcile_list_animations(&mut m0, true);
+    assert!(!ctrl.is_list_animating());
+
+    // Adding card 2 starts it entering at 0.0.
+    let mut m_add = DockSidebarModel {
+        surfaces: vec![win(1), win(2)],
+        ..DockSidebarModel::default()
+    };
+    ctrl.reconcile_list_animations(&mut m_add, true);
+    assert!(ctrl.is_list_animating());
+    assert!(m_add.surfaces[0].reveal.is_none());
+    let r2 = m_add.surfaces[1].reveal.expect("entering card 2");
+    assert!(!r2.exiting && r2.progress == 0.0);
+
+    for _ in 0..60 {
+        if !ctrl.step_animations(1.0 / 60.0).1 {
+            break;
+        }
+    }
+    assert!(!ctrl.is_list_animating());
+
+    // Closing card 1 retains it as an exiting ghost until settled; tab switch snaps immediately.
+    let mut m_close = DockSidebarModel {
+        surfaces: vec![win(2)],
+        ..DockSidebarModel::default()
+    };
+    ctrl.reconcile_list_animations(&mut m_close, true);
+    assert!(ctrl.is_list_animating());
+    assert_eq!(m_close.surfaces.len(), 2);
+    assert!(m_close.surfaces[0].reveal.expect("exiting card 1").exiting);
+
+    ctrl.set_active_tab(DockTab::Apps);
+    assert!(!ctrl.is_list_animating());
+}

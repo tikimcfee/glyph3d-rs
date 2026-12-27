@@ -763,3 +763,303 @@ fn dock_tree_populates_structured_agent_metadata_for_cards_and_quiet_rows() {
     assert_eq!(agent.harness, "claude");
     assert_eq!(agent.state, DockAgentState::Running);
 }
+
+#[test]
+fn stage_app_dock_collapse_slides_drawer_emits_single_relayout_and_settles_to_zero_hz_idle() {
+    use crate::input::HostKeyCommand;
+
+    let dir = private_dir("dock-drawer-slide");
+    let mut app = test_app(&dir.0);
+    app.live_config.anim.enabled = true;
+    let out_id = *app.wm.outputs.keys().next().expect("output");
+    let ws_id = app.wm.outputs[&out_id].active_workspace;
+    app.install_output_hud_layers(out_id);
+    app.screens.register_test_output(out_id, (1440, 900));
+    let s1 = app.alloc_surface_id();
+    let _w1 = app
+        .wm
+        .open_window(glyph_wm::WindowSpec {
+            surface: s1,
+            title: "editor".to_owned(),
+            app_id: "repo".to_owned(),
+            constraints: glyph_wm::SizeConstraints::default(),
+            initial_depth: 0.0,
+            takes_key_focus: true,
+            workspace: Some(ws_id),
+        })
+        .expect("tiled window");
+    // Settle any initial window/camera spawn animation so Frame 0 starts truly at 0 Hz idle.
+    for _ in 0..80 {
+        if !app.step_animations(1.0 / 60.0) {
+            break;
+        }
+    }
+    let dock_id = app.outputs[&out_id].hud.dock;
+
+    let dock_entry = |app: &mut StageApp| {
+        app.build_hud_for_output(out_id, None)
+            .into_iter()
+            .find(|(id, _, _)| *id == dock_id)
+            .expect("dock HUD entry")
+    };
+
+    // Initial resting build: expanded on left at x=0, cached, 0 Hz idle.
+    let (_, r0, dl0) = dock_entry(&mut app);
+    assert_eq!(r0.x, 0.0);
+    assert!(r0.width >= 180.0);
+    assert!(!app.output_has_pending_animation(out_id, std::time::Instant::now()));
+    assert!(Arc::ptr_eq(&dl0, &dock_entry(&mut app).2));
+
+    // ToggleDock collapses: WM exclusive_zone snaps to 0 immediately on Frame 0 (single layout
+    // transition), while the visual drawer glides smoothly off the left edge and settles to idle.
+    let out_w = app.wm.outputs[&out_id].logical_size.0;
+    app.dispatch_host_key_command(None, out_id, HostKeyCommand::ToggleDock);
+    assert!(app.dock_config_for(out_id).collapsed);
+    assert_eq!(app.wm.working_area(out_id).x, 0.0);
+    assert_eq!(app.wm.working_area(out_id).width, out_w);
+    assert!(app.output_has_pending_animation(out_id, std::time::Instant::now()));
+
+    let mut saw_sliding_off_left = false;
+    for _ in 0..80 {
+        let still = app.step_animations(1.0 / 60.0);
+        let (_, r, _) = dock_entry(&mut app);
+        if r.x < -1.0 {
+            saw_sliding_off_left = true;
+        }
+        // Working area never jitters during the drawer slide.
+        assert_eq!(app.wm.working_area(out_id).width, out_w);
+        if !still {
+            break;
+        }
+    }
+    assert!(
+        saw_sliding_off_left,
+        "drawer must slide smoothly off left edge"
+    );
+    assert!(!app.output_has_pending_animation(out_id, std::time::Instant::now()));
+    let (_, r_collapsed, dl_c1) = dock_entry(&mut app);
+    assert_eq!(r_collapsed.x, 0.0);
+    assert_eq!(r_collapsed.width, glyph_ui::DOCK_COLLAPSED_TAB_SIZE.0);
+    assert!(
+        Arc::ptr_eq(&dl_c1, &dock_entry(&mut app).2),
+        "settled collapsed tab hits cache"
+    );
+
+    // Expanding back slides smoothly in from the left and settles cleanly to cache.
+    app.dispatch_host_key_command(None, out_id, HostKeyCommand::ToggleDock);
+    assert!(!app.dock_config_for(out_id).collapsed);
+    assert!(app.output_has_pending_animation(out_id, std::time::Instant::now()));
+    for _ in 0..80 {
+        if !app.step_animations(1.0 / 60.0) {
+            break;
+        }
+    }
+    assert!(!app.output_has_pending_animation(out_id, std::time::Instant::now()));
+    let (_, r_expanded, dl_e1) = dock_entry(&mut app);
+    assert_eq!(r_expanded.x, 0.0);
+    assert!(r_expanded.width >= 180.0);
+    assert!(Arc::ptr_eq(&dl_e1, &dock_entry(&mut app).2));
+
+    // With anim.enabled = false, ToggleDock snaps immediately on Frame 0 with zero animation.
+    app.live_config.anim.enabled = false;
+    app.dispatch_host_key_command(None, out_id, HostKeyCommand::ToggleDock);
+    let (_, r_snap, _) = dock_entry(&mut app);
+    assert_eq!(r_snap.width, glyph_ui::DOCK_COLLAPSED_TAB_SIZE.0);
+    assert!(!app.output_has_pending_animation(out_id, std::time::Instant::now()));
+}
+
+#[test]
+fn stage_app_machine_fold_and_hidden_toggle_animate_smoothly_and_return_to_cached_idle() {
+    let dir = private_dir("dock-list-anim");
+    let mut app = test_app(&dir.0);
+    app.live_config.anim.enabled = true;
+    let out_id = *app.wm.outputs.keys().next().expect("output");
+    app.install_output_hud_layers(out_id);
+    app.screens.register_test_output(out_id, (1440, 900));
+    // Settle the empty-viewport fade cue so Frame 0 starts truly at 0 Hz idle.
+    for _ in 0..80 {
+        if !app.step_animations(1.0 / 60.0) {
+            break;
+        }
+    }
+    let local = Target::namespace("control-test");
+    app.terms.set_snapshot_for_test(Snapshot {
+        version: 1,
+        namespaces: [(
+            local,
+            NsState::Live(vec![fake_term("shell-a"), fake_term("shell-b")]),
+        )]
+        .into_iter()
+        .collect(),
+    });
+    let dock_id = app.outputs[&out_id].hud.dock;
+    let dock_dl = |app: &mut StageApp| {
+        app.build_hud_for_output(out_id, None)
+            .into_iter()
+            .find(|(id, _, _)| *id == dock_id)
+            .expect("dock")
+            .2
+    };
+
+    // Frame 0 at rest (Hidden OFF): cached and idle.
+    let dl0 = dock_dl(&mut app);
+    let h0 = app.outputs[&out_id]
+        .dock_scroll_bounds
+        .hidden_terminals
+        .content_height;
+    assert!(!app.output_has_pending_animation(out_id, std::time::Instant::now()));
+    assert!(Arc::ptr_eq(&dl0, &dock_dl(&mut app)));
+
+    // Toggle Hidden ON: 2 cards smoothly expand GROUPS content height monotonically to rest.
+    let mut cfg = app.dock_config_for(out_id).clone();
+    cfg.show_hidden_terminals = true;
+    app.dock_for_mut(out_id).unwrap().set_config(cfg);
+    let _ = dock_dl(&mut app);
+    assert!(app.dock_for(out_id).unwrap().is_list_animating());
+    assert!(app.output_has_pending_animation(out_id, std::time::Instant::now()));
+
+    let mut heights = Vec::new();
+    for _ in 0..80 {
+        let still = app.step_animations(1.0 / 60.0);
+        let _ = dock_dl(&mut app);
+        heights.push(
+            app.outputs[&out_id]
+                .dock_scroll_bounds
+                .hidden_terminals
+                .content_height,
+        );
+        if !still {
+            break;
+        }
+    }
+    assert!(!app.output_has_pending_animation(out_id, std::time::Instant::now()));
+    let h_open = *heights.last().unwrap();
+    assert!(
+        h_open > h0 + 80.0,
+        "revealed 2 cards must grow height ({h0} -> {h_open})"
+    );
+    assert!(
+        heights.iter().any(|&h| h > h0 + 10.0 && h < h_open - 10.0),
+        "must emit smooth intermediate heights during reveal"
+    );
+    let dl_open_1 = dock_dl(&mut app);
+    assert!(
+        Arc::ptr_eq(&dl_open_1, &dock_dl(&mut app)),
+        "settled expanded list must hit cache"
+    );
+
+    // Fold the local machine: children collapse smoothly as exiting ghosts back to header-only height.
+    let local_host = app
+        .dock_sidebar_model(
+            &app.wm.outputs[&out_id].clone(),
+            out_id,
+            &app.dock_config_for(out_id).clone(),
+        )
+        .hidden_terminals
+        .iter()
+        .find(|e| e.machine.is_some() && e.is_local)
+        .expect("local machine header")
+        .termd_id
+        .clone();
+    app.dock_for_mut(out_id)
+        .unwrap()
+        .toggle_machine_collapsed(&local_host);
+    let _ = dock_dl(&mut app);
+    assert!(app.dock_for(out_id).unwrap().is_list_animating());
+    let mut collapse_heights = Vec::new();
+    for _ in 0..80 {
+        let still = app.step_animations(1.0 / 60.0);
+        let _ = dock_dl(&mut app);
+        collapse_heights.push(
+            app.outputs[&out_id]
+                .dock_scroll_bounds
+                .hidden_terminals
+                .content_height,
+        );
+        if !still {
+            break;
+        }
+    }
+    assert!(!app.output_has_pending_animation(out_id, std::time::Instant::now()));
+    let h_folded = *collapse_heights.last().unwrap();
+    assert!(
+        h_folded < h0,
+        "folded machine must shrink below group+machine height"
+    );
+    assert!(
+        collapse_heights
+            .iter()
+            .any(|&h| h > h_folded + 10.0 && h < h_open - 10.0),
+        "must emit smooth intermediate heights during fold"
+    );
+    let dl_folded_1 = dock_dl(&mut app);
+    assert!(
+        Arc::ptr_eq(&dl_folded_1, &dock_dl(&mut app)),
+        "settled folded list must hit cache"
+    );
+}
+
+#[test]
+fn stage_app_closing_surface_card_collapses_smoothly_and_anim_disabled_snaps_mid_flight() {
+    let dir = private_dir("dock-surface-anim");
+    let mut app = test_app(&dir.0);
+    app.live_config.anim.enabled = true;
+    let out_id = *app.wm.outputs.keys().next().expect("output");
+    let ws_id = app.wm.outputs[&out_id].active_workspace;
+    app.install_output_hud_layers(out_id);
+    app.screens.register_test_output(out_id, (1440, 900));
+
+    let s1 = app.alloc_surface_id();
+    let s2 = app.alloc_surface_id();
+    let make_spec = |surface, title: &str| glyph_wm::WindowSpec {
+        surface,
+        title: title.to_owned(),
+        app_id: "repo".to_owned(),
+        constraints: glyph_wm::SizeConstraints::default(),
+        initial_depth: 0.0,
+        takes_key_focus: true,
+        workspace: Some(ws_id),
+    };
+    let w1 = app
+        .wm
+        .open_window(make_spec(s1, "repo-a"))
+        .expect("window 1");
+    let _w2 = app
+        .wm
+        .open_window(make_spec(s2, "repo-b"))
+        .expect("window 2");
+    let _ = app.build_hud_for_output(out_id, None);
+    let h_two = app.outputs[&out_id]
+        .dock_scroll_bounds
+        .open_surfaces
+        .content_height;
+    assert!(!app.dock_for(out_id).unwrap().is_list_animating());
+
+    // Closing w1 starts an exiting ghost collapse in OTHER WINDOWS.
+    app.wm.dispatch(WmAction::CloseWindow(w1));
+    let _ = app.build_hud_for_output(out_id, None);
+    assert!(app.dock_for(out_id).unwrap().is_list_animating());
+    for _ in 0..4 {
+        let _ = app.step_animations(1.0 / 60.0);
+        let _ = app.build_hud_for_output(out_id, None);
+    }
+    let h_mid = app.outputs[&out_id]
+        .dock_scroll_bounds
+        .open_surfaces
+        .content_height;
+    assert!(
+        h_mid < h_two - 2.0,
+        "closing surface card must shrink OTHER WINDOWS ({h_mid} vs {h_two})"
+    );
+    assert!(app.dock_for(out_id).unwrap().is_list_animating());
+
+    // Disabling anim mid-flight snaps immediately on the next build.
+    app.live_config.anim.enabled = false;
+    let _ = app.build_hud_for_output(out_id, None);
+    assert!(!app.dock_for(out_id).unwrap().is_list_animating());
+    let h_one = app.outputs[&out_id]
+        .dock_scroll_bounds
+        .open_surfaces
+        .content_height;
+    assert!(h_one < h_mid);
+}

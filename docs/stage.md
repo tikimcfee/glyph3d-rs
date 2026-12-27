@@ -518,7 +518,12 @@ and hover-revealed `×`), and can be collapsed or switched live to `two-line` (t
 (one line with a state dot), or `classic` (boxed one-line rows with status pills). The style is
 persisted in `stage.json` under `dock.row_style`, editable in Settings (Behavior & Dock), and
 cycled in one click via the `GROUPS` header toggle (`dock:cycle_row_style`); the gallery's
-`dock-workspace` and `dock-workspace-hover` scenes render each style with `--dock-rows`. The
+`dock-workspace` and `dock-workspace-hover` scenes render each style with `--dock-rows`. When
+`anim.enabled` is true, collapsing/expanding the dock (`Mod+B`, `dock:toggle_collapse`) slides the
+drawer off/onto its edge via a `glyph-motion` `GLIDE` spring with a continuous pull-tab handoff
+(keeping a single Frame-0 workspace relayout), while folding/unfolding `GROUPS` machines/groups,
+toggling `Hidden`, and opening/closing individual cards animate via `SETTLE` clipped-drawer reveals
+(settling cleanly back to cached 0 Hz idle and snapping immediately when `anim.enabled` is false). The
 Command Palette (`Mod+K` / `Mod+Space`) renders as the P1 Omnibus card (580 px dynamic height
 with soft SDF drop shadow via `UiShadow` / `SHAPE_MODE_SHADOW`, taller 44 px query row,
 interactive scope chips `All / Recent / @ Fleet / Layout / # View / / Repos / > Run` cycled via

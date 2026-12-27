@@ -425,7 +425,7 @@ impl StageApp {
                 }
                 if self
                     .dock_for_mut(out_id)
-                    .is_some_and(crate::dock::DockController::snap_scroll)
+                    .is_some_and(crate::dock::DockController::snap_all_animations)
                 {
                     let _ = self.screens.mark_redraw_at(out_id, now);
                 }

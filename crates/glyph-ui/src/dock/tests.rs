@@ -48,6 +48,7 @@ fn sample_model(side: DockSide) -> DockSidebarModel {
                 inactive_tab: false,
                 status_badge: Some(("RUN".into(), [0.2, 0.8, 0.5, 1.0])),
                 kill_armed_progress: 0.0,
+                reveal: None,
             },
             DockSurfaceEntry {
                 window_id: 11,
@@ -62,6 +63,7 @@ fn sample_model(side: DockSide) -> DockSidebarModel {
                 inactive_tab: true,
                 status_badge: None,
                 kill_armed_progress: 0.0,
+                reveal: None,
             },
             DockSurfaceEntry {
                 window_id: 12,
@@ -76,6 +78,7 @@ fn sample_model(side: DockSide) -> DockSidebarModel {
                 inactive_tab: false,
                 status_badge: None,
                 kill_armed_progress: 0.0,
+                reveal: None,
             },
         ],
         surface_scroll_px: 0.0,
@@ -200,6 +203,7 @@ fn dock_sidebar_scroll_slicing_keeps_visible_window_in_bounds() {
             inactive_tab: false,
             status_badge: None,
             kill_armed_progress: 0.0,
+            reveal: None,
         })
         .collect();
     model.surface_scroll_px = 99999.0; // Overshoot must clamp cleanly to bottom.
@@ -1355,4 +1359,267 @@ fn remote_online_machine_row_exposes_desk_virt_and_spawn_buttons_without_overlap
         .find(|h| h.id == "dock:spawn_host:remote-box")
         .expect("narrow dock should keep +");
     assert!(n_desk.rect[0] + n_desk.rect[2] < n_plus.rect[0]);
+}
+
+#[test]
+fn clipped_drawer_reveal_interpolates_height_alpha_and_suppresses_exiting_hits_across_styles() {
+    use super::DockRowReveal;
+
+    let theme = ThemeTokens::dark();
+    let make_entries = |reveal: Option<DockRowReveal>, include_children: bool| {
+        let mut out = vec![
+            DockHiddenTerminalEntry {
+                termd_id: "local-box".into(),
+                title: "local-box".into(),
+                subtitle: "local".into(),
+                open: true,
+                machine: Some(false),
+                is_local: true,
+                ..DockHiddenTerminalEntry::default()
+            },
+            DockHiddenTerminalEntry {
+                termd_id: "default".into(),
+                title: "default".into(),
+                subtitle: "3".into(),
+                open: true,
+                group: Some(false),
+                indented: true,
+                ..DockHiddenTerminalEntry::default()
+            },
+        ];
+        if include_children {
+            for i in 0..3 {
+                out.push(DockHiddenTerminalEntry {
+                    termd_id: format!("default/term-{i}"),
+                    title: format!("term-{i}"),
+                    subtitle: "~/dev".into(),
+                    open: false,
+                    indented: true,
+                    reveal,
+                    ..DockHiddenTerminalEntry::default()
+                });
+            }
+        }
+        out.push(DockHiddenTerminalEntry {
+            termd_id: "peer-box".into(),
+            title: "peer-box".into(),
+            open: true,
+            machine: Some(true),
+            ..DockHiddenTerminalEntry::default()
+        });
+        out
+    };
+
+    for style in [
+        DockRowStyle::Cards,
+        DockRowStyle::TwoLine,
+        DockRowStyle::Compact,
+        DockRowStyle::Classic,
+    ] {
+        let mut model_full = sample_model(DockSide::Left);
+        model_full.notice = None;
+        model_full.surfaces.clear();
+        model_full.row_style = style;
+        model_full.hidden_terminals = make_entries(None, true);
+        let (dl_full, b_full) = build_dock_sidebar_with_bounds(&model_full, (260.0, 900.0), &theme);
+        validate_draw_list(&dl_full).expect("resting dock valid");
+
+        let mut model_folded = model_full.clone();
+        model_folded.hidden_terminals = make_entries(None, false);
+        let (dl_folded, b_folded) =
+            build_dock_sidebar_with_bounds(&model_folded, (260.0, 900.0), &theme);
+
+        let peer_y = |dl: &UiDrawList| {
+            dl.hit_boxes
+                .iter()
+                .find(|h| h.id == "dock:machine:peer-box")
+                .expect("peer-box header")
+                .rect[1]
+        };
+        let y_full = peer_y(&dl_full);
+        let y_folded = peer_y(&dl_folded);
+        assert!(
+            y_full > y_folded + 60.0,
+            "{style:?}: children must occupy height"
+        );
+
+        // progress = 1.0 matches resting layout identically.
+        let mut model_one = model_full.clone();
+        model_one.hidden_terminals = make_entries(
+            Some(DockRowReveal {
+                progress: 1.0,
+                group: 7,
+                exiting: false,
+            }),
+            true,
+        );
+        let (dl_one, b_one) = build_dock_sidebar_with_bounds(&model_one, (260.0, 900.0), &theme);
+        assert!(
+            (b_one.hidden_terminals.content_height - b_full.hidden_terminals.content_height).abs()
+                < 0.01
+        );
+        assert!((peer_y(&dl_one) - y_full).abs() < 0.01);
+
+        // progress = 0.0 matches folded layout with zero leftover gap.
+        let mut model_zero = model_full.clone();
+        model_zero.hidden_terminals = make_entries(
+            Some(DockRowReveal {
+                progress: 0.0,
+                group: 7,
+                exiting: true,
+            }),
+            true,
+        );
+        let (dl_zero, b_zero) = build_dock_sidebar_with_bounds(&model_zero, (260.0, 900.0), &theme);
+        validate_draw_list(&dl_zero).expect("progress=0 dock valid");
+        assert!(
+            (b_zero.hidden_terminals.content_height - b_folded.hidden_terminals.content_height)
+                .abs()
+                < 0.01,
+            "{style:?}: zero reveal must leave 0 px gap ({} vs {})",
+            b_zero.hidden_terminals.content_height,
+            b_folded.hidden_terminals.content_height
+        );
+        assert!((peer_y(&dl_zero) - y_folded).abs() < 0.01);
+
+        // progress = 0.5 (exiting): sibling sits halfway, dedicated drawer clip preserves full card
+        // height (no squishing), alpha is faded, and exiting child hit boxes are suppressed.
+        let mut model_half = model_full.clone();
+        model_half.hidden_terminals = make_entries(
+            Some(DockRowReveal {
+                progress: 0.5,
+                group: 7,
+                exiting: true,
+            }),
+            true,
+        );
+        let (dl_half, b_half) = build_dock_sidebar_with_bounds(&model_half, (260.0, 900.0), &theme);
+        validate_draw_list(&dl_half).expect("progress=0.5 dock valid");
+        let expected_mid_h = (b_full.hidden_terminals.content_height
+            + b_folded.hidden_terminals.content_height)
+            * 0.5;
+        assert!((b_half.hidden_terminals.content_height - expected_mid_h).abs() < 0.05);
+        assert!((peer_y(&dl_half) - (y_full + y_folded) * 0.5).abs() < 0.05);
+        assert!(
+            dl_half.clips.len() >= 3,
+            "{style:?}: expected separate clipped drawer region between headers"
+        );
+        let drawer_clip = &dl_half.clips[1];
+        assert!(
+            drawer_clip.texts.iter().all(|t| t.color[3] <= 0.55),
+            "{style:?}: text inside half-revealed drawer must fade alpha"
+        );
+        if style == DockRowStyle::Cards {
+            let max_card_h = drawer_clip
+                .rects
+                .iter()
+                .map(|r| r.rect[3])
+                .fold(0.0_f32, f32::max);
+            assert!(
+                (max_card_h - 48.0).abs() < 0.01,
+                "cards inside clipped drawer must keep full 48 px height (got {max_card_h})"
+            );
+        }
+        assert!(
+            !dl_half
+                .hit_boxes
+                .iter()
+                .any(|h| h.id.starts_with("dock:attach:default/")),
+            "{style:?}: exiting drawer rows must suppress click hit boxes"
+        );
+
+        // progress = 0.6 (entering, !exiting): child hit boxes are active and clipped inside drawer.
+        let mut model_enter = model_full.clone();
+        model_enter.hidden_terminals = make_entries(
+            Some(DockRowReveal {
+                progress: 0.6,
+                group: 7,
+                exiting: false,
+            }),
+            true,
+        );
+        let (dl_enter, _) = build_dock_sidebar_with_bounds(&model_enter, (260.0, 900.0), &theme);
+        validate_draw_list(&dl_enter).expect("entering dock valid");
+        assert!(
+            dl_enter
+                .hit_boxes
+                .iter()
+                .any(|h| h.id.starts_with("dock:attach:default/")),
+            "{style:?}: entering rows above hit threshold must accept clicks"
+        );
+    }
+}
+
+#[test]
+fn single_surface_exiting_collapses_other_windows_and_top_row_leaves_zero_gap() {
+    use super::DockRowReveal;
+
+    let theme = ThemeTokens::dark();
+    let mut model = sample_model(DockSide::Left);
+    model.notice = None;
+    model.hidden_terminals = group_rows("g", 1);
+
+    // 1. First surface collapsing to 0.0 moves second surface cleanly to the top (zero dangling gap).
+    let mut two = model.clone();
+    two.surfaces.truncate(2);
+    let mut one_rest = two.clone();
+    one_rest.surfaces.remove(0);
+    let (dl_one, b_one) = build_dock_sidebar_with_bounds(&one_rest, (260.0, 900.0), &theme);
+    let y_second_rest = dl_one
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:win:11")
+        .expect("win 11 at rest")
+        .rect[1];
+
+    two.surfaces[0].reveal = Some(DockRowReveal {
+        progress: 0.0,
+        group: 1,
+        exiting: true,
+    });
+    let (dl_zero, b_zero) = build_dock_sidebar_with_bounds(&two, (260.0, 900.0), &theme);
+    validate_draw_list(&dl_zero).expect("top exiting row valid");
+    let y_second_anim = dl_zero
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "dock:win:11")
+        .expect("win 11 after top collapse")
+        .rect[1];
+    assert!((y_second_anim - y_second_rest).abs() < 0.01);
+    assert!(
+        (b_zero.open_surfaces.content_height - b_one.open_surfaces.content_height).abs() < 0.01
+    );
+
+    // 2. Last remaining surface exiting shrinks OTHER WINDOWS heading & list smoothly toward 0.
+    let mut last_full = model.clone();
+    last_full.surfaces.truncate(1);
+    let (dl_full, _) = build_dock_sidebar_with_bounds(&last_full, (260.0, 900.0), &theme);
+    let mut last_empty = model.clone();
+    last_empty.surfaces.clear();
+    let (dl_empty, _) = build_dock_sidebar_with_bounds(&last_empty, (260.0, 900.0), &theme);
+
+    let groups_y = |dl: &UiDrawList| {
+        dl.hit_boxes
+            .iter()
+            .find(|h| h.id == "dock:group:g")
+            .expect("group g")
+            .rect[1]
+    };
+    let mut last_half = last_full.clone();
+    last_half.surfaces[0].reveal = Some(DockRowReveal {
+        progress: 0.5,
+        group: 2,
+        exiting: true,
+    });
+    let (dl_half, b_half) = build_dock_sidebar_with_bounds(&last_half, (260.0, 900.0), &theme);
+    validate_draw_list(&dl_half).expect("last exiting surface valid");
+    assert!(b_half.open_surfaces.content_height > 0.0);
+    assert!(
+        groups_y(&dl_half) > groups_y(&dl_empty) && groups_y(&dl_half) < groups_y(&dl_full),
+        "GROUPS must glide upward as last OTHER WINDOWS card collapses"
+    );
+    assert!(
+        dl_half.texts.iter().any(|t| t.text == "0"),
+        "OTHER WINDOWS count badge drops immediately to live_count=0 while exiting"
+    );
 }
