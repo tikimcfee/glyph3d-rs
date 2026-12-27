@@ -459,7 +459,8 @@ steps (`input`, `control`, `wait_still`, `expect` on elements, layers, labels an
   into it.
 - **Waits.** `wait_still` and `expect` read `elements` and `tree`, which are the last frame's:
   still is two equal looks with no frame pending, and an expectation counts once the pending
-  frame is drawn.
+  frame is drawn. Where a frame stays pending (an output that is not drawn, something animating
+  for ever) four agreeing looks do, and the step's line in the report says `frame_pending`.
 - **Teardown.** It stops what it started (Stage by PID, the terminal daemon of its own
   directory, the fake bus) and removes the directory, after a pass, a failure, a panic, the
   deadline or a signal (a signal skips the last readings). If the daemon cannot be stopped the

@@ -49,7 +49,8 @@
 //! Stage answered (for a pointer event: the point and the element that was hit), the pictures,
 //! Stage's own memory figures, and what the teardown stopped. `<out>/stage.log` is the Stage's
 //! output. Waits read `stagectl elements` and `tree`, which are the last frame's: "still" is
-//! two equal looks with no frame pending.
+//! two equal looks with no frame pending (or four equal looks where a frame stays pending,
+//! which the step's line in the report then says).
 //!
 //! **Teardown.** The run ends by stopping the Stage it started (by PID), stopping the terminal
 //! daemon of its own directory if one is up, and removing the directory, whether the script
@@ -677,17 +678,29 @@ mod drive {
             .is_some_and(|outs| outs.iter().any(|o| o["frame_pending"] == true))
     }
 
+    /// How many looks running must agree before a wait stops minding a frame that stays
+    /// pending (an output that is not being drawn, or something animating for ever).
+    const LOOKS_WITHOUT_A_FRAME: u32 = 4;
+
     fn wait_still(stage: &mut PrivateStage, timeout_ms: u64) -> Result<Value, String> {
         let until = Instant::now() + Duration::from_millis(timeout_ms);
         let mut looks = 1_u32;
+        let mut same_in_a_row = 1_u32;
         let (mut last_elements, _, mut last_poses) = look(stage)?;
         loop {
             stage.pause(until, "Stage to stand still")?;
             let (elements, _, poses) = look(stage)?;
             looks += 1;
-            // Two equal looks, and the table they read is of the state as it is.
-            if elements == last_elements && poses == last_poses && !frame_pending(&elements) {
-                return Ok(json!({ "looks": looks }));
+            let pending = frame_pending(&elements);
+            if elements == last_elements && poses == last_poses {
+                same_in_a_row += 1;
+                // Two equal looks at a table that is of the state as it is; or, where the
+                // frame that would make it so does not come, a table that has stopped moving.
+                if !pending || same_in_a_row >= LOOKS_WITHOUT_A_FRAME {
+                    return Ok(json!({ "looks": looks, "frame_pending": pending }));
+                }
+            } else {
+                same_in_a_row = 1;
             }
             last_elements = elements;
             last_poses = poses;
@@ -705,11 +718,12 @@ mod drive {
             // The table is the last frame's. With a frame pending it may be of the state
             // before the step that is being checked, so the conditions count once that frame
             // is drawn, or, on a Stage that always has one pending (something animating), once
-            // they have held three looks running.
+            // they have held `LOOKS_WITHOUT_A_FRAME` looks running.
             if unmet.is_empty() {
                 met_in_a_row += 1;
-                if !frame_pending(&elements) || met_in_a_row >= 3 {
-                    return Ok(json!({ "looks": looks }));
+                let pending = frame_pending(&elements);
+                if !pending || met_in_a_row >= LOOKS_WITHOUT_A_FRAME {
+                    return Ok(json!({ "looks": looks, "frame_pending": pending }));
                 }
                 unmet.push("a frame was still to be drawn".to_owned());
             } else {
