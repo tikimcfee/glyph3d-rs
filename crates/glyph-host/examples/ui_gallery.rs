@@ -28,7 +28,7 @@
 //!
 //! `--no-render` writes the manifest alone and never touches a GPU. A render makes a device:
 //! on a host that shares its GPU, go through `cargo glyph gpu-run`.
-//! Exit status: 0 done, 1 a failure (a blank or unwritable picture), 2 usage.
+//! Exit status: 0 done, 1 a failure (no GPU adapter, a blank or unwritable picture), 2 usage.
 
 #[path = "ui_gallery/manifest.rs"]
 mod manifest;
@@ -295,7 +295,14 @@ struct Renderer {
 
 impl Renderer {
     fn new(family: &str, weight: f32) -> Result<Self, String> {
-        let gpu = pollster::block_on(glyph_gpu::gpu::init(None));
+        // `init` panics when there is no adapter or no device (it has nothing to fall back
+        // to). Here that is a run that cannot draw, which ends with a message and a status.
+        let gpu = std::panic::catch_unwind(|| pollster::block_on(glyph_gpu::gpu::init(None)))
+            .map_err(|_| {
+                "no GPU adapter or device to draw with (see the message above); \
+                 --no-render writes the manifest alone"
+                    .to_owned()
+            })?;
         let mut compositor = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
         if !compositor.has_font() {
             return Err("the bundled fonts did not load: there would be no text".to_owned());
