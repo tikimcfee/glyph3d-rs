@@ -965,6 +965,150 @@ fn the_perf_hud_takes_a_press_on_its_card_and_passes_one_beside_it() {
 }
 
 #[test]
+fn the_host_checks_an_event_itself_whatever_the_client_did() {
+    let (_dir, mut app, out) = injecting_app("inject-host-validate");
+    // A client that skips `stagectl`'s checks sends these as they are.
+    let click = |count: u8| InputEvent::Click {
+        x: Some(10.0),
+        y: Some(10.0),
+        id: None,
+        button: InputButton::Left,
+        count,
+    };
+    let scroll = |dx: f32, dy: f32| InputEvent::Scroll {
+        x: Some(10.0),
+        y: Some(10.0),
+        id: None,
+        dx,
+        dy,
+        unit: ScrollUnit::Lines,
+    };
+    let key = |mods: u8| InputEvent::Key {
+        key: "Mod+K".to_owned(),
+        mods,
+        action: KeyAction::Tap,
+    };
+    let bad = [
+        (click(0), "count must be"),
+        (click(200), "count must be"),
+        (scroll(f32::NAN, 0.0), "finite"),
+        (scroll(0.0, f32::INFINITY), "finite"),
+        (InputEvent::move_to(f32::NAN, 1.0), "finite"),
+        (key(0x80), "unknown bits"),
+        (InputEvent::text(""), "must not be empty"),
+        (
+            InputEvent::text("x".repeat(glyph_port::MAX_INPUT_TEXT_BYTES + 1)),
+            "over the limit",
+        ),
+        (
+            InputEvent::PointerMove {
+                x: None,
+                y: None,
+                id: None,
+            },
+            "give a point",
+        ),
+        (
+            InputEvent::Click {
+                x: Some(1.0),
+                y: Some(1.0),
+                id: Some("dock:tab:apps".to_owned()),
+                button: InputButton::Left,
+                count: 1,
+            },
+            "not both",
+        ),
+    ];
+    for (event, why) in bad {
+        let kind = event.kind();
+        let err = input(&mut app, event).expect_err(kind);
+        assert!(err.contains(why), "{kind}: {err}");
+    }
+    // Nothing of any of them arrived.
+    assert_eq!(app.pointer_position(out), None);
+    assert!(!app.left_mouse_down);
+    assert!(!app.palette_open_on(out));
+    assert_eq!(app.modifiers.modifiers(), Modifiers::default());
+    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Workspace);
+}
+
+#[test]
+fn cards_stay_out_of_the_table_the_pointer_router_reads_whoever_writes_it() {
+    let (_dir, mut app, out) = injecting_app("inject-hit-table-filter");
+    cover_the_dock_tabs(&mut app, true);
+    let (resp, _) = send(
+        &mut app,
+        ControlCommand::SetDebugOverlay {
+            flags: glyph_port::DebugOverlayFlags {
+                perf_hud: true,
+                ..glyph_port::DebugOverlayFlags::default()
+            },
+        },
+    );
+    assert!(resp.ok);
+    let template_layer = app.templates["cover"].0;
+    let perf_layer = app.perf_hud_layer;
+    let live_layer = glyph_wm::LayerSurfaceId(StageApp::LIVE_HUD_LAYER_BASE | 7);
+    let kept_out = [template_layer, perf_layer, live_layer];
+    let check = |app: &StageApp, writer: &str, drawn: &[glyph_wm::LayerSurfaceId]| {
+        let state = &app.outputs[&out];
+        for layer in drawn {
+            assert!(
+                state.frame_layers.iter().any(|l| l.layer_id == *layer),
+                "{writer}: layer {} is drawn, so the check below is of something",
+                layer.0
+            );
+        }
+        for region in &state.hit_regions {
+            assert!(
+                !kept_out.contains(&region.layer_id),
+                "{writer}: layer {} reached the router's table",
+                region.layer_id.0
+            );
+        }
+        assert!(
+            state
+                .hit_regions
+                .iter()
+                .any(|r| r.layer_id == state.hud.dock),
+            "{writer}: the dock is in it"
+        );
+    };
+
+    // Writer one: a frame.
+    frame(&mut app);
+    check(&app, "a frame", &[template_layer, perf_layer]);
+
+    // Writer two: the rebuild a pointer event starts with, here with a guest's card to carry.
+    app.outputs.get_mut(&out).unwrap().live_hud_cards =
+        vec![crate::app::output::RenderedLiveHudCard {
+            name: "guest".to_owned(),
+            layer_id: live_layer,
+            rect: glyph_wm::Rect2D::new(600.0, 600.0, 50.0, 50.0),
+            draw_list: std::sync::Arc::new(glyph_ui::UiDrawList::new(50.0, 50.0)),
+        }];
+    input(&mut app, InputEvent::move_to(900.0, 500.0)).unwrap();
+    check(&app, "the input rebuild", &kept_out);
+
+    // And the one function both go through, given a guest's layer directly.
+    let dl = std::sync::Arc::new(glyph_ui::UiDrawList::new(10.0, 10.0));
+    let rect = glyph_wm::Rect2D::new(0.0, 0.0, 10.0, 10.0);
+    let dock = app.outputs[&out].hud.dock;
+    app.store_frame_tables(
+        out,
+        &[],
+        &[
+            (dock, rect, std::sync::Arc::clone(&dl)),
+            (live_layer, rect, std::sync::Arc::clone(&dl)),
+            (template_layer, rect, std::sync::Arc::clone(&dl)),
+            (perf_layer, rect, dl),
+        ],
+    );
+    check(&app, "store_frame_tables", &kept_out);
+    assert_eq!(app.outputs[&out].hit_regions.len(), 1);
+}
+
+#[test]
 fn a_ui_tape_event_is_an_input_event_as_serialized() {
     let mut tape = glyph_ui::UiTape::new();
     tape.move_to(12.0, 34.0)
