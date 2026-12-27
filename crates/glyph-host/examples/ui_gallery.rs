@@ -21,10 +21,13 @@
 //! `--no-render` writes the manifest alone and never touches a GPU. A render makes a device:
 //! on a host that shares its GPU, go through `cargo glyph gpu-run`.
 
+#[path = "ui_gallery/process.rs"]
+mod process;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
-use std::time::{Duration, Instant};
+use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::Parser;
 use glam::Vec3;
@@ -45,6 +48,8 @@ use glyph_wm::{Bounds3D, ClipBox, LayerSurfaceId, OutputId, Rect2D, Transform3D,
 use serde::Serialize;
 use serde_json::{json, Value};
 use term_cells::{Cell, Screen};
+
+use crate::process::output_within;
 
 /// The family Stage's settings start with (`compose.font_family`).
 const DEFAULT_FONT_FAMILY: &str = "monaspace-neon";
@@ -249,43 +254,6 @@ fn entry_name(scene: GalleryScene, theme: &str, scale: u32, label: Option<&str>)
         name.push_str(label);
     }
     name
-}
-
-/// Runs `program` and returns what it printed, or `None` when it is missing, fails or takes
-/// longer than `limit` (it is then killed: it is this process's own child).
-fn output_within(
-    program: &str,
-    args: &[&str],
-    dir: Option<&Path>,
-    limit: Duration,
-) -> Option<String> {
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    if let Some(dir) = dir {
-        command.current_dir(dir);
-    }
-    let mut child = command.spawn().ok()?;
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-    // The few lines asked for here fit a pipe's buffer, so reading after the exit cannot block.
-    let out = child.wait_with_output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
 /// The checkout's short revision and whether its tree differs from it.
