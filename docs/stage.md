@@ -420,6 +420,20 @@ frame's draw lists. `elements` and `tree` read what the last frame stored and no
 pointer event first rebuilds the tables from the state as it is
 (`rebuild_frame_tables_without_guests`: Stage's own chrome, no presentation pass, no live guest
 hook). A Stage takes input only when started with `--stage-allow-input-injection`.
+
+`elements` says `frame_pending` for each output: the output's `needs_redraw`, true from the
+request for a frame until that frame is drawn. On a Stage at rest that is within one refresh,
+and nothing is pending and nothing is drawn once it has been. It also stays true from frame
+to frame all through an animation, because each animated frame asks for the next: a window
+opening, the empty viewport's cue fading in after the last window closes, an armed kill.
+Frames are drawn at the display's rate meanwhile, so the table is at most a frame old, but a
+poller that waits for `frame_pending` to be false waits for the animation to end. Measured
+2026-12-26 on a hidden display (`kwin_wayland --virtual`), sampling every 15 ms: a dock
+tab switched by command was in the table, with no frame pending, 2 to 11 ms later and one
+frame on; a window opening held `frame_pending` for 0.32 s with 19 frames drawn; the cue's
+fade-in after a group was stopped held it for 0.55 s with 32 frames drawn (59 a second); at
+rest, twelve looks over half a second found no frame pending and no frame drawn. No redraw
+was dropped or held back.
 `app/input/tests_inject.rs` drives a headless `StageApp` this way (no GPU, no display), and
 replays the scripts below against it.
 
@@ -459,8 +473,11 @@ steps (`input`, `control`, `wait_still`, `expect` on elements, layers, labels an
   into it.
 - **Waits.** `wait_still` and `expect` read `elements` and `tree`, which are the last frame's:
   still is two equal looks with no frame pending, and an expectation counts once the pending
-  frame is drawn. Where a frame stays pending (an output that is not drawn, something animating
-  for ever) four agreeing looks do, and the step's line in the report says `frame_pending`.
+  frame is drawn. Where a frame stays pending four agreeing looks do, and the step's line in
+  the report says `frame_pending`: usually an animation still running (a tour's first wait
+  settles during the empty viewport's fade-in, half a second after the boot shell is stopped),
+  else an output that is not being drawn. A `shot` waits for two captures that are the same
+  picture either way.
 - **Teardown.** It stops what it started (Stage by PID, the terminal daemon of its own
   directory, the fake bus) and removes the directory, after a pass, a failure, a panic, the
   deadline or a signal (a signal skips the last readings). If the daemon cannot be stopped the

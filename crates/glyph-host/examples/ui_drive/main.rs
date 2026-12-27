@@ -50,7 +50,7 @@
 //! Stage's own memory figures, and what the teardown stopped. `<out>/stage.log` is the Stage's
 //! output. Waits read `stagectl elements` and `tree`, which are the last frame's: "still" is
 //! two equal looks with no frame pending (or four equal looks where a frame stays pending,
-//! which the step's line in the report then says).
+//! which the step's line in the report then says: an animation still running, as a rule).
 //!
 //! **Teardown.** The run ends by stopping the Stage it started (by PID), stopping the terminal
 //! daemon of its own directory if one is up, and removing the directory, whether the script
