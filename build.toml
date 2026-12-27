@@ -171,7 +171,7 @@
 # onto upstream g3d-termd (where g3d-vt + glyph-unicode run 262 tests).
 # 2739 -> 2741 set: Raise test_floor from 2739 to 2741 after t686
 # 2772 -> 2773 set: t689: test_static_tick_preserves_mesh_draw_buffers_without_cloning (glyph3d-rs-check job 2952: 2773 passed)
-test_floor = 2773
+test_floor = 2795
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # test target `test --relax` runs, each golden render, each kind = "cmd"
