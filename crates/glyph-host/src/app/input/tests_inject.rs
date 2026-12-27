@@ -910,3 +910,159 @@ fn a_key_reports_what_a_us_keyboard_types_for_it() {
         ("c", Some("KeyC"), Some("c"))
     );
 }
+
+/// The script model the `ui_drive` example runs, shared with it by path.
+#[path = "../../../examples/ui_drive/script.rs"]
+mod ui_drive_script;
+
+/// Run a shipped `ui_drive` script against a headless Stage: its input through the control
+/// command, its expectations against the element table and tree as the example reads them.
+/// Waits and pictures are the live run's; here every expectation must hold at once.
+fn replay(script_json: &str, tag: &str) -> (usize, usize) {
+    use ui_drive_script::{Script, Step};
+
+    let script = Script::parse(script_json).expect("a valid script");
+    let (_dir, mut app, _out) = injecting_app(tag);
+    if script.fleet {
+        with_fleet(&mut app);
+    }
+    let (mut inputs, mut expects) = (0, 0);
+    for (idx, step) in script.steps.iter().enumerate() {
+        match step {
+            Step::Input(event) => {
+                input(&mut app, event.clone())
+                    .unwrap_or_else(|e| panic!("{} step {}: {e}", script.name, idx + 1));
+                inputs += 1;
+            }
+            Step::Expect(want) => {
+                let (resp, _) = send(&mut app, ControlCommand::ListElements { output_id: None });
+                let table = resp.result.expect("elements");
+                let tree = app.build_surface_tree();
+                let unmet = want.unmet(&table, &tree);
+                assert!(
+                    unmet.is_empty(),
+                    "{} step {}: {unmet:?}",
+                    script.name,
+                    idx + 1
+                );
+                expects += 1;
+            }
+            Step::Control(command) => {
+                let command: ControlCommand =
+                    serde_json::from_value(command.clone()).expect("a control command");
+                assert!(send(&mut app, command).0.ok);
+            }
+            Step::WaitStill(_) | Step::Shot(_) => {}
+        }
+    }
+    (inputs, expects)
+}
+
+#[test]
+fn the_shipped_palette_tour_holds_against_a_headless_stage() {
+    let (inputs, expects) = replay(
+        include_str!("../../../../../tools/ui-drive/palette-tour.json"),
+        "tour-palette",
+    );
+    assert_eq!((inputs, expects), (5, 5));
+}
+
+#[test]
+fn the_shipped_dock_tour_holds_against_a_headless_stage() {
+    let (inputs, expects) = replay(
+        include_str!("../../../../../tools/ui-drive/dock-tour.json"),
+        "tour-dock",
+    );
+    assert_eq!((inputs, expects), (6, 6));
+}
+
+#[test]
+fn a_script_that_cannot_run_is_refused_with_the_step_and_the_reason() {
+    use ui_drive_script::Script;
+
+    let script = |steps: &str| format!(r#"{{"name": "t", "steps": [{steps}]}}"#);
+    let bad = [
+        (script(""), "at least one step"),
+        (
+            script(r#"{"input": {"kind": "pointer_move"}}"#),
+            "step 1: pointer_move: give a point",
+        ),
+        (
+            script(r#"{"shot": {"name": "a"}}, {"shot": {"name": "a"}}"#),
+            "step 2: shot name 'a' is used twice",
+        ),
+        (
+            script(r#"{"shot": {"name": "../a"}}"#),
+            "step 1: shot name '../a'",
+        ),
+        (
+            script(r#"{"shot": {"name": "b", "differs_from": "a"}}"#),
+            "not an earlier shot",
+        ),
+        (script(r#"{"expect": {}}"#), "expect asks for nothing"),
+        (
+            script(r#"{"expect": {"layers": ["dock"], "timeout_ms": 0}}"#),
+            "timeout_ms must be",
+        ),
+        (
+            script(r#"{"control": {"type": "input"}}"#),
+            "use the step made for it",
+        ),
+        (script(r#"{"control": {}}"#), "needs a command"),
+        (script(r#"{"sleep": {"ms": 5}}"#), "not a script"),
+        (
+            script(r#"{"input": {"kind": "key", "key": "A"}, "shot": {"name": "a"}}"#),
+            "not a script",
+        ),
+        (
+            r#"{"name": "has space", "steps": [{"wait_still": {}}]}"#.to_owned(),
+            "script name",
+        ),
+        (r#"{"name": "t", "stepz": []}"#.to_owned(), "not a script"),
+    ];
+    for (text, why) in bad {
+        let err = Script::parse(&text).expect_err(&text);
+        assert!(err.contains(why), "{text}: {err}");
+    }
+    let ok = Script::parse(&script(
+        r#"{"wait_still": {}}, {"shot": {"name": "a"}}, {"shot": {"name": "b", "differs_from": "a"}}"#,
+    ))
+    .expect("a valid script");
+    assert_eq!(ok.shot_names(), ["a", "b"]);
+}
+
+#[test]
+fn an_expectation_names_each_condition_that_does_not_hold() {
+    use ui_drive_script::Expect;
+
+    let (_dir, mut app, _out) = injecting_app("expect-unmet");
+    let (resp, _) = send(&mut app, ControlCommand::ListElements { output_id: None });
+    let table = resp.result.unwrap();
+    let tree = app.build_surface_tree();
+    let want: Expect = serde_json::from_value(serde_json::json!({
+        "elements": ["dock:tab:apps", "palette:query"],
+        "no_elements": ["dock:tab:workspace", "no:such"],
+        "layers": ["dock", "palette"],
+        "no_layers": ["dock", "settings"],
+        "labels": [
+            { "id": "dock:tab:apps", "contains": "pps" },
+            { "id": "dock:tab:apps", "contains": "zzz" },
+            { "layer": "palette", "contains": "x" }
+        ],
+        "layer_fields": [
+            { "layer": "dock", "field": "active_tab", "equals": "workspace" },
+            { "layer": "dock", "field": "active_tab", "equals": "apps" }
+        ]
+    }))
+    .unwrap();
+    let unmet = want.unmet(&table, &tree);
+    let has = |needle: &str| unmet.iter().any(|u| u.contains(needle));
+    assert_eq!(unmet.len(), 7, "{unmet:#?}");
+    assert!(has("no element 'palette:query'"));
+    assert!(has("element 'dock:tab:workspace' is there"));
+    assert!(has("no layer 'palette'"));
+    assert!(has("layer 'dock' is there"));
+    assert!(has("no label of element 'dock:tab:apps' contains \"zzz\""));
+    assert!(has("no label of layer 'palette' contains \"x\""));
+    assert!(has("layer 'dock' has no active_tab == \"apps\""));
+}

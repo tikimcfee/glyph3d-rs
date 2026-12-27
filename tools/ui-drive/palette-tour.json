@@ -1,0 +1,32 @@
+{
+  "name": "palette-tour",
+  "description": "Open the command palette with its keybinding, type a query, move the selection down twice, close it with Escape.",
+  "steps": [
+    { "wait_still": {} },
+    { "expect": { "layers": ["dock"], "no_layers": ["palette"] } },
+    { "shot": { "name": "01-start" } },
+
+    { "input": { "kind": "key", "key": "Mod+K" } },
+    { "expect": { "layers": ["palette"], "elements": ["palette:query", "palette:0"] } },
+    { "wait_still": {} },
+    { "shot": { "name": "02-palette-open", "differs_from": "01-start" } },
+
+    { "input": { "kind": "text", "text": "term" } },
+    { "expect": { "layer_fields": [
+        { "layer": "palette", "field": "query", "equals": "term" },
+        { "layer": "palette", "field": "selected", "equals": 0 }
+    ] } },
+    { "shot": { "name": "03-query-typed", "differs_from": "02-palette-open" } },
+
+    { "input": { "kind": "key", "key": "Down" } },
+    { "input": { "kind": "key", "key": "Down" } },
+    { "expect": { "layer_fields": [
+        { "layer": "palette", "field": "selected", "equals": 2 }
+    ] } },
+    { "shot": { "name": "04-two-down", "differs_from": "03-query-typed" } },
+
+    { "input": { "kind": "key", "key": "Escape" } },
+    { "expect": { "no_layers": ["palette"], "layers": ["dock"] } },
+    { "shot": { "name": "05-closed", "differs_from": "04-two-down" } }
+  ]
+}

@@ -259,7 +259,11 @@ impl StageApp {
                     );
                     entry["active_tab"] = serde_json::json!(active_tab.as_str());
                 } else if kind == "palette" {
+                    let model = self.palette.model();
                     entry["scroll_px"] = serde_json::json!(self.palette.scroll_px());
+                    entry["query"] = serde_json::json!(model.query);
+                    entry["selected"] = serde_json::json!(model.selected);
+                    entry["filtered_count"] = serde_json::json!(model.filtered_count);
                 }
                 entry
             })
