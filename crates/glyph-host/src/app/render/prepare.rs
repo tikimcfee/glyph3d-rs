@@ -631,7 +631,7 @@ impl StageApp {
                 transform: g.transform,
                 bounds: g.bounds,
                 clip: g.clip,
-                focused: false,
+                focused: g.focused,
                 urgent: false,
                 floating: g.floating,
                 kill_arm_progress: 0.0,

@@ -10,7 +10,6 @@
 //     targets cleanly).
 
 const FX_FLAG_TARGET_SRGB: u32 = 1u;
-const FX_FLAG_PRESERVE_BG: u32 = 2u;
 
 struct FxParams {
     // xy: texel offset delta in UV space for Kawase taps.
@@ -18,7 +17,7 @@ struct FxParams {
     // w: Rec.709 desaturation strength in [0, 1].
     blur_and_desat: vec4<f32>,
     // x: dimming strength in [0, 1] (`rgb *= 1.0 - dim`).
-    // y: bitflags (`FX_FLAG_TARGET_SRGB`, `FX_FLAG_PRESERVE_BG`) as f32.
+    // y: bitflags (`FX_FLAG_TARGET_SRGB`) as f32.
     // zw: reserved.
     dim_and_flags: vec4<f32>,
 };
@@ -93,7 +92,6 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
     let dim = clamp(params.dim_and_flags.x, 0.0, 1.0);
     let flags = u32(params.dim_and_flags.y);
     let target_srgb = (flags & FX_FLAG_TARGET_SRGB) != 0u;
-    let preserve_bg = (flags & FX_FLAG_PRESERVE_BG) != 0u;
 
     var c: vec4<f32>;
     if blur_mix <= 0.0001 {
@@ -133,8 +131,5 @@ fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
 
     rgb = rgb * (1.0 - dim);
 
-    if preserve_bg {
-        return vec4<f32>(rgb, c.a);
-    }
-    return vec4<f32>(rgb, 1.0);
+    return vec4<f32>(rgb, c.a);
 }

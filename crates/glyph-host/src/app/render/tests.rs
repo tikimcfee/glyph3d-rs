@@ -901,6 +901,7 @@ fn build_window_draws_wires_unfocused_hollow_cursor_and_ghost_layering() {
         transform: glyph_wm::Transform3D::from_translation(glam::Vec3::new(0.0, 600.0, -2.0)),
         bounds: glyph_wm::Bounds3D::flat(720.0, 480.0),
         clip: None,
+        focused: true,
         floating: false,
         fullscreen: false,
         opacity: 0.6,
@@ -913,6 +914,7 @@ fn build_window_draws_wires_unfocused_hollow_cursor_and_ghost_layering() {
         transform: glyph_wm::Transform3D::from_translation(glam::Vec3::new(80.0, 520.0, 8.0)),
         bounds: glyph_wm::Bounds3D::flat(400.0, 300.0),
         clip: None,
+        focused: false,
         floating: true,
         fullscreen: false,
         opacity: 0.5,
@@ -927,9 +929,14 @@ fn build_window_draws_wires_unfocused_hollow_cursor_and_ghost_layering() {
     let draws_on = StageApp::build_window_draws(&live, &ghosts, [0.1, 0.1, 0.1, 1.0], true);
     assert_eq!(draws_on.len(), 4);
     assert_eq!(draws_on[0].id, WindowId(0xF000_0000_0000_0001));
+    assert!(
+        draws_on[0].focused,
+        "closing ghost must preserve prior focused flag so focused panes do not pop into unfocused FX"
+    );
     assert_eq!(draws_on[1].id, WindowId(1));
     assert_eq!(draws_on[2].id, WindowId(2));
     assert_eq!(draws_on[3].id, WindowId(0xF000_0000_0000_0002));
+    assert!(!draws_on[3].focused);
 
     match &draws_on[0].content {
         glyph_compose::WindowContent::Terminal {
@@ -1183,4 +1190,191 @@ fn cursor_trail_host_integration_launches_shifts_settles_and_clears_on_config_of
     cfg.compose.cursor_trail = crate::live_config::CursorTrailMode::Off;
     app.apply_live_config_inner(cfg, false, false).unwrap();
     assert!(!app.outputs[&out].cursor_trail.is_animating());
+}
+
+#[test]
+fn pane_transition_pop3d_serde_accepts_documented_pop_3d_and_legacy_alias() {
+    use crate::anim::PaneTransitionMode;
+
+    assert_eq!(
+        serde_json::to_string(&PaneTransitionMode::Pop3d).unwrap(),
+        "\"pop_3d\""
+    );
+    assert_eq!(
+        serde_json::from_str::<PaneTransitionMode>("\"pop_3d\"").unwrap(),
+        PaneTransitionMode::Pop3d
+    );
+    assert_eq!(
+        serde_json::from_str::<PaneTransitionMode>("\"pop3d\"").unwrap(),
+        PaneTransitionMode::Pop3d
+    );
+    let (cfg, skipped) = crate::live_config::StageLiveConfig::from_json_bytes(
+        br#"{"anim":{"pane_transition":"pop_3d"}}"#,
+    )
+    .expect("pop_3d config json");
+    assert!(skipped.is_empty());
+    assert_eq!(cfg.anim.pane_transition, PaneTransitionMode::Pop3d);
+}
+
+#[test]
+fn production_present_path_drives_cursor_trail_and_focused_closing_ghost_end_to_end() {
+    use std::time::Duration;
+
+    use crate::providers::terminal::{TerminalProvider, DEFAULT_CELL_SIZE};
+    use crate::providers::HostProvider;
+    use term_session::Role;
+
+    let dir = ScratchDir::new("prod-present-trail-ghost");
+    let mut app = crate::app::control::tests::test_app(&dir.0);
+    let out = *app.wm.outputs.keys().next().expect("output");
+    let ws = app.wm.outputs[&out].active_workspace;
+    app.install_output_hud_layers(out);
+    app.screens.register_test_output(out, (1280, 800));
+    app.live_config.anim.enabled = true;
+    app.live_config.anim.pane_transition = crate::anim::PaneTransitionMode::ScaleFade;
+    app.live_config.compose.cursor_trail = crate::live_config::CursorTrailMode::Comet;
+    app.live_config.compose.cursor_trail_duration = 0.14;
+    app.animator.set_config(app.live_config.anim.clone());
+
+    // Register two real mock terminals side-by-side with visible cursors so `prepare_base_windows`
+    // emits real terminal screens.
+    let sid_a = app.alloc_surface_id();
+    let mut term_a = TerminalProvider::mock_for_stage_test(
+        sid_a,
+        app.terms.local.clone(),
+        "trail-a".into(),
+        Role::Own,
+        80,
+        24,
+        DEFAULT_CELL_SIZE,
+    );
+    let mut scr_a = term_cells::Screen::new(80, 24);
+    scr_a.cursor.visible = true;
+    scr_a.cursor.col = 3;
+    scr_a.cursor.row = 2;
+    term_a.push_mock_screen_for_test(scr_a);
+    let _ = glyph_port::SurfaceProvider::poll(&mut term_a, 0.0);
+    let (win_a, _) = app
+        .register_provider_window_split(
+            HostProvider::Terminal(Box::new(term_a)),
+            Some(ws),
+            glyph_wm::SplitPlacement::Vertical,
+            true,
+        )
+        .expect("win_a");
+
+    let sid_b = app.alloc_surface_id();
+    let mut term_b = TerminalProvider::mock_for_stage_test(
+        sid_b,
+        app.terms.local.clone(),
+        "trail-b".into(),
+        Role::Own,
+        80,
+        24,
+        DEFAULT_CELL_SIZE,
+    );
+    let mut scr_b = term_cells::Screen::new(80, 24);
+    scr_b.cursor.visible = true;
+    scr_b.cursor.col = 14;
+    scr_b.cursor.row = 7;
+    term_b.push_mock_screen_for_test(scr_b);
+    let _ = glyph_port::SurfaceProvider::poll(&mut term_b, 0.0);
+    let (win_b, _) = app
+        .register_provider_window_split(
+            HostProvider::Terminal(Box::new(term_b)),
+            Some(ws),
+            glyph_wm::SplitPlacement::Vertical,
+            false,
+        )
+        .expect("win_b");
+
+    app.drain_wm_effects();
+    app.wm.snap_views();
+    app.animator.snap_all(&app.wm);
+    app.sync_and_snap_camera(out);
+
+    // Frame 0 via production `present_output_at_for_test`: observes Terminal A's cursor at rest.
+    let mut now = Instant::now();
+    app.screens.mark_redraw_unpaced(out);
+    let drawn0 = app
+        .present_output_at_for_test(out, now)
+        .expect("frame 0 presented");
+    assert!(drawn0.contains(&win_a) && drawn0.contains(&win_b));
+    assert!(!app.outputs[&out].cursor_trail.is_animating());
+
+    // Switch focus from Terminal A -> Terminal B and present Frame 1 through the production path:
+    // `prepare_output_frame` must observe the switch and launch the comet automatically!
+    app.wm.dispatch(glyph_wm::WmAction::FocusWindow(win_b));
+    app.drain_wm_effects();
+    app.wm.snap_views();
+    app.sync_and_snap_camera(out);
+    now += Duration::from_millis(16);
+    app.screens.mark_redraw_unpaced(out);
+    app.present_output_at_for_test(out, now)
+        .expect("frame 1 presented");
+    assert!(
+        app.outputs[&out].cursor_trail.is_animating(),
+        "production prepare_output_frame must launch cursor comet on focus switch"
+    );
+    assert!(
+        app.outputs[&out].continuous_frame,
+        "finish_presented_output must keep continuous_frame active while comet animates"
+    );
+    let tail_start = app.outputs[&out]
+        .cursor_trail
+        .active_draw()
+        .expect("comet draw on launch")
+        .tail_center;
+
+    // Frame 2 via production `step_animations_for_output`: tail must advance toward head!
+    now += Duration::from_millis(16);
+    app.screens.mark_redraw_unpaced(out);
+    app.present_output_at_for_test(out, now)
+        .expect("frame 2 presented");
+    let tail_after = app.outputs[&out]
+        .cursor_trail
+        .active_draw()
+        .expect("comet still active on frame 2")
+        .tail_center;
+    assert!(
+        (tail_after - tail_start).length() > 5.0,
+        "production step_animations_for_output must step cursor trail forward: {tail_start:?} -> {tail_after:?}"
+    );
+
+    // Converge comet to strict 0 Hz idle via production frames.
+    for _ in 0..80 {
+        if !app.outputs[&out].cursor_trail.is_animating() {
+            break;
+        }
+        now += Duration::from_millis(16);
+        app.screens.mark_redraw_unpaced(out);
+        let _ = app.present_output_at_for_test(out, now);
+    }
+    assert!(!app.outputs[&out].cursor_trail.is_animating());
+    assert!(!app.outputs[&out].continuous_frame);
+
+    // Close focused Terminal B: ghost preserves `focused == true` (no pop into unfocused FX) and
+    // carries its snapshotted `Arc<Screen>`, then settles to 0 Hz idle via production frames.
+    assert!(app.wm.close_window(win_b));
+    app.drain_wm_effects();
+    let g_draws = app.closing_ghosts.draws_for_output(out);
+    assert_eq!(g_draws.len(), 1);
+    assert!(
+        g_draws[0].focused,
+        "closing the focused pane must preserve focused=true on its ghost snapshot"
+    );
+    assert!(
+        g_draws[0].screen.is_some(),
+        "closing a terminal must snapshot its Arc<Screen>"
+    );
+
+    for _ in 0..80 {
+        if !app.closing_ghosts.has_pending(out) {
+            break;
+        }
+        now += Duration::from_millis(16);
+        app.screens.mark_redraw_unpaced(out);
+        let _ = app.present_output_at_for_test(out, now);
+    }
+    assert!(!app.closing_ghosts.has_pending(out));
 }

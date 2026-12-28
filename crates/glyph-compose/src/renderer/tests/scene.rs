@@ -1766,8 +1766,8 @@ fn gpu_unfocused_fx_blurs_desaturates_dims_tiled_only_keeps_focused_and_floating
         "preserve_background must still blur & desaturate unfocused tiled pane: {preserved_unf:?}"
     );
 
-    // 7. Ultra blur (3-level Kawase: half + quarter + eighth) + resize target eviction + non-sRGB
-    //    target desaturation branch.
+    // 7. Ultra blur (3-level Kawase: half + quarter + eighth) + canvas/empty-slot preservation
+    //    (D1) + mixed-size multi-output target caching & idle eviction (D3) + non-sRGB desat.
     comp.set_unfocused_blur(28.0);
     comp.set_unfocused_desaturate(0.90);
     comp.set_unfocused_dim(0.20);
@@ -1782,12 +1782,84 @@ fn gpu_unfocused_fx_blurs_desaturates_dims_tiled_only_keeps_focused_and_floating
         ultra_unf.0 < 12 && ultra_unf.1 < 25.0,
         "blur=28 + desat=0.90 must strongly soften & desaturate: {ultra_unf:?}"
     );
-    // Shrinking target evicts the stale 640x400 offscreen targets (no VRAM leak on resize).
-    let _ = comp.render_to_rgba(&gpu, 320, 200, &frame);
+
+    // D1 regression proof: with a chromatic canvas clear color + an empty-slot glow outside the
+    // unfocused pane, enabling blur+desat+dim must leave BOTH the canvas pixels AND the empty-slot
+    // border glow completely undimmed, undesaturated, and unblurred!
+    let d1_clear = [0.60, 0.20, 0.20, 1.0];
+    let d1_slot = WorldEmptySlot {
+        workspace_id: 77,
+        origin: Vec3::new(320.0, -300.0, 0.0),
+        size: (200.0, 70.0),
+        label: String::new(),
+        active: true,
+        hovered: false,
+        zoomed_out: false,
+        opacity: 1.0,
+    };
+    let d1_frame = ComposeFrame {
+        clear_color: d1_clear,
+        ..frame
+    };
+    comp.set_world_empty_slots(vec![d1_slot.clone()]);
+    comp.set_unfocused_blur(0.0);
+    comp.set_unfocused_desaturate(0.0);
+    comp.set_unfocused_dim(0.40);
+    let d1_off = comp.render_to_rgba(&gpu, W, H, &d1_frame);
+
+    comp.set_world_empty_slots(vec![d1_slot]);
+    comp.set_unfocused_blur(10.0);
+    comp.set_unfocused_desaturate(0.95);
+    comp.set_unfocused_dim(0.40);
+    let d1_on = comp.render_to_rgba(&gpu, W, H, &d1_frame);
+    comp.set_world_empty_slots(Vec::new());
+    // Canvas pixel far from all panes must remain bit-for-bit identical (no dim/desat bleed!).
+    assert_eq!(
+        pixel(&d1_on, 10, 360),
+        pixel(&d1_off, 10, 360),
+        "FX pass must never dim or desaturate the background canvas clear color"
+    );
+    // Empty-slot top border pixel at world (420, -300) -> screen (420, 300) must differ from the
+    // canvas clear color (confirming the border glow actually drew!) and stay bit-for-bit
+    // identical when unfocused_fx turns on (not dimmed, greyed, or blurred!).
+    let slot_off = pixel(&d1_off, 420, 300);
+    assert_ne!(
+        slot_off,
+        pixel(&d1_off, 10, 360),
+        "empty-slot top border pixel must visibly glow over the canvas"
+    );
+    assert_eq!(
+        pixel(&d1_on, 420, 300),
+        slot_off,
+        "FX pass must never dim, desaturate, or blur world empty-slot glows"
+    );
+
+    // D3 regression proof: alternating two outputs of different pixel sizes (640x400 and 480x300)
+    // must hit the FX target cache with 0 reallocations per frame, while sustained single-size
+    // rendering past `FX_TARGET_IDLE_BATCHES` still evicts stale resized targets cleanly.
+    comp.set_unfocused_blur(12.0);
+    comp.set_unfocused_desaturate(0.85);
+    comp.set_unfocused_dim(0.20);
+    let _ = comp.render_to_rgba(&gpu, W, H, &frame);
+    let _ = comp.render_to_rgba(&gpu, 480, 300, &frame);
+    let allocs_warm = comp.unfocused_fx_target_allocs();
+    for _ in 0..4 {
+        let _ = comp.render_to_rgba(&gpu, W, H, &frame);
+        let _ = comp.render_to_rgba(&gpu, 480, 300, &frame);
+    }
+    assert_eq!(
+        comp.unfocused_fx_target_allocs(),
+        allocs_warm,
+        "alternating mixed-size outputs must reuse cached FX targets with 0 reallocations"
+    );
+    // Sustained renders at 320x200 age out and evict the stale 640x400 + 480x300 targets.
+    for _ in 0..=(crate::renderer::unfocused_fx::FX_TARGET_IDLE_BATCHES + 1) {
+        let _ = comp.render_to_rgba(&gpu, 320, 200, &frame);
+    }
     let small_bytes = comp.unfocused_fx_bytes();
     assert!(
         small_bytes > 0 && small_bytes * 2 < ultra_bytes,
-        "resize to 320x200 must evict 640x400 offscreen targets ({small_bytes} vs {ultra_bytes})"
+        "aged resize to 320x200 must evict stale 640x400/480x300 offscreen targets ({small_bytes} vs {ultra_bytes})"
     );
     // Non-sRGB target (`Rgba8Unorm`) exercises the explicit sRGB<->linear Rec.709 desat branch.
     comp.set_unfocused_blur(4.0);

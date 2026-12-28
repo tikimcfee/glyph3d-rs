@@ -748,6 +748,13 @@ impl StageCompositor {
             .map_or(0, UnfocusedFxState::gpu_bytes)
     }
 
+    #[cfg(test)]
+    pub(crate) fn unfocused_fx_target_allocs(&self) -> u64 {
+        self.unfocused_fx
+            .as_ref()
+            .map_or(0, UnfocusedFxState::target_alloc_count)
+    }
+
     /// Enable or disable elevated SDF drop shadows beneath floating window slabs.
     pub fn set_floating_shadow(&mut self, on: bool) {
         self.floating_shadow = on;

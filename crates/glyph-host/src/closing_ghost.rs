@@ -56,6 +56,7 @@ pub(crate) struct ClosingGhostSnapshot {
     pub transform: Transform3D,
     pub bounds: Bounds3D,
     pub clip: Option<ClipBox>,
+    pub focused: bool,
     pub floating: bool,
     pub fullscreen: bool,
     pub opacity: f32,
@@ -65,14 +66,16 @@ pub(crate) struct ClosingGhostSnapshot {
 }
 
 /// Ready-to-render animated closing-ghost slab for `app/render/prepare.rs` to convert into a
-/// `PreparedWindow` (`focused: false`, `urgent: false`, `kill_arm_progress: 0.0`,
-/// `selection: None`, `texture: None`, `overlays: Vec::new()`).
+/// `WindowDraw` (preserving `focused` so closing the focused pane never pops into unfocused
+/// blur/dim on Frame 0, with `urgent: false`, `kill_arm_progress: 0.0`, `selection: None`,
+/// `overlays: &[]`).
 #[derive(Clone, Debug)]
 pub(crate) struct ClosingGhostDraw {
     pub ghost_id: WindowId,
     pub transform: Transform3D,
     pub bounds: Bounds3D,
     pub clip: Option<ClipBox>,
+    pub focused: bool,
     pub floating: bool,
     pub fullscreen: bool,
     pub opacity: f32,
@@ -90,6 +93,7 @@ struct ClosingPaneGhost {
     bounds: Bounds3D,
     clip_bounds: Bounds3D,
     had_clip: bool,
+    focused: bool,
     floating: bool,
     fullscreen: bool,
     start_opacity: f32,
@@ -186,6 +190,7 @@ impl ClosingPaneGhost {
             transform,
             bounds: self.bounds,
             clip,
+            focused: self.focused,
             floating: self.floating,
             fullscreen: self.fullscreen,
             opacity,
@@ -277,6 +282,7 @@ impl ClosingGhostSet {
             bounds: snap.bounds,
             clip_bounds,
             had_clip: snap.clip.is_some(),
+            focused: snap.focused,
             floating: snap.floating,
             fullscreen: snap.fullscreen,
             start_opacity: snap.opacity.clamp(0.0, 1.0),
@@ -447,6 +453,7 @@ mod tests {
             transform,
             bounds,
             clip: Some(ClipBox::from_slab(transform, bounds)),
+            focused: false,
             floating,
             fullscreen: false,
             opacity: 1.0,

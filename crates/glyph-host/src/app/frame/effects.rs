@@ -242,6 +242,7 @@ impl StageApp {
                         transform: pose.transform,
                         bounds: pose.bounds,
                         clip: pose.clip,
+                        focused: pose.focused,
                         floating: pose.floating,
                         fullscreen: pose.fullscreen,
                         opacity: pose.opacity,

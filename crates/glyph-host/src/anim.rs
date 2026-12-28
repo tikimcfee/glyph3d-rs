@@ -130,11 +130,12 @@ pub enum PaneTransitionMode {
     /// ghost on close.
     #[default]
     ScaleFade,
-    /// Razor-sharp 1:1 `ClipBox` unfurl from the split edge on open + clip-collapse fade ghost
+    /// Razor-sharp 1:1 `ClipBox` unfurl from the leading edge on open + clip-collapse fade ghost
     /// on close (matches the dock drawer language with zero text scaling).
     Unfurl,
     /// Centered scale + subtle Z-depth and gentle 3D pitch tilt easing flat on open and dipping
     /// away on close.
+    #[serde(rename = "pop_3d", alias = "pop3d")]
     Pop3d,
 }
 
@@ -202,6 +203,7 @@ pub(crate) struct ClosingWindowPose {
     pub transform: Transform3D,
     pub bounds: Bounds3D,
     pub clip: Option<ClipBox>,
+    pub focused: bool,
     pub floating: bool,
     pub fullscreen: bool,
     pub opacity: f32,
@@ -406,6 +408,7 @@ struct WindowAnimState {
     was_visible: bool,
     last_output: Option<OutputId>,
     last_workspace: Option<WorkspaceId>,
+    last_focused: bool,
     last_floating: bool,
     last_fullscreen: bool,
     last_had_clip: bool,
@@ -483,6 +486,7 @@ impl WindowAnimator {
                     was_visible: win.visible,
                     last_output,
                     last_workspace,
+                    last_focused: win.flags.focused,
                     last_floating: win.flags.floating,
                     last_fullscreen: win.flags.fullscreen,
                     last_had_clip: win.clip.is_some(),
@@ -515,6 +519,7 @@ impl WindowAnimator {
             was_visible: win.visible,
             last_output,
             last_workspace,
+            last_focused: win.flags.focused,
             last_floating: win.flags.floating,
             last_fullscreen: win.flags.fullscreen,
             last_had_clip: win.clip.is_some(),
@@ -557,6 +562,7 @@ impl WindowAnimator {
                 was_visible: win.visible,
                 last_output: ws_output,
                 last_workspace: Some(workspace),
+                last_focused: win.flags.focused,
                 last_floating: win.flags.floating,
                 last_fullscreen: win.flags.fullscreen,
                 last_had_clip: win.clip.is_some(),
@@ -605,6 +611,7 @@ impl WindowAnimator {
                 was_visible: win.visible,
                 last_output: Some(output),
                 last_workspace,
+                last_focused: win.flags.focused,
                 last_floating: win.flags.floating,
                 last_fullscreen: win.flags.fullscreen,
                 last_had_clip: win.clip.is_some(),
@@ -703,6 +710,7 @@ impl WindowAnimator {
             transform: visual_pose,
             bounds: entry.bounds,
             clip,
+            focused: entry.last_focused,
             floating: entry.last_floating,
             fullscreen: entry.last_fullscreen,
             opacity: entry.opacity,
@@ -1001,6 +1009,7 @@ fn step_one_window(
                 was_visible: win.visible,
                 last_output: win_output,
                 last_workspace: win_workspace,
+                last_focused: win.flags.focused,
                 last_floating: win.flags.floating,
                 last_fullscreen: win.flags.fullscreen,
                 last_had_clip: win.clip.is_some(),
@@ -1040,6 +1049,7 @@ fn step_one_window(
                 was_visible: true,
                 last_output: win_output,
                 last_workspace: win_workspace,
+                last_focused: win.flags.focused,
                 last_floating: win.flags.floating,
                 last_fullscreen: win.flags.fullscreen,
                 last_had_clip: win.clip.is_some(),
@@ -1052,6 +1062,7 @@ fn step_one_window(
         entry.last_output.is_some() && win_output.is_some() && entry.last_output != win_output;
     entry.last_output = win_output;
     entry.last_workspace = win_workspace;
+    entry.last_focused = win.flags.focused;
     entry.last_floating = win.flags.floating;
     entry.last_fullscreen = win.flags.fullscreen;
     entry.last_had_clip = win.clip.is_some();

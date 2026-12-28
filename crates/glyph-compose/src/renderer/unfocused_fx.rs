@@ -16,7 +16,15 @@ use crate::shaders::STAGE_UNFOCUSED_FX_WGSL;
 use super::{StageTarget, STAGE_DEPTH_FORMAT};
 
 const FX_FLAG_TARGET_SRGB: u32 = 1;
-const FX_FLAG_PRESERVE_BG: u32 = 2;
+
+/// Idle batch horizon before an unused `(width, height, format)` offscreen target is evicted.
+/// Keeps multi-output setups with differing pixel sizes (rendered in separate single-output
+/// batches) at 0 reallocations per frame while still reclaiming stale sizes after a resize.
+pub(super) const FX_TARGET_IDLE_BATCHES: u64 = 16;
+
+/// Upper bound on simultaneously cached `(width, height, format)` target sets so rapid window
+/// resize drags never accumulate unbounded offscreen VRAM before [`FX_TARGET_IDLE_BATCHES`] elapses.
+const MAX_CACHED_FX_TARGETS: usize = 4;
 
 /// Uniform payload matching `struct FxParams` in `stage_unfocused_fx.wgsl` (32 bytes).
 #[repr(C)]
@@ -178,6 +186,7 @@ struct FxTargets {
     half: Option<FxHalfLevel>,
     quarter: Option<FxSubLevel>,
     eighth: Option<FxSubLevel>,
+    last_used_batch: u64,
 }
 
 impl FxTargets {
@@ -210,6 +219,7 @@ impl FxTargets {
             half: None,
             quarter: None,
             eighth: None,
+            last_used_batch: 0,
         }
     }
 
@@ -308,7 +318,6 @@ impl FxTargets {
 struct FxFormatPipelines {
     kawase_down: wgpu::RenderPipeline,
     kawase_up: wgpu::RenderPipeline,
-    composite_opaque: wgpu::RenderPipeline,
     composite_alpha: wgpu::RenderPipeline,
 }
 
@@ -354,7 +363,6 @@ impl FxFormatPipelines {
         Self {
             kawase_down: build("stage unfocused kawase_down", "fs_kawase_down", None),
             kawase_up: build("stage unfocused kawase_up", "fs_kawase_up", None),
-            composite_opaque: build("stage unfocused composite opaque", "fs_composite", None),
             composite_alpha: build(
                 "stage unfocused composite alpha",
                 "fs_composite",
@@ -369,8 +377,6 @@ impl FxFormatPipelines {
 pub(super) struct FxPassSchedule {
     pub key: FxTargetKey,
     pub levels: u8,
-    pub preserve_background: bool,
-    pub clear: wgpu::Color,
     slot_down1: Option<u32>,
     slot_down2: Option<u32>,
     slot_down3: Option<u32>,
@@ -450,6 +456,8 @@ pub(super) struct UnfocusedFxState {
     pipelines: HashMap<wgpu::TextureFormat, FxFormatPipelines>,
     targets: HashMap<FxTargetKey, FxTargets>,
     used_keys: Vec<(FxTargetKey, u8)>,
+    batch_seq: u64,
+    target_alloc_count: u64,
 }
 
 impl UnfocusedFxState {
@@ -541,10 +549,13 @@ impl UnfocusedFxState {
             pipelines: HashMap::new(),
             targets: HashMap::new(),
             used_keys: Vec::new(),
+            batch_seq: 0,
+            target_alloc_count: 0,
         }
     }
 
     pub(super) fn begin_batch(&mut self) {
+        self.batch_seq = self.batch_seq.saturating_add(1);
         self.uniform_staging.clear();
         self.used_keys.clear();
     }
@@ -560,10 +571,6 @@ impl UnfocusedFxState {
 
     /// Ensure pipelines and offscreen pyramid targets exist for `target`, and stage all Kawase +
     /// composite uniform slots for this pass.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "stages one output pass's Dual-Kawase and composite parameters before command encoding"
-    )]
     pub(super) fn prepare_pass(
         &mut self,
         device: &wgpu::Device,
@@ -572,8 +579,6 @@ impl UnfocusedFxState {
         blur_logical: f32,
         desaturate: f32,
         dim: f32,
-        preserve_background: bool,
-        clear: wgpu::Color,
     ) -> FxPassSchedule {
         let key: FxTargetKey = (
             target.width.max(1),
@@ -597,9 +602,13 @@ impl UnfocusedFxState {
             FxFormatPipelines::new(device, &self.pipeline_layout, &self.module, key.2, cache)
         });
 
+        let batch_seq = self.batch_seq;
+        let allocs = &mut self.target_alloc_count;
         let fx_targets = self.targets.entry(key).or_insert_with(|| {
+            *allocs = allocs.saturating_add(1);
             FxTargets::new(device, &self.tex_bgl, &self.sampler, key.0, key.1, key.2)
         });
+        fx_targets.last_used_batch = batch_seq;
         fx_targets.ensure_levels(device, &self.tex_bgl, &self.sampler, sched.levels);
 
         let (w, h) = (key.0 as f32, key.1 as f32);
@@ -649,9 +658,6 @@ impl UnfocusedFxState {
         if key.2.is_srgb() {
             flags |= FX_FLAG_TARGET_SRGB;
         }
-        if preserve_background {
-            flags |= FX_FLAG_PRESERVE_BG;
-        }
         let comp_delta = if sched.levels >= 1 {
             [0.5 * o1 / hw, 0.5 * o1 / hh]
         } else {
@@ -670,8 +676,6 @@ impl UnfocusedFxState {
         FxPassSchedule {
             key,
             levels: sched.levels,
-            preserve_background,
-            clear,
             slot_down1,
             slot_down2,
             slot_down3,
@@ -681,11 +685,24 @@ impl UnfocusedFxState {
         }
     }
 
-    /// Evict unused target sizes, trim deeper unused Kawase levels, and upload all staged uniforms
-    /// in a single `queue.write_buffer` before encoding the command buffer.
+    /// Evict aged-out or LRU-overflow target sizes, trim deeper unused Kawase levels on targets
+    /// used in this batch, and upload all staged uniforms in a single `queue.write_buffer`.
     pub(super) fn finish_batch_upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let now = self.batch_seq;
         self.targets
-            .retain(|k, _| self.used_keys.iter().any(|(uk, _)| uk == k));
+            .retain(|_, t| now.saturating_sub(t.last_used_batch) <= FX_TARGET_IDLE_BATCHES);
+        while self.targets.len() > MAX_CACHED_FX_TARGETS {
+            let Some(&oldest_key) = self
+                .targets
+                .iter()
+                .filter(|(k, _)| !self.used_keys.iter().any(|(uk, _)| uk == *k))
+                .min_by_key(|(_, t)| t.last_used_batch)
+                .map(|(k, _)| k)
+            else {
+                break;
+            };
+            self.targets.remove(&oldest_key);
+        }
         for &(key, max_levels) in &self.used_keys {
             if let Some(t) = self.targets.get_mut(&key) {
                 t.trim_levels(max_levels);
@@ -764,14 +781,15 @@ impl UnfocusedFxState {
         }
     }
 
-    /// Encode the Dual-Kawase downsample/upsample chain (when `levels > 0`) and final desaturate +
-    /// dim composite pass directly into `target.color_view`.
+    /// Encode the Dual-Kawase downsample/upsample chain (when `levels > 0`) and final
+    /// premultiplied-alpha desaturate + dim composite pass directly into `target.color_view`.
     pub(super) fn encode_blur_and_composite(
         &self,
         gpu: &GpuContext,
         encoder: &mut wgpu::CommandEncoder,
         target: &StageTarget<'_>,
         sched: FxPassSchedule,
+        comp_load: wgpu::LoadOp<wgpu::Color>,
         profile: bool,
     ) {
         let fx_targets = &self.targets[&sched.key];
@@ -872,11 +890,6 @@ impl UnfocusedFxState {
         } else {
             &fx_targets.bg_scene_only
         };
-        let (comp_pipe, comp_load) = if sched.preserve_background {
-            (&pipes.composite_alpha, wgpu::LoadOp::Load)
-        } else {
-            (&pipes.composite_opaque, wgpu::LoadOp::Clear(sched.clear))
-        };
         self.encode_fullscreen_pass(
             gpu,
             encoder,
@@ -885,7 +898,7 @@ impl UnfocusedFxState {
                 label: "stage_unfocused_composite",
                 color_view: target.color_view,
                 load: comp_load,
-                pipeline: comp_pipe,
+                pipeline: &pipes.composite_alpha,
                 tex_bg: comp_bg,
                 uniform_offset: sched.slot_composite,
             },
@@ -896,6 +909,11 @@ impl UnfocusedFxState {
     pub(super) fn gpu_bytes(&self) -> u64 {
         let tex_bytes: u64 = self.targets.values().map(FxTargets::gpu_bytes).sum();
         tex_bytes + self.uniform_cap
+    }
+
+    #[cfg(test)]
+    pub(super) fn target_alloc_count(&self) -> u64 {
+        self.target_alloc_count
     }
 }
 

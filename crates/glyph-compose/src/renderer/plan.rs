@@ -117,10 +117,12 @@ pub(super) struct Plan {
     pub ui_slots: Vec<DerivedSlot>,
     pub gles_draws: Vec<GlesDrawUniform>,
     pub world: Vec<Cmd>,
-    /// When `Some(split)`, `world[..split]` is the unfocused tiled background world pass rendered
-    /// into `unfocused_fx`'s offscreen scene target, while `world[split..]` renders razor-sharp
-    /// foreground panes, popups, drag hint, cursor trails, and debug overlays on top.
-    pub world_bg_split: Option<usize>,
+    /// When `Some(range)`, `world[..range.start]` (floor grid + empty-slot glows) draws crisp onto
+    /// the main target, `world[range]` (ONLY unfocused tiled panes) renders into `unfocused_fx`'s
+    /// transparent offscreen scene for blur/desaturate/dim premultiplied compositing, and
+    /// `world[range.end..]` renders crisp foreground panes, popups, drag hint, cursor trails, and
+    /// debug overlays on top.
+    pub unfocused_fx_range: Option<Range<usize>>,
     pub popups: Vec<Cmd>,
     pub hud: Vec<Cmd>,
 }
@@ -137,7 +139,7 @@ impl Default for Plan {
             ui_slots: Vec::new(),
             gles_draws: Vec::new(),
             world: Vec::new(),
-            world_bg_split: None,
+            unfocused_fx_range: None,
             popups: Vec::new(),
             hud: Vec::new(),
         }
@@ -156,7 +158,7 @@ impl Plan {
         self.ui_slots.clear();
         self.gles_draws.clear();
         self.world.clear();
-        self.world_bg_split = None;
+        self.unfocused_fx_range = None;
         self.popups.clear();
         self.hud.clear();
     }
@@ -384,6 +386,7 @@ impl StageCompositor {
         self.plan_world_empty_slots(&mut plan, &pass);
 
         if use_unfocused_fx {
+            let fx_start = plan.world.len();
             self.plan_windows(
                 gpu,
                 &mut plan,
@@ -391,7 +394,10 @@ impl StageCompositor {
                 frame.windows,
                 WindowFilter::UnfocusedTiledOnly,
             );
-            plan.world_bg_split = Some(plan.world.len());
+            let fx_end = plan.world.len();
+            if fx_end > fx_start {
+                plan.unfocused_fx_range = Some(fx_start..fx_end);
+            }
             pass.skip_tiled_unfocused_dim = false;
             self.plan_windows(
                 gpu,

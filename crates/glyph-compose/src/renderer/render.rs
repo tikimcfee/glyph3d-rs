@@ -548,7 +548,7 @@ impl StageCompositor {
 
         let any_unfocused_fx = prepared
             .iter()
-            .any(|item| item.plan.world_bg_split.is_some());
+            .any(|item| item.plan.unfocused_fx_range.is_some());
         let fx_schedules: Vec<Option<FxPassSchedule>> = if any_unfocused_fx {
             let blur_logical = self.unfocused_blur;
             let desaturate = self.unfocused_desaturate;
@@ -562,7 +562,7 @@ impl StageCompositor {
                 .iter()
                 .zip(&prepared)
                 .map(|(pass, item)| {
-                    item.plan.world_bg_split.map(|_| {
+                    item.plan.unfocused_fx_range.as_ref().map(|_| {
                         fx.prepare_pass(
                             &gpu.device,
                             cache,
@@ -570,8 +570,6 @@ impl StageCompositor {
                             blur_logical,
                             desaturate,
                             dim,
-                            item.preserve_background,
-                            item.clear,
                         )
                     })
                 })
@@ -621,19 +619,46 @@ impl StageCompositor {
         for (i, ((pass, item), fx_sched)) in sub.iter().zip(&prepared).zip(fx_schedules).enumerate()
         {
             let slot_idx = (base_slot + i) % ring_len;
-            if let (Some(split), Some(sched)) = (item.plan.world_bg_split, fx_sched) {
-                let bg_cmds = &item.plan.world[..split];
-                let fg_cmds = &item.plan.world[split..];
+            if let (Some(fx_range), Some(sched)) = (item.plan.unfocused_fx_range.clone(), fx_sched)
+            {
+                let pre_cmds = &item.plan.world[..fx_range.start];
+                let fx_cmds = &item.plan.world[fx_range.clone()];
+                let post_cmds = &item.plan.world[fx_range.end..];
+
+                // Draw floor grid + world empty-slot glows directly onto the target so they stay
+                // untouched by unfocused tiled-pane blur/desaturate/dim.
+                if !pre_cmds.is_empty() {
+                    let pre_load = if item.preserve_background && !overdraw {
+                        wgpu::LoadOp::Load
+                    } else {
+                        wgpu::LoadOp::Clear(item.clear)
+                    };
+                    let pre_query = profiler
+                        .map(|p| p.borrow().begin_pass_query("stage_world_bg", &mut encoder));
+                    self.encode_pass(
+                        &mut encoder,
+                        slot_idx,
+                        pass.target,
+                        item.field_targets,
+                        "stage_world_bg",
+                        false,
+                        pre_load,
+                        pre_cmds,
+                        pre_query
+                            .as_ref()
+                            .and_then(|q| q.render_pass_timestamp_writes()),
+                    );
+                    if let (Some(p), Some(q)) = (profiler, pre_query) {
+                        p.borrow().end_query(&mut encoder, q);
+                    }
+                }
+
+                // Render ONLY unfocused tiled panes into a transparent offscreen scene.
                 let fx = self
                     .unfocused_fx
                     .as_ref()
                     .expect("unfocused_fx prepared above");
                 let scene_target = fx.scene_target(sched.key, pass.target);
-                let bg_load = if item.preserve_background {
-                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-                } else {
-                    wgpu::LoadOp::Clear(item.clear)
-                };
                 let bg_query = profiler.map(|p| {
                     p.borrow()
                         .begin_pass_query("stage_unfocused_scene", &mut encoder)
@@ -645,8 +670,8 @@ impl StageCompositor {
                     item.field_targets,
                     "stage_unfocused_scene",
                     false,
-                    bg_load,
-                    bg_cmds,
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    fx_cmds,
                     bg_query
                         .as_ref()
                         .and_then(|q| q.render_pass_timestamp_writes()),
@@ -655,20 +680,29 @@ impl StageCompositor {
                     p.borrow().end_query(&mut encoder, q);
                 }
 
+                // Composite blurred/desaturated/dimmed unfocused panes over canvas / pre_cmds with
+                // premultiplied alpha so canvas clear color, floor grid, and empty-slot glows stay
+                // bit-exact untouched.
+                let comp_load = if !pre_cmds.is_empty() || (item.preserve_background && !overdraw) {
+                    wgpu::LoadOp::Load
+                } else {
+                    wgpu::LoadOp::Clear(item.clear)
+                };
                 fx.encode_blur_and_composite(
                     gpu,
                     &mut encoder,
                     pass.target,
                     sched,
+                    comp_load,
                     profiler.is_some(),
                 );
 
                 let post_passes: [Option<PassDesc<'_>>; 2] = [
-                    (!fg_cmds.is_empty()).then_some((
+                    (!post_cmds.is_empty()).then_some((
                         "stage_world",
                         false,
                         wgpu::LoadOp::Load,
-                        fg_cmds,
+                        post_cmds,
                     )),
                     (!item.plan.hud.is_empty()).then_some((
                         "stage_hud",
