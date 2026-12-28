@@ -571,52 +571,128 @@ impl StageApp {
             && !self.templates.values().any(|(lid, _)| *lid == layer_id)
     }
 
-    pub(in crate::app) fn build_window_draws(
+    /// Observe the single focused terminal cursor in `prepared` for `output_id` and update its
+    /// per-output Rex-style cursor comet-trail spring tracker (launching on cross-pane switches
+    /// or `>= 2`-cell jumps, clearing when no terminal cursor is focused or when disabled).
+    pub(in crate::app) fn observe_cursor_trail_for_output(
+        &mut self,
+        output_id: OutputId,
         prepared: &[PreparedWindow],
+    ) {
+        let observed = prepared.iter().find_map(|pw| {
+            if !pw.focused {
+                return None;
+            }
+            let (screen, cell_size) = pw.screen.as_ref()?;
+            let title_h = if pw.fullscreen {
+                0.0
+            } else {
+                pw.title_bar.size.1.clamp(0.0, pw.bounds.height)
+            };
+            crate::cursor_trail::resolve_terminal_cursor_world(
+                pw.id,
+                pw.transform,
+                (0.0, title_h),
+                screen,
+                *cell_size,
+            )
+        });
+        let enabled = self.live_config.anim.enabled;
+        let mode = self.live_config.compose.cursor_trail;
+        let duration = self.live_config.compose.cursor_trail_duration;
+        if let Some(out) = self.outputs.get_mut(&output_id) {
+            out.cursor_trail.observe(observed, enabled, mode, duration);
+        }
+    }
+
+    pub(in crate::app) fn build_window_draws<'a>(
+        prepared: &'a [PreparedWindow],
+        closing_ghosts: &'a [crate::closing_ghost::ClosingGhostDraw],
         placeholder_color: [f32; 4],
-    ) -> Vec<WindowDraw<'_>> {
-        prepared
-            .iter()
-            .map(|pw| {
-                let content = if let Some((screen, cell_size)) = &pw.screen {
-                    WindowContent::Terminal {
-                        screen: screen.as_ref(),
-                        cell_size: *cell_size,
-                        cursor_visible: screen.cursor.visible && pw.focused,
-                        cursor_focused: pw.focused,
-                        selection: pw.selection,
-                    }
-                } else if let Some(tex) = pw.texture {
-                    WindowContent::Texture {
-                        texture_id: tex.texture_id,
-                        size_px: (tex.width, tex.height),
-                        expect_px: tex.expect_px,
-                        premultiplied: tex.premultiplied,
-                        src_rect: pw.src_rect,
-                    }
-                } else {
-                    WindowContent::Placeholder {
-                        color: placeholder_color,
-                        label: &pw.label,
-                    }
-                };
-                WindowDraw {
-                    id: pw.id,
-                    transform: pw.transform,
-                    bounds: pw.bounds,
-                    clip: pw.clip,
-                    focused: pw.focused,
-                    urgent: pw.urgent,
-                    floating: pw.floating,
-                    kill_arm_progress: pw.kill_arm_progress,
-                    opacity: pw.opacity,
-                    title_bar: (!pw.fullscreen).then_some(pw.title_bar.as_ref()),
-                    content,
-                    overlays: &pw.overlays,
-                    glyph_mode: None,
+        unfocused_hollow_cursor: bool,
+    ) -> Vec<WindowDraw<'a>> {
+        let ghost_to_draw = |g: &'a crate::closing_ghost::ClosingGhostDraw| -> WindowDraw<'a> {
+            let content = if let Some((screen, cell_size)) = &g.screen {
+                WindowContent::Terminal {
+                    screen: screen.as_ref(),
+                    cell_size: *cell_size,
+                    cursor_visible: false,
+                    cursor_focused: false,
+                    selection: None,
                 }
-            })
-            .collect()
+            } else {
+                WindowContent::Placeholder {
+                    color: placeholder_color,
+                    label: &g.label,
+                }
+            };
+            WindowDraw {
+                id: g.ghost_id,
+                transform: g.transform,
+                bounds: g.bounds,
+                clip: g.clip,
+                focused: false,
+                urgent: false,
+                floating: g.floating,
+                kill_arm_progress: 0.0,
+                opacity: g.opacity,
+                title_bar: (!g.fullscreen).then_some(g.title_bar.as_ref()),
+                content,
+                overlays: &[],
+                glyph_mode: None,
+            }
+        };
+
+        let mut draws = Vec::with_capacity(prepared.len() + closing_ghosts.len());
+        // Tiled closing ghosts draw behind live panes so expanding neighbors glide cleanly over them.
+        for g in closing_ghosts.iter().filter(|g| !g.floating) {
+            draws.push(ghost_to_draw(g));
+        }
+        for pw in prepared {
+            let content = if let Some((screen, cell_size)) = &pw.screen {
+                WindowContent::Terminal {
+                    screen: screen.as_ref(),
+                    cell_size: *cell_size,
+                    cursor_visible: screen.cursor.visible
+                        && (pw.focused || unfocused_hollow_cursor),
+                    cursor_focused: pw.focused,
+                    selection: pw.selection,
+                }
+            } else if let Some(tex) = pw.texture {
+                WindowContent::Texture {
+                    texture_id: tex.texture_id,
+                    size_px: (tex.width, tex.height),
+                    expect_px: tex.expect_px,
+                    premultiplied: tex.premultiplied,
+                    src_rect: pw.src_rect,
+                }
+            } else {
+                WindowContent::Placeholder {
+                    color: placeholder_color,
+                    label: &pw.label,
+                }
+            };
+            draws.push(WindowDraw {
+                id: pw.id,
+                transform: pw.transform,
+                bounds: pw.bounds,
+                clip: pw.clip,
+                focused: pw.focused,
+                urgent: pw.urgent,
+                floating: pw.floating,
+                kill_arm_progress: pw.kill_arm_progress,
+                opacity: pw.opacity,
+                title_bar: (!pw.fullscreen).then_some(pw.title_bar.as_ref()),
+                content,
+                overlays: &pw.overlays,
+                glyph_mode: None,
+            });
+        }
+        // Floating closing ghosts draw after live tiled panes so their fade blends cleanly over them.
+        for g in closing_ghosts.iter().filter(|g| g.floating) {
+            draws.push(ghost_to_draw(g));
+        }
+        draws
     }
 }
 

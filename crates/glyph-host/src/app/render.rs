@@ -29,9 +29,9 @@ pub(super) use self::acquire::{
 };
 #[cfg(test)]
 pub(super) use self::atlas::{ATLAS_REBUILD_UNDER_SCENE_EVERY, ATLAS_TICKS_WITHOUT_FRAME};
-#[cfg(test)]
-pub(super) use self::prepare::apply_terminal_color_overrides;
-pub(super) use self::prepare::{BuiltHudLayer, CachedTitleBar, PreparedWindow};
+pub(super) use self::prepare::{
+    apply_terminal_color_overrides, BuiltHudLayer, CachedTitleBar, PreparedWindow,
+};
 
 pub(super) fn verify_capture_target_path(path: &Path) -> Result<(), String> {
     if path.as_os_str().is_empty() {
@@ -156,7 +156,13 @@ impl StageApp {
         let drag_hint = self.drag.drag_hint_for_output(target_out, &self.wm);
         let clear_color = self.live_config.compose.clear_color;
 
-        let window_draws = Self::build_window_draws(&prepared, self.live_config.theme.bg_panel.0);
+        let closing_ghosts = self.closing_ghosts.draws_for_output(target_out);
+        let window_draws = Self::build_window_draws(
+            &prepared,
+            &closing_ghosts,
+            self.live_config.theme.bg_panel.0,
+            self.live_config.terminal.unfocused_hollow_cursor,
+        );
         let hud_draws: Vec<HudLayerDraw<'_>> = built_huds
             .iter()
             .map(|(layer_id, rect, dl)| HudLayerDraw {
@@ -171,6 +177,12 @@ impl StageApp {
             .get(&target_out)
             .and_then(|o| o.overview_hovered_empty_ws);
         let world_empty_slots = self.collect_world_empty_slots(target_out, hovered_empty);
+        let cursor_trails: Vec<glyph_compose::CursorTrailDraw> = self
+            .outputs
+            .get(&target_out)
+            .and_then(|o| o.cursor_trail.active_draw())
+            .into_iter()
+            .collect();
         let compose_frame = ComposeFrame {
             output_id: target_out,
             camera,
@@ -187,6 +199,7 @@ impl StageApp {
         };
         compositor.set_floor_grid_alpha(floor_grid_alpha);
         compositor.set_world_empty_slots(world_empty_slots);
+        compositor.set_cursor_trails(cursor_trails);
         let world_field = &mut self.world_field;
         let rgba = compositor.try_render_to_rgba_scaled_with_bg(
             gpu,
@@ -227,6 +240,7 @@ impl StageApp {
         let hud_t0 = Instant::now();
         self.sync_text_render_config();
         let (prepared, world_active, built_huds) = self.run_presentation_forward_pass(output_id);
+        self.observe_cursor_trail_for_output(output_id, &prepared);
         let elapsed = self.start_time.elapsed().as_secs_f32();
         self.store_frame_tables(output_id, &prepared, &built_huds);
         let hud_build_ms = hud_t0.elapsed().as_secs_f64() * 1000.0;
@@ -282,7 +296,13 @@ impl StageApp {
         self.screens
             .note_output_acquire_completed(output_id, acquire_end, acquire_duration);
 
-        let window_draws = Self::build_window_draws(&prepared, self.live_config.theme.bg_panel.0);
+        let closing_ghosts = self.closing_ghosts.draws_for_output(output_id);
+        let window_draws = Self::build_window_draws(
+            &prepared,
+            &closing_ghosts,
+            self.live_config.theme.bg_panel.0,
+            self.live_config.terminal.unfocused_hollow_cursor,
+        );
         let hud_draws: Vec<HudLayerDraw<'_>> = built_huds
             .iter()
             .map(|(layer_id, rect, dl)| HudLayerDraw {
@@ -298,6 +318,12 @@ impl StageApp {
             .get(&output_id)
             .and_then(|o| o.overview_hovered_empty_ws);
         let world_empty_slots = self.collect_world_empty_slots(output_id, hovered_empty);
+        let cursor_trails: Vec<glyph_compose::CursorTrailDraw> = self
+            .outputs
+            .get(&output_id)
+            .and_then(|o| o.cursor_trail.active_draw())
+            .into_iter()
+            .collect();
 
         let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
             self.screens.clear_redraw(output_id);
@@ -305,6 +331,7 @@ impl StageApp {
         };
         compositor.set_floor_grid_alpha(floor_grid_alpha);
         compositor.set_world_empty_slots(world_empty_slots);
+        compositor.set_cursor_trails(cursor_trails);
         let Some(screen) = self.screens.get_mut(output_id) else {
             self.screens.clear_redraw(output_id);
             return;

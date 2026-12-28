@@ -145,6 +145,8 @@ pub(super) struct OutputState {
     /// The user turned or zoomed the 3D camera here (`Alt+drag` / `Alt+scroll`), so animation
     /// keeps that angle until `Mod+0` or leaving 3D.
     pub(super) user_orbited_3d: bool,
+    /// Per-output Rex-style terminal cursor comet-trail spring tracker (`0 Hz` at rest).
+    pub(super) cursor_trail: crate::cursor_trail::CursorTrailController,
 }
 
 impl OutputState {
@@ -182,6 +184,7 @@ impl OutputState {
             cursor_hidden: false,
             dock_scroll_bounds: DockListScrollBounds::default(),
             user_orbited_3d: false,
+            cursor_trail: crate::cursor_trail::CursorTrailController::new(),
         }
     }
 
@@ -220,6 +223,12 @@ impl StageApp {
     /// Drops everything Stage held for a closed output and removes it from the WM.
     pub(super) fn forget_output(&mut self, closed: OutputId) {
         self.outputs.remove(&closed);
+        let expired_ghosts = self.closing_ghosts.clear_output(closed);
+        if let Some(comp) = self.compositor.as_mut() {
+            for gid in expired_ghosts {
+                comp.forget_window(gid);
+            }
+        }
         self.metrics.remove_output(closed);
         if self.app_os_focused_output == Some(closed) {
             self.app_os_focused_output = None;
@@ -338,6 +347,7 @@ mod tests {
                 },
             },
             user_orbited_3d: true,
+            cursor_trail: crate::cursor_trail::CursorTrailController::new(),
         }
     }
 

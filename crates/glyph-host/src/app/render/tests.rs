@@ -854,3 +854,333 @@ fn deferred_frame_latency_reconfigures_in_begin_output_render_and_clears_on_resi
     );
     assert!(!app.screens.is_reconfigure_pending(out_a));
 }
+
+fn test_terminal_prepared(
+    id: WindowId,
+    x: f32,
+    focused: bool,
+    floating: bool,
+    cursor_col: u16,
+    cursor_row: u16,
+) -> PreparedWindow {
+    let mut screen = term_cells::Screen::new(80, 24);
+    screen.cursor.visible = true;
+    screen.cursor.col = cursor_col;
+    screen.cursor.row = cursor_row;
+    let transform = glyph_wm::Transform3D::from_translation(glam::Vec3::new(x, 600.0, 0.0));
+    let bounds = glyph_wm::Bounds3D::flat(720.0, 480.0);
+    PreparedWindow {
+        id,
+        transform,
+        bounds,
+        clip: Some(ClipBox::from_slab(transform, bounds)),
+        focused,
+        urgent: false,
+        floating,
+        kill_arm_progress: 0.0,
+        fullscreen: false,
+        opacity: 1.0,
+        title_bar: Arc::new(UiDrawList::new(720.0, 24.0)),
+        screen: Some((Arc::new(screen), (8.0, 16.0))),
+        selection: None,
+        texture: None,
+        src_rect: None,
+        overlays: Vec::new(),
+        label: format!("term-{}", id.0),
+    }
+}
+
+#[test]
+fn build_window_draws_wires_unfocused_hollow_cursor_and_ghost_layering() {
+    let live = vec![
+        test_terminal_prepared(WindowId(1), 0.0, true, false, 4, 2),
+        test_terminal_prepared(WindowId(2), 740.0, false, false, 10, 5),
+    ];
+    let tiled_ghost = crate::closing_ghost::ClosingGhostDraw {
+        ghost_id: WindowId(0xF000_0000_0000_0001),
+        transform: glyph_wm::Transform3D::from_translation(glam::Vec3::new(0.0, 600.0, -2.0)),
+        bounds: glyph_wm::Bounds3D::flat(720.0, 480.0),
+        clip: None,
+        floating: false,
+        fullscreen: false,
+        opacity: 0.6,
+        title_bar: Arc::new(UiDrawList::new(720.0, 24.0)),
+        screen: live[1].screen.clone(),
+        label: "tiled-ghost".to_owned(),
+    };
+    let float_ghost = crate::closing_ghost::ClosingGhostDraw {
+        ghost_id: WindowId(0xF000_0000_0000_0002),
+        transform: glyph_wm::Transform3D::from_translation(glam::Vec3::new(80.0, 520.0, 8.0)),
+        bounds: glyph_wm::Bounds3D::flat(400.0, 300.0),
+        clip: None,
+        floating: true,
+        fullscreen: false,
+        opacity: 0.5,
+        title_bar: Arc::new(UiDrawList::new(400.0, 24.0)),
+        screen: None,
+        label: "float-ghost".to_owned(),
+    };
+    let ghosts = [float_ghost, tiled_ghost];
+
+    // Hollow cursor ON: unfocused live terminal gets cursor_visible=true, cursor_focused=false;
+    // tiled ghost precedes live windows (with cursor hidden) and floating ghost follows them.
+    let draws_on = StageApp::build_window_draws(&live, &ghosts, [0.1, 0.1, 0.1, 1.0], true);
+    assert_eq!(draws_on.len(), 4);
+    assert_eq!(draws_on[0].id, WindowId(0xF000_0000_0000_0001));
+    assert_eq!(draws_on[1].id, WindowId(1));
+    assert_eq!(draws_on[2].id, WindowId(2));
+    assert_eq!(draws_on[3].id, WindowId(0xF000_0000_0000_0002));
+
+    match &draws_on[0].content {
+        glyph_compose::WindowContent::Terminal {
+            cursor_visible,
+            cursor_focused,
+            ..
+        } => {
+            assert!(!cursor_visible && !cursor_focused);
+        }
+        _ => panic!("expected terminal ghost"),
+    }
+    match &draws_on[1].content {
+        glyph_compose::WindowContent::Terminal {
+            cursor_visible,
+            cursor_focused,
+            ..
+        } => {
+            assert!(*cursor_visible && *cursor_focused);
+        }
+        _ => panic!("expected focused terminal"),
+    }
+    match &draws_on[2].content {
+        glyph_compose::WindowContent::Terminal {
+            cursor_visible,
+            cursor_focused,
+            ..
+        } => {
+            assert!(
+                *cursor_visible && !cursor_focused,
+                "unfocused terminal must draw hollow cursor when unfocused_hollow_cursor=true"
+            );
+        }
+        _ => panic!("expected unfocused terminal"),
+    }
+
+    // Hollow cursor OFF: unfocused live terminal hides its cursor completely.
+    let draws_off = StageApp::build_window_draws(&live, &[], [0.1, 0.1, 0.1, 1.0], false);
+    match &draws_off[1].content {
+        glyph_compose::WindowContent::Terminal {
+            cursor_visible,
+            cursor_focused,
+            ..
+        } => {
+            assert!(
+                !*cursor_visible && !cursor_focused,
+                "unfocused terminal must hide cursor when unfocused_hollow_cursor=false"
+            );
+        }
+        _ => panic!("expected unfocused terminal"),
+    }
+}
+
+#[test]
+fn close_surface_spawns_closing_ghost_for_shown_pane_shifts_settles_and_skips_hidden_ws() {
+    let dir = ScratchDir::new("close-ghost-e2e");
+    let mut app = crate::app::control::tests::test_app(&dir.0);
+    let out = *app.wm.outputs.keys().next().expect("output");
+    app.install_output_hud_layers(out);
+    app.screens
+        .register_test_camera(out, app.wm.outputs[&out].logical_size);
+    app.live_config.anim.enabled = true;
+    app.live_config.anim.pane_transition = crate::anim::PaneTransitionMode::ScaleFade;
+    app.animator.set_config(app.live_config.anim.clone());
+
+    let w1 = app
+        .wm
+        .open_window(glyph_wm::WindowSpec::new(
+            glyph_wm::SurfaceId(101),
+            "pane-1",
+            "term",
+        ))
+        .unwrap();
+    let w2 = app
+        .wm
+        .open_window(glyph_wm::WindowSpec::new(
+            glyph_wm::SurfaceId(102),
+            "pane-2",
+            "term",
+        ))
+        .unwrap();
+    let ws1 = app.wm.outputs[&out].active_workspace;
+    app.wm.dispatch(glyph_wm::WmAction::CreateWorkspace {
+        output: out,
+        name: "hidden-ws".to_owned(),
+    });
+    let ws2 = app.wm.outputs[&out].active_workspace;
+    let w_hidden = app
+        .wm
+        .open_window(glyph_wm::WindowSpec::new(
+            glyph_wm::SurfaceId(103),
+            "hidden-pane",
+            "term",
+        ))
+        .unwrap();
+    // Switch back to ws1 so `w_hidden` sits on a non-active workspace in Flat mode.
+    app.wm.dispatch(glyph_wm::WmAction::SwitchWorkspace(ws1));
+    assert_ne!(ws1, ws2);
+    app.drain_wm_effects();
+    app.wm.snap_views();
+    app.animator.snap_all(&app.wm);
+    app.sync_and_snap_camera(out);
+
+    // Closing a pane on a hidden workspace in Flat mode must NOT spawn a ghost or wake animation.
+    assert!(app.wm.close_window(w_hidden));
+    app.drain_wm_effects();
+    assert!(!app.closing_ghosts.has_pending(out));
+
+    // Closing a shown pane on the active workspace spawns a closing ghost and wakes animation.
+    assert!(app.wm.close_window(w1));
+    app.drain_wm_effects();
+    assert!(app.closing_ghosts.has_pending(out));
+    assert!(app.output_has_pending_animation(out, Instant::now()));
+    let d0 = app.closing_ghosts.draws_for_output(out);
+    assert_eq!(d0.len(), 1);
+    assert!(!d0[0].floating);
+
+    // WorldOriginShift translates the active closing ghost uniformly.
+    let before_x = d0[0].transform.translation.x;
+    app.apply_world_origin_shift(out, [900.0, 0.0, 0.0]);
+    let after_x = app.closing_ghosts.draws_for_output(out)[0]
+        .transform
+        .translation
+        .x;
+    assert!((after_x - (before_x + 900.0)).abs() < 1e-3);
+
+    // Stepping animations expires the ghost cleanly back to 0 Hz idle.
+    for _ in 0..60 {
+        if !app.closing_ghosts.has_pending(out) {
+            break;
+        }
+        let _ = app.step_animations(1.0 / 60.0);
+    }
+    assert!(!app.closing_ghosts.has_pending(out));
+
+    // Closing w2 mid-session and switching pane_transition -> Off via live config drops ghosts immediately.
+    assert!(app.wm.close_window(w2));
+    app.drain_wm_effects();
+    assert!(app.closing_ghosts.has_pending(out));
+    let mut cfg = app.live_config.clone();
+    cfg.anim.pane_transition = crate::anim::PaneTransitionMode::Off;
+    app.apply_live_config_inner(cfg, false, false).unwrap();
+    assert!(!app.closing_ghosts.has_pending(out));
+}
+
+#[test]
+fn closing_pane_mid_open_captures_live_unfurl_pose_without_pop() {
+    let dir = ScratchDir::new("close-mid-open");
+    let mut app = crate::app::control::tests::test_app(&dir.0);
+    let out = *app.wm.outputs.keys().next().expect("output");
+    app.install_output_hud_layers(out);
+    app.screens
+        .register_test_camera(out, app.wm.outputs[&out].logical_size);
+    app.live_config.anim.enabled = true;
+    app.live_config.anim.pane_transition = crate::anim::PaneTransitionMode::Unfurl;
+    app.animator.set_config(app.live_config.anim.clone());
+
+    let w1 = app
+        .wm
+        .open_window(glyph_wm::WindowSpec::new(
+            glyph_wm::SurfaceId(201),
+            "opening",
+            "term",
+        ))
+        .unwrap();
+    app.drain_wm_effects();
+    app.wm.snap_views();
+
+    // Advance 2 frames so w1 is mid-Unfurl (partial opacity and partial clip width).
+    let _ = app
+        .animator
+        .sync_and_step_output(&app.wm, out, 1.0 / 60.0, None);
+    let _ = app
+        .animator
+        .sync_and_step_output(&app.wm, out, 1.0 / 60.0, None);
+    let mid_vis = app.animator.visual_window(&app.wm.windows[&w1]);
+    assert!(
+        mid_vis.opacity > 0.05 && mid_vis.opacity < 0.95,
+        "expected mid-open opacity, got {}",
+        mid_vis.opacity
+    );
+
+    assert!(app.wm.close_window(w1));
+    app.drain_wm_effects();
+    let draws = app.closing_ghosts.draws_for_output(out);
+    assert_eq!(draws.len(), 1);
+    assert!(
+        (draws[0].opacity - mid_vis.opacity).abs() < 1e-4,
+        "mid-open close ghost must inherit current opacity ({}) without popping to 1.0 (got {})",
+        mid_vis.opacity,
+        draws[0].opacity
+    );
+}
+
+#[test]
+fn cursor_trail_host_integration_launches_shifts_settles_and_clears_on_config_off() {
+    let dir = ScratchDir::new("cursor-trail-e2e");
+    let mut app = crate::app::control::tests::test_app(&dir.0);
+    let out = *app.wm.outputs.keys().next().expect("output");
+    app.install_output_hud_layers(out);
+    app.screens
+        .register_test_camera(out, app.wm.outputs[&out].logical_size);
+    app.live_config.anim.enabled = true;
+    app.live_config.compose.cursor_trail = crate::live_config::CursorTrailMode::Comet;
+    app.live_config.compose.cursor_trail_duration = 0.16;
+
+    // Frame 1: Terminal A focused -> records initial cursor without spurious trail.
+    let frame_a = vec![
+        test_terminal_prepared(WindowId(1), 0.0, true, false, 2, 1),
+        test_terminal_prepared(WindowId(2), 760.0, false, false, 12, 6),
+    ];
+    app.observe_cursor_trail_for_output(out, &frame_a);
+    assert!(!app.outputs[&out].cursor_trail.is_animating());
+
+    // Frame 2: Focus switches to Terminal B -> launches cross-pane comet and wakes animation.
+    let frame_b = vec![
+        test_terminal_prepared(WindowId(1), 0.0, false, false, 2, 1),
+        test_terminal_prepared(WindowId(2), 760.0, true, false, 12, 6),
+    ];
+    app.observe_cursor_trail_for_output(out, &frame_b);
+    assert!(app.outputs[&out].cursor_trail.is_animating());
+    assert!(app.output_has_pending_animation(out, Instant::now()));
+    let draw0 = app.outputs[&out]
+        .cursor_trail
+        .active_draw()
+        .expect("active comet draw");
+
+    // WorldOriginShift translates both head and tail by exact delta.
+    app.apply_world_origin_shift(out, [500.0, -100.0, 0.0]);
+    let draw_shifted = app.outputs[&out]
+        .cursor_trail
+        .active_draw()
+        .expect("shifted comet draw");
+    assert!((draw_shifted.head_origin.x - (draw0.head_origin.x + 500.0)).abs() < 1e-3);
+    assert!((draw_shifted.tail_center.x - (draw0.tail_center.x + 500.0)).abs() < 1e-3);
+    assert!((draw_shifted.tail_center.y - (draw0.tail_center.y - 100.0)).abs() < 1e-3);
+
+    // Stepping animations converges back to strict 0 Hz idle.
+    for _ in 0..80 {
+        if !app.outputs[&out].cursor_trail.is_animating() {
+            break;
+        }
+        let _ = app.step_animations(1.0 / 60.0);
+    }
+    assert!(!app.outputs[&out].cursor_trail.is_animating());
+    assert!(app.outputs[&out].cursor_trail.active_draw().is_none());
+
+    // Re-launch comet then disable via live config -> clears immediately.
+    app.observe_cursor_trail_for_output(out, &frame_a);
+    assert!(app.outputs[&out].cursor_trail.is_animating());
+    let mut cfg = app.live_config.clone();
+    cfg.compose.cursor_trail = crate::live_config::CursorTrailMode::Off;
+    app.apply_live_config_inner(cfg, false, false).unwrap();
+    assert!(!app.outputs[&out].cursor_trail.is_animating());
+}

@@ -319,8 +319,8 @@ impl StageApp {
     }
 
     /// Whether `output_id` has any per-output animation (workspace view easing, window pose/bounds,
-    /// camera lerp, empty-viewport fade, per-output dock scroll, or anchored modal scroll)
-    /// waiting to step.
+    /// camera lerp, empty-viewport fade, closing-pane ghosts, cursor comet trail, per-output dock
+    /// scroll, or anchored modal scroll) waiting to step.
     fn output_has_per_output_animation(&self, output_id: OutputId) -> bool {
         if !self.live_config.anim.enabled {
             return false;
@@ -329,6 +329,11 @@ impl StageApp {
             || self
                 .animator
                 .has_pending_for_output(&self.wm, output_id, self.drag.active_window())
+            || self.closing_ghosts.has_pending(output_id)
+            || self
+                .outputs
+                .get(&output_id)
+                .is_some_and(|o| o.cursor_trail.is_animating())
             || self.screens.camera_needs_step(output_id)
             || self.empty_cue_needs_step(output_id)
             || self.overlay_scroll_animating_on(output_id)
@@ -412,7 +417,14 @@ impl StageApp {
             if let Some(dock) = self.dock_for_mut(output_id) {
                 let _ = dock.snap_all_animations();
             }
+            let expired_ghosts = self.closing_ghosts.clear_output(output_id);
+            if let Some(comp) = self.compositor.as_mut() {
+                for gid in expired_ghosts {
+                    comp.forget_window(gid);
+                }
+            }
             if let Some(out) = self.outputs.get_mut(&output_id) {
+                out.cursor_trail.clear();
                 out.last_anim_step = None;
             }
             return;
@@ -503,6 +515,15 @@ impl StageApp {
             if let Some(dock) = self.dock_for_mut(output_id) {
                 if dock.is_animating() {
                     let _ = dock.step_animations(output_dt);
+                }
+            }
+            if let Some(out) = self.outputs.get_mut(&output_id) {
+                let _ = out.cursor_trail.step(output_dt);
+            }
+            let (_, expired_ghosts) = self.closing_ghosts.step_output(output_id, output_dt, true);
+            if let Some(comp) = self.compositor.as_mut() {
+                for gid in expired_ghosts {
+                    comp.forget_window(gid);
                 }
             }
         }
@@ -604,6 +625,33 @@ impl StageApp {
             animating |= still_anim;
         }
         for out_id in tracked_outputs {
+            let had_ghosts = self.closing_ghosts.has_pending(out_id);
+            let (ghosts_pending, expired_ghosts) =
+                self.closing_ghosts.step_output(out_id, dt, anim_enabled);
+            if let Some(comp) = self.compositor.as_mut() {
+                for gid in &expired_ghosts {
+                    comp.forget_window(*gid);
+                }
+            }
+            if had_ghosts || ghosts_pending || !expired_ghosts.is_empty() {
+                self.screens.mark_redraw(out_id);
+            }
+            animating |= ghosts_pending;
+
+            if let Some(out) = self.outputs.get_mut(&out_id) {
+                if anim_enabled {
+                    let had_trail = out.cursor_trail.is_animating();
+                    let still_trail = out.cursor_trail.step(dt);
+                    if had_trail || still_trail {
+                        self.screens.mark_redraw(out_id);
+                    }
+                    animating |= still_trail;
+                } else if out.cursor_trail.is_animating() {
+                    out.cursor_trail.clear();
+                    self.screens.mark_redraw(out_id);
+                }
+            }
+
             let Some(dock) = self.dock_for_mut(out_id) else {
                 continue;
             };

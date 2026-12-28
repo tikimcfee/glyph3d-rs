@@ -14,11 +14,6 @@
 //! - Once the tail converges within `0.75 px` (and settled velocity, or [`MAX_SETTLE`]), the trail
 //!   clears and returns `false` for strict 0 Hz idle at rest.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into app/ during t705 integration")
-)]
-
 use glam::{Mat4, Vec3};
 use glyph_compose::batch::{slab_model, unpack_rgba, z};
 use glyph_compose::CursorTrailDraw;

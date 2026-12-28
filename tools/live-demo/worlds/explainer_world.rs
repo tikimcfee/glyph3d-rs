@@ -269,7 +269,7 @@ fn emit_shared_plaza(h: Host<LiveCtx>) {
         ),
         (
             "crates/glyph-compose/src/renderer.rs",
-            439,
+            447,
             CODE_LINES,
             VIOLET,
         ),

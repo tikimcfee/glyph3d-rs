@@ -539,28 +539,40 @@ interactive scope chips `All / Recent / @ Fleet / Layout / # View / / Repos / > 
   springs (`target`, `zoom`/`distance`, `yaw`, `pitch`), unwind `Perspective <-> Ortho` along a
   continuous 0-pixel-pop trajectory while keeping neighbor workspaces visible and fading the 3D
   floor grid smoothly, and preserve a user's custom 3D orbit distance across Fit-All toggles.
-  Empty workspaces draw a faded world-space landing-rect frame at the exact `pad`-inset target
-  geometry in Flat, Overview, and 3D modes (with cell labels, pointer hover, and click-to-jump
-  when zoomed out); `EmptyViewportCueModel` omits its redundant 2D border when the world slot is
-  drawn and hides its 2D action pills while zoomed out.
+  Empty workspaces draw a border-only luminous world-space landing-rect perimeter glow
+  (`SHAPE_MODE_EMPTY_GLOW`, zero interior fill, top-to-bottom border fade) at the exact
+  `pad`-inset target geometry in Flat, Overview, and 3D modes (with cell labels, pointer hover,
+  and click-to-jump when zoomed out); `EmptyViewportCueModel` omits its redundant 2D border
+  when the world slot is drawn and hides its 2D action pills while zoomed out.
 - **Omnidirectional move & floating Visitor model (`glyph-wm`, `glyph-ui/src/chrome/title_bar.rs`,
   `glyph-host/src/drag/`):** `MoveDir(Left)` at column 0 and `MoveDir(Up)` at row 0 prepend a
   leading column/row (guarded against empty-origin churn) and emit `WmEffect::WorldOriginShift`
-  so stationary panes stay visually planted with zero jump while both camera and moved pane
-  glide smoothly via `ScreenSet::shift_camera_origin` + `WindowAnimator::shift_output_poses`.
+  so stationary panes stay visually planted with zero jump while camera, moved panes, closing
+  ghosts, and any active cursor comet trail glide smoothly via `ScreenSet::shift_camera_origin`,
+  `WindowAnimator::shift_output_poses`, `ClosingGhostSet::shift_output`, and
+  `CursorTrailController::shift_origin`.
   Floating windows default to **Visitor** mode (`float_pinned = false`), traveling across
   viewport switches and participating geometrically in `FocusDir`; clicking a floating pane's
   `FLT`/`PIN` titlebar chip (`titlebar:pin:<id>`) or invoking `ToggleFloatPin` pins it to one
   workspace, dragging a floating pane in Overview/3D moves it across viewports, and
   `ToggleFloating` settles a floating pane back into the active viewport by column insertion.
-- **2D spatial minimap & pane display polish (`glyph-ui/src/chrome/minimap.rs`,
-  `app/hud/minimap.rs`, `glyph-compose/src/renderer/window*.rs`):** The minimap projects
-  `workspace_grid` in uniform aspect-preserving 2D coordinates (columns side-by-side, splits
-  stacked, floating windows projected on top, inactive tabs omitted) with live hover highlight
-  and click-to-jump (`minimap:ws:<id>`, `minimap:win:<id>`). Focused border width, unfocused
-  border width (`0` = off), focus glow width/alpha, rounded unfocused dim scrim
-  (`compose.unfocused_dim`), and elevated SDF drop shadows on floating slabs
-  (`compose.floating_shadow`) are live-configurable in Settings and `stage.json`.
+- **2D spatial minimap, unfocused shaders, cursor comet, & pane open/close transitions
+  (`glyph-ui/src/chrome/minimap.rs`, `app/hud/minimap.rs`, `glyph-compose/src/renderer/`,
+  `glyph-host/src/{anim,closing_ghost,cursor_trail}.rs`):** The minimap projects `workspace_grid`
+  in uniform aspect-preserving 2D coordinates (columns side-by-side, splits stacked, floating
+  windows projected on top, inactive tabs omitted) with live hover highlight and click-to-jump
+  (`minimap:ws:<id>`, `minimap:win:<id>`). Focused border width (`0..=16` px in Settings),
+  unfocused border width (`0` = off), focus glow width/alpha, rounded unfocused dim scrim
+  (`compose.unfocused_dim`, up to `0.95`), lazy offscreen Dual-Kawase blur + Rec.709 desaturate
+  for unfocused tiled panes (`compose.unfocused_blur`, `compose.unfocused_desaturate` — keeping
+  floating windows sharp in front and allocating `0 B` VRAM when both are `0`), and elevated SDF
+  drop shadows on floating slabs (`compose.floating_shadow`) are live-configurable in Settings
+  and `stage.json`. Unfocused terminals draw an outlined hollow cursor box
+  (`terminal.unfocused_hollow_cursor`), and cross-pane focus switches or `>= 2`-cell cursor jumps
+  launch a Rex-style GPU comet trail (`SHAPE_MODE_COMET`, `compose.cursor_trail`,
+  `compose.cursor_trail_duration`, strict `0 Hz` idle at rest). Opening and closing panes animate
+  via `anim.pane_transition` (`off`, `scale_fade`, `unfurl`, `pop_3d`) with visual-only
+  `ClosingGhostSet` snapshots keeping `WmState` close and neighbor reflow instant on Frame 0.
 
 **On a hidden display.** Run Stage inside a virtual KWin session so nothing shows on screen,
 with every path private, then read pixels with `stagectl shot`:

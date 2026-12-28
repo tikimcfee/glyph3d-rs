@@ -200,6 +200,69 @@ impl StageApp {
     }
 
     fn close_surface(&mut self, window: WindowId, surface: SurfaceId) {
+        if !self.shutting_down
+            && self.live_config.anim.enabled
+            && self.live_config.anim.pane_transition != crate::anim::PaneTransitionMode::Off
+        {
+            if let Some(pose) = self.animator.closing_pose(window) {
+                let ws_shown = pose.workspace.is_some_and(|ws_id| {
+                    self.wm.outputs.get(&pose.output_id).is_some_and(|out| {
+                        out.active_workspace == ws_id
+                            || (self.camera_shows_neighbor_workspaces(pose.output_id)
+                                && out.workspaces.contains(&ws_id))
+                    })
+                });
+                if ws_shown {
+                    let title_bar = self
+                        .window_titlebars
+                        .get(&window)
+                        .map(std::sync::Arc::clone)
+                        .unwrap_or_else(|| std::sync::Arc::new(glyph_ui::UiDrawList::default()));
+                    let (screen, label) = match self.providers.get(&surface) {
+                        Some(slot) => {
+                            let scr = slot.as_provider().cell_screen().zip(slot.cell_size()).map(
+                                |(s, cell)| {
+                                    (
+                                        crate::app::render::apply_terminal_color_overrides(
+                                            &s,
+                                            &self.live_config.terminal,
+                                        ),
+                                        cell,
+                                    )
+                                },
+                            );
+                            let lbl = slot.as_provider().meta().title.clone();
+                            (scr, lbl)
+                        }
+                        None => (None, String::new()),
+                    };
+                    let snap = crate::closing_ghost::ClosingGhostSnapshot {
+                        output_id: pose.output_id,
+                        window_id: window,
+                        transform: pose.transform,
+                        bounds: pose.bounds,
+                        clip: pose.clip,
+                        floating: pose.floating,
+                        fullscreen: pose.fullscreen,
+                        opacity: pose.opacity,
+                        title_bar,
+                        screen,
+                        label,
+                    };
+                    let evicted = self.closing_ghosts.spawn(
+                        snap,
+                        self.live_config.anim.pane_transition,
+                        self.live_config.anim.spring_duration,
+                        self.live_config.anim.enabled,
+                    );
+                    if let Some(comp) = self.compositor.as_mut() {
+                        for gid in evicted {
+                            comp.forget_window(gid);
+                        }
+                    }
+                }
+            }
+        }
         if self
             .hovered_link
             .as_ref()
@@ -523,15 +586,20 @@ impl StageApp {
         }
     }
 
-    /// Shift `output`'s live camera, target camera, in-flight spring trajectories, and window
-    /// poses uniformly by `delta` when `WmState` emits [`WmEffect::WorldOriginShift`].
-    pub(super) fn apply_world_origin_shift(&mut self, output: OutputId, delta: [f32; 3]) {
+    /// Shift `output`'s live camera, target camera, in-flight spring trajectories, window poses,
+    /// closing-pane ghosts, and cursor comet trail uniformly by `delta` when `WmState` emits
+    /// [`WmEffect::WorldOriginShift`].
+    pub(in crate::app) fn apply_world_origin_shift(&mut self, output: OutputId, delta: [f32; 3]) {
         let shift = glam::Vec3::from_array(delta);
         if !shift.is_finite() || shift == glam::Vec3::ZERO {
             return;
         }
         self.screens.shift_camera_origin(output, shift);
         self.animator.shift_output_poses(&self.wm, output, shift);
+        self.closing_ghosts.shift_output(output, shift);
+        if let Some(out) = self.outputs.get_mut(&output) {
+            out.cursor_trail.shift_origin(shift);
+        }
     }
 }
 

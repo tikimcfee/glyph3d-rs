@@ -287,6 +287,22 @@ impl StageApp {
             self.animator.snap_all(&self.wm);
             for out in self.outputs.values_mut() {
                 let _ = out.dock.snap_all_animations();
+                out.cursor_trail.clear();
+            }
+        } else if self.live_config.compose.cursor_trail == crate::live_config::CursorTrailMode::Off
+        {
+            for out in self.outputs.values_mut() {
+                out.cursor_trail.clear();
+            }
+        }
+        if !self.live_config.anim.enabled
+            || self.live_config.anim.pane_transition == crate::anim::PaneTransitionMode::Off
+        {
+            let expired_ghosts = self.closing_ghosts.clear_all();
+            if let Some(comp) = self.compositor.as_mut() {
+                for gid in expired_ghosts {
+                    comp.forget_window(gid);
+                }
             }
         }
         self.sync_cameras_all();

@@ -8,11 +8,6 @@
 //! returned to the host so it can call `StageCompositor::forget_window(ghost_id)` with zero GPU
 //! terminal-cache leaks.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into app/ during t705 integration")
-)]
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 

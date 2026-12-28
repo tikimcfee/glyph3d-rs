@@ -180,6 +180,7 @@ pub struct StageApp {
     screens: ScreenSet,
     wm: WmState,
     animator: WindowAnimator,
+    closing_ghosts: crate::closing_ghost::ClosingGhostSet,
     drag: DragController,
     /// Seed group folds for newly opened outputs (mirrored from primary output).
     default_dock_folds: BTreeMap<String, bool>,
@@ -420,6 +421,7 @@ impl StageApp {
             screens,
             wm,
             animator: WindowAnimator::new(),
+            closing_ghosts: crate::closing_ghost::ClosingGhostSet::new(),
             drag: DragController::new(),
             default_dock_folds: BTreeMap::new(),
             default_dock_machine_folds: BTreeSet::new(),

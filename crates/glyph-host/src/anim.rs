@@ -193,6 +193,20 @@ pub struct AnimatedWindow {
     pub opacity: f32,
 }
 
+/// Last-drawn visual pose and workspace ownership captured from [`WindowAnimator`] right before
+/// `close_surface` tears down a closed window's provider, used to seed a visual-only closing ghost.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ClosingWindowPose {
+    pub output_id: OutputId,
+    pub workspace: Option<WorkspaceId>,
+    pub transform: Transform3D,
+    pub bounds: Bounds3D,
+    pub clip: Option<ClipBox>,
+    pub floating: bool,
+    pub fullscreen: bool,
+    pub opacity: f32,
+}
+
 /// Persistent closed-form spring segment paired with its elapsed clock so `pose(seg, elapsed)`
 /// accumulates zero per-frame re-segmentation drift and reaches `SETTLE_TAPER_START` /
 /// `MAX_SETTLE` cleanly.
@@ -391,6 +405,10 @@ struct WindowAnimState {
     unfurl_t: f32,
     was_visible: bool,
     last_output: Option<OutputId>,
+    last_workspace: Option<WorkspaceId>,
+    last_floating: bool,
+    last_fullscreen: bool,
+    last_had_clip: bool,
     last_seen_frame: u64,
 }
 
@@ -448,10 +466,9 @@ impl WindowAnimator {
         let frame = self.frame;
         for (&id, win) in &wm.windows {
             let target_clip = target_clip_bounds(win);
-            let last_output = wm
-                .window_workspace
-                .get(&id)
-                .and_then(|ws| wm.workspaces.get(ws))
+            let last_workspace = wm.window_workspace.get(&id).copied();
+            let last_output = last_workspace
+                .and_then(|ws| wm.workspaces.get(&ws))
                 .map(|ws| ws.output);
             self.entries.insert(
                 id,
@@ -465,6 +482,10 @@ impl WindowAnimator {
                     unfurl_t: 1.0,
                     was_visible: win.visible,
                     last_output,
+                    last_workspace,
+                    last_floating: win.flags.floating,
+                    last_fullscreen: win.flags.fullscreen,
+                    last_had_clip: win.clip.is_some(),
                     last_seen_frame: frame,
                 },
             );
@@ -479,10 +500,9 @@ impl WindowAnimator {
             return self.entries.remove(&id).is_some();
         };
         let target_clip = target_clip_bounds(win);
-        let last_output = wm
-            .window_workspace
-            .get(&id)
-            .and_then(|ws| wm.workspaces.get(ws))
+        let last_workspace = wm.window_workspace.get(&id).copied();
+        let last_output = last_workspace
+            .and_then(|ws| wm.workspaces.get(&ws))
             .map(|ws| ws.output);
         let next = WindowAnimState {
             pose: win.pose,
@@ -494,6 +514,10 @@ impl WindowAnimator {
             unfurl_t: 1.0,
             was_visible: win.visible,
             last_output,
+            last_workspace,
+            last_floating: win.flags.floating,
+            last_fullscreen: win.flags.fullscreen,
+            last_had_clip: win.clip.is_some(),
             last_seen_frame: self.frame,
         };
         match self.entries.insert(id, next) {
@@ -532,6 +556,10 @@ impl WindowAnimator {
                 unfurl_t: 1.0,
                 was_visible: win.visible,
                 last_output: ws_output,
+                last_workspace: Some(workspace),
+                last_floating: win.flags.floating,
+                last_fullscreen: win.flags.fullscreen,
+                last_had_clip: win.clip.is_some(),
                 last_seen_frame: frame,
             };
             if let Some(prev) = self.entries.insert(id, next) {
@@ -558,10 +586,9 @@ impl WindowAnimator {
         let frame = self.frame;
         let mut changed = false;
         for (&id, win) in &wm.windows {
-            let on_output = wm
-                .window_workspace
-                .get(&id)
-                .and_then(|ws| wm.workspaces.get(ws))
+            let last_workspace = wm.window_workspace.get(&id).copied();
+            let on_output = last_workspace
+                .and_then(|ws| wm.workspaces.get(&ws))
                 .is_some_and(|ws| ws.output == output);
             if !on_output {
                 continue;
@@ -577,6 +604,10 @@ impl WindowAnimator {
                 unfurl_t: 1.0,
                 was_visible: win.visible,
                 last_output: Some(output),
+                last_workspace,
+                last_floating: win.flags.floating,
+                last_fullscreen: win.flags.fullscreen,
+                last_had_clip: win.clip.is_some(),
                 last_seen_frame: frame,
             };
             if let Some(prev) = self.entries.insert(id, next) {
@@ -635,6 +666,47 @@ impl WindowAnimator {
                 }
             }
         }
+    }
+
+    /// Snapshot the last-drawn visual pose of a visible window before calling [`Self::forget`],
+    /// used to spawn a visual-only closing-pane ghost without relying on `WmState::windows`
+    /// (which already removed the window before emitting `WmEffect::CloseSurface`).
+    #[must_use]
+    pub(crate) fn closing_pose(&self, id: WindowId) -> Option<ClosingWindowPose> {
+        let entry = self.entries.get(&id)?;
+        if !entry.was_visible {
+            return None;
+        }
+        let output_id = entry.last_output?;
+        let has_open_scale = (entry.open_scale - 1.0).abs() > f32::EPSILON;
+        let unfurling = entry.unfurl_t < 1.0;
+        let visual_pose = if has_open_scale {
+            pivot_centered_scale(entry.pose, entry.clip_bounds, entry.open_scale)
+        } else {
+            entry.pose
+        };
+        let clip = if unfurling {
+            let unfurl_bounds = Bounds3D::volume(
+                (entry.clip_bounds.width * entry.unfurl_t.clamp(0.0, 1.0)).max(0.0),
+                entry.clip_bounds.height,
+                entry.clip_bounds.depth,
+            );
+            Some(ClipBox::from_slab(visual_pose, unfurl_bounds))
+        } else if entry.last_had_clip {
+            Some(ClipBox::from_slab(visual_pose, entry.clip_bounds))
+        } else {
+            None
+        };
+        Some(ClosingWindowPose {
+            output_id,
+            workspace: entry.last_workspace,
+            transform: visual_pose,
+            bounds: entry.bounds,
+            clip,
+            floating: entry.last_floating,
+            fullscreen: entry.last_fullscreen,
+            opacity: entry.opacity,
+        })
     }
 
     /// Remove a single window from the animator.
@@ -719,10 +791,9 @@ impl WindowAnimator {
 
         let mut animating = false;
         for (&id, win) in &wm.windows {
-            let on_output = wm
-                .window_workspace
-                .get(&id)
-                .and_then(|ws| wm.workspaces.get(ws))
+            let win_workspace = wm.window_workspace.get(&id).copied();
+            let on_output = win_workspace
+                .and_then(|ws| wm.workspaces.get(&ws))
                 .is_some_and(|ws| ws.output == output);
             if !on_output {
                 continue;
@@ -734,6 +805,7 @@ impl WindowAnimator {
                 id,
                 win,
                 Some(output),
+                win_workspace,
                 is_direct || !shown,
                 params,
             );
@@ -770,13 +842,19 @@ impl WindowAnimator {
 
         for (&id, win) in &wm.windows {
             let is_direct = direct_drag_window == Some(id);
-            let win_output = wm
-                .window_workspace
-                .get(&id)
-                .and_then(|ws| wm.workspaces.get(ws))
+            let win_workspace = wm.window_workspace.get(&id).copied();
+            let win_output = win_workspace
+                .and_then(|ws| wm.workspaces.get(&ws))
                 .map(|ws| ws.output);
-            let win_moved =
-                step_one_window(&mut self.entries, id, win, win_output, is_direct, params);
+            let win_moved = step_one_window(
+                &mut self.entries,
+                id,
+                win,
+                win_output,
+                win_workspace,
+                is_direct,
+                params,
+            );
             if win_moved {
                 if !is_direct {
                     animating = true;
@@ -905,6 +983,7 @@ fn step_one_window(
     id: WindowId,
     win: &Window,
     win_output: Option<OutputId>,
+    win_workspace: Option<WorkspaceId>,
     snap_directly: bool,
     p: StepParams,
 ) -> bool {
@@ -921,6 +1000,10 @@ fn step_one_window(
                 unfurl_t: 1.0,
                 was_visible: win.visible,
                 last_output: win_output,
+                last_workspace: win_workspace,
+                last_floating: win.flags.floating,
+                last_fullscreen: win.flags.fullscreen,
+                last_had_clip: win.clip.is_some(),
                 last_seen_frame: p.frame,
             }
         } else {
@@ -956,6 +1039,10 @@ fn step_one_window(
                 unfurl_t,
                 was_visible: true,
                 last_output: win_output,
+                last_workspace: win_workspace,
+                last_floating: win.flags.floating,
+                last_fullscreen: win.flags.fullscreen,
+                last_had_clip: win.clip.is_some(),
                 last_seen_frame: p.frame,
             }
         }
@@ -964,6 +1051,10 @@ fn step_one_window(
     let moved_across_outputs =
         entry.last_output.is_some() && win_output.is_some() && entry.last_output != win_output;
     entry.last_output = win_output;
+    entry.last_workspace = win_workspace;
+    entry.last_floating = win.flags.floating;
+    entry.last_fullscreen = win.flags.fullscreen;
+    entry.last_had_clip = win.clip.is_some();
     let snap_directly = snap_directly || moved_across_outputs;
 
     // Hidden windows (inactive tabs) track WM state silently without waking the loop.
