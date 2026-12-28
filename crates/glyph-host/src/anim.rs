@@ -46,6 +46,65 @@ pub const SPAWN_Z_OFFSET: f32 = -18.0;
 pub const SPAWN_Y_OFFSET: f32 = -12.0;
 /// Starting opacity when a hidden tab becomes the active visible tab.
 pub const TAB_REVEAL_OPACITY: f32 = 0.55;
+/// Initial uniform scale factor for [`PaneTransitionMode::ScaleFade`] freshly opened windows.
+const OPEN_SCALE_FADE_START: f32 = 0.92;
+/// Initial uniform scale factor for [`PaneTransitionMode::Pop3d`] freshly opened windows.
+const OPEN_POP3D_SCALE_START: f32 = 0.90;
+/// Extra Z offset added on top of `spawn_z_offset` for [`PaneTransitionMode::Pop3d`] spawns.
+const OPEN_POP3D_EXTRA_Z: f32 = -12.0;
+/// Initial X-axis pitch tilt (degrees) for [`PaneTransitionMode::Pop3d`] freshly opened windows.
+const OPEN_POP3D_TILT_DEG: f32 = 6.0;
+/// Initial clip reveal fraction for [`PaneTransitionMode::Unfurl`] freshly opened windows.
+const OPEN_UNFURL_START: f32 = 0.15;
+/// Snap threshold for normalized `[0, 1]` unfurl reveal progress.
+const UNFURL_SNAP: f32 = 0.005;
+
+/// Apply an additional uniform scale `factor` around the front-face visual center of a slab
+/// anchored at top-left `pose` with extents `bounds` (`+X` right, `-Y` down in slab space).
+///
+/// Because `glyph_compose::slab_model` scales about local `(0, 0, 0)` (top-left), shifting
+/// `pose.translation` by `pose.rotation * ((w * 0.5, -h * 0.5, 0) * pose.scale * (1.0 - factor))`
+/// keeps the slab's world-space visual center invariant while blooming or receding symmetrically.
+#[inline]
+#[must_use]
+pub(crate) fn pivot_centered_scale(
+    mut pose: Transform3D,
+    bounds: Bounds3D,
+    factor: f32,
+) -> Transform3D {
+    let f = if factor.is_finite() {
+        factor.max(MIN_ANIM_SCALE)
+    } else {
+        1.0
+    };
+    if (f - 1.0).abs() <= f32::EPSILON {
+        return pose;
+    }
+    let w = if bounds.width.is_finite() {
+        bounds.width.max(0.0)
+    } else {
+        0.0
+    };
+    let h = if bounds.height.is_finite() {
+        bounds.height.max(0.0)
+    } else {
+        0.0
+    };
+    let s = if pose.scale.is_finite() {
+        pose.scale
+    } else {
+        1.0
+    };
+    let rot = if pose.rotation.is_finite() {
+        pose.rotation
+    } else {
+        glam::Quat::IDENTITY
+    };
+    let center_local = Vec3::new(w * 0.5, -h * 0.5, 0.0);
+    pose.translation += rot * (center_local * (s * (1.0 - f)));
+    pose.scale = s * f;
+    pose
+}
 
 /// Motion law driving per-window pose and bounds transitions in [`WindowAnimator`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,12 +305,24 @@ struct WindowSprings {
     rot_target: glam::Quat,
     rotation: [SpringChannel; 3],
     scale: SpringChannel,
+    open_scale: SpringChannel,
+    unfurl: SpringChannel,
     bounds: [SpringChannel; 3],
     clip_bounds: [SpringChannel; 3],
 }
 
 impl WindowSprings {
     fn rest(pose: Transform3D, bounds: Bounds3D, clip: Bounds3D) -> Self {
+        Self::rest_with_open(pose, bounds, clip, 1.0, 1.0)
+    }
+
+    fn rest_with_open(
+        pose: Transform3D,
+        bounds: Bounds3D,
+        clip: Bounds3D,
+        open_scale: f32,
+        unfurl_t: f32,
+    ) -> Self {
         Self {
             translation: [
                 SpringChannel::rest(pose.translation.x),
@@ -265,6 +336,8 @@ impl WindowSprings {
                 SpringChannel::rest(0.0),
             ],
             scale: SpringChannel::rest(pose.scale),
+            open_scale: SpringChannel::rest(open_scale),
+            unfurl: SpringChannel::rest(unfurl_t),
             bounds: [
                 SpringChannel::rest(bounds.width),
                 SpringChannel::rest(bounds.height),
@@ -284,10 +357,24 @@ impl WindowSprings {
     }
 
     #[inline]
+    fn clear_preserving_open(
+        &mut self,
+        pose: Transform3D,
+        bounds: Bounds3D,
+        clip: Bounds3D,
+        open_scale: f32,
+        unfurl_t: f32,
+    ) {
+        *self = Self::rest_with_open(pose, bounds, clip, open_scale, unfurl_t);
+    }
+
+    #[inline]
     fn any_active(&self) -> bool {
         self.translation.iter().any(SpringChannel::is_active)
             || self.rotation.iter().any(SpringChannel::is_active)
             || self.scale.is_active()
+            || self.open_scale.is_active()
+            || self.unfurl.is_active()
             || self.bounds.iter().any(SpringChannel::is_active)
             || self.clip_bounds.iter().any(SpringChannel::is_active)
     }
@@ -300,6 +387,8 @@ struct WindowAnimState {
     clip_bounds: Bounds3D,
     springs: WindowSprings,
     opacity: f32,
+    open_scale: f32,
+    unfurl_t: f32,
     was_visible: bool,
     last_output: Option<OutputId>,
     last_seen_frame: u64,
@@ -339,9 +428,13 @@ impl WindowAnimator {
     pub fn set_config(&mut self, cfg: AnimConfig) {
         if cfg.curve != self.config.curve && cfg.curve == AnimCurveMode::Exponential {
             for entry in self.entries.values_mut() {
-                entry
-                    .springs
-                    .clear(entry.pose, entry.bounds, entry.clip_bounds);
+                entry.springs.clear_preserving_open(
+                    entry.pose,
+                    entry.bounds,
+                    entry.clip_bounds,
+                    entry.open_scale,
+                    entry.unfurl_t,
+                );
             }
         }
         self.config = cfg;
@@ -368,6 +461,8 @@ impl WindowAnimator {
                     clip_bounds: target_clip,
                     springs: WindowSprings::rest(win.pose, win.bounds, target_clip),
                     opacity: win.opacity,
+                    open_scale: 1.0,
+                    unfurl_t: 1.0,
                     was_visible: win.visible,
                     last_output,
                     last_seen_frame: frame,
@@ -395,6 +490,8 @@ impl WindowAnimator {
             clip_bounds: target_clip,
             springs: WindowSprings::rest(win.pose, win.bounds, target_clip),
             opacity: win.opacity,
+            open_scale: 1.0,
+            unfurl_t: 1.0,
             was_visible: win.visible,
             last_output,
             last_seen_frame: self.frame,
@@ -405,6 +502,8 @@ impl WindowAnimator {
                     || prev.bounds != next.bounds
                     || prev.clip_bounds != next.clip_bounds
                     || (prev.opacity - next.opacity).abs() > 0.0
+                    || (prev.open_scale - 1.0).abs() > 0.0
+                    || (prev.unfurl_t - 1.0).abs() > 0.0
                     || prev.last_output != next.last_output
             }
             None => true,
@@ -429,6 +528,8 @@ impl WindowAnimator {
                 clip_bounds: target_clip,
                 springs: WindowSprings::rest(win.pose, win.bounds, target_clip),
                 opacity: win.opacity,
+                open_scale: 1.0,
+                unfurl_t: 1.0,
                 was_visible: win.visible,
                 last_output: ws_output,
                 last_seen_frame: frame,
@@ -438,6 +539,8 @@ impl WindowAnimator {
                     || prev.bounds != next.bounds
                     || prev.clip_bounds != next.clip_bounds
                     || (prev.opacity - next.opacity).abs() > 0.0
+                    || (prev.open_scale - 1.0).abs() > 0.0
+                    || (prev.unfurl_t - 1.0).abs() > 0.0
                 {
                     changed = true;
                 }
@@ -470,6 +573,8 @@ impl WindowAnimator {
                 clip_bounds: target_clip,
                 springs: WindowSprings::rest(win.pose, win.bounds, target_clip),
                 opacity: win.opacity,
+                open_scale: 1.0,
+                unfurl_t: 1.0,
                 was_visible: win.visible,
                 last_output: Some(output),
                 last_seen_frame: frame,
@@ -479,6 +584,8 @@ impl WindowAnimator {
                     || prev.bounds != next.bounds
                     || prev.clip_bounds != next.clip_bounds
                     || (prev.opacity - next.opacity).abs() > 0.0
+                    || (prev.open_scale - 1.0).abs() > 0.0
+                    || (prev.unfurl_t - 1.0).abs() > 0.0
                 {
                     changed = true;
                 }
@@ -561,7 +668,9 @@ impl WindowAnimator {
             }
             let target_clip = target_clip_bounds(win);
             let Some(entry) = self.entries.get(&id) else {
-                if direct_drag_window != Some(id) {
+                if direct_drag_window != Some(id)
+                    && self.config.pane_transition != PaneTransitionMode::Off
+                {
                     return true;
                 }
                 continue;
@@ -573,6 +682,8 @@ impl WindowAnimator {
                 || vec3_pending(entry.pose.translation, win.pose.translation)
                 || quat_pending(entry.pose.rotation, win.pose.rotation)
                 || scalar_pending(entry.pose.scale, win.pose.scale)
+                || scalar_pending(entry.open_scale, 1.0)
+                || scalar_pending(entry.unfurl_t, 1.0)
                 || scalar_pending(entry.bounds.width, win.bounds.width)
                 || scalar_pending(entry.bounds.height, win.bounds.height)
                 || scalar_pending(entry.bounds.depth, win.bounds.depth)
@@ -712,17 +823,33 @@ impl WindowAnimator {
                 opacity: win.opacity,
             };
         };
-        let settled = entry.pose == win.pose
+        let has_open_scale = (entry.open_scale - 1.0).abs() > f32::EPSILON;
+        let unfurling = entry.unfurl_t < 1.0;
+        let visual_pose = if has_open_scale {
+            pivot_centered_scale(entry.pose, entry.clip_bounds, entry.open_scale)
+        } else {
+            entry.pose
+        };
+        let settled = !has_open_scale
+            && !unfurling
+            && entry.pose == win.pose
             && entry.bounds == win.bounds
             && entry.clip_bounds == target_clip_bounds(win);
         let clip = if settled {
             win.clip
+        } else if unfurling {
+            let unfurl_bounds = Bounds3D::volume(
+                (entry.clip_bounds.width * entry.unfurl_t.clamp(0.0, 1.0)).max(0.0),
+                entry.clip_bounds.height,
+                entry.clip_bounds.depth,
+            );
+            Some(ClipBox::from_slab(visual_pose, unfurl_bounds))
         } else {
             win.clip
-                .map(|_| ClipBox::from_slab(entry.pose, entry.clip_bounds))
+                .map(|_| ClipBox::from_slab(visual_pose, entry.clip_bounds))
         };
         AnimatedWindow {
-            transform: entry.pose,
+            transform: visual_pose,
             bounds: entry.bounds,
             clip,
             opacity: entry.opacity,
@@ -735,6 +862,7 @@ struct StepParams {
     frame: u64,
     dt: f32,
     curve: AnimCurveMode,
+    pane_transition: PaneTransitionMode,
     spring: Spring,
     spring_flat: Spring,
     spring_omega: f32,
@@ -758,6 +886,7 @@ impl StepParams {
             frame,
             dt,
             curve: cfg.curve,
+            pane_transition: cfg.pane_transition,
             spring,
             spring_flat: spring.flat(),
             spring_omega: omega(spring),
@@ -781,26 +910,50 @@ fn step_one_window(
 ) -> bool {
     let target_clip = target_clip_bounds(win);
     let entry = entries.entry(id).or_insert_with(|| {
-        if snap_directly || !win.visible {
+        if snap_directly || !win.visible || p.pane_transition == PaneTransitionMode::Off {
             WindowAnimState {
                 pose: win.pose,
                 bounds: win.bounds,
                 clip_bounds: target_clip,
                 springs: WindowSprings::rest(win.pose, win.bounds, target_clip),
                 opacity: win.opacity,
+                open_scale: 1.0,
+                unfurl_t: 1.0,
                 was_visible: win.visible,
                 last_output: win_output,
                 last_seen_frame: p.frame,
             }
         } else {
-            let mut spawn_pose = win.pose;
-            spawn_pose.translation += Vec3::new(0.0, p.spawn_y, p.spawn_z);
+            let (spawn_pose, open_scale, unfurl_t) = match p.pane_transition {
+                PaneTransitionMode::ScaleFade => {
+                    let mut pose = win.pose;
+                    pose.translation += Vec3::new(0.0, p.spawn_y, p.spawn_z);
+                    (pose, OPEN_SCALE_FADE_START, 1.0)
+                }
+                PaneTransitionMode::Unfurl => (win.pose, 1.0, OPEN_UNFURL_START),
+                PaneTransitionMode::Pop3d => {
+                    let mut pose = win.pose;
+                    pose.translation += Vec3::new(0.0, p.spawn_y, p.spawn_z + OPEN_POP3D_EXTRA_Z);
+                    let tilt = glam::Quat::from_rotation_x(OPEN_POP3D_TILT_DEG.to_radians());
+                    pose.rotation = (tilt * win.pose.rotation).normalize();
+                    (pose, OPEN_POP3D_SCALE_START, 1.0)
+                }
+                PaneTransitionMode::Off => (win.pose, 1.0, 1.0),
+            };
             WindowAnimState {
                 pose: spawn_pose,
                 bounds: win.bounds,
                 clip_bounds: target_clip,
-                springs: WindowSprings::rest(spawn_pose, win.bounds, target_clip),
+                springs: WindowSprings::rest_with_open(
+                    spawn_pose,
+                    win.bounds,
+                    target_clip,
+                    open_scale,
+                    unfurl_t,
+                ),
                 opacity: 0.0,
+                open_scale,
+                unfurl_t,
                 was_visible: true,
                 last_output: win_output,
                 last_seen_frame: p.frame,
@@ -820,6 +973,8 @@ fn step_one_window(
         entry.clip_bounds = target_clip;
         entry.springs.clear(win.pose, win.bounds, target_clip);
         entry.opacity = win.opacity;
+        entry.open_scale = 1.0;
+        entry.unfurl_t = 1.0;
         entry.was_visible = false;
         return false;
     }
@@ -831,6 +986,8 @@ fn step_one_window(
         entry.bounds = win.bounds;
         entry.clip_bounds = target_clip;
         entry.springs.clear(win.pose, win.bounds, target_clip);
+        entry.open_scale = 1.0;
+        entry.unfurl_t = 1.0;
         if snap_directly {
             entry.opacity = win.opacity;
         } else {
@@ -843,6 +1000,8 @@ fn step_one_window(
         win_moved |= snap_vec3(&mut entry.pose.translation, win.pose.translation);
         win_moved |= snap_quat(&mut entry.pose.rotation, win.pose.rotation);
         win_moved |= snap_scalar(&mut entry.pose.scale, win.pose.scale);
+        win_moved |= snap_scalar(&mut entry.open_scale, 1.0);
+        win_moved |= snap_scalar(&mut entry.unfurl_t, 1.0);
         win_moved |= snap_scalar(&mut entry.bounds.width, win.bounds.width);
         win_moved |= snap_scalar(&mut entry.bounds.height, win.bounds.height);
         win_moved |= snap_scalar(&mut entry.bounds.depth, win.bounds.depth);
@@ -876,8 +1035,9 @@ fn step_one_window(
                     p.dt,
                     ROTATION_SNAP_RAD,
                 );
-                // Scale, bounds, and clip_bounds use critically damped `spring_flat` + non-negative
-                // floors so shrinking a slab never drives extents negative or bleeds past slots.
+                // Scale, open transitions, bounds, and clip_bounds use critically damped
+                // `spring_flat` + non-negative floors so shrinking a slab never drives extents
+                // negative or bleeds past slots.
                 win_moved |= step_clamped_scalar_spring(
                     &mut entry.pose.scale,
                     &mut entry.springs.scale,
@@ -888,6 +1048,29 @@ fn step_one_window(
                     SCALE_SNAP,
                     MIN_ANIM_SCALE,
                 );
+                win_moved |= step_clamped_scalar_spring(
+                    &mut entry.open_scale,
+                    &mut entry.springs.open_scale,
+                    1.0,
+                    p.spring_flat,
+                    p.spring_omega,
+                    p.dt,
+                    SCALE_SNAP,
+                    MIN_ANIM_SCALE,
+                );
+                win_moved |= step_clamped_scalar_spring(
+                    &mut entry.unfurl_t,
+                    &mut entry.springs.unfurl,
+                    1.0,
+                    p.spring_flat,
+                    p.spring_omega,
+                    p.dt,
+                    UNFURL_SNAP,
+                    0.0,
+                );
+                if entry.unfurl_t > 1.0 {
+                    entry.unfurl_t = 1.0;
+                }
                 win_moved |= step_clamped_scalar_spring(
                     &mut entry.bounds.width,
                     &mut entry.springs.bounds[0],
@@ -968,6 +1151,9 @@ fn step_one_window(
                     p.alpha_pose,
                     SCALE_SNAP,
                 );
+                win_moved |= step_scalar(&mut entry.open_scale, 1.0, p.alpha_pose, SCALE_SNAP);
+                win_moved |= step_scalar(&mut entry.unfurl_t, 1.0, p.alpha_pose, UNFURL_SNAP);
+                entry.unfurl_t = entry.unfurl_t.clamp(0.0, 1.0);
                 win_moved |= step_scalar(
                     &mut entry.bounds.width,
                     win.bounds.width,
@@ -2043,5 +2229,361 @@ mod tests {
         }
         assert!(settled, "scale spring stuck pending at cur={cur}");
         assert_eq!(cur, 0.0);
+    }
+
+    #[test]
+    fn pivot_centered_scale_keeps_visual_center_invariant_for_flat_and_rotated_slabs() {
+        let bounds = Bounds3D::flat(800.0, 600.0);
+        let center_local = Vec3::new(bounds.width * 0.5, -bounds.height * 0.5, 0.0);
+
+        for pose in [
+            Transform3D {
+                translation: Vec3::new(100.0, -50.0, 10.0),
+                rotation: glam::Quat::IDENTITY,
+                scale: 1.0,
+            },
+            Transform3D {
+                translation: Vec3::new(-240.0, 180.0, -45.0),
+                rotation: glam::Quat::from_euler(glam::EulerRot::YXZ, 0.35, -0.18, 0.12)
+                    .normalize(),
+                scale: 1.4,
+            },
+        ] {
+            let orig_center = pose.transform_point(center_local);
+            let scaled = pivot_centered_scale(pose, bounds, 0.92);
+            assert!((scaled.scale - pose.scale * 0.92).abs() < 1e-5);
+            assert_eq!(scaled.rotation, pose.rotation);
+            let new_center = scaled.transform_point(center_local);
+            assert!(
+                (new_center - orig_center).length() < 1e-3,
+                "centered scale must preserve visual center: orig={orig_center:?}, new={new_center:?}"
+            );
+            // Factor 1.0 is an exact no-op.
+            assert_eq!(pivot_centered_scale(pose, bounds, 1.0), pose);
+        }
+    }
+
+    fn empty_wm() -> (WmState, OutputId) {
+        let mut wm = WmState::new();
+        let (out, _) = wm.add_output("out-1", (1600.0, 1000.0), 1.0);
+        (wm, out)
+    }
+
+    #[test]
+    fn pane_transition_off_spawns_instantly_at_zero_hz() {
+        let (mut wm, out) = empty_wm();
+        let mut anim = WindowAnimator::new();
+        anim.set_config(AnimConfig {
+            pane_transition: PaneTransitionMode::Off,
+            ..AnimConfig::default()
+        });
+        anim.snap_all(&wm);
+
+        let w1 = wm
+            .open_window(WindowSpec::new(SurfaceId(30), "instant", "term"))
+            .unwrap();
+
+        assert!(!anim.has_pending_for_output(&wm, out, None));
+        assert!(!anim.sync_and_step_output(&wm, out, 1.0 / 60.0, None));
+        let vis = anim.visual_window(&wm.windows[&w1]);
+        assert_eq!(vis.transform, wm.windows[&w1].pose);
+        assert_eq!(vis.bounds, wm.windows[&w1].bounds);
+        assert_eq!(vis.clip, wm.windows[&w1].clip);
+        assert_eq!(vis.opacity, wm.windows[&w1].opacity);
+        assert!(!anim.has_pending_for_output(&wm, out, None));
+    }
+
+    #[test]
+    fn pane_transition_scale_fade_blooms_symmetrically_around_center_and_settles() {
+        let (mut wm, out) = empty_wm();
+        let mut anim = WindowAnimator::new();
+        // Zero spawn_y/spawn_z to assert exact visual center invariance from centered scaling.
+        anim.set_config(AnimConfig {
+            pane_transition: PaneTransitionMode::ScaleFade,
+            spawn_y_offset: 0.0,
+            spawn_z_offset: 0.0,
+            ..AnimConfig::default()
+        });
+        anim.snap_all(&wm);
+
+        let w1 = wm
+            .open_window(WindowSpec::new(SurfaceId(31), "bloom", "term"))
+            .unwrap();
+        let target_win = wm.windows[&w1].clone();
+        let target_center = target_win.pose.transform_point(Vec3::new(
+            target_win.bounds.width * 0.5,
+            -target_win.bounds.height * 0.5,
+            0.0,
+        ));
+
+        assert!(anim.has_pending_for_output(&wm, out, None));
+        assert!(anim.sync_and_step_output(&wm, out, 1.0 / 60.0, None));
+
+        let mid = anim.visual_window(&wm.windows[&w1]);
+        assert!(
+            mid.transform.scale >= OPEN_SCALE_FADE_START
+                && mid.transform.scale < target_win.pose.scale,
+            "ScaleFade should bloom from 0.92 -> 1.0, got scale={}",
+            mid.transform.scale
+        );
+        assert!(mid.opacity > 0.0 && mid.opacity < target_win.opacity);
+        let mid_center = mid.transform.transform_point(Vec3::new(
+            mid.bounds.width * 0.5,
+            -mid.bounds.height * 0.5,
+            0.0,
+        ));
+        assert!(
+            (mid_center - target_center).length() < 1e-3,
+            "ScaleFade bloom must stay symmetrically centered: mid={mid_center:?}, target={target_center:?}"
+        );
+        // Top-left shifted right (+X) and down (-Y) relative to final top-left.
+        assert!(mid.transform.translation.x > target_win.pose.translation.x);
+        assert!(mid.transform.translation.y < target_win.pose.translation.y);
+
+        let mut settled = false;
+        for _ in 0..180 {
+            if !anim.sync_and_step_output(&wm, out, 1.0 / 60.0, None) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "ScaleFade must settle to idle");
+        assert!(!anim.has_pending_for_output(&wm, out, None));
+        let done = anim.visual_window(&wm.windows[&w1]);
+        assert_eq!(done.transform, target_win.pose);
+        assert_eq!(done.clip, target_win.clip);
+        assert_eq!(done.opacity, target_win.opacity);
+    }
+
+    #[test]
+    fn pane_transition_unfurl_reveals_clip_from_leading_edge_at_1_to_1_scale() {
+        let (mut wm, out) = empty_wm();
+        let mut anim = WindowAnimator::new();
+        anim.set_config(AnimConfig {
+            pane_transition: PaneTransitionMode::Unfurl,
+            ..AnimConfig::default()
+        });
+        anim.snap_all(&wm);
+
+        let w1 = wm
+            .open_window(WindowSpec::new(SurfaceId(32), "unfurl", "term"))
+            .unwrap();
+        let target_win = wm.windows[&w1].clone();
+
+        assert!(anim.has_pending_for_output(&wm, out, None));
+        assert!(anim.sync_and_step_output(&wm, out, 1.0 / 60.0, None));
+
+        let mid = anim.visual_window(&wm.windows[&w1]);
+        // Text remains 1:1 crisp scale at exact final pose with zero scaling distortion.
+        assert_eq!(mid.transform, target_win.pose);
+        assert!(mid.opacity > 0.0 && mid.opacity < target_win.opacity);
+
+        let mid_clip = mid.clip.expect("unfurl clip");
+        let left_probe =
+            target_win
+                .pose
+                .transform_point(Vec3::new(12.0, -target_win.bounds.height * 0.5, 0.0));
+        let right_probe = target_win.pose.transform_point(Vec3::new(
+            target_win.bounds.width - 12.0,
+            -target_win.bounds.height * 0.5,
+            0.0,
+        ));
+        assert!(
+            mid_clip.contains_world(left_probe),
+            "leading left edge must be visible immediately during Unfurl"
+        );
+        assert!(
+            !mid_clip.contains_world(right_probe),
+            "trailing right edge must still be clipped early during Unfurl"
+        );
+        assert!(anim.has_pending_for_output(&wm, out, None));
+
+        // Unfurl progresses monotonically and restores exact `win.clip` at 0 Hz idle.
+        let mut prev_t = anim.entries[&w1].unfurl_t;
+        let mut settled = false;
+        for _ in 0..180 {
+            let moving = anim.sync_and_step_output(&wm, out, 1.0 / 60.0, None);
+            let cur_t = anim.entries[&w1].unfurl_t;
+            assert!(
+                cur_t + 1e-6 >= prev_t && cur_t <= 1.0,
+                "critically damped Unfurl must progress monotonically in [0.15, 1.0]: prev={prev_t}, cur={cur_t}"
+            );
+            prev_t = cur_t;
+            assert_eq!(
+                anim.visual_window(&wm.windows[&w1]).transform,
+                target_win.pose
+            );
+            if !moving {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "Unfurl must settle cleanly to 0 Hz idle");
+        assert!(!anim.has_pending_for_output(&wm, out, None));
+        let done = anim.visual_window(&wm.windows[&w1]);
+        assert_eq!(done.clip, target_win.clip);
+        assert_eq!(done.opacity, target_win.opacity);
+    }
+
+    #[test]
+    fn pane_transition_pop3d_tilts_dips_scales_and_settles() {
+        let (mut wm, out) = empty_wm();
+        let mut anim = WindowAnimator::new();
+        anim.set_config(AnimConfig {
+            pane_transition: PaneTransitionMode::Pop3d,
+            ..AnimConfig::default()
+        });
+        anim.snap_all(&wm);
+
+        let w1 = wm
+            .open_window(WindowSpec::new(SurfaceId(33), "pop3d", "term"))
+            .unwrap();
+        let target_win = wm.windows[&w1].clone();
+
+        assert!(anim.has_pending_for_output(&wm, out, None));
+        assert!(anim.sync_and_step_output(&wm, out, 1.0 / 60.0, None));
+
+        let mid = anim.visual_window(&wm.windows[&w1]);
+        assert!(
+            mid.transform.scale >= OPEN_POP3D_SCALE_START
+                && mid.transform.scale < target_win.pose.scale,
+            "Pop3d scale should ease from 0.90 -> 1.0, got {}",
+            mid.transform.scale
+        );
+        assert!(
+            mid.transform.translation.z < target_win.pose.translation.z - 15.0,
+            "Pop3d should start noticeably recessed in Z: {} vs {}",
+            mid.transform.translation.z,
+            target_win.pose.translation.z
+        );
+        assert!(
+            mid.transform
+                .rotation
+                .angle_between(target_win.pose.rotation)
+                > 1e-2,
+            "Pop3d should start with subtle 3D pitch tilt"
+        );
+        assert!(
+            mid.transform.rotation.x > 0.0,
+            "Pop3d pitch tilt should be +X"
+        );
+        assert!(mid.opacity > 0.0 && mid.opacity < target_win.opacity);
+
+        let mut settled = false;
+        for _ in 0..180 {
+            if !anim.sync_and_step_output(&wm, out, 1.0 / 60.0, None) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "Pop3d must settle cleanly to 0 Hz idle");
+        assert!(!anim.has_pending_for_output(&wm, out, None));
+        let done = anim.visual_window(&wm.windows[&w1]);
+        assert_eq!(done.transform, target_win.pose);
+        assert_eq!(done.clip, target_win.clip);
+        assert_eq!(done.opacity, target_win.opacity);
+    }
+
+    #[test]
+    fn shift_output_poses_preserves_in_flight_open_transitions_and_snaps_clear_them() {
+        for (idx, mode) in [
+            PaneTransitionMode::ScaleFade,
+            PaneTransitionMode::Unfurl,
+            PaneTransitionMode::Pop3d,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (mut wm, out) = empty_wm();
+            let mut anim = WindowAnimator::new();
+            anim.set_config(AnimConfig {
+                pane_transition: mode,
+                ..AnimConfig::default()
+            });
+            anim.snap_all(&wm);
+
+            let w_new = wm
+                .open_window(WindowSpec::new(
+                    SurfaceId(40 + idx as u64),
+                    "shift-open",
+                    "term",
+                ))
+                .unwrap();
+            assert!(anim.sync_and_step_output(&wm, out, 1.0 / 60.0, None));
+
+            let before = anim.visual_window(&wm.windows[&w_new]);
+            let before_open_scale = anim.entries[&w_new].open_scale;
+            let before_unfurl = anim.entries[&w_new].unfurl_t;
+
+            let delta = Vec3::new(900.0, -120.0, 0.0);
+            wm.windows.get_mut(&w_new).unwrap().pose.translation += delta;
+            anim.shift_output_poses(&wm, out, delta);
+
+            let after = anim.visual_window(&wm.windows[&w_new]);
+            assert!(
+                (after.transform.translation - (before.transform.translation + delta)).length()
+                    < 1e-3,
+                "mode={mode:?}: shift_output_poses must shift mid-open pose uniformly by delta"
+            );
+            assert_eq!(anim.entries[&w_new].open_scale, before_open_scale);
+            assert_eq!(anim.entries[&w_new].unfurl_t, before_unfurl);
+
+            // Disabling animations mid-open snaps open_scale=1.0, unfurl_t=1.0, and settles cleanly.
+            anim.set_config(AnimConfig {
+                pane_transition: mode,
+                enabled: false,
+                ..AnimConfig::default()
+            });
+            assert!(!anim.sync_and_step_output(&wm, out, 1.0 / 60.0, None));
+            let snapped = anim.visual_window(&wm.windows[&w_new]);
+            assert_eq!(snapped.transform, wm.windows[&w_new].pose);
+            assert_eq!(snapped.opacity, wm.windows[&w_new].opacity);
+            assert_eq!(anim.entries[&w_new].open_scale, 1.0);
+            assert_eq!(anim.entries[&w_new].unfurl_t, 1.0);
+        }
+    }
+
+    #[test]
+    fn exponential_curve_mode_steps_all_pane_open_transitions_to_idle() {
+        for (idx, mode) in [
+            PaneTransitionMode::ScaleFade,
+            PaneTransitionMode::Unfurl,
+            PaneTransitionMode::Pop3d,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (mut wm, out) = empty_wm();
+            let mut anim = WindowAnimator::new();
+            anim.set_config(AnimConfig {
+                curve: AnimCurveMode::Exponential,
+                pane_transition: mode,
+                ..AnimConfig::default()
+            });
+            anim.snap_all(&wm);
+
+            let w_new = wm
+                .open_window(WindowSpec::new(
+                    SurfaceId(60 + idx as u64),
+                    "exp-open",
+                    "term",
+                ))
+                .unwrap();
+            assert!(anim.sync_and_step_output(&wm, out, 1.0 / 60.0, None));
+
+            let mut settled = false;
+            for _ in 0..240 {
+                if !anim.sync_and_step_output(&wm, out, 1.0 / 60.0, None) {
+                    settled = true;
+                    break;
+                }
+            }
+            assert!(settled, "Exponential {mode:?} must settle to idle");
+            assert!(!anim.has_pending_for_output(&wm, out, None));
+            let done = anim.visual_window(&wm.windows[&w_new]);
+            assert_eq!(done.transform, wm.windows[&w_new].pose);
+            assert_eq!(done.clip, wm.windows[&w_new].clip);
+            assert_eq!(done.opacity, wm.windows[&w_new].opacity);
+        }
     }
 }
