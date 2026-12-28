@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::draw::{
     clean_finite, clip_to_bounds, intersect_rects, join_prefix_u64, safe_border, safe_radius,
-    text_y_centered, UiDrawList, UiHitBox, UiRect, UiText,
+    UiDrawList, UiHitBox, UiRect, UiText,
 };
 use crate::layout::clean_non_neg;
 use crate::theme::ThemeTokens;
@@ -50,8 +50,29 @@ pub struct MinimapModel {
     pub hovered_workspace: Option<u64>,
 }
 
-/// Affine world-to-track projection computed across a workspace's viewport and windows.
-struct TrackProjection {
+const DEFAULT_VIEW_WIDTH: f32 = 1600.0;
+const FALLBACK_HEIGHT_RATIO: f32 = 0.625;
+const MIN_LABEL_CELL_W: f32 = 26.0;
+const MIN_LABEL_CELL_H: f32 = 28.0;
+const DASH_LEN: f32 = 4.0;
+const DASH_GAP: f32 = 3.0;
+const MAX_DASHES_PER_EDGE: usize = 16;
+
+/// Effective logical viewport `(width, height)` for one workspace cell.
+fn effective_view_size(ws: &MinimapWorkspace, fallback_w: f32) -> (f32, f32) {
+    let raw_w = clean_non_neg(ws.view_width);
+    let vw = if raw_w > 1.0 { raw_w } else { fallback_w };
+    let raw_h = clean_non_neg(ws.view_height);
+    let vh = if raw_h > 1.0 {
+        raw_h
+    } else {
+        vw * FALLBACK_HEIGHT_RATIO
+    };
+    (vw, vh)
+}
+
+/// Affine world-to-cell projection across a workspace's viewport and windows.
+struct CellProjection {
     track_rect: [f32; 4],
     min_x: f32,
     min_y: f32,
@@ -59,22 +80,19 @@ struct TrackProjection {
     scale_y: f32,
 }
 
-impl TrackProjection {
+impl CellProjection {
     fn from_workspace(
         ws: &MinimapWorkspace,
         track_rect: [f32; 4],
         v0: f32,
-        vw: f32,
+        eff_vw: f32,
+        eff_vh: f32,
     ) -> Option<Self> {
-        let mut min_x = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
+        let mut min_x = v0;
+        let mut max_x = v0 + eff_vw;
+        let mut min_y = 0.0_f32;
+        let mut max_y = eff_vh;
 
-        if vw > 0.0 {
-            min_x = min_x.min(v0);
-            max_x = max_x.max(v0 + vw);
-        }
         for win in &ws.windows {
             let wx = clean_finite(win.rect[0]);
             let wy = clean_finite(win.rect[1]);
@@ -86,23 +104,23 @@ impl TrackProjection {
             max_y = max_y.max(wy + wh);
         }
 
-        if !min_x.is_finite() || !max_x.is_finite() {
+        if !min_x.is_finite() || !max_x.is_finite() || !min_y.is_finite() || !max_y.is_finite() {
             return None;
         }
         let span_x = (max_x - min_x).max(1.0);
-        if !min_y.is_finite() || !max_y.is_finite() || max_y <= min_y {
-            min_y = 0.0;
-            max_y = 1.0;
-        }
         let span_y = (max_y - min_y).max(1.0);
-
         let [_, _, tw, th] = track_rect;
+        let scale_x = tw / span_x;
+        let scale_y = th / span_y;
+        if !scale_x.is_finite() || !scale_y.is_finite() || scale_x <= 0.0 || scale_y <= 0.0 {
+            return None;
+        }
         Some(Self {
             track_rect,
             min_x,
             min_y,
-            scale_x: tw / span_x,
-            scale_y: th / span_y,
+            scale_x,
+            scale_y,
         })
     }
 
@@ -128,137 +146,359 @@ impl TrackProjection {
     }
 }
 
+/// Uniform 2D spatial grid layout metrics computed across all workspaces.
+struct GridLayout {
+    origin_x: f32,
+    origin_y: f32,
+    cell_w: f32,
+    cell_h: f32,
+    cell_gap: f32,
+    ref_vw: f32,
+}
+
+impl GridLayout {
+    fn compute(workspaces: &[MinimapWorkspace], w: f32, h: f32, spacing: f32) -> Option<Self> {
+        let mut max_row: usize = 0;
+        let mut max_col: usize = 0;
+        for ws in workspaces {
+            max_row = max_row.max(ws.grid_row);
+            max_col = max_col.max(ws.grid_col);
+        }
+        let num_rows = max_row.saturating_add(1);
+        let max_cols = max_col.saturating_add(1);
+
+        // Reference viewport dimensions from the first workspace declaring a positive width.
+        let (ref_vw, ref_vh) = workspaces
+            .iter()
+            .find(|ws| clean_non_neg(ws.view_width) > 1.0)
+            .map_or(
+                (
+                    DEFAULT_VIEW_WIDTH,
+                    DEFAULT_VIEW_WIDTH * FALLBACK_HEIGHT_RATIO,
+                ),
+                |ws| effective_view_size(ws, DEFAULT_VIEW_WIDTH),
+            );
+
+        let pad = clean_non_neg(spacing).min(w * 0.15).min(h * 0.15);
+        let inner_w = (w - pad * 2.0).max(0.0);
+        let inner_h = (h - pad * 2.0).max(0.0);
+        if inner_w <= 0.0 || inner_h <= 0.0 {
+            return None;
+        }
+
+        let base_gap = 6.0_f32;
+        let max_gap_x = if max_cols > 1 {
+            inner_w / (max_cols as f32 * 3.0)
+        } else {
+            f32::INFINITY
+        };
+        let max_gap_y = if num_rows > 1 {
+            inner_h / (num_rows as f32 * 3.0)
+        } else {
+            f32::INFINITY
+        };
+        let cell_gap = if max_cols > 1 || num_rows > 1 {
+            base_gap.min(max_gap_x).min(max_gap_y).max(0.0)
+        } else {
+            0.0
+        };
+
+        let total_gap_x = cell_gap * max_cols.saturating_sub(1) as f32;
+        let total_gap_y = cell_gap * num_rows.saturating_sub(1) as f32;
+        let avail_w = (inner_w - total_gap_x).max(0.0);
+        let avail_h = (inner_h - total_gap_y).max(0.0);
+        if avail_w <= 0.0 || avail_h <= 0.0 {
+            return None;
+        }
+
+        let scale_x = avail_w / (max_cols as f32 * ref_vw);
+        let scale_y = avail_h / (num_rows as f32 * ref_vh);
+        let scale = clean_non_neg(scale_x.min(scale_y));
+        let cell_w = ref_vw * scale;
+        let cell_h = ref_vh * scale;
+        if !cell_w.is_finite() || !cell_h.is_finite() || cell_w <= 0.0 || cell_h <= 0.0 {
+            return None;
+        }
+
+        let grid_w = cell_w * max_cols as f32 + total_gap_x;
+        let grid_h = cell_h * num_rows as f32 + total_gap_y;
+        let origin_x = pad + ((inner_w - grid_w) * 0.5).max(0.0);
+        let origin_y = pad + ((inner_h - grid_h) * 0.5).max(0.0);
+        if !origin_x.is_finite() || !origin_y.is_finite() {
+            return None;
+        }
+
+        Some(Self {
+            origin_x,
+            origin_y,
+            cell_w,
+            cell_h,
+            cell_gap,
+            ref_vw,
+        })
+    }
+
+    fn cell_rect(&self, row: usize, col: usize) -> [f32; 4] {
+        let x = self.origin_x + col as f32 * (self.cell_w + self.cell_gap);
+        let y = self.origin_y + row as f32 * (self.cell_h + self.cell_gap);
+        [x, y, self.cell_w, self.cell_h]
+    }
+}
+
 struct MinimapPainter<'a> {
     dl: UiDrawList,
     bounds: (f32, f32),
     theme: &'a ThemeTokens,
-    show_labels: bool,
-    row_pad: f32,
-    row_gap: f32,
-    label_w: f32,
     label_font_px: f32,
+    ref_vw: f32,
+    hovered_workspace: Option<u64>,
 }
 
 impl MinimapPainter<'_> {
-    fn draw_workspace_row(&mut self, ws: &MinimapWorkspace, raw_row: [f32; 4]) {
-        let theme = self.theme;
-        let Some(row_rect) = clip_to_bounds(raw_row, self.bounds) else {
+    fn emit_dashed_outline(&mut self, rect: [f32; 4], color: [f32; 4]) {
+        let [x, y, w, h] = rect;
+        if w < 16.0 || h < 12.0 {
             return;
+        }
+        let edges = [
+            (x + 1.0, w - 2.0, true, y),
+            (x + 1.0, w - 2.0, true, (y + h - 1.0).max(y)),
+            (y + 1.0, h - 2.0, false, x),
+            (y + 1.0, h - 2.0, false, (x + w - 1.0).max(x)),
+        ];
+        for (start, span, horizontal, fixed) in edges {
+            if span < DASH_LEN {
+                continue;
+            }
+            let raw_count = ((span - DASH_GAP) / (DASH_LEN + DASH_GAP)).floor().max(1.0) as usize;
+            let count = raw_count.min(MAX_DASHES_PER_EDGE);
+            let gap = ((span - count as f32 * DASH_LEN) / (count as f32 + 1.0)).max(1.5);
+            let end = start + span;
+            for i in 0..count {
+                let pos = start + gap + i as f32 * (DASH_LEN + gap);
+                let len = DASH_LEN.min(end - pos);
+                if len < 1.0 {
+                    continue;
+                }
+                let raw = if horizontal {
+                    [pos, fixed, len, 1.0]
+                } else {
+                    [fixed, pos, 1.0, len]
+                };
+                if let Some(dash) = clip_to_bounds(raw, self.bounds) {
+                    self.dl.rects.push(UiRect {
+                        rect: dash,
+                        fill: color,
+                        border: [0.0; 4],
+                        border_width: 0.0,
+                        radius: 0.0,
+                        corners: 0,
+                        z: 0.11,
+                    });
+                }
+            }
+        }
+    }
+
+    fn draw_window(&mut self, proj: &CellProjection, win: &MinimapWindow) {
+        let Some(mrect) = proj.project_window(win) else {
+            return;
+        };
+        let theme = self.theme;
+        let (wfill, wborder, wbw, wz) = if win.floating {
+            if win.urgent {
+                (
+                    theme.border_urgent.with_alpha(0.58).0,
+                    theme.border_urgent.0,
+                    1.25,
+                    0.24,
+                )
+            } else if win.focused {
+                (
+                    theme.bg_selected.with_alpha(0.95).0,
+                    theme.border_focused.0,
+                    1.25,
+                    0.24,
+                )
+            } else {
+                (
+                    theme.bg_raised.with_alpha(0.95).0,
+                    theme.accent.with_alpha(0.82).0,
+                    1.0,
+                    0.24,
+                )
+            }
+        } else if win.urgent {
+            (
+                theme.border_urgent.with_alpha(0.42).0,
+                theme.border_urgent.0,
+                1.0,
+                0.16,
+            )
+        } else if win.focused {
+            (theme.bg_selected.0, theme.border_focused.0, 1.0, 0.16)
+        } else {
+            (
+                theme.bg_raised.with_alpha(0.80).0,
+                theme.border_subtle.with_alpha(0.45).0,
+                0.75,
+                0.16,
+            )
+        };
+        self.dl.rects.push(UiRect {
+            rect: mrect,
+            fill: wfill,
+            border: wborder,
+            border_width: safe_border(wbw, mrect),
+            radius: safe_radius(2.0, mrect),
+            corners: 0,
+            z: wz,
+        });
+        self.dl.hit_boxes.push(UiHitBox {
+            id: join_prefix_u64("minimap:win:", win.window_id),
+            rect: mrect,
+        });
+    }
+
+    fn draw_workspace_cell(&mut self, ws: &MinimapWorkspace, raw_cell: [f32; 4]) {
+        let theme = self.theme;
+        let Some(cell_rect) = clip_to_bounds(raw_cell, self.bounds) else {
+            return;
+        };
+        let is_hovered = self.hovered_workspace == Some(ws.workspace_id);
+        let is_empty = ws.windows.is_empty();
+
+        // Cell backdrop: dimmer dashed/faded outline for empty cells, brighter for active cell,
+        // and gentle accent hover tint when hovered.
+        let use_dashed =
+            is_empty && !ws.active && !is_hovered && cell_rect[2] >= 16.0 && cell_rect[3] >= 12.0;
+        let (cell_fill, cell_border, cell_bw) = if ws.active {
+            if is_hovered {
+                (
+                    theme.accent.with_alpha(0.24).0,
+                    theme.accent.with_alpha(0.95).0,
+                    theme.border_width.max(1.0),
+                )
+            } else {
+                (
+                    theme.bg_selected.with_alpha(0.36).0,
+                    theme.accent.with_alpha(0.65).0,
+                    theme.border_width.max(1.0),
+                )
+            }
+        } else if is_hovered {
+            (
+                theme.accent.with_alpha(0.18).0,
+                theme.accent.with_alpha(0.75).0,
+                1.0,
+            )
+        } else if is_empty {
+            (
+                theme.bg_bar.with_alpha(0.28).0,
+                if use_dashed {
+                    [0.0; 4]
+                } else {
+                    theme.border_subtle.with_alpha(0.35).0
+                },
+                if use_dashed { 0.0 } else { 1.0 },
+            )
+        } else {
+            (
+                theme.bg_bar.with_alpha(0.55).0,
+                theme.border_subtle.with_alpha(0.55).0,
+                1.0,
+            )
         };
 
         self.dl.rects.push(UiRect {
-            rect: row_rect,
-            fill: if ws.active {
-                theme.bg_selected.with_alpha(0.32).0
-            } else {
-                theme.bg_raised.with_alpha(0.35).0
-            },
-            border: [0.0; 4],
-            border_width: 0.0,
-            radius: safe_radius(theme.radius_sm, row_rect),
+            rect: cell_rect,
+            fill: cell_fill,
+            border: cell_border,
+            border_width: safe_border(cell_bw, cell_rect),
+            radius: safe_radius(theme.radius_sm.min(3.0), cell_rect),
             corners: 0,
-            z: 0.1,
+            z: 0.10,
         });
+        if use_dashed {
+            self.emit_dashed_outline(cell_rect, theme.border_subtle.with_alpha(0.50).0);
+        }
+
+        // Workspace hit box covers the entire cell (window hit boxes pushed later take priority).
         self.dl.hit_boxes.push(UiHitBox {
             id: join_prefix_u64("minimap:ws:", ws.workspace_id),
-            rect: row_rect,
+            rect: cell_rect,
         });
 
-        let rx = raw_row[0] + self.row_pad;
-        let ry = raw_row[1] + self.row_pad;
-        let rw = (raw_row[2] - self.row_pad * 2.0).max(0.0);
-        let rh = (raw_row[3] - self.row_pad * 2.0).max(0.0);
-
-        let raw_track = if self.show_labels {
-            if !ws.name.is_empty() {
-                if let Some(lrect) = clip_to_bounds([rx, ry, self.label_w, rh], self.bounds) {
-                    if lrect[2] > 6.0 {
-                        self.dl.texts.push(UiText {
-                            pos: [lrect[0] + 2.0, text_y_centered(lrect, self.label_font_px)],
-                            text: theme
-                                .fit(&ws.name, (lrect[2] - 4.0).max(0.0), self.label_font_px)
-                                .into_owned(),
-                            color: if ws.active {
-                                theme.text_primary.0
-                            } else {
-                                theme.text_muted.0
-                            },
-                            font_px: self.label_font_px,
-                            max_width: Some((lrect[2] - 4.0).max(0.0)),
-                            z: 0.2,
-                        });
-                    }
+        // Quiet corner label in a slim top band when the cell is big enough so it never overlaps
+        // miniature windows underneath.
+        let show_label = !ws.name.is_empty()
+            && cell_rect[2] >= MIN_LABEL_CELL_W
+            && cell_rect[3] >= MIN_LABEL_CELL_H;
+        let label_band_h = if show_label {
+            let max_w = (cell_rect[2] - 6.0).max(0.0);
+            let fitted = theme.fit(&ws.name, max_w, self.label_font_px);
+            if !fitted.is_empty() && max_w > 0.0 {
+                let text_x = cell_rect[0] + 3.0;
+                let text_y = cell_rect[1] + 1.0;
+                if text_x < self.bounds.0 && text_y < self.bounds.1 {
+                    self.dl.texts.push(UiText {
+                        pos: [text_x, text_y],
+                        text: fitted.into_owned(),
+                        color: if ws.active || is_hovered {
+                            theme.text_primary.0
+                        } else {
+                            theme.text_muted.0
+                        },
+                        font_px: self.label_font_px,
+                        max_width: Some(max_w),
+                        z: 0.28,
+                    });
                 }
             }
-            let track_w = (rw - self.row_gap - self.label_w).max(0.0);
-            [rx + self.label_w + self.row_gap, ry, track_w, rh]
+            (self.label_font_px + 2.0).min(cell_rect[3] * 0.4)
         } else {
-            [rx, ry, rw, rh]
+            0.0
         };
 
+        let inset = 2.0_f32.min(cell_rect[2] * 0.1).min(cell_rect[3] * 0.1);
+        let top_inset = if label_band_h > 0.0 {
+            label_band_h
+        } else {
+            inset
+        };
+        let track_raw = [
+            cell_rect[0] + inset,
+            cell_rect[1] + top_inset,
+            (cell_rect[2] - inset * 2.0).max(0.0),
+            (cell_rect[3] - top_inset - inset).max(0.0),
+        ];
         let Some(track_rect) =
-            intersect_rects(raw_track, row_rect).and_then(|r| clip_to_bounds(r, self.bounds))
+            intersect_rects(track_raw, cell_rect).and_then(|r| clip_to_bounds(r, self.bounds))
         else {
             return;
         };
 
-        // Subtle strip trough background (quieter for empty `+1` trailing viewports).
-        let trough_alpha = if ws.windows.is_empty() { 0.30 } else { 0.55 };
-        self.dl.rects.push(UiRect {
-            rect: track_rect,
-            fill: theme.bg_bar.with_alpha(trough_alpha).0,
-            border: [0.0, 0.0, 0.0, 0.0],
-            border_width: 0.0,
-            radius: safe_radius(2.0, track_rect),
-            corners: 0,
-            z: 0.12,
-        });
-
         let v0 = clean_finite(ws.view_offset);
-        let vw = clean_non_neg(ws.view_width);
-        let Some(proj) = TrackProjection::from_workspace(ws, track_rect, v0, vw) else {
+        let (eff_vw, eff_vh) = effective_view_size(ws, self.ref_vw);
+        let Some(proj) = CellProjection::from_workspace(ws, track_rect, v0, eff_vw, eff_vh) else {
             return;
         };
 
-        // Per-window miniature rects + hit boxes (pushed after workspace hit box so windows win).
-        for win in &ws.windows {
-            if let Some(mrect) = proj.project_window(win) {
-                let (wfill, wborder, wbw) = if win.urgent {
-                    (
-                        theme.border_urgent.with_alpha(0.42).0,
-                        theme.border_urgent.0,
-                        1.0,
-                    )
-                } else if win.focused {
-                    (theme.bg_selected.0, theme.border_focused.0, 1.0)
-                } else {
-                    (theme.bg_raised.with_alpha(0.75).0, [0.0; 4], 0.0)
-                };
-                self.dl.rects.push(UiRect {
-                    rect: mrect,
-                    fill: wfill,
-                    border: wborder,
-                    border_width: safe_border(wbw, mrect),
-                    radius: safe_radius(2.0, mrect),
-                    corners: 0,
-                    z: 0.15,
-                });
-                self.dl.hit_boxes.push(UiHitBox {
-                    id: join_prefix_u64("minimap:win:", win.window_id),
-                    rect: mrect,
-                });
-            }
+        // Pass 1: Tiled windows (columns side-by-side, vertical splits stacked).
+        for win in ws.windows.iter().filter(|w| !w.floating) {
+            self.draw_window(&proj, win);
         }
 
-        // Viewport outline rect `[view_offset .. view_offset + view_width]` in accent color.
-        if vw > 0.0 {
+        // Viewport frame outline `[view_offset .. view_offset + view_width]` in accent color.
+        let vw = clean_non_neg(ws.view_width);
+        if vw > 0.0 && (ws.active || !is_empty) {
             if let Some(vrect) = proj.project_viewport(v0, vw) {
                 let (vfill, vborder) = if ws.active {
-                    (theme.accent.with_alpha(0.10).0, theme.accent.0)
+                    (theme.accent.with_alpha(0.08).0, theme.accent.0)
                 } else {
                     (
-                        theme.accent.with_alpha(0.04).0,
-                        theme.accent.with_alpha(0.38).0,
+                        theme.accent.with_alpha(0.03).0,
+                        theme.accent.with_alpha(0.32).0,
                     )
                 };
                 self.dl.rects.push(UiRect {
@@ -268,15 +508,21 @@ impl MinimapPainter<'_> {
                     border_width: safe_border(theme.border_width, vrect),
                     radius: safe_radius(2.0, vrect),
                     corners: 0,
-                    z: 0.25,
+                    z: 0.20,
                 });
             }
+        }
+
+        // Pass 2: Floating windows ON TOP of tiled windows and viewport outline so visitors stand
+        // out crisply and win hit-testing over tiled windows underneath.
+        for win in ws.windows.iter().filter(|w| w.floating) {
+            self.draw_window(&proj, win);
         }
     }
 }
 
-/// Build the minimap HUD surface with proportional workspace strips, miniature window rects,
-/// and an accent viewport outline showing `[view_offset .. view_offset + view_width]`.
+/// Build the minimap HUD surface as an aspect-preserved 2D spatial grid of workspace cells,
+/// miniature tiled and floating window rects, hover highlights, and accent viewport outlines.
 #[must_use]
 pub fn build_minimap(model: &MinimapModel, size: (f32, f32), theme: &ThemeTokens) -> UiDrawList {
     let w = clean_non_neg(size.0);
@@ -301,12 +547,11 @@ pub fn build_minimap(model: &MinimapModel, size: (f32, f32), theme: &ThemeTokens
 
     let ws_count = model.workspaces.len();
     let total_wins: usize = model.workspaces.iter().map(|ws| ws.windows.len()).sum();
-    let show_labels = w >= 140.0;
     let mut dl = UiDrawList::with_capacity(
         w,
         h,
         1 + ws_count * 3 + total_wins,
-        if show_labels { ws_count } else { 0 },
+        ws_count,
         ws_count + total_wins,
     );
 
@@ -320,40 +565,23 @@ pub fn build_minimap(model: &MinimapModel, size: (f32, f32), theme: &ThemeTokens
         z: 0.0,
     });
 
-    let pad = clean_non_neg(theme.spacing).min(w * 0.25).min(h * 0.25);
-    let gap = 6.0_f32.min(h * 0.1);
-    let row_pad = 4.0_f32.min(w * 0.1).min(h * 0.1);
-    let row_gap = 6.0_f32.min(w * 0.05);
-    let label_w = (w * 0.22).clamp(32.0, 56.0);
-    let label_font_px = (clean_non_neg(theme.font_px) - 2.0).max(8.0);
-
-    // Direct 1D vertical column layout matching `Flow::Column`, `Align::Stretch`, `Edges::all(pad)`.
-    let inner_x = pad;
-    let inner_y = pad;
-    let inner_w = (w - pad * 2.0).max(0.0);
-    let inner_h = (h - pad * 2.0).max(0.0);
-    let total_gaps = if ws_count > 1 {
-        gap * (ws_count - 1) as f32
-    } else {
-        0.0
+    let Some(grid) = GridLayout::compute(&model.workspaces, w, h, theme.spacing) else {
+        return dl;
     };
-    let row_h = ((inner_h - total_gaps).max(0.0) / ws_count as f32).min(64.0);
+    let label_font_px = (clean_non_neg(theme.font_px) - 4.0).clamp(8.0, 10.0);
 
     let mut painter = MinimapPainter {
         dl,
         bounds: (w, h),
         theme,
-        show_labels,
-        row_pad,
-        row_gap,
-        label_w,
         label_font_px,
+        ref_vw: grid.ref_vw,
+        hovered_workspace: model.hovered_workspace,
     };
 
-    let mut cursor_y = inner_y;
     for ws in &model.workspaces {
-        painter.draw_workspace_row(ws, [inner_x, cursor_y, inner_w, row_h]);
-        cursor_y += row_h + gap;
+        let raw_cell = grid.cell_rect(ws.grid_row, ws.grid_col);
+        painter.draw_workspace_cell(ws, raw_cell);
     }
 
     painter.dl

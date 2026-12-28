@@ -13,6 +13,7 @@ mod dock;
 mod layers;
 mod live_reconcile;
 mod live_snapshot;
+mod minimap;
 #[cfg(test)]
 mod tests_dock;
 #[cfg(test)]

@@ -392,7 +392,7 @@ fn minimap_scales_viewport_outline_and_windows_proportionally() {
     assert!(dl.rects.iter().any(|r| r.border == theme.border_urgent.0));
     assert!(dl.rects.iter().any(|r| r.border == theme.border_focused.0));
 
-    // Hit testing window hits window id; hitting workspace label hits workspace id.
+    // Hit testing window hits window id; hitting workspace corner label hits workspace id.
     let (wx, wy) = center_of(w2.rect);
     assert_eq!(dl.hit_test(wx, wy), Some("minimap:win:102"));
     let ws_hb = dl
@@ -401,9 +401,343 @@ fn minimap_scales_viewport_outline_and_windows_proportionally() {
         .find(|h| h.id == "minimap:ws:7")
         .unwrap();
     assert_eq!(
-        dl.hit_test(ws_hb.rect[0] + 6.0, ws_hb.rect[1] + ws_hb.rect[3] * 0.5),
+        dl.hit_test(ws_hb.rect[0] + 6.0, ws_hb.rect[1] + 4.0),
         Some("minimap:ws:7")
     );
+}
+
+#[test]
+fn minimap_lays_out_2d_spatial_grid_with_preserved_aspect_ratio() {
+    let theme = ThemeTokens::dark();
+    let model = MinimapModel {
+        workspaces: vec![
+            MinimapWorkspace {
+                workspace_id: 1,
+                name: "1".into(),
+                active: true,
+                view_offset: 0.0,
+                view_width: 1600.0,
+                view_height: 900.0,
+                grid_row: 0,
+                grid_col: 0,
+                windows: vec![MinimapWindow {
+                    window_id: 10,
+                    rect: [0.0, 0.0, 1600.0, 900.0],
+                    focused: true,
+                    urgent: false,
+                    floating: false,
+                }],
+            },
+            MinimapWorkspace {
+                workspace_id: 2,
+                name: "1.2".into(),
+                active: false,
+                view_offset: 0.0,
+                view_width: 1600.0,
+                view_height: 900.0,
+                grid_row: 0,
+                grid_col: 1,
+                windows: vec![MinimapWindow {
+                    window_id: 11,
+                    rect: [0.0, 0.0, 800.0, 900.0],
+                    focused: false,
+                    urgent: false,
+                    floating: false,
+                }],
+            },
+            MinimapWorkspace {
+                workspace_id: 3,
+                name: "2".into(),
+                active: false,
+                view_offset: 0.0,
+                view_width: 1600.0,
+                view_height: 900.0,
+                grid_row: 1,
+                grid_col: 0,
+                windows: vec![],
+            },
+        ],
+        hovered_workspace: None,
+    };
+
+    let dl = build_minimap(&model, (300.0, 160.0), &theme);
+    assert_valid_draw_list(&dl);
+    crate::validate_draw_list(&dl).expect("2D minimap draw list valid");
+    let mut warnings = Vec::new();
+    crate::audit_draw_list(
+        &dl,
+        &crate::AuditConfig::strict().for_theme(&theme),
+        &mut warnings,
+    );
+    assert!(warnings.is_empty(), "strict audit warnings: {warnings:?}");
+
+    let c00 = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "minimap:ws:1")
+        .unwrap()
+        .rect;
+    let c01 = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "minimap:ws:2")
+        .unwrap()
+        .rect;
+    let c10 = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "minimap:ws:3")
+        .unwrap()
+        .rect;
+
+    // (0, 0) and (0, 1) sit side-by-side on the same row.
+    assert!(
+        (c00[1] - c01[1]).abs() < 1e-3,
+        "row 0 y mismatch: {c00:?} vs {c01:?}"
+    );
+    assert!(
+        c01[0] > c00[0] + c00[2],
+        "col 1 must be right of col 0: {c00:?} vs {c01:?}"
+    );
+
+    // (1, 0) sits directly below (0, 0) in column 0.
+    assert!(
+        (c00[0] - c10[0]).abs() < 1e-3,
+        "col 0 x mismatch: {c00:?} vs {c10:?}"
+    );
+    assert!(
+        c10[1] > c00[1] + c00[3],
+        "row 1 must be below row 0: {c00:?} vs {c10:?}"
+    );
+
+    // Uniform cell sizing preserves exact 16:9 viewport aspect ratio across all cells.
+    let expected_aspect = 1600.0 / 900.0;
+    for cell in [c00, c01, c10] {
+        assert!((cell[2] - c00[2]).abs() < 1e-3);
+        assert!((cell[3] - c00[3]).abs() < 1e-3);
+        assert!(
+            ((cell[2] / cell[3]) - expected_aspect).abs() < 0.02,
+            "aspect mismatch for {cell:?}: got {}, expected {expected_aspect}",
+            cell[2] / cell[3]
+        );
+    }
+
+    // Fallback when `view_height == 0.0` preserves 16:10 (1.6) aspect ratio.
+    let fallback_model = MinimapModel {
+        workspaces: vec![MinimapWorkspace {
+            workspace_id: 9,
+            name: "1".into(),
+            active: true,
+            view_offset: 0.0,
+            view_width: 1600.0,
+            view_height: 0.0,
+            grid_row: 0,
+            grid_col: 0,
+            windows: vec![],
+        }],
+        hovered_workspace: None,
+    };
+    let dl_fb = build_minimap(&fallback_model, (240.0, 128.0), &theme);
+    assert_valid_draw_list(&dl_fb);
+    let fb_cell = dl_fb
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "minimap:ws:9")
+        .unwrap()
+        .rect;
+    assert!(((fb_cell[2] / fb_cell[3]) - (1.0 / 0.625)).abs() < 0.02);
+}
+
+#[test]
+fn minimap_stacks_vertical_splits_and_layers_floating_windows_on_top() {
+    let theme = ThemeTokens::dark();
+    let model = MinimapModel {
+        workspaces: vec![MinimapWorkspace {
+            workspace_id: 1,
+            name: "1".into(),
+            active: true,
+            view_offset: 0.0,
+            view_width: 1280.0,
+            view_height: 800.0,
+            grid_row: 0,
+            grid_col: 0,
+            windows: vec![
+                // Left column: two stacked vertical splits.
+                MinimapWindow {
+                    window_id: 201,
+                    rect: [0.0, 0.0, 640.0, 400.0],
+                    focused: false,
+                    urgent: false,
+                    floating: false,
+                },
+                MinimapWindow {
+                    window_id: 202,
+                    rect: [0.0, 400.0, 640.0, 400.0],
+                    focused: false,
+                    urgent: false,
+                    floating: false,
+                },
+                // Right column: full-height tiled pane.
+                MinimapWindow {
+                    window_id: 203,
+                    rect: [640.0, 0.0, 640.0, 800.0],
+                    focused: false,
+                    urgent: false,
+                    floating: false,
+                },
+                // Floating visitor overlapping tiled panes (listed first or last, must paint on top).
+                MinimapWindow {
+                    window_id: 204,
+                    rect: [320.0, 200.0, 640.0, 400.0],
+                    focused: true,
+                    urgent: false,
+                    floating: true,
+                },
+            ],
+        }],
+        hovered_workspace: None,
+    };
+
+    let dl = build_minimap(&model, (260.0, 140.0), &theme);
+    assert_valid_draw_list(&dl);
+    crate::validate_draw_list(&dl).expect("floating + splits minimap draw list valid");
+
+    let top = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "minimap:win:201")
+        .unwrap()
+        .rect;
+    let bot = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "minimap:win:202")
+        .unwrap()
+        .rect;
+    let right = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "minimap:win:203")
+        .unwrap()
+        .rect;
+    let flt = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "minimap:win:204")
+        .unwrap()
+        .rect;
+
+    // Stacked vertical splits align horizontally and stack vertically.
+    assert!((top[0] - bot[0]).abs() < 1e-3);
+    assert!((top[2] - bot[2]).abs() < 1e-3);
+    assert!((top[3] - bot[3]).abs() < 0.5);
+    assert!(bot[1] >= top[1] + top[3] - 0.5);
+
+    // Right column sits to the right of left column and spans both stacked panes' height.
+    assert!(right[0] >= top[0] + top[2] - 0.5);
+    assert!((right[3] - (top[3] + bot[3])).abs() < 1.0);
+
+    // Floating window renders at strictly higher z than tiled windows and wins hit-testing.
+    let tiled_max_z = dl
+        .rects
+        .iter()
+        .filter(|r| (r.rect[0] - top[0]).abs() < 1e-3 && (r.rect[1] - top[1]).abs() < 1e-3)
+        .map(|r| r.z)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let flt_rect = dl
+        .rects
+        .iter()
+        .find(|r| (r.rect[0] - flt[0]).abs() < 1e-3 && (r.rect[1] - flt[1]).abs() < 1e-3)
+        .expect("floating window rect");
+    assert!(
+        flt_rect.z > tiled_max_z,
+        "floating z ({}) must exceed tiled z ({tiled_max_z})",
+        flt_rect.z
+    );
+    let (fx, fy) = center_of(flt);
+    assert_eq!(dl.hit_test(fx, fy), Some("minimap:win:204"));
+}
+
+#[test]
+fn minimap_hover_highlight_updates_target_cell_and_handles_degenerate_sizes() {
+    let theme = ThemeTokens::dark();
+    let base = MinimapModel {
+        workspaces: vec![
+            MinimapWorkspace {
+                workspace_id: 1,
+                name: "1".into(),
+                active: true,
+                view_offset: 0.0,
+                view_width: 1280.0,
+                view_height: 800.0,
+                grid_row: 0,
+                grid_col: 0,
+                windows: vec![MinimapWindow {
+                    window_id: 10,
+                    rect: [0.0, 0.0, 640.0, 800.0],
+                    focused: true,
+                    urgent: false,
+                    floating: false,
+                }],
+            },
+            MinimapWorkspace {
+                workspace_id: 2,
+                name: "1.2".into(),
+                active: false,
+                view_offset: 0.0,
+                view_width: 1280.0,
+                view_height: 800.0,
+                grid_row: 0,
+                grid_col: 1,
+                windows: vec![],
+            },
+        ],
+        hovered_workspace: None,
+    };
+    let hovered = MinimapModel {
+        hovered_workspace: Some(2),
+        ..base.clone()
+    };
+
+    let dl_base = build_minimap(&base, (240.0, 128.0), &theme);
+    let dl_hov = build_minimap(&hovered, (240.0, 128.0), &theme);
+    assert_valid_draw_list(&dl_base);
+    assert_valid_draw_list(&dl_hov);
+    crate::validate_draw_list(&dl_hov).expect("hovered minimap draw list valid");
+    assert_ne!(dl_base, dl_hov);
+
+    let cell2_hb = dl_hov
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "minimap:ws:2")
+        .unwrap()
+        .rect;
+    let base_cell2 = dl_base
+        .rects
+        .iter()
+        .find(|r| r.rect == cell2_hb && (r.z - 0.10).abs() < 1e-4)
+        .expect("base cell 2 backdrop");
+    let hov_cell2 = dl_hov
+        .rects
+        .iter()
+        .find(|r| r.rect == cell2_hb && (r.z - 0.10).abs() < 1e-4)
+        .expect("hovered cell 2 backdrop");
+    assert_ne!(base_cell2.fill, hov_cell2.fill);
+    assert_eq!(hov_cell2.fill[..3], theme.accent.0[..3]);
+
+    // Degenerate / tiny sizes never emit NaN, negative dimensions, or validation failures.
+    for size in [
+        (0.0, 0.0),
+        (1.0, 1.0),
+        (8.0, 8.0),
+        (24.0, 14.0),
+        (-12.0, 50.0),
+        (f32::NAN, f32::INFINITY),
+    ] {
+        let dl = build_minimap(&hovered, size, &theme);
+        assert_valid_draw_list(&dl);
+        crate::validate_draw_list(&dl).expect("degenerate minimap must pass validate_draw_list");
+    }
 }
 
 #[test]
