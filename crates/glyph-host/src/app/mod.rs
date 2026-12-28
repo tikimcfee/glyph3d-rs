@@ -315,8 +315,15 @@ pub struct StageApp {
     /// focused or before the first `Focused(true)` event).
     app_os_focused_output: Option<OutputId>,
     pending_agent_spawns: HashMap<u64, PendingAgentSpawn>,
-    /// In-flight `OP_SEND` fleet requests dispatched from an `AgentChatProvider` composer.
-    pending_chat_sends: HashMap<u64, SurfaceId>,
+    /// In-flight `OP_SEND` fleet requests dispatched from an `AgentChatProvider` composer
+    /// (`ticket -> (surface_id, sent_text)` so failed sends restore the user's draft).
+    pending_chat_sends: HashMap<u64, (SurfaceId, String)>,
+    /// Ownership map `chat_win -> parent_terminal_win` so closing a terminal closes its companion
+    /// `AgentChat` (even when popped out side-by-side) and closing a chat alone records dismissal.
+    chat_companions: HashMap<WindowId, WindowId>,
+    /// Terminal windows whose auto-attached `AgentChat` the user explicitly closed (prevents
+    /// `fleet.auto_attach_chat` from re-mounting until the user manually re-opens chat).
+    dismissed_auto_attach_chats: HashSet<WindowId>,
     hovered_link: Option<links::HoveredTerminalLink>,
     hovered_link_gen: u64,
     /// Cached link-underlined `Arc<Screen>` keyed by `(screen_id, screen.generation, hovered_link_gen, config_gen)`.
@@ -513,6 +520,8 @@ impl StageApp {
             app_os_focused_output: None,
             pending_agent_spawns: HashMap::new(),
             pending_chat_sends: HashMap::new(),
+            chat_companions: HashMap::new(),
+            dismissed_auto_attach_chats: HashSet::new(),
             hovered_link: None,
             hovered_link_gen: 0,
             hovered_link_screen: None,

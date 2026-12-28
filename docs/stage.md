@@ -589,10 +589,11 @@ interactive scope chips `All / Recent / @ Fleet / Layout / # View / / Repos / > 
   companion out side-by-side and tucks it back behind its remembered `z_stack_home`, and
   `Mod+Ctrl+Z` reorders layers inside the stack. `AgentChatProvider` streams live transcripts
   directly over `<bus_dir>/stream.sock` (`transcript/<agent>` / `transcript-session/<id>`,
-  zero-poll `poll(2)` + `SocketWatcher` + gapless `(from, from_seq, session_token)` resume +
-  `OP_TRANSCRIPT` backward paging) with native Markdown blocks, collapsible categorized tool
-  groups clipped by 3D oriented `ClipBox` (`WindowContent::Ui`), filter chips, search, quiet
-  `Waiting` terminal cue, and inline composer (`OP_SEND`).
+  event-driven blocking socket reads woken on shutdown + `SocketWatcher` + gapless
+  `(from, from_seq, session_token)` resume + `OP_TRANSCRIPT` backward paging) with native Markdown
+  blocks, collapsible categorized tool groups clipped by 3D oriented `ClipBox`
+  (`WindowContent::Ui`), filter chips, search, quiet `Waiting` terminal cue, and inline composer
+  (`OP_SEND`).
 
 **On a hidden display.** Run Stage inside a virtual KWin session so nothing shows on screen,
 with every path private, then read pixels with `stagectl shot`:

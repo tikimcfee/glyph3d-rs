@@ -31,9 +31,9 @@ pub mod theme;
 
 pub use audit::{audit_draw_list, AuditConfig, AuditKind, AuditWarning};
 pub use chat::{
-    build_agent_chat_view, AgentChatModel, AgentChatOutput, ChatBlock, ChatBlockKind,
-    ChatFilterChip, ChatToolCategory, ChatToolItem, ChatToolStatus, CHAT_COMPOSER_HIT_ID,
-    CHAT_FILTER_HIT_PREFIX, CHAT_JUMP_TERMINAL_HIT_ID, CHAT_LINK_HIT_PREFIX,
+    build_agent_chat_view, parse_chat_link_hit, AgentChatModel, AgentChatOutput, ChatBlock,
+    ChatBlockKind, ChatFilterChip, ChatToolCategory, ChatToolItem, ChatToolStatus,
+    CHAT_COMPOSER_HIT_ID, CHAT_FILTER_HIT_PREFIX, CHAT_JUMP_TERMINAL_HIT_ID, CHAT_LINK_HIT_PREFIX,
     CHAT_LOAD_OLDER_HIT_ID, CHAT_SCROLLBAR_HIT_ID, CHAT_SEARCH_CLEAR_HIT_ID, CHAT_SEARCH_HIT_ID,
     CHAT_SEND_HIT_ID, CHAT_TOGGLE_BLOCK_HIT_PREFIX, CHAT_TOGGLE_CALL_HIT_PREFIX,
 };

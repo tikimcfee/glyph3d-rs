@@ -138,7 +138,7 @@ impl StageApp {
     }
 
     /// Find an existing live `AgentChat` window attached to `parent_win` (either inside its
-    /// Z-stack or currently popped out with `z_stack_home == Some(parent_win)`).
+    /// Z-stack or currently popped out / tracked in `chat_companions`).
     pub(in crate::app) fn find_agent_chat_for_window(
         &self,
         parent_win: WindowId,
@@ -157,6 +157,22 @@ impl StageApp {
                 return Some(sib);
             }
         }
+        if let Some(&chat_win) = self.chat_companions.iter().find_map(|(chat_win, &owner)| {
+            (owner == parent_win
+                && *chat_win != parent_win
+                && self.wm.windows.contains_key(chat_win))
+            .then_some(chat_win)
+        }) {
+            return Some(chat_win);
+        }
+        if self.chat_companions.is_empty()
+            && !self
+                .providers
+                .values()
+                .any(|p| matches!(p, HostProvider::AgentChat(_)))
+        {
+            return None;
+        }
         self.wm.windows.iter().find_map(|(&wid, win)| {
             (wid != parent_win
                 && win.z_stack_home == Some(parent_win)
@@ -166,6 +182,29 @@ impl StageApp {
                 ))
             .then_some(wid)
         })
+    }
+
+    /// Reconstruct `chat_companions` after restoring a saved WM snapshot so restored `AgentChat`
+    /// panes keep cascade-close and dismissal semantics with their companion terminals.
+    pub(in crate::app) fn rebuild_chat_companions_from_wm(&mut self) {
+        self.chat_companions.clear();
+        let chat_wins: Vec<WindowId> = self
+            .wm
+            .windows
+            .iter()
+            .filter_map(|(&wid, win)| {
+                matches!(
+                    self.providers.get(&win.surface),
+                    Some(HostProvider::AgentChat(_))
+                )
+                .then_some(wid)
+            })
+            .collect();
+        for chat_win in chat_wins {
+            if let Some(parent) = self.find_companion_terminal_for_chat(chat_win) {
+                self.chat_companions.insert(chat_win, parent);
+            }
+        }
     }
 
     /// Find the companion terminal (or parent pane) for an `AgentChat` window: first any
@@ -221,9 +260,9 @@ impl StageApp {
             self.fleet.control_socket(),
             wake,
         );
-        provider.sync_theme(&self.live_config.theme);
         let fleet = self.fleet.view();
         Self::apply_fleet_status_to_chat(&fleet, self.local_host_name().as_deref(), &mut provider);
+        provider.sync_theme(&self.live_config.theme);
         let meta = glyph_port::SurfaceProvider::meta(&provider).clone();
         let spec = WindowSpec::new(surface_id, meta.title, meta.app_id);
         self.providers
@@ -241,7 +280,9 @@ impl StageApp {
         if !self.wm.windows.contains_key(&parent_win) {
             return None;
         }
+        self.dismissed_auto_attach_chats.remove(&parent_win);
         if let Some(existing) = self.find_agent_chat_for_window(parent_win) {
+            self.chat_companions.insert(existing, parent_win);
             if promote {
                 let in_same_stack = self.wm.z_stack_siblings(parent_win).contains(&existing);
                 if in_same_stack {
@@ -254,6 +295,10 @@ impl StageApp {
             }
             return Some(existing);
         }
+        // Floating windows cannot host a tiled Z-stack; bail BEFORE spawning a follower thread.
+        if self.wm.is_floating_window(parent_win) {
+            return None;
+        }
 
         let fleet = self.fleet.view();
         let agent = self.match_fleet_agent_for_window(&fleet, parent_win)?;
@@ -261,6 +306,7 @@ impl StageApp {
         let (sid, spec) = self.spawn_agent_chat_provider(binding);
         match self.wm.open_window_in_z_stack(parent_win, spec, promote) {
             Some(chat_win) => {
+                self.chat_companions.insert(chat_win, parent_win);
                 if promote {
                     self.focus_and_raise(chat_win);
                 }
@@ -277,9 +323,9 @@ impl StageApp {
         }
     }
 
-    /// When `fleet.auto_attach_chat` is enabled, ensure every live fleet-matched terminal has an
-    /// `AgentChat` companion mounted behind it (idempotent: never duplicates an already-attached
-    /// or popped-out chat layer).
+    /// When `fleet.auto_attach_chat` is enabled, ensure every live tiled fleet-matched terminal
+    /// (whose chat has not been explicitly dismissed by the user) has an `AgentChat` companion
+    /// mounted behind it.
     pub(in crate::app) fn sync_auto_attach_agent_chats(&mut self) -> bool {
         if !self.live_config.fleet.auto_attach_chat {
             return false;
@@ -293,7 +339,11 @@ impl StageApp {
             .windows
             .keys()
             .copied()
-            .filter(|&wid| self.find_agent_chat_for_window(wid).is_none())
+            .filter(|&wid| {
+                !self.wm.is_floating_window(wid)
+                    && !self.dismissed_auto_attach_chats.contains(&wid)
+                    && self.find_agent_chat_for_window(wid).is_none()
+            })
             .filter_map(|wid| {
                 let agent = self.match_fleet_agent_for_window(&fleet, wid)?;
                 Some((wid, self.binding_for_fleet_agent(&agent)))
@@ -304,12 +354,16 @@ impl StageApp {
         }
         let mut attached = false;
         for (parent_win, binding) in candidates {
-            if self.find_agent_chat_for_window(parent_win).is_some() {
+            if self.wm.is_floating_window(parent_win)
+                || self.dismissed_auto_attach_chats.contains(&parent_win)
+                || self.find_agent_chat_for_window(parent_win).is_some()
+            {
                 continue;
             }
             let (sid, spec) = self.spawn_agent_chat_provider(binding);
             match self.wm.open_window_in_z_stack(parent_win, spec, false) {
-                Some(_) => {
+                Some(chat_win) => {
+                    self.chat_companions.insert(chat_win, parent_win);
                     attached = true;
                 }
                 None => {
@@ -350,13 +404,15 @@ impl StageApp {
         })
     }
 
-    /// Push the latest fleet status/waiting/harness projection into a single `AgentChatProvider`.
+    /// Push the latest fleet status/waiting/harness projection into a single `AgentChatProvider`,
+    /// clearing stale `Waiting` banners when the fleet disconnects or the agent disappears.
     fn apply_fleet_status_to_chat(
         fleet: &FleetView,
         local_host: Option<&str>,
         chat: &mut AgentChatProvider,
     ) {
         if !fleet.is_connected() {
+            chat.update_agent_status("OFFLINE", [0.52, 0.54, 0.58, 1.0], false, "");
             return;
         }
         let local = fleet
@@ -368,15 +424,15 @@ impl StageApp {
             let (label, color) = status_pill(&agent.status);
             let waiting = matches!(agent.status, AgentStatus::Waiting);
             chat.update_agent_status(&label, color, waiting, &agent.backend);
+        } else {
+            let (label, color) = status_pill(&AgentStatus::Ended);
+            chat.update_agent_status(&label, color, false, "");
         }
     }
 
     /// Synchronize live fleet status badges/waiting cues across all open `AgentChatProvider`s.
     pub(in crate::app) fn sync_agent_chat_statuses(&mut self) -> bool {
         let fleet = self.fleet.view();
-        if !fleet.is_connected() {
-            return false;
-        }
         let local_host = self.local_host_name();
         let mut any_dirty = false;
         for provider in self.providers.values_mut() {
@@ -420,13 +476,13 @@ impl StageApp {
                             if self.pending_chat_sends.len() >= 64 {
                                 self.pending_chat_sends.clear();
                             }
-                            self.pending_chat_sends.insert(ticket, sid);
+                            self.pending_chat_sends.insert(ticket, (sid, text));
                         }
                         Err(err) => {
                             if let Some(HostProvider::AgentChat(chat)) =
                                 self.providers.get_mut(&sid)
                             {
-                                chat.set_send_error(Some(err));
+                                chat.restore_failed_send(err, &text);
                             }
                         }
                     }
@@ -586,7 +642,8 @@ impl StageApp {
             });
 
         let has_popped_out_chat = self.find_agent_chat_for_window(win_id).is_some();
-        let z_chat_action = if !has_popped_out_chat
+        let z_chat_action = if !self.wm.is_floating_window(win_id)
+            && !has_popped_out_chat
             && self
                 .match_fleet_agent_for_surface(fleet, win_surface, win_title)
                 .is_some()
@@ -1016,24 +1073,194 @@ mod tests {
             "clicking Waiting banner must flip back to companion terminal"
         );
 
-        // Persist StageStateFile and reload into a brand-new StageApp with the same live terminal.
+        // Persist StageStateFile through real JSON serde round-trip and reload into a brand-new
+        // StageApp with the same live terminal.
         let saved = app.build_stage_state();
         assert!(saved.bindings.iter().any(|b| matches!(
             &b.kind,
             WindowBindingKind::AgentChat { agent_name, .. } if agent_name == "worker"
         )));
+        let json = serde_json::to_string(&saved).expect("serialize StageStateFile with AgentChat");
+        let decoded: crate::state_store::StageStateFile =
+            serde_json::from_str(&json).expect("deserialize StageStateFile with AgentChat");
 
         let (_dir2, mut restored_app, restored_out) = setup_stage_with_fleet(
             "zstk-waiting-persist-2",
             vec![local_worker_agent(AgentStatus::Idle)],
         );
         let (live_term, _) = open_local_terminal(&mut restored_app, "agent-worker");
-        restored_app.apply_persisted_state(restored_out, saved);
+        restored_app.apply_persisted_state(restored_out, decoded);
         assert_eq!(
             restored_app.wm.z_stack_siblings(live_term).len(),
             2,
-            "persisted AgentChat must restore right back into its saved Z-stack"
+            "persisted AgentChat must restore right back into its saved Z-stack after JSON round-trip"
         );
+        // Restored companion also participates in H1 cascade-close when its terminal closes.
+        restored_app.dispatch_wm_action(WmAction::CloseWindow(live_term));
+        restored_app.drain_wm_effects();
+        assert!(
+            restored_app
+                .providers
+                .values()
+                .all(|p| !matches!(p, HostProvider::AgentChat(_))),
+            "closing a restored terminal must also close its companion AgentChat"
+        );
+    }
+
+    #[test]
+    fn closing_terminal_closes_stacked_and_popped_out_chat_and_prevents_duplicates() {
+        let (_dir, mut app, out) = setup_stage_with_fleet(
+            "zstk-close-cascade",
+            vec![local_worker_agent(AgentStatus::Idle)],
+        );
+        // Case 1: stacked chat closes with its terminal.
+        let (term_win, _) = open_local_terminal(&mut app, "agent-worker");
+        let chat_win = app
+            .open_or_flip_agent_chat_for_window(term_win, true)
+            .expect("open chat");
+        app.dispatch_wm_action(WmAction::CloseWindow(term_win));
+        app.drain_wm_effects();
+        assert!(!app.wm.windows.contains_key(&chat_win));
+        assert!(app
+            .providers
+            .values()
+            .all(|p| !matches!(p, HostProvider::AgentChat(_))));
+
+        // Case 2: popped-out chat also closes with its terminal; re-opening mounts exactly 1 chat.
+        let (term2, _) = open_local_terminal(&mut app, "agent-worker");
+        let chat2 = app
+            .open_or_flip_agent_chat_for_window(term2, true)
+            .expect("open chat 2");
+        app.dispatch_host_key_command(None, out, HostKeyCommand::ToggleZStackPopOut);
+        assert_eq!(app.wm.z_stack_siblings(term2).len(), 1);
+        app.dispatch_wm_action(WmAction::CloseWindow(term2));
+        app.drain_wm_effects();
+        assert!(!app.wm.windows.contains_key(&chat2));
+        assert!(app
+            .providers
+            .values()
+            .all(|p| !matches!(p, HostProvider::AgentChat(_))));
+
+        let (term3, _) = open_local_terminal(&mut app, "agent-worker");
+        let _ = app
+            .open_or_flip_agent_chat_for_window(term3, true)
+            .expect("open chat 3");
+        let chat_count = app
+            .providers
+            .values()
+            .filter(|p| matches!(p, HostProvider::AgentChat(_)))
+            .count();
+        assert_eq!(chat_count, 1);
+    }
+
+    #[test]
+    fn closing_auto_attached_chat_suppresses_remount_and_floating_term_hides_chat_chip() {
+        let (_dir, mut app, out) = setup_stage_with_fleet(
+            "zstk-dismiss-float-stale",
+            vec![local_worker_agent(AgentStatus::Waiting)],
+        );
+        let (term_win, _) = open_local_terminal(&mut app, "agent-worker");
+        app.drain_wm_effects();
+
+        // Enable auto-attach: mounts chat behind term.
+        let mut next = app.live_config.clone();
+        next.fleet.auto_attach_chat = true;
+        app.apply_live_config_inner(next, false, false)
+            .expect("apply auto_attach_chat");
+        let chat_win = app
+            .find_agent_chat_for_window(term_win)
+            .expect("auto-attached chat");
+
+        // M5: Waiting cue clears cleanly when agent leaves fleet or bus disconnects.
+        app.dispatch_wm_action(WmAction::PromoteZStackLayer(chat_win));
+        app.drain_wm_effects();
+        let chat_sid = app.wm.windows[&chat_win].surface;
+        let _ = app.prepare_base_windows(out);
+        assert!(app.providers[&chat_sid]
+            .ui_draw_list()
+            .unwrap()
+            .hit_boxes
+            .iter()
+            .any(|h| h.id == CHAT_JUMP_TERMINAL_HIT_ID));
+        app.fleet = FleetBridge::with_fixed_hosts(Some("workstation-1".to_owned()), vec![], vec![]);
+        assert!(app.sync_agent_chat_statuses());
+        let _ = app.prepare_base_windows(out);
+        assert!(
+            !app.providers[&chat_sid]
+                .ui_draw_list()
+                .unwrap()
+                .hit_boxes
+                .iter()
+                .any(|h| h.id == CHAT_JUMP_TERMINAL_HIT_ID),
+            "Waiting cue must clear when agent leaves the fleet"
+        );
+
+        // M9: Failed OP_SEND restores the user's draft into the composer alongside the error.
+        app.route_surface_events(vec![
+            (
+                chat_sid,
+                SurfaceInput::Key {
+                    key: "i".to_owned(),
+                    code: Some("KeyI".to_owned()),
+                    text: Some("i".to_owned()),
+                    pressed: true,
+                    repeat: false,
+                    mods: Modifiers::default(),
+                },
+            ),
+            (chat_sid, SurfaceInput::Paste("keep my draft".to_owned())),
+            (
+                chat_sid,
+                SurfaceInput::Key {
+                    key: "Enter".to_owned(),
+                    code: Some("Enter".to_owned()),
+                    text: None,
+                    pressed: true,
+                    repeat: false,
+                    mods: Modifiers::default(),
+                },
+            ),
+        ]);
+        let _ = app.prepare_base_windows(out);
+        let dl = app.providers[&chat_sid].ui_draw_list().unwrap();
+        assert!(
+            dl.texts.iter().any(|t| t.text.contains("keep my draft")),
+            "failed send must restore the typed draft into the composer"
+        );
+
+        // M3: Closing the chat explicitly suppresses auto-attach re-mounting.
+        app.fleet = FleetBridge::with_fixed_hosts(
+            Some("workstation-1".to_owned()),
+            vec![],
+            vec![local_worker_agent(AgentStatus::Idle)],
+        );
+        app.dispatch_wm_action(WmAction::CloseWindow(chat_win));
+        app.drain_wm_effects();
+        assert!(!app.sync_auto_attach_agent_chats());
+        assert!(app.find_agent_chat_for_window(term_win).is_none());
+
+        // M4: Floating fleet terminal emits no `zchat:` chip and refuses open/auto-attach.
+        app.dismissed_auto_attach_chats.remove(&term_win);
+        app.focus_and_raise(term_win);
+        app.dispatch_wm_action(WmAction::ToggleFloating);
+        app.drain_wm_effects();
+        assert!(app.wm.is_floating_window(term_win));
+        let prepared = app.prepare_base_windows(out);
+        let tb = &prepared
+            .iter()
+            .find(|p| p.id == term_win)
+            .expect("floating term prepared")
+            .title_bar;
+        assert!(
+            !tb.hit_boxes
+                .iter()
+                .any(|h| h.id.starts_with(TITLEBAR_ZCHAT_HIT_PREFIX)),
+            "floating terminal must not advertise dead CHAT chip"
+        );
+        assert!(app
+            .open_or_flip_agent_chat_for_window(term_win, true)
+            .is_none());
+        assert!(!app.sync_auto_attach_agent_chats());
     }
 
     #[test]

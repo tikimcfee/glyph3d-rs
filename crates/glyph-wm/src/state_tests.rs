@@ -4973,3 +4973,73 @@ fn z_stack_move_dir_close_float_and_focus_dir_geometric_invariants() {
     assert_eq!(s.focused_window(), Some(d));
     assert_ne!(s.focused_window(), Some(d_back));
 }
+
+#[test]
+fn z_stack_move_to_output_drop_window_3layer_popout_and_fullscreen_invariants() {
+    let mut s = WmState::new();
+    let (out1, ws1) = s.add_output("out-1", (1280.0, 800.0), 1.0);
+    let (out2, ws2) = s.add_output("out-2", (1280.0, 800.0), 1.0);
+    s.dispatch(WmAction::FocusOutput(out1));
+
+    let a = open(&mut s, 100);
+    let b = s
+        .open_window_in_z_stack(a, WindowSpec::new(SurfaceId(101), "b", "chat"), false)
+        .unwrap();
+    let c = s
+        .open_window_in_z_stack(a, WindowSpec::new(SurfaceId(102), "c", "diff"), false)
+        .unwrap();
+    assert_eq!(s.z_stack_siblings(a), vec![a, b, c]);
+
+    // L1: 3-layer stack `[b, c, a]` with `b.z_stack_home == Some(a)`: popping `b` promotes `a`
+    // in the left slot, and toggling back restores `b` right behind `a` so toggle is idempotent.
+    s.dispatch(WmAction::CycleZStack { forward: true });
+    assert_eq!(s.z_stack_siblings(b), vec![b, c, a]);
+    s.dispatch(WmAction::ToggleZStackPopOut);
+    assert_eq!(s.focused_window(), Some(b));
+    assert_eq!(s.z_stack_siblings(a), vec![a, c]);
+    assert_eq!(s.windows[&b].z_stack_home, Some(a));
+    s.dispatch(WmAction::ToggleZStackPopOut);
+    assert_eq!(s.focused_window(), Some(a));
+    assert_eq!(s.z_stack_siblings(a), vec![a, b, c]);
+
+    // Fullscreen follows the active layer inside the Z-stack on CycleZStack / PromoteZStackLayer.
+    s.dispatch(WmAction::ToggleFullscreen);
+    assert!(s.windows[&a].flags.fullscreen);
+    assert_eq!(s.workspaces[&ws1].fullscreen_window, Some(a));
+    s.dispatch(WmAction::CycleZStack { forward: true });
+    assert_eq!(s.focused_window(), Some(b));
+    assert!(!s.windows[&a].flags.fullscreen);
+    assert!(s.windows[&b].flags.fullscreen);
+    assert_eq!(s.workspaces[&ws1].fullscreen_window, Some(b));
+    s.dispatch(WmAction::PromoteZStackLayer(a));
+    assert!(s.windows[&a].flags.fullscreen);
+    assert!(!s.windows[&b].flags.fullscreen);
+    s.dispatch(WmAction::ToggleFullscreen);
+    assert!(!s.windows[&a].flags.fullscreen);
+
+    // M2: DropWindow carries the entire Z-stack slot intact (both within and across workspaces).
+    let sibling = open(&mut s, 103);
+    s.dispatch(WmAction::DropWindow {
+        window: a,
+        workspace: ws1,
+        local_x: 1240.0,
+        local_y: 400.0,
+    });
+    assert_eq!(s.z_stack_siblings(a), vec![a, b, c]);
+    assert_eq!(s.workspace_of(b), Some(ws1));
+    assert_eq!(s.workspace_of(c), Some(ws1));
+    assert_eq!(s.z_stack_siblings(sibling), vec![sibling]);
+
+    // M1: MoveWindowToOutput carries the entire Z-stack slot intact to `out2`.
+    s.dispatch(WmAction::MoveWindowToOutput {
+        window: a,
+        output: out2,
+    });
+    assert_eq!(s.workspace_of(a), Some(ws2));
+    assert_eq!(s.workspace_of(b), Some(ws2));
+    assert_eq!(s.workspace_of(c), Some(ws2));
+    assert_eq!(s.z_stack_siblings(a), vec![a, b, c]);
+    assert!(!s.workspaces[&ws1].layout.windows().contains(&a));
+    assert!(!s.workspaces[&ws1].layout.windows().contains(&b));
+    assert!(!s.workspaces[&ws1].layout.windows().contains(&c));
+}

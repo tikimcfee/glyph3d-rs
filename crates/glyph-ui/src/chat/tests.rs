@@ -92,6 +92,7 @@ fn sample_blocks() -> Vec<ChatBlock> {
         ChatBlock {
             id: 1,
             timestamp: "13:01".into(),
+            abandoned: false,
             kind: ChatBlockKind::Notice {
                 text: "Session resumed on wt/z3ui".into(),
             },
@@ -99,6 +100,7 @@ fn sample_blocks() -> Vec<ChatBlock> {
         ChatBlock {
             id: 2,
             timestamp: "13:02".into(),
+            abandoned: false,
             kind: ChatBlockKind::User {
                 text: "Implement 3D ClipBox in crates/glyph-compose/src/renderer/window.rs".into(),
                 origin: Some("fleet".into()),
@@ -107,6 +109,7 @@ fn sample_blocks() -> Vec<ChatBlock> {
         ChatBlock {
             id: 3,
             timestamp: "13:02".into(),
+            abandoned: false,
             kind: ChatBlockKind::Thinking {
                 text: "Line one of reasoning.\nLine two checking ClipBox math.\nLine three verifying z budget.".into(),
                 expanded: false,
@@ -115,6 +118,7 @@ fn sample_blocks() -> Vec<ChatBlock> {
         ChatBlock {
             id: 4,
             timestamp: "13:03".into(),
+            abandoned: false,
             kind: ChatBlockKind::ToolGroup {
                 category: ChatToolCategory::Edit,
                 calls: vec![
@@ -145,6 +149,7 @@ fn sample_blocks() -> Vec<ChatBlock> {
         ChatBlock {
             id: 5,
             timestamp: "13:04".into(),
+            abandoned: false,
             kind: ChatBlockKind::Assistant {
                 text: "## Summary\n\nImplemented **3D oriented clipping** with `ClipBox::from_slab`.\n\n- Added `plan_ui_clips` in [window.rs](file:///tmp/window.rs)\n- See https://example.com/docs for details\n\n```rust\nlet clip = ClipBox::from_slab(sub_transform, sub_bounds);\nassert!(clip.contains_world(pt));\n```\n\n> Clips cleanly at any 3D tilt angle.".into(),
             },
@@ -253,6 +258,7 @@ fn chat_view_search_open_waiting_error_and_scrollbar_scroll_cleanly() {
         blocks.push(ChatBlock {
             id: i,
             timestamp: "13:10".into(),
+            abandoned: false,
             kind: ChatBlockKind::Assistant {
                 text: format!(
                     "Turn {i}: verified `cargo nextest` and https://docs.rs/example/{i} passes."
@@ -369,5 +375,64 @@ fn chat_view_zero_audit_warnings_across_width_sweep_and_degenerate_sizes() {
             let out = build_agent_chat_view(&empty, w, h, &theme);
             assert_strict_clean(&format!("degen-{w}x{h}"), &out.draw_list, &theme);
         }
+        // Populated blocks (including Notice + abandoned cards) in narrow widths 0..=80 px
+        // must never panic on clamps.
+        let mut narrow_blocks = sample_blocks();
+        narrow_blocks[1].abandoned = true;
+        narrow_blocks[4].abandoned = true;
+        let narrow_model = sample_model(&filters, &narrow_blocks);
+        for w in [0.0_f32, 1.0, 12.0, 32.0, 44.0, 52.0, 80.0] {
+            let out = build_agent_chat_view(&narrow_model, w, 120.0, &theme);
+            assert!(out.viewport_height.is_finite());
+        }
+    }
+}
+
+#[test]
+fn repeated_links_emit_distinct_clickable_hit_boxes_with_zero_audit_warnings() {
+    let theme = ThemeTokens::dark();
+    let filters = sample_filters();
+    let blocks = vec![
+        ChatBlock {
+            id: 1,
+            timestamp: "13:01".into(),
+            abandoned: false,
+            kind: ChatBlockKind::User {
+                text: "Check https://example.com/same first".into(),
+                origin: None,
+            },
+        },
+        ChatBlock {
+            id: 2,
+            timestamp: "13:02".into(),
+            abandoned: false,
+            kind: ChatBlockKind::Assistant {
+                text: "Confirmed https://example.com/same again".into(),
+            },
+        },
+    ];
+    let model = sample_model(&filters, &blocks);
+    let out = build_agent_chat_view(&model, 520.0, 420.0, &theme);
+    assert_strict_clean("repeated-links", &out.draw_list, &theme);
+
+    let link_hits: Vec<&crate::UiHitBox> = out
+        .draw_list
+        .hit_boxes
+        .iter()
+        .filter(|h| crate::parse_chat_link_hit(&h.id) == Some("https://example.com/same"))
+        .collect();
+    assert_eq!(
+        link_hits.len(),
+        2,
+        "both occurrences of the repeated URL must emit clickable hit boxes"
+    );
+    assert_ne!(link_hits[0].id, link_hits[1].id);
+    for hb in link_hits {
+        let (cx, cy) = center_of(hb.rect);
+        let hit = out.draw_list.hit_test(cx, cy).expect("hit at link center");
+        assert_eq!(
+            crate::parse_chat_link_hit(hit),
+            Some("https://example.com/same")
+        );
     }
 }

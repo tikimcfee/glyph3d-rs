@@ -905,6 +905,7 @@ impl StageApp {
         let remap =
             match_restored_windows_with_chats(&saved, &live_terminals, &live_repos, &live_chats);
         let restored = self.wm.restore_snapshot(&saved.wm, &remap);
+        self.rebuild_chat_companions_from_wm();
         self.apply_saved_outputs_dock_overrides(primary_out, &saved);
         self.sync_dock_layers_all();
         self.advance_next_output_index();

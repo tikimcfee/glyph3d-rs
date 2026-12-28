@@ -203,6 +203,10 @@ pub struct FoldEntry {
     pub at: i64,
     /// Per-line event sequence (`e.seq`) for deduplication (`-1` if absent).
     pub seq: i64,
+    /// True when the wire event (or a subsequent slim `op: "update"`) marked this entry as part of
+    /// an abandoned/retried conversation branch.
+    #[serde(default)]
+    pub abandoned: bool,
     pub kind: FoldEntryKind,
 }
 
@@ -504,6 +508,7 @@ impl TranscriptFold {
                 timestamp,
                 at,
                 seq,
+                abandoned,
                 FoldEntryKind::Notice {
                     text,
                     omitted: true,
@@ -538,6 +543,7 @@ impl TranscriptFold {
                     timestamp,
                     at,
                     seq,
+                    abandoned,
                     FoldEntryKind::UserPrompt { text, origin },
                     false,
                 );
@@ -553,6 +559,7 @@ impl TranscriptFold {
                     timestamp,
                     at,
                     seq,
+                    abandoned,
                     FoldEntryKind::AssistantText { text },
                     is_provisional,
                 );
@@ -572,6 +579,7 @@ impl TranscriptFold {
                     timestamp,
                     at,
                     seq,
+                    abandoned,
                     FoldEntryKind::Thinking { text },
                     false,
                 );
@@ -595,6 +603,7 @@ impl TranscriptFold {
                     timestamp,
                     at,
                     seq,
+                    abandoned,
                     FoldEntryKind::Notice {
                         text,
                         omitted: false,
@@ -720,12 +729,17 @@ impl TranscriptFold {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper builds a FoldEntry from decoded wire metadata"
+    )]
     fn push_entry(
         &mut self,
         wire_id: String,
         timestamp: String,
         at: i64,
         seq: i64,
+        abandoned: bool,
         kind: FoldEntryKind,
         is_provisional: bool,
     ) {
@@ -743,6 +757,7 @@ impl TranscriptFold {
             timestamp,
             at,
             seq,
+            abandoned,
             kind,
         });
         self.bump_generation();
@@ -776,6 +791,7 @@ impl TranscriptFold {
             timestamp,
             at,
             seq,
+            abandoned: false,
             kind: FoldEntryKind::ToolGroup {
                 category,
                 calls: vec![call],
@@ -927,15 +943,19 @@ impl TranscriptFold {
             return false;
         };
 
-        // Omitted update marker or slim abandon-only update must never blank existing content.
+        // Omitted update marker must never blank existing content.
         if omitted {
-            return false;
-        }
-        if abandoned && event.get(kind).is_none() {
             return false;
         }
 
         let mut changed = false;
+        if abandoned && !entry.abandoned {
+            entry.abandoned = true;
+            changed = true;
+        }
+        if abandoned && event.get(kind).is_none() {
+            return changed;
+        }
         if !is_provisional && self.provisional_entry_ids.remove(&entry.id) {
             if at >= 0 {
                 entry.at = at;
@@ -1998,5 +2018,120 @@ mod tests {
             FoldToolCategory::from_tool_name("unknown_custom_op"),
             FoldToolCategory::Other
         );
+    }
+
+    #[test]
+    fn slim_abandon_updates_mark_prompt_say_and_think_entries_abandoned() {
+        let mut fold = TranscriptFold::new();
+        assert!(fold.apply_event_map(&obj(json!({
+            "id": "p1",
+            "at": 100,
+            "seq": 0,
+            "kind": "prompt",
+            "prompt": { "text": "Original prompt" }
+        }))));
+        assert!(fold.apply_event_map(&obj(json!({
+            "id": "t1",
+            "at": 100,
+            "seq": 1,
+            "kind": "think",
+            "think": { "text": "Draft thoughts" }
+        }))));
+        assert!(fold.apply_event_map(&obj(json!({
+            "id": "s1",
+            "at": 100,
+            "seq": 2,
+            "kind": "say",
+            "say": { "text": "Draft reply" }
+        }))));
+        assert!(fold.entries.iter().all(|e| !e.abandoned));
+
+        // Slim abandon-only updates carry no nested body yet must mark each entry abandoned
+        // without blanking its text.
+        assert!(fold.apply_event_map(&obj(json!({
+            "op": "update",
+            "id": "p1",
+            "at": 200,
+            "seq": 0,
+            "kind": "prompt",
+            "abandoned": true
+        }))));
+        assert!(fold.apply_event_map(&obj(json!({
+            "op": "update",
+            "id": "t1",
+            "at": 200,
+            "seq": 1,
+            "kind": "think",
+            "abandoned": true
+        }))));
+        assert!(fold.apply_event_map(&obj(json!({
+            "op": "update",
+            "id": "s1",
+            "at": 200,
+            "seq": 2,
+            "kind": "say",
+            "abandoned": true
+        }))));
+        assert!(fold.entries.iter().all(|e| e.abandoned));
+        assert!(matches!(
+            &fold.entries[0].kind,
+            FoldEntryKind::UserPrompt { text, .. } if text == "Original prompt"
+        ));
+        assert!(matches!(
+            &fold.entries[1].kind,
+            FoldEntryKind::Thinking { text } if text == "Draft thoughts"
+        ));
+        assert!(matches!(
+            &fold.entries[2].kind,
+            FoldEntryKind::AssistantText { text } if text == "Draft reply"
+        ));
+    }
+
+    #[test]
+    fn equal_at_dedup_rejects_replayed_non_idempotent_append_events() {
+        let mut fold = TranscriptFold::new();
+        // Events without wire ids append unconditionally unless `(at, seq)` dedup drops them.
+        assert!(fold.apply_event_map(&obj(json!({
+            "at": 1000,
+            "seq": 0,
+            "kind": "prompt",
+            "prompt": { "text": "first at 1000" }
+        }))));
+        assert!(fold.apply_event_map(&obj(json!({
+            "at": 1000,
+            "seq": 1,
+            "kind": "say",
+            "say": { "text": "second at 1000" }
+        }))));
+        assert_eq!(fold.entries.len(), 2);
+
+        // Replaying equal-`at` events with `seq <= last_seq` (or absent `seq`) must be dropped.
+        assert!(!fold.apply_event_map(&obj(json!({
+            "at": 1000,
+            "seq": 0,
+            "kind": "prompt",
+            "prompt": { "text": "first at 1000" }
+        }))));
+        assert!(!fold.apply_event_map(&obj(json!({
+            "at": 1000,
+            "seq": 1,
+            "kind": "say",
+            "say": { "text": "second at 1000" }
+        }))));
+        assert!(!fold.apply_event_map(&obj(json!({
+            "at": 1000,
+            "kind": "say",
+            "say": { "text": "no-seq replay at 1000" }
+        }))));
+        assert_eq!(fold.entries.len(), 2);
+
+        // Strictly higher `seq` at the same `at` is accepted.
+        assert!(fold.apply_event_map(&obj(json!({
+            "at": 1000,
+            "seq": 2,
+            "kind": "say",
+            "say": { "text": "third at 1000" }
+        }))));
+        assert_eq!(fold.entries.len(), 3);
     }
 }

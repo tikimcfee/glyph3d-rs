@@ -99,8 +99,9 @@ pub enum WmAction {
     },
     /// Promote `WindowId` from behind its pane's Z-stack to the front layer and focus it.
     PromoteZStackLayer(WindowId),
-    /// Reorder the active front layer one step deeper (`forward: true`) or shallower
-    /// (`forward: false`) inside its pane's Z-stack without leaving the slot.
+    /// Reorder the active front layer inside its pane's Z-stack without leaving the slot:
+    /// `forward: true` swaps front with `back[0]` (one step deeper); `forward: false` wrap-swaps
+    /// front with `back.last()` (the deepest layer).
     SwapZStackLayer {
         forward: bool,
     },

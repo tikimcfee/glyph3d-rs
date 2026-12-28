@@ -158,7 +158,11 @@ impl Shared {
             let _ = sock.shutdown(Shutdown::Both);
             return false;
         }
-        *guard = sock.try_clone().ok();
+        let Ok(cloned) = sock.try_clone() else {
+            let _ = sock.shutdown(Shutdown::Both);
+            return false;
+        };
+        *guard = Some(cloned);
         true
     }
 
@@ -178,7 +182,11 @@ impl Shared {
             let _ = sock.shutdown(Shutdown::Both);
             return false;
         }
-        *guard = sock.try_clone().ok();
+        let Ok(cloned) = sock.try_clone() else {
+            let _ = sock.shutdown(Shutdown::Both);
+            return false;
+        };
+        *guard = Some(cloned);
         true
     }
 
@@ -529,6 +537,9 @@ fn run_stream_worker(shared: &Shared, mut watcher: SocketWatcher) {
                     }
                     continue;
                 }
+                shared
+                    .set_error("transcript session changed repeatedly without progress".to_owned());
+                return;
             }
             SessionOutcome::BareEof {
                 was_live,
@@ -548,6 +559,17 @@ fn run_stream_worker(shared: &Shared, mut watcher: SocketWatcher) {
                     zero_progress_redials += 1;
                     continue;
                 }
+                if shared.target.host().is_some()
+                    && wait_for_link_up(shared, &dial_host, "host_offline")
+                {
+                    zero_progress_redials = 0;
+                    continue;
+                }
+                if shared.stopped.load(Ordering::SeqCst) {
+                    return;
+                }
+                shared.set_error("transcript stream closed without progress".to_owned());
+                return;
             }
             SessionOutcome::WaitLink { code } => {
                 if shared.set_state(TranscriptFollowState::Reconnecting) {
@@ -706,9 +728,6 @@ fn run_connected_stream(
         }
         if matches!(code.as_str(), "bus_down" | "host_offline" | "not_ready") {
             return SessionOutcome::WaitLink { code };
-        }
-        if matches!(code.as_str(), "timeout" | "too_many") {
-            return SessionOutcome::SocketUnavailable;
         }
         let formatted = if code.is_empty() {
             if msg.is_empty() {
@@ -989,6 +1008,7 @@ fn fetch_older_page_on_sock(
     let mut line =
         serde_json::to_vec(&ctrl_req).map_err(|e| format!("encoding control request: {e}"))?;
     line.push(b'\n');
+    let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(15)));
     sock.write_all(&line)
         .map_err(|e| format!("writing OP_TRANSCRIPT to control.sock: {e}"))?;
 
@@ -1081,10 +1101,22 @@ fn resolve_dial_host(
         return cached.to_owned();
     }
     // `rmuxai` writes `<bus_dir>/host` beside `stream.sock` with its exact canonical `own_host`.
-    if let Ok(raw) = std::fs::read_to_string(stream_sock.with_file_name("host")) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() && trimmed.len() <= 128 && !trimmed.contains('\n') {
-            return trimmed.to_owned();
+    // Verify parent dir ownership + regular file metadata + bounded 256 B read so an untrusted
+    // sibling or FIFO can never hang shutdown.
+    let host_path = stream_sock.with_file_name("host");
+    if check_socket_parent(&host_path, current_uid()).is_ok() {
+        if let Ok(meta) = std::fs::symlink_metadata(&host_path) {
+            if meta.file_type().is_file() {
+                if let Ok(file) = std::fs::File::open(&host_path) {
+                    let mut raw = String::new();
+                    if file.take(256).read_to_string(&mut raw).is_ok() {
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty() && trimmed.len() <= 128 && !trimmed.contains('\n') {
+                            return trimmed.to_owned();
+                        }
+                    }
+                }
+            }
         }
     }
     local_machine_hostname().unwrap_or("").to_owned()
@@ -1953,5 +1985,78 @@ mod tests {
         let _ = hold_tx.send(());
         stream_srv.join().unwrap();
         ctrl_srv.join().unwrap();
+    }
+
+    #[test]
+    fn dial_timeout_and_too_many_surface_error_instead_of_parking() {
+        for code in ["timeout", "too_many"] {
+            let dir = ScratchDir::new(&format!("dial-{code}"));
+            let stream_path = dir.0.join("stream.sock");
+            let listener = bind_sock(&stream_path);
+            let code_owned = code.to_owned();
+            let srv = thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut d = String::new();
+                let mut st = String::new();
+                r.read_line(&mut d).unwrap();
+                r.read_line(&mut st).unwrap();
+                let reply = format!(
+                    "{{\"ok\":false,\"code\":\"{code_owned}\",\"message\":\"rejected\"}}\n"
+                );
+                s.write_all(reply.as_bytes()).unwrap();
+            });
+
+            let (sig, wake) = WakeSignal::new();
+            let follower = TranscriptFollower::start(
+                stream_path,
+                None,
+                TranscriptTarget::Agent {
+                    name: "a".to_owned(),
+                    host: Some("peer".to_owned()),
+                },
+                wake,
+            );
+            sig.wait_until(&format!("error on {code}"), || {
+                matches!(follower.status().0, TranscriptFollowState::Error(ref m) if m.contains(code))
+            });
+            follower.stop();
+            srv.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn second_zero_progress_eof_surfaces_error_instead_of_parking() {
+        let dir = ScratchDir::new("double-eof");
+        let stream_path = dir.0.join("stream.sock");
+        let listener = bind_sock(&stream_path);
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut d = String::new();
+                let mut st = String::new();
+                r.read_line(&mut d).unwrap();
+                r.read_line(&mut st).unwrap();
+                s.write_all(b"{\"ok\":true}\n").unwrap();
+                drop(s);
+            }
+        });
+
+        let (sig, wake) = WakeSignal::new();
+        let follower = TranscriptFollower::start(
+            stream_path,
+            None,
+            TranscriptTarget::Agent {
+                name: "local-a".to_owned(),
+                host: None,
+            },
+            wake,
+        );
+        sig.wait_until("error after second zero-progress EOF", || {
+            matches!(follower.status().0, TranscriptFollowState::Error(_))
+        });
+        follower.stop();
+        srv.join().unwrap();
     }
 }

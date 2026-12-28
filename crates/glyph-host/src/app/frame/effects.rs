@@ -136,38 +136,46 @@ impl StageApp {
     }
 
     fn drain_wm_effects_with_policy(&mut self, policy: EffectRedrawPolicy) {
-        let effects = coalesce_and_order_wm_effects(self.wm.drain_effects());
-        for effect in effects {
-            match effect {
-                WmEffect::ConfigureWindow {
-                    surface, configure, ..
-                } => self.configure_window(surface, configure),
-                WmEffect::CloseSurface { window, surface } => self.close_surface(window, surface),
-                WmEffect::FocusChanged { previous, current } => {
-                    self.focus_changed(previous, current)
-                }
-                WmEffect::WorkspaceChanged { output, workspace } => {
-                    self.clear_pending_latencies_for_hidden_on_output(output);
-                    if let Some(ctrl) = &self.control_server {
-                        ctrl.broadcast_event(&WmEvent::WorkspaceChanged { output, workspace });
+        for _ in 0..8 {
+            let raw = self.wm.drain_effects();
+            if raw.is_empty() {
+                break;
+            }
+            let effects = coalesce_and_order_wm_effects(raw);
+            for effect in effects {
+                match effect {
+                    WmEffect::ConfigureWindow {
+                        surface, configure, ..
+                    } => self.configure_window(surface, configure),
+                    WmEffect::CloseSurface { window, surface } => {
+                        self.close_surface(window, surface)
                     }
-                    policy.mark_output(&mut self.screens, output);
+                    WmEffect::FocusChanged { previous, current } => {
+                        self.focus_changed(previous, current)
+                    }
+                    WmEffect::WorkspaceChanged { output, workspace } => {
+                        self.clear_pending_latencies_for_hidden_on_output(output);
+                        if let Some(ctrl) = &self.control_server {
+                            ctrl.broadcast_event(&WmEvent::WorkspaceChanged { output, workspace });
+                        }
+                        policy.mark_output(&mut self.screens, output);
+                    }
+                    WmEffect::ProjectionChanged { output, projection } => {
+                        self.projection_changed(output, projection)
+                    }
+                    WmEffect::OverviewChanged { output, overview } => {
+                        self.overview_changed(output, overview)
+                    }
+                    WmEffect::WorkingAreaChanged { output, .. } => {
+                        self.sync_camera_for_output(output);
+                        policy.mark_output(&mut self.screens, output);
+                    }
+                    WmEffect::WorldOriginShift { output, delta } => {
+                        self.apply_world_origin_shift(output, delta);
+                        policy.mark_output(&mut self.screens, output);
+                    }
+                    WmEffect::Damage { output } => policy.mark_output(&mut self.screens, output),
                 }
-                WmEffect::ProjectionChanged { output, projection } => {
-                    self.projection_changed(output, projection)
-                }
-                WmEffect::OverviewChanged { output, overview } => {
-                    self.overview_changed(output, overview)
-                }
-                WmEffect::WorkingAreaChanged { output, .. } => {
-                    self.sync_camera_for_output(output);
-                    policy.mark_output(&mut self.screens, output);
-                }
-                WmEffect::WorldOriginShift { output, delta } => {
-                    self.apply_world_origin_shift(output, delta);
-                    policy.mark_output(&mut self.screens, output);
-                }
-                WmEffect::Damage { output } => policy.mark_output(&mut self.screens, output),
             }
         }
         if policy.should_sync_providers() {
@@ -286,6 +294,29 @@ impl StageApp {
         self.mark_state_dirty();
         self.forget_port_surface(surface);
         self.remote_scenes.remove(&surface);
+        self.pending_chat_sends
+            .retain(|_, (sid, _)| *sid != surface);
+        if let Some(parent_win) = self.chat_companions.remove(&window) {
+            // The user closed this companion chat while its parent terminal is still live:
+            // suppress auto-attach re-mounting for that terminal until manually re-opened.
+            if !self.shutting_down && self.wm.windows.contains_key(&parent_win) {
+                self.dismissed_auto_attach_chats.insert(parent_win);
+            }
+        }
+        self.dismissed_auto_attach_chats.remove(&window);
+        // Cascade close to any companion AgentChat windows owned by this closed terminal so
+        // closing a terminal never orphans a background follower or duplicates chat on re-attach.
+        let owned_chats: Vec<WindowId> = self
+            .chat_companions
+            .iter()
+            .filter_map(|(&chat_win, &parent_win)| (parent_win == window).then_some(chat_win))
+            .collect();
+        for chat_win in owned_chats {
+            self.chat_companions.remove(&chat_win);
+            if self.wm.windows.contains_key(&chat_win) {
+                self.wm.dispatch(glyph_wm::WmAction::CloseWindow(chat_win));
+            }
+        }
         let mut closed_remote_media = false;
         if let Some(mut provider) = self.providers.remove(&surface) {
             closed_remote_media = matches!(provider, HostProvider::RemoteMedia(_));

@@ -170,6 +170,7 @@ impl StageApp {
                 .flatten();
             let fleet = self.fleet.view();
             let can_open_chat = !in_z_stack
+                && !self.wm.is_floating_window(win)
                 && self.find_agent_chat_for_window(win).is_none()
                 && self.match_fleet_agent_for_window(&fleet, win).is_some();
             let z_stack_attach_target = if !from_dock

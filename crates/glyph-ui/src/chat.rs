@@ -149,7 +149,23 @@ pub enum ChatBlockKind {
 pub struct ChatBlock {
     pub id: u64,
     pub timestamp: String,
+    pub abandoned: bool,
     pub kind: ChatBlockKind,
+}
+
+/// Extract the target URL or file path from a clickable chat link hit box id
+/// (`chat:link:<seq>:<target>` or legacy `chat:link:<target>`).
+#[must_use]
+pub fn parse_chat_link_hit(hit_id: &str) -> Option<&str> {
+    let rest = hit_id.strip_prefix(CHAT_LINK_HIT_PREFIX)?;
+    if let Some((prefix, target)) = rest.split_once(':') {
+        if !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit()) {
+            let trimmed = target.trim();
+            return (!trimmed.is_empty()).then_some(trimmed);
+        }
+    }
+    let trimmed = rest.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 /// One toggleable filter chip in the chat header strip (e.g. `All`, `Talk`, `Edits`, `Commands`).

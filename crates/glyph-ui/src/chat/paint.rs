@@ -69,7 +69,7 @@ struct ChatPainter<'a> {
     typo: ChatTypo,
     in_clip: bool,
     seen_block_hits: HashSet<u64>,
-    seen_link_hits: HashSet<String>,
+    next_link_hit: usize,
 }
 
 impl<'a> ChatPainter<'a> {
@@ -97,7 +97,7 @@ impl<'a> ChatPainter<'a> {
             typo,
             in_clip: false,
             seen_block_hits: HashSet::new(),
-            seen_link_hits: HashSet::new(),
+            next_link_hit: 0,
         }
     }
 
@@ -904,10 +904,16 @@ impl<'a> ChatPainter<'a> {
         }
         match (&block.kind, content) {
             (ChatBlockKind::User { origin, .. }, MeasuredBlockContent::User { lines }) => {
-                self.paint_user_card(card_rect, &block.timestamp, origin.as_deref(), lines);
+                self.paint_user_card(
+                    card_rect,
+                    &block.timestamp,
+                    origin.as_deref(),
+                    block.abandoned,
+                    lines,
+                );
             }
             (ChatBlockKind::Assistant { .. }, MeasuredBlockContent::Assistant { items }) => {
-                self.paint_assistant_card(card_rect, &block.timestamp, items);
+                self.paint_assistant_card(card_rect, &block.timestamp, block.abandoned, items);
             }
             (
                 ChatBlockKind::Thinking { expanded, .. },
@@ -917,6 +923,7 @@ impl<'a> ChatPainter<'a> {
                     card_rect,
                     block.id,
                     &block.timestamp,
+                    block.abandoned,
                     *expanded,
                     *line_count,
                     lines,
@@ -990,17 +997,30 @@ impl<'a> ChatPainter<'a> {
         rect: [f32; 4],
         timestamp: &str,
         origin: Option<&str>,
+        abandoned: bool,
         lines: &[StyledLine],
     ) {
         let t = self.theme;
-        let fill = t.bg_raised.mix_oklab(t.accent, 0.08).with_alpha(0.92);
-        let border = t.accent.with_alpha(0.28);
+        let fill = if abandoned {
+            t.bg_raised.with_alpha(0.45)
+        } else {
+            t.bg_raised.mix_oklab(t.accent, 0.08).with_alpha(0.92)
+        };
+        let border = if abandoned {
+            t.border_subtle.with_alpha(0.24)
+        } else {
+            t.accent.with_alpha(0.28)
+        };
         self.boxed(rect, fill, (border, 1.0), t.radius_md, 0.16);
         // Subtle accent left rail.
         let rail_h = (rect[3] - 8.0).max(4.0);
         self.flat(
             [rect[0] + 2.0, rect[1] + 4.0, 2.5, rail_h],
-            t.accent.with_alpha(0.85),
+            if abandoned {
+                t.text_muted.with_alpha(0.42)
+            } else {
+                t.accent.with_alpha(0.85)
+            },
             1.25,
             0.22,
         );
@@ -1009,13 +1029,26 @@ impl<'a> ChatPainter<'a> {
         let tw = (rect[2] - CARD_PAD_X * 2.0 - 5.0).max(0.0);
         let mut cy = rect[1] + CARD_PAD_Y;
 
-        let sender = match origin.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut sender = match origin.map(str::trim).filter(|s| !s.is_empty()) {
             Some(orig) => format!("You · {orig}"),
             None => "You".to_owned(),
         };
-        self.paint_card_meta(tx, cy, tw, &sender, t.accent.with_alpha(0.92), timestamp);
+        if abandoned {
+            sender.push_str(" · abandoned");
+        }
+        let sender_color = if abandoned {
+            t.text_muted.with_alpha(0.72)
+        } else {
+            t.accent.with_alpha(0.92)
+        };
+        self.paint_card_meta(tx, cy, tw, &sender, sender_color, timestamp);
         cy += META_ROW_H + META_GAP;
 
+        let body_color = if abandoned {
+            t.text_muted.with_alpha(0.62)
+        } else {
+            t.text_primary
+        };
         for line in lines {
             self.paint_styled_line(
                 [tx, cy],
@@ -1023,18 +1056,24 @@ impl<'a> ChatPainter<'a> {
                 self.typo.body_px,
                 self.typo.line_h,
                 tw,
-                t.text_primary,
+                body_color,
                 0.34,
             );
             cy += self.typo.line_h;
         }
     }
 
-    fn paint_assistant_card(&mut self, rect: [f32; 4], timestamp: &str, items: &[AssistantItem]) {
+    fn paint_assistant_card(
+        &mut self,
+        rect: [f32; 4],
+        timestamp: &str,
+        abandoned: bool,
+        items: &[AssistantItem],
+    ) {
         let t = self.theme;
         self.boxed(
             rect,
-            t.bg_raised.with_alpha(0.46),
+            t.bg_raised.with_alpha(if abandoned { 0.28 } else { 0.46 }),
             (t.border_subtle.with_alpha(0.26), 1.0),
             t.radius_md,
             0.16,
@@ -1044,21 +1083,33 @@ impl<'a> ChatPainter<'a> {
         let tw = (rect[2] - CARD_PAD_X * 2.0).max(0.0);
         let mut cy = rect[1] + CARD_PAD_Y;
 
-        let speaker = if self.model.agent_name.trim().is_empty() {
+        let base_speaker = if self.model.agent_name.trim().is_empty() {
             "Assistant"
         } else {
             self.model.agent_name.trim()
+        };
+        let speaker_owned;
+        let speaker = if abandoned {
+            speaker_owned = format!("{base_speaker} · abandoned");
+            speaker_owned.as_str()
+        } else {
+            base_speaker
         };
         self.paint_card_meta(
             tx,
             cy,
             tw,
             speaker,
-            t.text_muted.with_alpha(0.88),
+            t.text_muted.with_alpha(if abandoned { 0.64 } else { 0.88 }),
             timestamp,
         );
         cy += META_ROW_H + META_GAP;
 
+        let body_color = if abandoned {
+            t.text_muted.with_alpha(0.62)
+        } else {
+            t.text_primary
+        };
         for item in items {
             let ih = item.height();
             let item_rect = [tx, cy, tw, ih];
@@ -1083,7 +1134,9 @@ impl<'a> ChatPainter<'a> {
                     line_h,
                     ..
                 } => {
-                    let hcolor = if *level <= 2 {
+                    let hcolor = if abandoned {
+                        body_color
+                    } else if *level <= 2 {
                         t.accent
                     } else {
                         t.text_primary
@@ -1111,7 +1164,7 @@ impl<'a> ChatPainter<'a> {
                             self.typo.body_px,
                             self.typo.line_h,
                             tw,
-                            t.text_primary,
+                            body_color,
                             0.34,
                         );
                         ly += self.typo.line_h;
@@ -1273,11 +1326,16 @@ impl<'a> ChatPainter<'a> {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal painter helper takes block identity, abandoned state, and measured lines"
+    )]
     fn paint_thinking_card(
         &mut self,
         rect: [f32; 4],
         block_id: u64,
         timestamp: &str,
+        abandoned: bool,
         expanded: bool,
         line_count: usize,
         lines: &[String],
@@ -1288,7 +1346,7 @@ impl<'a> ChatPainter<'a> {
         let fill = if hovered {
             t.bg_raised.with_alpha(0.62)
         } else {
-            t.bg_bar.with_alpha(0.55)
+            t.bg_bar.with_alpha(if abandoned { 0.36 } else { 0.55 })
         };
         let border = if hovered {
             t.border_focused.with_alpha(0.50)
@@ -1302,7 +1360,7 @@ impl<'a> ChatPainter<'a> {
             self.hit(hit_id, header_rect);
         }
 
-        let label = if expanded {
+        let mut label = if expanded {
             "▾ Thinking".to_owned()
         } else if line_count == 1 {
             "▸ Thinking (1 line)".to_owned()
@@ -1311,6 +1369,9 @@ impl<'a> ChatPainter<'a> {
         } else {
             "▸ Thinking".to_owned()
         };
+        if abandoned {
+            label.push_str(" · abandoned");
+        }
         let ts = timestamp.trim();
         let ts_w = if !ts.is_empty() && rect[2] >= 160.0 {
             t.text_width(ts, self.typo.tiny_px).min(rect[2] * 0.35)
@@ -1680,13 +1741,14 @@ impl<'a> ChatPainter<'a> {
     }
 
     fn paint_notice(&mut self, rect: [f32; 4], label: &str) {
-        if label.is_empty() {
+        if label.is_empty() || rect[2] <= 0.0 || rect[3] <= 0.0 {
             return;
         }
         let t = self.theme;
+        let min_pill = rect[2].min(36.0);
         let pill_w = (t.text_width(label, self.typo.tiny_px) + 18.0)
-            .clamp(36.0, rect[2])
-            .min(rect[2]);
+            .min(rect[2])
+            .max(min_pill);
         let pill_x = rect[0] + ((rect[2] - pill_w) * 0.5).max(0.0);
         let mid_y = rect[1] + rect[3] * 0.5;
         let line_gap = 8.0;
@@ -1891,10 +1953,10 @@ impl<'a> ChatPainter<'a> {
         );
         let target = span.raw.trim();
         if !target.is_empty() {
-            let hit_id = join_prefix_str(CHAT_LINK_HIT_PREFIX, target);
-            if self.seen_link_hits.insert(hit_id.clone()) {
-                self.hit(hit_id, [x0, line_y, clamped_w, line_h]);
-            }
+            let seq = self.next_link_hit;
+            self.next_link_hit += 1;
+            let hit_id = format!("{CHAT_LINK_HIT_PREFIX}{seq}:{target}");
+            self.hit(hit_id, [x0, line_y, clamped_w, line_h]);
         }
     }
 

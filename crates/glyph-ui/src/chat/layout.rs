@@ -119,7 +119,8 @@ impl ChatChromeGeom {
         let composer_h = if h >= want_composer_h + 24.0 {
             want_composer_h
         } else if h >= 32.0 {
-            (h * 0.45).clamp(24.0, want_composer_h)
+            let min_h = 24.0_f32.min(want_composer_h);
+            (h * 0.45).clamp(min_h, want_composer_h)
         } else {
             0.0
         };

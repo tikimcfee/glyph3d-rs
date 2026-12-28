@@ -606,6 +606,17 @@ impl WmState {
             )
         });
 
+        let carried_backs: Vec<WindowId> = if !was_floating {
+            self.z_stack_siblings(id)
+                .into_iter()
+                .filter(|&w| w != id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for &b in &carried_backs {
+            self.detach_from_workspace(b, from_ws);
+        }
         self.detach_from_workspace(id, from_ws);
 
         if let Some(ws) = self.workspaces.get_mut(&target_ws) {
@@ -665,15 +676,27 @@ impl WmState {
                     vo,
                     true,
                 );
+                for &b in &carried_backs {
+                    let _ = ws.layout.insert_z_stack_layer(id, b, false);
+                }
             }
         }
 
         self.window_workspace.insert(id, target_ws);
+        for &b in &carried_backs {
+            self.window_workspace.insert(b, target_ws);
+        }
         self.update_view_target(from_ws);
         self.update_view_target(target_ws);
 
-        // Update both outputs' remembered focus now that `id` belongs to `target_ws`.
-        if self.seat.output_focus.get(&from_out) == Some(&id) {
+        // Update both outputs' remembered focus now that `id` (and any carried Z-stack backs)
+        // belong to `target_ws`.
+        if self
+            .seat
+            .output_focus
+            .get(&from_out)
+            .is_some_and(|w| *w == id || carried_backs.contains(w))
+        {
             self.seat.output_focus.remove(&from_out);
         }
         let next_from = self.focused_window_for_output(from_out);

@@ -682,11 +682,11 @@ impl StageApp {
                 self.handle_agent_spawn_reply(pending_spawn, &reply);
                 continue;
             }
-            if let Some(chat_sid) = self.pending_chat_sends.remove(&reply.ticket) {
+            if let Some((chat_sid, sent_text)) = self.pending_chat_sends.remove(&reply.ticket) {
                 if let Some(HostProvider::AgentChat(chat)) = self.providers.get_mut(&chat_sid) {
                     match &reply.result {
                         Ok(_) => chat.set_send_error(None),
-                        Err(err) => chat.set_send_error(Some(err.clone())),
+                        Err(err) => chat.restore_failed_send(err.clone(), &sent_text),
                     }
                     let _ = self.mark_surface_output_if_shown(chat_sid);
                 }

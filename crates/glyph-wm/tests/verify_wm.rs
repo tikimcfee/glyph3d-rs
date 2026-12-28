@@ -2651,12 +2651,15 @@ fn pane_z_stack_operations_preserve_strip_and_wm_invariants() {
                         let _ = strip.toggle_full_width();
                     }
                     _ if !ids.is_empty() => {
-                        // Verify drag_hint_rect_for parity against clone + remove even with Z-stacks.
+                        // Verify drag_hint_rect_for parity against removing the entire Z-stack
+                        // slot (`[front, ..back]`) that `drop_window` moves as one logical unit.
                         let dragged = ids[tape.pick(ids.len() as u64) as usize];
                         let pt =
                             Vec2::new(tape.int_span(0, 1280) as f32, tape.int_span(0, 800) as f32);
                         let mut reference = strip.clone();
-                        reference.remove(dragged);
+                        for sib in strip.z_stack_siblings(dragged) {
+                            reference.remove(sib);
+                        }
                         let expected = reference.drag_hint(pt, input).map(|h| h.local_rect);
                         let got = strip.drag_hint_rect_for(dragged, pt, input);
                         if expected != got {
@@ -2689,7 +2692,9 @@ fn pane_z_stack_operations_preserve_strip_and_wm_invariants() {
         },
         |tape| {
             let mut wm = WmState::new();
-            let (_out0, _ws0) = wm.add_output("dp-1", (1280.0, 800.0), 1.0);
+            let (out0, _ws0) = wm.add_output("dp-1", (1280.0, 800.0), 1.0);
+            let (out1, _ws1) = wm.add_output("dp-2", (1280.0, 800.0), 1.0);
+            wm.dispatch(WmAction::FocusOutput(out0));
             let mut next_surf = 1u64;
             let steps = tape.uint_span(12, 32) as usize;
             for _ in 0..steps {
@@ -2697,7 +2702,7 @@ fn pane_z_stack_operations_preserve_strip_and_wm_invariants() {
                     break;
                 }
                 let win_ids: Vec<WindowId> = wm.windows.keys().copied().collect();
-                match tape.pick(14) {
+                match tape.pick(16) {
                     0 if win_ids.len() < 8 => {
                         let sid = SurfaceId(next_surf);
                         next_surf += 1;
@@ -2749,11 +2754,33 @@ fn pane_z_stack_operations_preserve_strip_and_wm_invariants() {
                         wm.dispatch(WmAction::CloseWindow(victim));
                     }
                     12 => wm.dispatch(WmAction::ToggleFullscreen),
+                    13 if !win_ids.is_empty() => {
+                        let window = win_ids[tape.pick(win_ids.len() as u64) as usize];
+                        let target_out = if tape.bool() { out0 } else { out1 };
+                        wm.dispatch(WmAction::MoveWindowToOutput {
+                            window,
+                            output: target_out,
+                        });
+                    }
+                    14 if !win_ids.is_empty() => {
+                        let window = win_ids[tape.pick(win_ids.len() as u64) as usize];
+                        let ws_ids: Vec<WorkspaceId> = wm.workspaces.keys().copied().collect();
+                        if !ws_ids.is_empty() {
+                            let workspace = ws_ids[tape.pick(ws_ids.len() as u64) as usize];
+                            wm.dispatch(WmAction::DropWindow {
+                                window,
+                                workspace,
+                                local_x: tape.int_span(0, 1280) as f32,
+                                local_y: tape.int_span(0, 800) as f32,
+                            });
+                        }
+                    }
                     _ if !win_ids.is_empty() => {
                         // Snapshot + restore round-trip must preserve all invariants!
                         let snap = wm.snapshot();
                         let mut fresh = WmState::new();
                         let _ = fresh.add_output("dp-1", (1280.0, 800.0), 1.0);
+                        let _ = fresh.add_output("dp-2", (1280.0, 800.0), 1.0);
                         let mut remap = BTreeMap::new();
                         for (idx, w) in snap.windows.iter().enumerate() {
                             if let Some(lid) = fresh.open_window(WindowSpec::new(

@@ -469,6 +469,14 @@ impl LayoutEngine for StripLayout {
     }
 
     fn drop_window(&mut self, id: WindowId, local_pt: Vec2, input: LayoutInput) -> bool {
+        let carried_backs: Vec<WindowId> = self
+            .z_stack_siblings(id)
+            .into_iter()
+            .filter(|&w| w != id)
+            .collect();
+        for &b in &carried_backs {
+            self.remove(b);
+        }
         self.remove(id);
         let view = (input.working_area.width, input.working_area.height);
         let at = self.insert_position(local_pt, view, input.gap, input.pad);
@@ -505,6 +513,9 @@ impl LayoutEngine for StripLayout {
                 self.add_pane(column, Some(pane), id, true);
                 self.reflow_to_fill(input);
             }
+        }
+        for b in carried_backs {
+            let _ = self.insert_z_stack_layer(id, b, false);
         }
         true
     }

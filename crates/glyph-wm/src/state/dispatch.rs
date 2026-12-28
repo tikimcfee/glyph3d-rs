@@ -320,6 +320,29 @@ impl WmState {
         }
     }
 
+    /// If `ws_id`'s fullscreen window is another layer in `new_front`'s Z-stack, transfer the
+    /// fullscreen flag cleanly to `new_front` so cycling/promoting inside a fullscreen slot stays
+    /// fullscreen on the newly active layer.
+    fn transfer_fullscreen_in_z_stack(&mut self, ws_id: WorkspaceId, new_front: WindowId) {
+        let old_fs = self
+            .workspaces
+            .get(&ws_id)
+            .and_then(|ws| ws.fullscreen_window)
+            .filter(|&fs| fs != new_front && self.z_stack_siblings(new_front).contains(&fs));
+        let Some(old_fs) = old_fs else {
+            return;
+        };
+        if let Some(w) = self.windows.get_mut(&old_fs) {
+            w.flags.fullscreen = false;
+        }
+        if let Some(w) = self.windows.get_mut(&new_front) {
+            w.flags.fullscreen = true;
+        }
+        if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+            ws.fullscreen_window = Some(new_front);
+        }
+    }
+
     fn cycle_z_stack(&mut self, forward: bool) {
         let Some(focused) = self
             .seat
@@ -346,6 +369,7 @@ impl WmState {
         let Some(new_front) = new_front else {
             return;
         };
+        self.transfer_fullscreen_in_z_stack(ws_id, new_front);
         let focus_fx = self.update_focus_state(Some(new_front));
         self.after_change(ws_id, true);
         self.push_effect_opt(focus_fx);
@@ -374,6 +398,7 @@ impl WmState {
         if !promoted {
             return;
         }
+        self.transfer_fullscreen_in_z_stack(ws_id, id);
         let is_active = self.is_active_workspace(ws_id);
         if is_active {
             self.snapshot_outgoing_output_focus();
@@ -419,6 +444,7 @@ impl WmState {
         let Some(new_front) = new_front else {
             return;
         };
+        self.transfer_fullscreen_in_z_stack(ws_id, new_front);
         let focus_fx = self.update_focus_state(Some(new_front));
         self.after_change(ws_id, true);
         self.push_effect_opt(focus_fx);
@@ -463,9 +489,13 @@ impl WmState {
                 self.exit_fullscreen(ws_id);
             }
             let attached = self.workspaces.get_mut(&ws_id).is_some_and(|ws| {
-                if !ws.layout.attach_to_z_stack(home, focused, false) {
+                // Attach with `promote = true` then promote `home` so `focused` lands at
+                // `back[0]` right behind `home`, keeping `ToggleZStackPopOut` idempotent even
+                // for 3+-layer stacks (`[a, c] | [b]` -> `[a, b, c]`).
+                if !ws.layout.attach_to_z_stack(home, focused, true) {
                     return false;
                 }
+                let _ = ws.layout.promote_z_stack_layer(home);
                 ws.layout.reflow_to_fill(input);
                 ws.layout.focus_window(home);
                 ws.full_width_restore = None;
@@ -502,6 +532,13 @@ impl WmState {
             let vo = ws.target_view_offset;
             if !ws.layout.pop_out_z_stack(pop_layer, input, vo) {
                 return false;
+            }
+            // In a 3+-layer stack where the popped layer was in front (`[b, c, a]` with home `a`),
+            // ensure `anchor` (`a`) is promoted to front of the remaining left slot while keeping
+            // `pop_layer` active on the right.
+            if ws.layout.z_stack_front_of(anchor) != Some(anchor) {
+                let _ = ws.layout.promote_z_stack_layer(anchor);
+                let _ = ws.layout.focus_window(pop_layer);
             }
             ws.full_width_restore = None;
             true
@@ -1097,15 +1134,32 @@ impl WmState {
         };
         self.resize_drag.clear();
         let from = self.workspace_of(id);
+        let carried_backs: Vec<WindowId> = if !self.is_floating_window(id) {
+            self.z_stack_siblings(id)
+                .into_iter()
+                .filter(|&w| w != id)
+                .collect()
+        } else {
+            Vec::new()
+        };
         if let Some(from) = from {
+            for &b in &carried_backs {
+                self.detach_from_workspace(b, from);
+            }
             self.detach_from_workspace(id, from);
         }
         let input = self.layout_input(output);
         if let Some(ws) = self.workspaces.get_mut(&to) {
             ws.full_width_restore = None;
             ws.layout.drop_window(id, pt, input);
+            for &b in &carried_backs {
+                let _ = ws.layout.insert_z_stack_layer(id, b, false);
+            }
         }
         self.window_workspace.insert(id, to);
+        for &b in &carried_backs {
+            self.window_workspace.insert(b, to);
+        }
         if let Some(from) = from.filter(|&f| f != to) {
             self.update_view_target(from);
             if let Some(from_out) = self.output_of(from) {

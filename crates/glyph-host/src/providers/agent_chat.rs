@@ -20,9 +20,9 @@ use glyph_port::{
     SurfaceMeta, SurfaceProvider,
 };
 use glyph_ui::{
-    build_agent_chat_view, AgentChatModel, ChatBlock, ChatBlockKind, ChatFilterChip,
-    ChatToolCategory, ChatToolItem, ChatToolStatus, ScrollAnchor, ScrollState, ScrollbarGeom,
-    ScrollbarMetrics, TextInputState, ThemeTokens, UiDrawList, CHAT_COMPOSER_HIT_ID,
+    build_agent_chat_view, parse_chat_link_hit, AgentChatModel, ChatBlock, ChatBlockKind,
+    ChatFilterChip, ChatToolCategory, ChatToolItem, ChatToolStatus, ScrollAnchor, ScrollState,
+    ScrollbarGeom, ScrollbarMetrics, TextInputState, ThemeTokens, UiDrawList, CHAT_COMPOSER_HIT_ID,
     CHAT_FILTER_HIT_PREFIX, CHAT_JUMP_TERMINAL_HIT_ID, CHAT_LINK_HIT_PREFIX,
     CHAT_LOAD_OLDER_HIT_ID, CHAT_SCROLLBAR_HIT_ID, CHAT_SEARCH_CLEAR_HIT_ID, CHAT_SEARCH_HIT_ID,
     CHAT_SEND_HIT_ID, CHAT_TOGGLE_BLOCK_HIT_PREFIX, CHAT_TOGGLE_CALL_HIT_PREFIX,
@@ -539,6 +539,16 @@ impl AgentChatProvider {
         }
     }
 
+    /// Surface a failed `OP_SEND` inline in the composer bar and restore `draft` if the user has
+    /// not already started typing a new message, so a failed reply is never silently lost.
+    pub fn restore_failed_send(&mut self, error: String, draft: &str) {
+        if self.composer.as_str().is_empty() && !draft.trim().is_empty() {
+            let _ = self.composer.insert_str(draft);
+        }
+        self.composer_error = Some(error);
+        self.dirty = true;
+    }
+
     /// Sync current Stage [`ThemeTokens`] and rebuild the cached [`UiDrawList`] when dirty.
     pub fn sync_theme(&mut self, theme: &ThemeTokens) {
         if self.theme != *theme {
@@ -647,6 +657,7 @@ impl AgentChatProvider {
         ChatBlock {
             id: entry.id,
             timestamp: entry.timestamp.clone(),
+            abandoned: entry.abandoned,
             kind,
         }
     }
@@ -851,8 +862,7 @@ impl AgentChatProvider {
                 self.pending_commands.push(AgentChatCommand::JumpToTerminal);
             }
             Some(id) if id.starts_with(CHAT_LINK_HIT_PREFIX) => {
-                let url = &id[CHAT_LINK_HIT_PREFIX.len()..];
-                if !url.is_empty() {
+                if let Some(url) = parse_chat_link_hit(id) {
                     self.pending_commands
                         .push(AgentChatCommand::OpenLink(url.to_owned()));
                 }
@@ -877,10 +887,22 @@ impl AgentChatProvider {
         text: Option<&str>,
         mods: Modifiers,
     ) -> bool {
-        if mods.super_key || mods.alt {
+        if mods.super_key {
             return false;
         }
+        if mods.alt && !mods.ctrl {
+            // Allow Option-composed printable characters (e.g. macOS accented/symbol input) while
+            // ignoring non-printing Alt shortcuts.
+            let Some(composed) = text.filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+            else {
+                return false;
+            };
+            return input.insert_str(composed);
+        }
         if mods.ctrl {
+            if mods.alt {
+                return false;
+            }
             return match key.to_ascii_lowercase().as_str() {
                 "w" => input.delete_prev_word(),
                 "u" => input.clear(),
@@ -1213,6 +1235,7 @@ mod tests {
                 timestamp: "10:00:01".to_owned(),
                 at: 0,
                 seq: 0,
+                abandoned: false,
                 kind: FoldEntryKind::UserPrompt {
                     text: "Fix the Z-stack animation bug".to_owned(),
                     origin: Some("user".to_owned()),
@@ -1223,6 +1246,7 @@ mod tests {
                 timestamp: "10:00:02".to_owned(),
                 at: 100,
                 seq: 0,
+                abandoned: false,
                 kind: FoldEntryKind::Thinking {
                     text: "Inspecting anim.rs fan-out".to_owned(),
                 },
@@ -1232,6 +1256,7 @@ mod tests {
                 timestamp: "10:00:03".to_owned(),
                 at: 200,
                 seq: 0,
+                abandoned: false,
                 kind: FoldEntryKind::ToolGroup {
                     category: FoldToolCategory::Edit,
                     calls: vec![
@@ -1265,6 +1290,7 @@ mod tests {
                 timestamp: "10:00:04".to_owned(),
                 at: 300,
                 seq: 0,
+                abandoned: false,
                 kind: FoldEntryKind::ToolGroup {
                     category: FoldToolCategory::Command,
                     calls: vec![FoldToolCall {
@@ -1285,6 +1311,7 @@ mod tests {
                 timestamp: "10:00:05".to_owned(),
                 at: 400,
                 seq: 0,
+                abandoned: false,
                 kind: FoldEntryKind::AssistantText {
                     text: "Patched anim.rs and verified with nextest.".to_owned(),
                 },
@@ -1294,6 +1321,7 @@ mod tests {
                 timestamp: "10:00:06".to_owned(),
                 at: 500,
                 seq: 0,
+                abandoned: false,
                 kind: FoldEntryKind::Notice {
                     text: "Context compacted".to_owned(),
                     omitted: false,
@@ -1709,6 +1737,7 @@ mod tests {
                 timestamp: "10:00:07".to_owned(),
                 at: 600,
                 seq: 0,
+                abandoned: false,
                 kind: FoldEntryKind::AssistantText {
                     text: "New streaming reply".to_owned(),
                 },
