@@ -485,6 +485,7 @@ fn run_stream_worker(shared: &Shared, mut watcher: SocketWatcher) {
     let mut cached_local_host: Option<String> = None;
     let mut probed_control_host = false;
     let mut zero_progress_redials: u32 = 0;
+    let mut waited_link_without_progress = false;
     let mut had_live_once = false;
 
     loop {
@@ -553,16 +554,24 @@ fn run_stream_worker(shared: &Shared, mut watcher: SocketWatcher) {
                 }
                 if made_progress {
                     zero_progress_redials = 0;
+                    waited_link_without_progress = false;
                     continue;
                 }
                 if was_live && zero_progress_redials < 1 {
                     zero_progress_redials += 1;
                     continue;
                 }
+                // For a remote target, allow at most one bounded `watch_links` recovery redial
+                // without resetting `zero_progress_redials` (total <= 3 attempts, <= 1 link watch),
+                // so an already-up `watch_links` snapshot can never spin into an unbounded redial
+                // hot-loop.
                 if shared.target.host().is_some()
+                    && !waited_link_without_progress
+                    && zero_progress_redials < 2
                     && wait_for_link_up(shared, &dial_host, "host_offline")
                 {
-                    zero_progress_redials = 0;
+                    waited_link_without_progress = true;
+                    zero_progress_redials += 1;
                     continue;
                 }
                 if shared.stopped.load(Ordering::SeqCst) {
@@ -577,6 +586,7 @@ fn run_stream_worker(shared: &Shared, mut watcher: SocketWatcher) {
                 }
                 if wait_for_link_up(shared, &dial_host, &code) {
                     zero_progress_redials = 0;
+                    waited_link_without_progress = false;
                     continue;
                 }
                 if shared.stopped.load(Ordering::SeqCst) {
@@ -596,6 +606,7 @@ fn run_stream_worker(shared: &Shared, mut watcher: SocketWatcher) {
             WatchEvent::Closed => return,
             WatchEvent::Changed | WatchEvent::Woken => {
                 zero_progress_redials = 0;
+                waited_link_without_progress = false;
             }
         }
     }
@@ -2058,5 +2069,84 @@ mod tests {
         });
         follower.stop();
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn remote_zero_progress_eof_with_up_watch_links_snapshot_bounds_redials_and_errors() {
+        let dir = ScratchDir::new("remote-eof-up-snapshot");
+        let stream_path = dir.0.join("stream.sock");
+        let listener = bind_sock(&stream_path);
+        let dials = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let watches = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let srv_dials = Arc::clone(&dials);
+        let srv_watches = Arc::clone(&watches);
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let srv_stop = Arc::clone(&stop_srv);
+        let wake_sock_path = stream_path.clone();
+
+        let srv = thread::spawn(move || {
+            while !srv_stop.load(Ordering::SeqCst) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                if srv_stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut first = String::new();
+                if r.read_line(&mut first).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(&first).unwrap_or(Value::Null);
+                match req.get("op").and_then(Value::as_str) {
+                    Some("watch_links") => {
+                        srv_watches.fetch_add(1, Ordering::SeqCst);
+                        // Immediately snapshot the remote link as already UP.
+                        let _ = s.write_all(b"{\"ev\":\"link\",\"host\":\"peer2\",\"up\":true}\n");
+                    }
+                    Some("dial") => {
+                        let n = srv_dials.fetch_add(1, Ordering::SeqCst) + 1;
+                        let mut st = String::new();
+                        let _ = r.read_line(&mut st);
+                        let _ = s.write_all(b"{\"ok\":true}\n");
+                        drop(s);
+                        if n >= 10 {
+                            // Safety ceiling so a regression fails fast instead of hanging.
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (sig, wake) = WakeSignal::new();
+        let follower = TranscriptFollower::start(
+            stream_path,
+            None,
+            TranscriptTarget::Agent {
+                name: "remote-a".to_owned(),
+                host: Some("peer2".to_owned()),
+            },
+            wake,
+        );
+        sig.wait_until("bounded remote zero-progress EOF reaches Error", || {
+            matches!(follower.status().0, TranscriptFollowState::Error(_))
+        });
+        follower.stop();
+        stop_srv.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&wake_sock_path);
+        srv.join().unwrap();
+
+        assert!(
+            dials.load(Ordering::SeqCst) <= 3,
+            "remote zero-progress EOF must cap dials at <= 3, got {}",
+            dials.load(Ordering::SeqCst)
+        );
+        assert!(
+            watches.load(Ordering::SeqCst) <= 1,
+            "remote zero-progress EOF must not spin watch_links, got {}",
+            watches.load(Ordering::SeqCst)
+        );
     }
 }

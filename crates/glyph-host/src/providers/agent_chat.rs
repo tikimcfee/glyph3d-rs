@@ -891,8 +891,12 @@ impl AgentChatProvider {
             return false;
         }
         if mods.alt && !mods.ctrl {
-            // Allow Option-composed printable characters (e.g. macOS accented/symbol input) while
-            // ignoring non-printing Alt shortcuts.
+            // On macOS, Option+key produces composed printable characters (accented letters,
+            // symbols) that should land in text inputs; on Linux/other platforms, Alt+key is a
+            // shortcut chord and must not insert stray letters.
+            if !cfg!(target_os = "macos") {
+                return false;
+            }
             let Some(composed) = text.filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
             else {
                 return false;
@@ -1891,5 +1895,22 @@ mod tests {
             },
         });
         assert!(!offline.scrollbar_dragging);
+    }
+
+    #[test]
+    fn alt_chord_does_not_insert_into_composer_on_non_macos() {
+        let mut input = TextInputState::default();
+        let mods = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        let changed = AgentChatProvider::edit_text_input(&mut input, "f", Some("f"), mods);
+        if cfg!(target_os = "macos") {
+            assert!(changed);
+            assert_eq!(input.as_str(), "f");
+        } else {
+            assert!(!changed);
+            assert!(input.is_empty());
+        }
     }
 }
