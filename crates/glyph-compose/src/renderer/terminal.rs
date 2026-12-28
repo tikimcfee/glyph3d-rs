@@ -117,6 +117,17 @@ impl TermView<'_> {
         )
     }
 
+    /// Effective cursor shape: unfocused terminals with a visible cursor always render as a crisp
+    /// hollow outline ([`CursorShape::BlockHollow`]) regardless of the PTY's active shape.
+    #[inline]
+    fn effective_cursor_shape(&self, shape: CursorShape) -> CursorShape {
+        if self.cursor_focused {
+            shape
+        } else {
+            CursorShape::BlockHollow
+        }
+    }
+
     /// The cursor shape (`z::TERM_CURSOR = 0.03`), emitted AFTER row cell fills (`z::TERM_FILL`)
     /// and BEFORE style lines / glyph ink (`z::TERM_LINES`, `z::TERM_INK`) so translucent cursors
     /// blend cleanly over per-cell backgrounds under reverse-Z depth writing.
@@ -132,7 +143,7 @@ impl TermView<'_> {
         let rgba = unpack_rgba(color);
         let (x, y) = (f32::from(head_col) * cw, f32::from(cursor.row) * ch);
         let span = f32::from(span_cols.max(1));
-        match cursor.shape {
+        match self.effective_cursor_shape(cursor.shape) {
             CursorShape::Block => Some(ShapeInstance::hard_rect(
                 [x, y, span * cw, ch],
                 rgba,
@@ -165,7 +176,7 @@ impl TermView<'_> {
 }
 
 /// What every row was laid out for: any change rebuilds them all.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Layout {
     screen_id: u64,
     cols: u16,
@@ -178,7 +189,7 @@ struct Layout {
 }
 
 /// What is drawn around the rows: a change rebuilds only rows whose cursor or selection span changed.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Header {
     cursor: Cursor,
     cursor_visible: bool,
@@ -190,7 +201,7 @@ struct Header {
 
 /// Everything the uploaded fills and `DerivedSlot`s depend on (intentionally excludes
 /// `content_origin` and `group_id`, which update only the 80 B `ItemParamsGpu` with 0 slot bytes).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Shown {
     layout: Layout,
     header: Header,
@@ -522,9 +533,23 @@ impl TermCache {
         mut cache_atlas: Option<&mut GlyphCacheAtlas>,
         scratch: &mut CellScratch,
     ) -> u32 {
-        let block_cursor = view
-            .resolved_cursor()
-            .filter(|(c, _, _)| c.shape == CursorShape::Block);
+        let block_cursor = view.resolved_cursor().filter(|&(c, head_col, _)| {
+            if view.effective_cursor_shape(c.shape) != CursorShape::Block {
+                return false;
+            }
+            // Only cells with drawable ink or underline/strikethrough rules are affected by
+            // block-cursor foreground inversion; blank cells skip row rebuilds on focus toggles.
+            let cols = usize::from(view.screen.cols);
+            let idx = usize::from(c.row) * cols + usize::from(head_col);
+            view.screen.cells.get(idx).is_some_and(|cell| {
+                let has_glyph = cell.width != 0 && cell.content != 0 && cell.content != 0x20;
+                let cell_attrs = view.screen.style(cell.style).attrs;
+                let has_line = term_cells::attrs::underline(cell_attrs)
+                    != term_cells::attrs::UNDERLINE_NONE
+                    || (cell_attrs & term_cells::attrs::STRIKE) != 0;
+                has_glyph || has_line
+            })
+        });
         let cols = usize::from(view.screen.cols);
         let want_rows = usize::from(view.screen.rows);
         if self.rows.len() != want_rows {
@@ -942,5 +967,101 @@ mod tests {
             solid_wide.style,
             [0.0, 0.0, z::TERM_CURSOR, SHAPE_MODE_HARD_RECT]
         );
+    }
+
+    #[test]
+    fn unfocused_cursor_always_emits_hollow_outline_for_all_shapes_and_invalidates_header() {
+        let mut screen = Screen::new(8, 2);
+        screen.default_fg = rgb(210, 225, 240);
+        screen.cursor_color = rgb(255, 180, 40);
+        let cw = 12.0;
+        let ch = 24.0;
+
+        // Every cursor shape renders as a 1px crisp hollow outline when `cursor_focused` is false.
+        for shape in [
+            CursorShape::Block,
+            CursorShape::BlockHollow,
+            CursorShape::Bar,
+            CursorShape::Underline,
+        ] {
+            screen.cursor = Cursor {
+                col: 2,
+                row: 1,
+                visible: true,
+                shape,
+                blink: false,
+                wide_tail: false,
+            };
+            let mut view = make_view(&screen, (cw, ch));
+            let focused_shown = Shown::new(&view);
+            view.cursor_focused = false;
+            let unfocused_shown = Shown::new(&view);
+            assert_ne!(
+                focused_shown, unfocused_shown,
+                "Header must distinguish cursor_focused for {shape:?}"
+            );
+            assert_eq!(
+                focused_shown.layout, unfocused_shown.layout,
+                "focus toggle must not invalidate terminal layout"
+            );
+
+            let out = view
+                .cursor_shape()
+                .expect("unfocused visible cursor must emit hollow outline");
+            assert_eq!(out.rect, [2.0 * cw, ch, cw, ch], "shape={shape:?}");
+            assert_eq!(out.fill, [0.0; 4], "shape={shape:?}");
+            assert_eq!(out.border, unpack_rgba(screen.cursor_color));
+            assert_eq!(out.style, [1.0, 0.0, z::TERM_CURSOR, 0.0]);
+        }
+
+        // Wide glyphs span both columns even when unfocused on Bar/Underline/Block.
+        screen.row_mut(0)[3] = Cell {
+            content: '漢' as u32,
+            width: 2,
+            ..Cell::BLANK
+        };
+        screen.row_mut(0)[4] = Cell {
+            content: 0,
+            width: 0,
+            ..Cell::BLANK
+        };
+        screen.cursor = Cursor {
+            col: 4,
+            row: 0,
+            visible: true,
+            shape: CursorShape::Bar,
+            blink: false,
+            wide_tail: true,
+        };
+        let mut wide_view = make_view(&screen, (cw, ch));
+        wide_view.cursor_focused = false;
+        let wide_hollow = wide_view
+            .cursor_shape()
+            .expect("unfocused wide cursor shape");
+        assert_eq!(wide_hollow.rect, [3.0 * cw, 0.0, 2.0 * cw, ch]);
+        assert_eq!(wide_hollow.fill, [0.0; 4]);
+        assert_eq!(wide_hollow.style, [1.0, 0.0, z::TERM_CURSOR, 0.0]);
+
+        // Unset `cursor_color` (alpha 0) falls back to `default_fg | 0xFF00_0000`.
+        screen.cursor_color = 0;
+        let fallback = make_view(&screen, (cw, ch));
+        let fallback_unfocused = TermView {
+            cursor_focused: false,
+            ..fallback
+        };
+        let out_fb = fallback_unfocused
+            .cursor_shape()
+            .expect("fallback color cursor");
+        assert_eq!(out_fb.border, unpack_rgba(screen.default_fg | 0xFF00_0000));
+
+        // Hidden cursor stays hidden even when unfocused.
+        let mut hidden_view = make_view(&screen, (cw, ch));
+        hidden_view.cursor_visible = false;
+        hidden_view.cursor_focused = false;
+        assert!(hidden_view.cursor_shape().is_none());
+        screen.cursor.visible = false;
+        let mut pty_hidden = make_view(&screen, (cw, ch));
+        pty_hidden.cursor_focused = false;
+        assert!(pty_hidden.cursor_shape().is_none());
     }
 }

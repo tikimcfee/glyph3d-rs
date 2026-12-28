@@ -757,3 +757,273 @@ fn gpu_block_hollow_cursor_draws_outline_without_inverting_ink_and_honors_wide_t
     assert!(is_amber(px_at(&px_direct_tail, 8 * cw - 1, ch + ch / 2)));
     assert!(is_dark_bg(px_at(&px_direct_tail, 7 * cw, ch + ch / 2)));
 }
+
+#[test]
+fn gpu_unfocused_terminal_cursor_renders_hollow_outline_and_toggles_without_glyph_rebuild() {
+    use term_cells::{Cursor, CursorShape};
+
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+
+    let cell_size = (16.0f32, 28.0f32);
+    let mut screen = Screen::new(10, 4);
+    screen.default_bg = rgb(10, 14, 22);
+    screen.default_fg = rgb(30, 255, 110);
+    screen.cursor_color = rgb(255, 180, 40);
+    let st_green = screen.push_resolved_style(screen.default_fg, 0, 0, 0);
+    let st_blue_bg = screen.push_resolved_style(screen.default_fg, rgb(30, 80, 220), 0, 0);
+
+    // Row 0 col 1: narrow bright-green glyph 'H'; cols 4..6: wide glyph '漢'.
+    screen.row_mut(0)[1] = Cell {
+        content: 'H' as u32,
+        style: st_green,
+        width: 1,
+        ..Cell::BLANK
+    };
+    screen.row_mut(0)[4] = Cell {
+        content: '漢' as u32,
+        style: st_green,
+        width: 2,
+        ..Cell::BLANK
+    };
+    screen.row_mut(0)[5] = Cell {
+        content: 0,
+        style: st_green,
+        width: 0,
+        ..Cell::BLANK
+    };
+    screen.touch_row(0);
+
+    // Row 2 col 3: blank cell with vivid blue background to prove interior keeps cell bg.
+    screen.row_mut(2)[3] = Cell {
+        content: 0,
+        style: st_blue_bg,
+        width: 1,
+        ..Cell::BLANK
+    };
+    screen.touch_row(2);
+
+    let bw = f32::from(screen.cols) * cell_size.0;
+    let bh = f32::from(screen.rows) * cell_size.1;
+    let (tw, th) = (bw as u32, bh as u32);
+    let cw = cell_size.0 as u32;
+    let ch = cell_size.1 as u32;
+    let cam = StageCamera {
+        target: Vec3::new(bw * 0.5, -bh * 0.5, 0.0),
+        ..StageCamera::default()
+    };
+
+    let render =
+        |comp: &mut StageCompositor, s: &Screen, cursor_visible: bool, cursor_focused: bool| {
+            let win = WindowDraw {
+                id: WindowId(512),
+                transform: Transform3D::from_translation(Vec3::ZERO),
+                bounds: Bounds3D::flat(bw, bh),
+                clip: None,
+                focused: cursor_focused,
+                urgent: false,
+                floating: false,
+                kill_arm_progress: 0.0,
+                opacity: 1.0,
+                title_bar: None,
+                content: WindowContent::Terminal {
+                    screen: s,
+                    cell_size,
+                    cursor_visible,
+                    cursor_focused,
+                    selection: None,
+                },
+                overlays: &[],
+                glyph_mode: Some(GlyphRenderMode::AnalyticSlug),
+            };
+            let frame = ComposeFrame {
+                output_id: OutputId(1),
+                camera: cam,
+                clear_color: [0.02, 0.02, 0.03, 1.0],
+                windows: &[win],
+                hud_layers: &[],
+                drag_hint: None,
+                glyph_mode: None,
+            };
+            comp.render_to_rgba(&gpu, tw, th, &frame)
+        };
+
+    let px_at = |buf: &[u8], x: u32, y: u32| -> [u8; 3] {
+        let i = ((y * tw + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2]]
+    };
+    let is_amber = |p: [u8; 3]| p[0] > 200 && p[1] > 140 && p[2] < 80;
+    let is_green_ink = |p: [u8; 3]| p[1] > p[0].saturating_add(80) && p[1] > 160;
+    let is_dark_bg = |p: [u8; 3]| p[0] < 30 && p[1] < 30 && p[2] < 40;
+    let is_blue_bg = |p: [u8; 3]| p[2] > 180 && p[0] < 60 && p[1] < 110;
+
+    // 1. Focused Block cursor on blue-bg cell (row 2 col 3) fills center pixel with amber.
+    screen.cursor = Cursor {
+        col: 3,
+        row: 2,
+        visible: true,
+        shape: CursorShape::Block,
+        blink: false,
+        wide_tail: false,
+    };
+    let px_focused_block = render(&mut comp, &screen, true, true);
+    assert!(
+        is_amber(px_at(&px_focused_block, 3 * cw + cw / 2, 2 * ch + ch / 2)),
+        "focused Block cursor must fill interior center pixel with cursor_color"
+    );
+
+    // 2. Toggling `cursor_focused: true -> false` on blank cell (row 2 col 3) updates ONLY the
+    //    single cursor ShapeInstance in-place with ZERO row/glyph-slot rebuilds, and reveals the
+    //    cell's blue background inside a crisp amber outline.
+    let px_unfocused_blue = render(&mut comp, &screen, true, false);
+    assert_eq!(
+        comp.stats().terminal_rows_rebuilt,
+        0,
+        "focus toggle on blank Block cell must rebuild 0 rows"
+    );
+    assert_eq!(
+        comp.last_terminal_sync_stats().slot_bytes_uploaded,
+        0,
+        "focus toggle on blank Block cell must upload 0 glyph slot bytes"
+    );
+    assert_eq!(
+        comp.last_terminal_fills_upload_bytes(),
+        std::mem::size_of::<ShapeInstance>() as u64,
+        "focus toggle must rewrite only the single cursor ShapeInstance in-place"
+    );
+    for (edge, x, y) in [
+        ("top", 3 * cw + cw / 2, 2 * ch),
+        ("bottom", 3 * cw + cw / 2, 3 * ch - 1),
+        ("left", 3 * cw, 2 * ch + ch / 2),
+        ("right", 4 * cw - 1, 2 * ch + ch / 2),
+    ] {
+        let p = px_at(&px_unfocused_blue, x, y);
+        assert!(
+            is_amber(p),
+            "unfocused Block {edge} border at ({x},{y}) must match cursor_color: {p:?}"
+        );
+    }
+    let center_blue = px_at(&px_unfocused_blue, 3 * cw + cw / 2, 2 * ch + ch / 2);
+    assert!(
+        is_blue_bg(center_blue),
+        "unfocused Block center pixel must keep cell background: {center_blue:?}"
+    );
+
+    // 3. Unfocused Block, Bar, and Underline on col 1 ('H') all draw a crisp hollow outline and
+    //    keep the interior dark background + un-inverted bright-green glyph ink.
+    for shape in [CursorShape::Block, CursorShape::Bar, CursorShape::Underline] {
+        screen.cursor = Cursor {
+            col: 1,
+            row: 0,
+            visible: true,
+            shape,
+            blink: false,
+            wide_tail: false,
+        };
+        screen.generation += 1;
+        let px_unfocused = render(&mut comp, &screen, true, false);
+        for (edge, x, y) in [
+            ("top", cw + cw / 2, 0),
+            ("bottom", cw + cw / 2, ch - 1),
+            ("left", cw, ch / 2),
+            ("right", 2 * cw - 1, ch / 2),
+        ] {
+            let p = px_at(&px_unfocused, x, y);
+            assert!(
+                is_amber(p),
+                "unfocused {shape:?} {edge} border at ({x},{y}) must be amber: {p:?}"
+            );
+        }
+        let (mut interior_amber, mut interior_green, mut interior_dark) = (0usize, 0usize, 0usize);
+        for y in 1..(ch - 1) {
+            for x in (cw + 1)..(2 * cw - 1) {
+                let p = px_at(&px_unfocused, x, y);
+                if is_amber(p) {
+                    interior_amber += 1;
+                }
+                if is_green_ink(p) {
+                    interior_green += 1;
+                }
+                if is_dark_bg(p) {
+                    interior_dark += 1;
+                }
+            }
+        }
+        assert_eq!(
+            interior_amber, 0,
+            "unfocused {shape:?} interior must remain transparent"
+        );
+        assert!(
+            interior_green >= 20,
+            "unfocused {shape:?} must preserve un-inverted glyph ink (got {interior_green} px)"
+        );
+        assert!(
+            interior_dark >= 50,
+            "unfocused {shape:?} interior background must remain dark (got {interior_dark} px)"
+        );
+    }
+
+    // 4. Switching `cursor_focused: true -> false` on a glyph cell with `Bar` cursor invalidates
+    //    ONLY the cursor fill (in-place) with ZERO row or glyph-slot rebuilds.
+    screen.cursor = Cursor {
+        col: 1,
+        row: 0,
+        visible: true,
+        shape: CursorShape::Bar,
+        blink: false,
+        wide_tail: false,
+    };
+    screen.generation += 1;
+    let px_bar_focused = render(&mut comp, &screen, true, true);
+    let px_bar_unfocused = render(&mut comp, &screen, true, false);
+    assert_eq!(comp.stats().terminal_rows_rebuilt, 0);
+    assert_eq!(comp.last_terminal_sync_stats().slot_bytes_uploaded, 0);
+    assert_eq!(
+        comp.last_terminal_fills_upload_bytes(),
+        std::mem::size_of::<ShapeInstance>() as u64
+    );
+    assert!(
+        is_dark_bg(px_at(&px_bar_focused, 2 * cw - 1, ch / 2)),
+        "focused Bar cursor must not paint right edge"
+    );
+    assert!(
+        is_amber(px_at(&px_bar_unfocused, 2 * cw - 1, ch / 2)),
+        "unfocused Bar cursor must switch to full-cell hollow outline"
+    );
+
+    // 5. Unfocused wide-glyph cursor frames both columns (`4..6`) cleanly.
+    screen.cursor = Cursor {
+        col: 5,
+        row: 0,
+        visible: true,
+        shape: CursorShape::Block,
+        blink: false,
+        wide_tail: true,
+    };
+    screen.generation += 1;
+    let px_wide_unfocused = render(&mut comp, &screen, true, false);
+    assert!(is_amber(px_at(&px_wide_unfocused, 4 * cw, ch / 2)));
+    assert!(is_amber(px_at(&px_wide_unfocused, 6 * cw - 1, ch / 2)));
+    let mut wide_green = 0usize;
+    for y in 1..(ch - 1) {
+        for x in (4 * cw + 1)..(6 * cw - 1) {
+            let p = px_at(&px_wide_unfocused, x, y);
+            assert!(
+                !is_amber(p),
+                "unfocused wide hollow interior must stay unfilled at ({x},{y})"
+            );
+            if is_green_ink(p) {
+                wide_green += 1;
+            }
+        }
+    }
+    assert!(
+        wide_green >= 20,
+        "unfocused wide hollow cursor must preserve '漢' ink (got {wide_green} px)"
+    );
+
+    // 6. Hidden cursor (`cursor_visible: false`) with `cursor_focused: false` draws no border.
+    let px_hidden = render(&mut comp, &screen, false, false);
+    assert!(is_dark_bg(px_at(&px_hidden, 4 * cw, ch / 2)));
+    assert!(is_dark_bg(px_at(&px_hidden, 6 * cw - 1, ch / 2)));
+}
