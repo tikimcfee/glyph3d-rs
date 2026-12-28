@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::batch::{StageFont, StageFontMetrics, TextRenderConfig, DRAW_UNIFORM_SIZE};
 use crate::fonts::load_stage_font;
-use crate::frame::{ComposeFrame, GlyphRenderMode, WorldEmptySlot};
+use crate::frame::{ComposeFrame, CursorTrailDraw, GlyphRenderMode, WorldEmptySlot};
 
 mod atlas;
 mod debug;
@@ -323,8 +323,11 @@ pub struct StageCompositor {
     floor_grid_color: [f32; 4],
     floor_grid_alpha: f32,
     unfocused_dim: f32,
+    unfocused_blur: f32,
+    unfocused_desaturate: f32,
     floating_shadow: bool,
     world_empty_slots: Vec<WorldEmptySlot>,
+    cursor_trails: Vec<CursorTrailDraw>,
     glyph_mode: GlyphRenderMode,
     text_config: TextRenderConfig,
     debug_overlay: DebugOverlayFlags,
@@ -497,8 +500,11 @@ impl StageCompositor {
             floor_grid_color: [0.28, 0.32, 0.40, 0.5],
             floor_grid_alpha: 1.0,
             unfocused_dim: 0.0,
+            unfocused_blur: 0.0,
+            unfocused_desaturate: 0.0,
             floating_shadow: true,
             world_empty_slots: Vec::new(),
+            cursor_trails: Vec::new(),
             glyph_mode: GlyphRenderMode::default(),
             text_config,
             debug_overlay: DebugOverlayFlags::default(),
@@ -670,19 +676,50 @@ impl StageCompositor {
         self.floor_grid_alpha
     }
 
-    /// Set subtle dimming scrim (`0.0..=0.5`) drawn over unfocused window panes (`0.0` = off).
+    /// Set dimming scrim (`0.0..=1.0`) drawn over unfocused window panes (`0.0` = off).
     pub fn set_unfocused_dim(&mut self, dim: f32) {
         self.unfocused_dim = if dim.is_finite() {
-            dim.clamp(0.0, 0.5)
+            dim.clamp(0.0, 1.0)
         } else {
             0.0
         };
     }
 
-    /// Current unfocused pane dimming scrim strength (`0.0..=0.5`).
+    /// Current unfocused pane dimming scrim strength (`0.0..=1.0`).
     #[must_use]
     pub const fn unfocused_dim(&self) -> f32 {
         self.unfocused_dim
+    }
+
+    /// Set Gaussian/Kawase blur radius (`0.0..=64.0` px) applied to unfocused tiled panes
+    /// (`0.0` = off, allocating zero offscreen targets).
+    pub fn set_unfocused_blur(&mut self, blur: f32) {
+        self.unfocused_blur = if blur.is_finite() {
+            blur.clamp(0.0, 64.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Current unfocused pane blur radius in logical pixels (`0.0..=64.0`).
+    #[must_use]
+    pub const fn unfocused_blur(&self) -> f32 {
+        self.unfocused_blur
+    }
+
+    /// Set chroma desaturation strength (`0.0..=1.0`) applied to unfocused tiled panes (`0.0` = off).
+    pub fn set_unfocused_desaturate(&mut self, desat: f32) {
+        self.unfocused_desaturate = if desat.is_finite() {
+            desat.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Current unfocused pane desaturation strength (`0.0..=1.0`).
+    #[must_use]
+    pub const fn unfocused_desaturate(&self) -> f32 {
+        self.unfocused_desaturate
     }
 
     /// Enable or disable elevated SDF drop shadows beneath floating window slabs.
@@ -705,6 +742,17 @@ impl StageCompositor {
     #[must_use]
     pub fn world_empty_slots(&self) -> &[WorldEmptySlot] {
         &self.world_empty_slots
+    }
+
+    /// Replace the world-space cursor comet trails rendered above window slabs.
+    pub fn set_cursor_trails(&mut self, trails: Vec<CursorTrailDraw>) {
+        self.cursor_trails = trails;
+    }
+
+    /// World-space cursor comet trails currently staged for the world pass.
+    #[must_use]
+    pub fn cursor_trails(&self) -> &[CursorTrailDraw] {
+        &self.cursor_trails
     }
 
     /// Default [`GlyphRenderMode`] used when [`ComposeFrame::glyph_mode`] and

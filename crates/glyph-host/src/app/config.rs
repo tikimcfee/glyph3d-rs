@@ -257,6 +257,8 @@ impl StageApp {
             comp.set_floor_grid(next.compose.floor_grid);
             comp.set_floor_grid_color(next.compose.floor_grid_color);
             comp.set_unfocused_dim(next.compose.unfocused_dim);
+            comp.set_unfocused_blur(next.compose.unfocused_blur);
+            comp.set_unfocused_desaturate(next.compose.unfocused_desaturate);
             comp.set_floating_shadow(next.compose.floating_shadow);
         }
         if clear_cli_wm_mod {
@@ -1413,7 +1415,7 @@ mod config_save_tests {
         assert!((app.live_config.theme.focus_border_width - 5.0).abs() < 1e-4);
 
         let mut invalid = app.live_config.clone();
-        invalid.compose.unfocused_dim = 0.8;
+        invalid.compose.unfocused_dim = 1.2;
         assert!(app.apply_live_config_inner(invalid, false, false).is_err());
         assert!((app.live_config.compose.unfocused_dim - 0.35).abs() < 1e-4);
     }

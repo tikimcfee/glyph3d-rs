@@ -960,6 +960,7 @@ mod tests {
                 screen: &screen,
                 cell_size: (8.0, 16.0),
                 cursor_visible: false,
+                cursor_focused: false,
                 selection: None,
             },
             overlays: &[],

@@ -379,11 +379,15 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 | Layout & 3D | `theme.spacing` | UI Spacing | `8px` | `0..=10000px` (UI `0..=32px`) | Standard interior spacing between native UI elements |
 | Layout & 3D | `theme.radius_sm` | Small Corner Radius | `5px` | `0..=10000px` (UI `0..=24px`) | Corner rounding radius for pills, badges, and buttons |
 | Layout & 3D | `theme.radius_md` | Medium Corner Radius | `8px` | `0..=10000px` (UI `0..=32px`) | Corner rounding radius for floating panels and cards |
-| Layout & 3D | `theme.border_width` | Chrome Border Width | `1px` | `0..=10000px` (UI `0..=8px`) | Stroke thickness for window and panel borders |
-| Layout & 3D | `theme.focus_border_width` | Focused Border Width | `1.5px` | `0..=8px` | Outer border thickness around the focused window pane (0 disables) |
-| Layout & 3D | `theme.focus_glow_width` | Focused Glow Width | `2.75px` | `0..=12px` | Soft outer halo width around the focused window pane (0 disables) |
+| Layout & 3D | `theme.border_width` | Chrome Border Width | `1px` | `0..=10000px` (UI `0..=16px`) | Stroke thickness for window and panel borders |
+| Layout & 3D | `theme.focus_border_width` | Focused Border Width | `1.5px` | `0..=64px` (UI `0..=16px`) | Outer border thickness around the focused window pane (0 disables) |
+| Layout & 3D | `theme.focus_glow_width` | Focused Glow Width | `2.75px` | `0..=128px` (UI `0..=32px`) | Soft outer halo width around the focused window pane (0 disables) |
 | Layout & 3D | `theme.focus_glow_alpha` | Focused Glow Opacity | `0.22` | `0..=1` | Opacity multiplier (0..1) for the focused window outer halo |
-| Layout & 3D | `compose.unfocused_dim` | Unfocused Pane Dim | `0` | `0..=0.5` | Dark scrim opacity (0..0.5) over unfocused panes so the focused pane stands out |
+| Layout & 3D | `compose.unfocused_dim` | Unfocused Pane Dim | `0` | `0..=1` (UI `0..=0.95`) | Dark dimming scrim opacity over unfocused panes (0 disables) |
+| Layout & 3D | `compose.unfocused_blur` | Unfocused Pane Blur | `0px` | `0..=64px` (UI `0..=24px`) | Soft Kawase blur radius over unfocused tiled panes (0 disables, zero GPU cost) |
+| Layout & 3D | `compose.unfocused_desaturate` | Unfocused Pane Desaturate | `0` | `0..=1` | Color desaturation strength (0..1) over unfocused tiled panes (0 disables) |
+| Layout & 3D | `compose.cursor_trail` | Cursor Trail Shader | `Comet` | `Off` / `Comet` | Animate a luminous comet smear when the terminal cursor jumps across panes or lines |
+| Layout & 3D | `compose.cursor_trail_duration` | Cursor Trail Duration | `0.18s` | `0.02..=2s` (UI `0.06..=0.6s`) | Approximate settle time (seconds) for the cursor comet trail |
 | Layout & 3D | `compose.floating_shadow` | Floating Window Shadow | `true` | `true` / `false` | Render a soft elevated drop shadow beneath floating window slabs |
 | Layout & 3D | `palette.width` | Command Palette Width | `580px` | `320..=960px` | Width of the Command Palette card in logical pixels (default 580px) |
 | Layout & 3D | `palette.height` | Command Palette Height | `520px` | `240..=900px` | Maximum height of the Command Palette card in logical pixels (default 520px) |
@@ -411,11 +415,13 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 | Behavior & Dock | `terminal.selection_clear_on_typing` | Clear Selection on Typing | `true` | `true` / `false` | Automatically clear active terminal text selection when typing |
 | Behavior & Dock | `terminal.copy_on_select` | Copy on Select | `true` (`false` on macOS) | `true` / `false` | Copy completed terminal selections automatically (PRIMARY on Linux, clipboard on macOS) |
 | Behavior & Dock | `terminal.osc52_clipboard` | Allow OSC 52 Clipboard Writes | `true` | `true` / `false` | Allow terminal programs to write to the host clipboard via OSC 52 (reads stay blocked) |
+| Behavior & Dock | `terminal.unfocused_hollow_cursor` | Unfocused Hollow Cursor | `true` | `true` / `false` | Show an outlined hollow box cursor inside unfocused terminal panes |
 | Behavior & Dock | `links.remote_oauth_ssh_forward` | Remote OAuth SSH Forward | `false` | `true` / `false` | Opt-in SSH loopback forwarding when clicking remote OAuth callbacks |
 | Behavior & Dock | `wm.navigation_mode` | Navigation Mode | `Camera Pan` | `Camera Pan` / `Row Slide` | Pan camera across fixed columns, or slide each row |
 | Behavior & Dock | `wm.centering` | Strip Centering Mode | `On Overflow` | `Never` / `On Overflow` / `Always` | When the horizontal strip scrolls to center focus |
 | Behavior & Dock | `anim.enabled` | Smooth Animations | `true` | `true` / `false` | Enable smooth easing for moves, fades, and camera motion |
 | Behavior & Dock | `anim.curve` | Window Motion Curve | `Spring` | `Spring` / `Exponential` | Closed-form analytical spring (velocity-preserving) or classic exponential ease |
+| Behavior & Dock | `anim.pane_transition` | Pane Open / Close Effect | `Scale & Fade` | `Off` / `Scale & Fade` / `Unfurl` / `3D Pop` | Visual transition when content panes open or close (Off, Scale & Fade, Unfurl, or 3D Pop) |
 | Behavior & Dock | `anim.spring_duration` | Spring Duration | `0.28s` | `0.01..=10s` (UI `0.05..=1.5s`) | Approximate settle time (seconds) for closed-form window springs |
 | Behavior & Dock | `anim.spring_bounce` | Spring Bounce | `0` | `-0.95..=0.95` (UI `-0.5..=0.6`) | Spring damping (-0.95 overdamped, 0.0 critically damped, >0 underdamped bounce) |
 | Behavior & Dock | `wm.view_ease_rate` | Strip Scroll Ease Rate | `14/s` | `>0..=10000/s` (UI `1..=100/s`) | Exponential rate (1/s) for workspace strip scrolling |

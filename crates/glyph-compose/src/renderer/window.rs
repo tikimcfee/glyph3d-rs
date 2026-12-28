@@ -131,17 +131,17 @@ const FLOATING_SHADOW_Z: f32 = -0.05;
 
 fn outset_frame_style(theme: &ThemeTokens, w: &WindowDraw<'_>) -> Option<OutsetFrameStyle> {
     let border_w = if theme.border_width.is_finite() {
-        theme.border_width.clamp(0.0, 6.0)
+        theme.border_width.clamp(0.0, 64.0)
     } else {
         1.0
     };
     let focus_w = if theme.focus_border_width.is_finite() {
-        theme.focus_border_width.clamp(0.0, 8.0)
+        theme.focus_border_width.clamp(0.0, 64.0)
     } else {
         glyph_ui::theme::DEFAULT_FOCUS_BORDER_WIDTH
     };
     let focus_glow_w = if theme.focus_glow_width.is_finite() {
-        theme.focus_glow_width.clamp(0.0, 12.0)
+        theme.focus_glow_width.clamp(0.0, 128.0)
     } else {
         glyph_ui::theme::DEFAULT_FOCUS_GLOW_WIDTH
     };
@@ -152,7 +152,7 @@ fn outset_frame_style(theme: &ThemeTokens, w: &WindowDraw<'_>) -> Option<OutsetF
     };
     let (color, width, glow, glow_w) = if w.urgent {
         let c = theme.border_urgent.0;
-        let bw = (focus_w.max(border_w) * 1.15).clamp(1.25, 8.0);
+        let bw = (focus_w.max(border_w) * 1.15).clamp(1.25, 64.0);
         let (gw, ga) = if focus_glow_w > 0.0 && focus_glow_a > 0.0 {
             (focus_glow_w.max(3.0), focus_glow_a.max(0.28))
         } else {
@@ -582,7 +582,7 @@ impl StageCompositor {
             return;
         }
         let alpha = if self.unfocused_dim.is_finite() {
-            self.unfocused_dim.clamp(0.0, 0.5)
+            self.unfocused_dim.clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -669,6 +669,7 @@ impl StageCompositor {
             screen,
             cell_size,
             cursor_visible,
+            cursor_focused,
             selection,
         } = &slab.w.content
         else {
@@ -684,6 +685,7 @@ impl StageCompositor {
             content_origin: (slab.content.x, slab.content.y),
             group_id: slab.group_id,
             cursor_visible: *cursor_visible,
+            cursor_focused: *cursor_focused,
             selection: *selection,
             atlas: slab.atlas,
         };
@@ -1321,14 +1323,14 @@ mod frame_tests {
         // Unfocused with border_width == 0.0 returns None (genuinely disables border).
         assert!(outset_frame_style(&theme, &mk(false, false)).is_none());
 
-        // Unfocused honors border_width up to 6.0 (clamped above 6.0).
-        theme.border_width = 5.0;
-        let unf = outset_frame_style(&theme, &mk(false, false)).expect("unfocused style");
-        assert!((unf.width - 5.0).abs() < 1e-4);
-        assert_eq!(unf.glow_w, 0.0);
+        // Unfocused honors border_width up to 64.0 (clamped above 64.0).
         theme.border_width = 10.0;
+        let unf = outset_frame_style(&theme, &mk(false, false)).expect("unfocused style");
+        assert!((unf.width - 10.0).abs() < 1e-4);
+        assert_eq!(unf.glow_w, 0.0);
+        theme.border_width = 100.0;
         let unf_clamped = outset_frame_style(&theme, &mk(false, false)).expect("clamped");
-        assert!((unf_clamped.width - 6.0).abs() < 1e-4);
+        assert!((unf_clamped.width - 64.0).abs() < 1e-4);
 
         // Urgent scales off max(focus_border_width, border_width) and floors glow >= 3.0 when > 0.
         theme.border_width = 1.0;
@@ -1357,12 +1359,12 @@ mod frame_tests {
         assert!((urgent_min.width - 1.25).abs() < 1e-4);
 
         // Clamps extreme/non-finite values safely.
-        theme.focus_border_width = 20.0;
-        theme.focus_glow_width = 30.0;
+        theme.focus_border_width = 200.0;
+        theme.focus_glow_width = 300.0;
         theme.focus_glow_alpha = 2.0;
         let clamped = outset_frame_style(&theme, &mk(true, false)).expect("clamped focus");
-        assert!((clamped.width - 8.0).abs() < 1e-4);
-        assert!((clamped.glow_w - 12.0).abs() < 1e-4);
+        assert!((clamped.width - 64.0).abs() < 1e-4);
+        assert!((clamped.glow_w - 128.0).abs() < 1e-4);
         assert!((clamped.glow[3] - 1.0).abs() < 1e-4);
     }
 

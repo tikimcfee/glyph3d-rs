@@ -58,6 +58,12 @@ pub const SHAPE_MODE_HARD_RECT: f32 = 4.0;
 /// `ShapeInstance::style[3]`: a soft drop shadow (`glyph_ui::UiShadow`): the rounded box fades
 /// from its fill at the edge to nothing `style[0]` (the blur) px outside it.
 pub const SHAPE_MODE_SHADOW: f32 = 5.0;
+/// `ShapeInstance::style[3]`: a tapered world-space cursor comet trail (`CursorTrailDraw`)
+/// stretching from `draw.rect` (head cursor rect) to `draw.aux.xy` (tail tip) with analytic AA.
+pub const SHAPE_MODE_COMET: f32 = 6.0;
+/// `ShapeInstance::style[3]`: a border-only luminous empty-slot perimeter glow with smooth
+/// vertical gradient falloff and zero interior fill.
+pub const SHAPE_MODE_EMPTY_GLOW: f32 = 7.0;
 
 /// Primary diagonal caution-stripe sRGB RGBA colour (high-visibility warning amber-gold).
 pub const HAZARD_STRIPE_AMBER: [f32; 4] = [1.0, 0.74, 0.06, 1.0];

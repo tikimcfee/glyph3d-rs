@@ -8,8 +8,10 @@ mod anim;
 mod app;
 mod camera_framing;
 mod clipboard;
+mod closing_ghost;
 mod context_menu;
 mod control_server;
+mod cursor_trail;
 mod dock;
 mod drag;
 #[cfg(test)]

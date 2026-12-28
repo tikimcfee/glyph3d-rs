@@ -61,11 +61,30 @@ pub enum AnimCurveMode {
     Exponential,
 }
 
+/// Visual transition preset applied when opening and closing content panes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneTransitionMode {
+    /// Classic instant open/close with no scale, clip-reveal, or closing ghost animation.
+    Off,
+    /// Centered subtle scale (`0.92 -> 1.0`) + opacity fade in on open and receding scale-fade
+    /// ghost on close.
+    #[default]
+    ScaleFade,
+    /// Razor-sharp 1:1 `ClipBox` unfurl from the split edge on open + clip-collapse fade ghost
+    /// on close (matches the dock drawer language with zero text scaling).
+    Unfurl,
+    /// Centered scale + subtle Z-depth and gentle 3D pitch tilt easing flat on open and dipping
+    /// away on close.
+    Pop3d,
+}
+
 /// Live-patchable motion and easing configuration for [`WindowAnimator`] and camera smoothing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AnimConfig {
     pub curve: AnimCurveMode,
+    pub pane_transition: PaneTransitionMode,
     pub spring_duration: f32,
     pub spring_bounce: f32,
     pub pose_ease_rate: f32,
@@ -82,6 +101,7 @@ impl Default for AnimConfig {
     fn default() -> Self {
         Self {
             curve: AnimCurveMode::default(),
+            pane_transition: PaneTransitionMode::default(),
             spring_duration: SPRING_DURATION_DEFAULT,
             spring_bounce: SPRING_BOUNCE_DEFAULT,
             pose_ease_rate: POSE_EASE_RATE,

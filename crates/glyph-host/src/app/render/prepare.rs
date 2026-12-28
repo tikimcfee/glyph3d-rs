@@ -583,6 +583,7 @@ impl StageApp {
                         screen: screen.as_ref(),
                         cell_size: *cell_size,
                         cursor_visible: screen.cursor.visible && pw.focused,
+                        cursor_focused: pw.focused,
                         selection: pw.selection,
                     }
                 } else if let Some(tex) = pw.texture {

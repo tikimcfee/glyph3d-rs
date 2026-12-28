@@ -241,6 +241,7 @@ fn assert_full_scene(comp: &mut StageCompositor, gpu: &GpuContext, cam: StageCam
                 screen: &screen,
                 cell_size: CELL,
                 cursor_visible: false,
+                cursor_focused: true,
                 selection: None,
             },
             overlays: &[],

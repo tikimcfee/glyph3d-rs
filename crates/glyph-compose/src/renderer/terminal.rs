@@ -37,6 +37,7 @@ pub(super) struct TermView<'a> {
     /// Frame group-table index carrying this window slab's `Transform3D`, opacity, and `ClipBox`.
     pub group_id: u32,
     pub cursor_visible: bool,
+    pub cursor_focused: bool,
     /// Optional active text selection highlight (rebuilds only affected rows).
     pub selection: Option<CellSelection>,
     /// The coverage atlas its glyphs come from (`None`: analytic `DerivedField`).
@@ -181,6 +182,7 @@ struct Layout {
 struct Header {
     cursor: Cursor,
     cursor_visible: bool,
+    cursor_focused: bool,
     default_fg: u32,
     cursor_color: u32,
     selection: Option<CellSelection>,
@@ -215,6 +217,7 @@ impl Shown {
             header: Header {
                 cursor: screen.cursor,
                 cursor_visible: view.cursor_visible,
+                cursor_focused: view.cursor_focused,
                 default_fg: screen.default_fg,
                 cursor_color: screen.cursor_color,
                 selection: view.selection.filter(|s| !s.is_empty()),
@@ -816,6 +819,7 @@ mod tests {
             content_origin: (0.0, 0.0),
             group_id: 0,
             cursor_visible: true,
+            cursor_focused: true,
             selection: None,
             atlas: None,
         }

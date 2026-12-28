@@ -419,6 +419,7 @@ impl Renderer {
                             screen,
                             cell_size: CELL_SIZE,
                             cursor_visible: window.focused,
+                            cursor_focused: window.focused,
                             selection: None,
                         },
                         overlays: &[],

@@ -230,8 +230,8 @@ pub use damage::{
     DamageRect, DamageTracker, LayerDamageInput, WindowDamageInput, DEFAULT_MAX_DAMAGE_RECTS,
 };
 pub use frame::{
-    snap_row_span_to_wide, CellSelection, ComposeFrame, GlyphRenderMode, HudLayerDraw,
-    RowSelection, SurfaceOverlay, WindowContent, WindowDraw, WorldEmptySlot,
+    snap_row_span_to_wide, CellSelection, ComposeFrame, CursorTrailDraw, GlyphRenderMode,
+    HudLayerDraw, RowSelection, SurfaceOverlay, WindowContent, WindowDraw, WorldEmptySlot,
 };
 #[cfg(feature = "wgpu")]
 pub use renderer::{

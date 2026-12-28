@@ -60,6 +60,25 @@ fn default_font_family() -> String {
 const fn default_floating_shadow() -> bool {
     true
 }
+
+const fn default_cursor_trail_duration() -> f32 {
+    0.18
+}
+
+const fn default_unfocused_hollow_cursor() -> bool {
+    true
+}
+
+/// Visual trail shader drawn when the active terminal cursor jumps across panes or by `>= 2` cells.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorTrailMode {
+    /// Disable animated cursor trails.
+    Off,
+    /// Tapered world-space luminous comet smear streaking from the previous cell to the active cell.
+    #[default]
+    Comet,
+}
 /// Minimum allowed `compose.frame_latency` (`wgpu::SurfaceConfiguration::desired_maximum_frame_latency`).
 pub const MIN_FRAME_LATENCY: u32 = crate::screens::MIN_FRAME_LATENCY;
 /// Maximum allowed `compose.frame_latency`.
@@ -140,9 +159,22 @@ pub struct ComposeConfig {
     /// Primary bundled font family (`"monaspace-neon"`, `"monaspace-argon"`, or `"cousine"`).
     #[serde(default = "default_font_family")]
     pub font_family: String,
-    /// Subtle dimming scrim (`0.0..=0.5`) drawn over unfocused window panes (`0.0` = off).
+    /// Dark dimming scrim (`0.0..=1.0`, UI `0.0..=0.95`) drawn over unfocused panes (`0.0` = off).
     #[serde(default)]
     pub unfocused_dim: f32,
+    /// Gentle Kawase blur radius in logical pixels (`0.0..=64.0`, UI `0.0..=24.0`) over unfocused
+    /// tiled panes (`0.0` = off, zero offscreen VRAM/passes).
+    #[serde(default)]
+    pub unfocused_blur: f32,
+    /// Chroma desaturation strength (`0.0..=1.0`) over unfocused tiled panes (`0.0` = off).
+    #[serde(default)]
+    pub unfocused_desaturate: f32,
+    /// Animated cursor trail shader mode (`"off"` or `"comet"`).
+    #[serde(default)]
+    pub cursor_trail: CursorTrailMode,
+    /// Approximate settle duration (seconds) for the cursor comet trail (`0.02..=2.0`, UI `0.06..=0.60`).
+    #[serde(default = "default_cursor_trail_duration")]
+    pub cursor_trail_duration: f32,
     /// Whether floating window slabs render an elevated SDF drop shadow.
     #[serde(default = "default_floating_shadow")]
     pub floating_shadow: bool,
@@ -168,6 +200,10 @@ impl Default for ComposeConfig {
             font_weight: DEFAULT_FONT_WEIGHT,
             font_family: default_font_family(),
             unfocused_dim: 0.0,
+            unfocused_blur: 0.0,
+            unfocused_desaturate: 0.0,
+            cursor_trail: CursorTrailMode::default(),
+            cursor_trail_duration: default_cursor_trail_duration(),
             floating_shadow: true,
             frame_latency: glyph_config::settings().gpu.frame_latency(),
         }
@@ -318,6 +354,9 @@ pub struct TerminalConfig {
     pub copy_on_select: bool,
     /// Allow terminal programs to write the host clipboard via `OSC 52` (reads `?` remain blocked).
     pub osc52_clipboard: bool,
+    /// Draw an outlined hollow cursor box in unfocused terminal panes instead of hiding the cursor.
+    #[serde(default = "default_unfocused_hollow_cursor")]
+    pub unfocused_hollow_cursor: bool,
     /// Terminal logical cell height / font pitch in logical pixels (`[12.0, 48.0]`).
     pub cell_height: f32,
     /// When `true`, apply custom Stage terminal background/foreground/cursor/selection colors
@@ -347,6 +386,7 @@ impl Default for TerminalConfig {
             selection_clear_on_typing: true,
             copy_on_select: !cfg!(target_os = "macos"),
             osc52_clipboard: true,
+            unfocused_hollow_cursor: default_unfocused_hollow_cursor(),
             cell_height: DEFAULT_TERMINAL_CELL_HEIGHT,
             override_colors: false,
             bg_color: DEFAULT_TERMINAL_BG_COLOR,
@@ -1690,13 +1730,19 @@ mod tests {
         // Out-of-range values fail validation.
         for bad in [
             r#"{"theme":{"focus_border_width":-0.1}}"#,
-            r#"{"theme":{"focus_border_width":8.5}}"#,
+            r#"{"theme":{"focus_border_width":65.0}}"#,
             r#"{"theme":{"focus_glow_width":-1.0}}"#,
-            r#"{"theme":{"focus_glow_width":12.5}}"#,
+            r#"{"theme":{"focus_glow_width":129.0}}"#,
             r#"{"theme":{"focus_glow_alpha":-0.05}}"#,
             r#"{"theme":{"focus_glow_alpha":1.1}}"#,
             r#"{"compose":{"unfocused_dim":-0.1}}"#,
-            r#"{"compose":{"unfocused_dim":0.55}}"#,
+            r#"{"compose":{"unfocused_dim":1.05}}"#,
+            r#"{"compose":{"unfocused_blur":-0.5}}"#,
+            r#"{"compose":{"unfocused_blur":65.0}}"#,
+            r#"{"compose":{"unfocused_desaturate":-0.1}}"#,
+            r#"{"compose":{"unfocused_desaturate":1.1}}"#,
+            r#"{"compose":{"cursor_trail_duration":0.01}}"#,
+            r#"{"compose":{"cursor_trail_duration":2.5}}"#,
         ] {
             let p = StageConfigPatch::from_json_str(bad).expect("parse bad patch");
             assert!(

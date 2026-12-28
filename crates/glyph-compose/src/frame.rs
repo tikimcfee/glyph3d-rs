@@ -123,6 +123,9 @@ pub enum WindowContent<'a> {
         screen: &'a Screen,
         cell_size: (f32, f32),
         cursor_visible: bool,
+        /// True when this terminal pane holds keyboard focus; when `false` and `cursor_visible`
+        /// is `true`, the renderer draws a crisp hollow outlined cursor box (`BlockHollow`).
+        cursor_focused: bool,
         selection: Option<CellSelection>,
     },
     /// Registered GPU texture (e.g. live `glyph-engine` 3D Repo render target or external surface).
@@ -183,6 +186,26 @@ pub struct WorldEmptySlot {
     pub zoomed_out: bool,
     /// Animated opacity multiplier in `0.0..=1.0`.
     pub opacity: f32,
+}
+
+/// One world-space tapered comet trail drawn above window slabs when the active terminal cursor
+/// jumps across panes or by `>= 2` cells inside a pane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CursorTrailDraw {
+    /// Top-left world origin `(x, y, z)` (`+X` right, `+Y` up) of the leading cursor rectangle.
+    pub head_origin: glam::Vec3,
+    /// Logical `(width, height)` of the leading cursor rectangle.
+    pub head_size: (f32, f32),
+    /// World-space center `(x, y, z)` of the trailing tail tip (`+X` right, `+Y` up).
+    pub tail_center: glam::Vec3,
+    /// Tail width fraction relative to head directional radius (`0.0..=1.0`, e.g. `0.08`).
+    pub tail_scale: f32,
+    /// sRGB RGBA cursor trail color.
+    pub color: [f32; 4],
+    /// Animated opacity multiplier in `0.0..=1.0`.
+    pub opacity: f32,
+    /// Optional soft outer glow halo width in logical px (`0.0` = crisp AA edge).
+    pub glow_px: f32,
 }
 
 /// One window slab submitted to the 3D compositor.

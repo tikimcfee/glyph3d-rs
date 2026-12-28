@@ -7,11 +7,11 @@ use glyph_ui::{Color, DockRowStyle, SettingsPropertyValue, ThemeTokens};
 use glyph_wm::{Centering, NavigationMode};
 
 use super::SettingsTab::{self, Behavior, Colors, Fonts, Geometry};
-use crate::anim::AnimCurveMode;
+use crate::anim::{AnimCurveMode, PaneTransitionMode};
 use crate::dock::{DockGroupSort, DOCK_MAX_WIDTH, DOCK_MIN_WIDTH};
 use crate::live_config::{
-    resolve_theme_bundle, MacosOptionAsAlt, StageLiveConfig as Cfg, ThemeApplyScope,
-    MAX_TERMINAL_CELL_HEIGHT, MAX_VIEWER_TEXT_SCALE, MIN_TERMINAL_CELL_HEIGHT,
+    resolve_theme_bundle, CursorTrailMode, MacosOptionAsAlt, StageLiveConfig as Cfg,
+    ThemeApplyScope, MAX_TERMINAL_CELL_HEIGHT, MAX_VIEWER_TEXT_SCALE, MIN_TERMINAL_CELL_HEIGHT,
     MIN_VIEWER_TEXT_SCALE, THEME_PRESET_NAMES, VIEWER_TEXT_SCALE_STEP,
 };
 use crate::providers::terminal::TERMINAL_ZOOM_STEP_PX;
@@ -678,7 +678,7 @@ pub static SETTINGS: &[Setting] = &[
         tab: Geometry,
         section: "Tiling & Chrome",
         kind: Kind::Float {
-            range: range(0.0, 8.0, 0.5, "px").accept(0.0, 1e4),
+            range: range(0.0, 16.0, 0.5, "px").accept(0.0, 1e4),
             get: |c| c.theme.border_width,
             set: |c, v| c.theme.border_width = v,
         },
@@ -690,7 +690,7 @@ pub static SETTINGS: &[Setting] = &[
         tab: Geometry,
         section: "Tiling & Chrome",
         kind: Kind::Float {
-            range: range(0.0, 8.0, 0.5, "px"),
+            range: range(0.0, 16.0, 0.5, "px").accept(0.0, 64.0),
             get: |c| c.theme.focus_border_width,
             set: |c, v| c.theme.focus_border_width = v,
         },
@@ -702,7 +702,7 @@ pub static SETTINGS: &[Setting] = &[
         tab: Geometry,
         section: "Tiling & Chrome",
         kind: Kind::Float {
-            range: range(0.0, 12.0, 0.25, "px"),
+            range: range(0.0, 32.0, 0.25, "px").accept(0.0, 128.0),
             get: |c| c.theme.focus_glow_width,
             set: |c, v| c.theme.focus_glow_width = v,
         },
@@ -722,13 +722,79 @@ pub static SETTINGS: &[Setting] = &[
     Setting {
         key: "compose.unfocused_dim",
         label: "Unfocused Pane Dim",
-        description: "Dark scrim opacity (0..0.5) over unfocused panes so the focused pane stands out",
+        description: "Dark dimming scrim opacity over unfocused panes (0 disables)",
         tab: Geometry,
         section: "Tiling & Chrome",
         kind: Kind::Float {
-            range: range(0.0, 0.5, 0.05, ""),
+            range: range(0.0, 0.95, 0.05, "").accept(0.0, 1.0),
             get: |c| c.compose.unfocused_dim,
             set: |c, v| c.compose.unfocused_dim = v,
+        },
+    },
+    Setting {
+        key: "compose.unfocused_blur",
+        label: "Unfocused Pane Blur",
+        description: "Soft Kawase blur radius over unfocused tiled panes (0 disables, zero GPU cost)",
+        tab: Geometry,
+        section: "Tiling & Chrome",
+        kind: Kind::Float {
+            range: range(0.0, 24.0, 0.5, "px").accept(0.0, 64.0),
+            get: |c| c.compose.unfocused_blur,
+            set: |c, v| c.compose.unfocused_blur = v,
+        },
+    },
+    Setting {
+        key: "compose.unfocused_desaturate",
+        label: "Unfocused Pane Desaturate",
+        description: "Color desaturation strength (0..1) over unfocused tiled panes (0 disables)",
+        tab: Geometry,
+        section: "Tiling & Chrome",
+        kind: Kind::Float {
+            range: range(0.0, 1.0, 0.05, ""),
+            get: |c| c.compose.unfocused_desaturate,
+            set: |c, v| c.compose.unfocused_desaturate = v,
+        },
+    },
+    Setting {
+        key: "compose.cursor_trail",
+        label: "Cursor Trail Shader",
+        description: "Animate a luminous comet smear when the terminal cursor jumps across panes or lines",
+        tab: Geometry,
+        section: "Tiling & Chrome",
+        kind: Kind::Enum {
+            choices: &[
+                Choice {
+                    label: "Off",
+                    search: "Off off none disabled",
+                },
+                Choice {
+                    label: "Comet",
+                    search: "Comet comet smear trail cursor",
+                },
+            ],
+            get: |c| match c.compose.cursor_trail {
+                CursorTrailMode::Off => 0,
+                CursorTrailMode::Comet => 1,
+            },
+            set: |c, i| {
+                c.compose.cursor_trail = match i {
+                    0 => CursorTrailMode::Off,
+                    _ => CursorTrailMode::Comet,
+                };
+            },
+            reset: None,
+        },
+    },
+    Setting {
+        key: "compose.cursor_trail_duration",
+        label: "Cursor Trail Duration",
+        description: "Approximate settle time (seconds) for the cursor comet trail",
+        tab: Geometry,
+        section: "Tiling & Chrome",
+        kind: Kind::Float {
+            range: range(0.06, 0.60, 0.02, "s").accept(0.02, 2.0),
+            get: |c| c.compose.cursor_trail_duration,
+            set: |c, v| c.compose.cursor_trail_duration = v,
         },
     },
     Setting {
@@ -1161,6 +1227,17 @@ pub static SETTINGS: &[Setting] = &[
         },
     },
     Setting {
+        key: "terminal.unfocused_hollow_cursor",
+        label: "Unfocused Hollow Cursor",
+        description: "Show an outlined hollow box cursor inside unfocused terminal panes",
+        tab: Behavior,
+        section: "Input & Terminal",
+        kind: Kind::Bool {
+            get: |c| c.terminal.unfocused_hollow_cursor,
+            set: |c, v| c.terminal.unfocused_hollow_cursor = v,
+        },
+    },
+    Setting {
         key: "links.remote_oauth_ssh_forward",
         label: "Remote OAuth SSH Forward",
         description: "Opt-in SSH loopback forwarding when clicking remote OAuth callbacks",
@@ -1263,6 +1340,48 @@ pub static SETTINGS: &[Setting] = &[
                 c.anim.curve = match i {
                     1 => AnimCurveMode::Exponential,
                     _ => AnimCurveMode::Spring,
+                };
+            },
+            reset: None,
+        },
+    },
+    Setting {
+        key: "anim.pane_transition",
+        label: "Pane Open / Close Effect",
+        description: "Visual transition when content panes open or close (Off, Scale & Fade, Unfurl, or 3D Pop)",
+        tab: Behavior,
+        section: "Navigation & Motion",
+        kind: Kind::Enum {
+            choices: &[
+                Choice {
+                    label: "Off",
+                    search: "Off off none instant",
+                },
+                Choice {
+                    label: "Scale & Fade",
+                    search: "Scale & Fade scale_fade glass bloom",
+                },
+                Choice {
+                    label: "Unfurl",
+                    search: "Unfurl unfurl clip drawer reveal",
+                },
+                Choice {
+                    label: "3D Pop",
+                    search: "3D Pop pop_3d tilt depth",
+                },
+            ],
+            get: |c| match c.anim.pane_transition {
+                PaneTransitionMode::Off => 0,
+                PaneTransitionMode::ScaleFade => 1,
+                PaneTransitionMode::Unfurl => 2,
+                PaneTransitionMode::Pop3d => 3,
+            },
+            set: |c, i| {
+                c.anim.pane_transition = match i {
+                    0 => PaneTransitionMode::Off,
+                    2 => PaneTransitionMode::Unfurl,
+                    3 => PaneTransitionMode::Pop3d,
+                    _ => PaneTransitionMode::ScaleFade,
                 };
             },
             reset: None,
