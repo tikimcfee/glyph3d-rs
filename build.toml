@@ -174,7 +174,8 @@
 # 2802 -> 2850 set: t700 Stage UX wave (+48 tests, job 2967)
 # 2850 -> 2886 set: t705 Stage shader & animation wave (border-only empty glow, unfocused blur/desat FX, cursor comet + hollow cursor, triple pane open/close)
 # 2886 -> 2941 set: t715 Stage Wave 1: Pane Z-Stacks + live Agent Chat/Transcript layer
-test_floor = 2941
+# 2941 -> 2966 set: t717 Stage Wave 1.1: Agent Chat polish (multiline editor, Fleet/Sys filters, anchored reveal anim, text selection/copy, jump pill)
+test_floor = 2966
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # test target `test --relax` runs, each golden render, each kind = "cmd"
