@@ -173,7 +173,8 @@
 # 2772 -> 2773 set: t689: test_static_tick_preserves_mesh_draw_buffers_without_cloning (glyph3d-rs-check job 2952: 2773 passed)
 # 2802 -> 2850 set: t700 Stage UX wave (+48 tests, job 2967)
 # 2850 -> 2886 set: t705 Stage shader & animation wave (border-only empty glow, unfocused blur/desat FX, cursor comet + hollow cursor, triple pane open/close)
-test_floor = 2886
+# 2886 -> 2941 set: t715 Stage Wave 1: Pane Z-Stacks + live Agent Chat/Transcript layer
+test_floor = 2941
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # test target `test --relax` runs, each golden render, each kind = "cmd"
