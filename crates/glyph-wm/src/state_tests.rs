@@ -4531,6 +4531,139 @@ fn dynamic_geometric_focus_dir_navigates_through_floating_panes_raises_them_and_
 }
 
 #[test]
+fn tabbed_column_switches_tabs_while_floating_visitor_is_visible() {
+    let (mut s, o, w0) = wm();
+    let a = open(&mut s, 30);
+    let b = s
+        .open_window_split(
+            WindowSpec::new(SurfaceId(31), "tab-b", "test"),
+            SplitPlacement::Horizontal,
+        )
+        .unwrap();
+    s.dispatch(WmAction::ToggleTabbed);
+    assert_eq!(s.focused_window(), Some(b));
+    assert!(!s.windows[&a].visible && s.windows[&b].visible);
+
+    // Park a floating visitor in a corner of the same workspace (and also test after switching
+    // to another workspace and back so visitors follow along).
+    let flt = open(&mut s, 32);
+    s.dispatch(WmAction::FocusWindow(flt));
+    s.dispatch(WmAction::ToggleFloating);
+    s.dispatch(WmAction::ResizeFloating {
+        window: flt,
+        x: 680.0,
+        y: 360.0,
+        width: 280.0,
+        height: 200.0,
+    });
+    s.dispatch(WmAction::FocusWindow(b));
+    assert_eq!(s.focused_window(), Some(b));
+
+    // Up switches to hidden tab `a`; Down switches back to hidden tab `b`!
+    s.dispatch(WmAction::FocusDir(Direction::Up));
+    assert_eq!(
+        s.focused_window(),
+        Some(a),
+        "FocusDir(Up) must switch tabs inside a tabbed column even with a visible float"
+    );
+    assert!(s.windows[&a].visible && !s.windows[&b].visible);
+    s.dispatch(WmAction::FocusDir(Direction::Down));
+    assert_eq!(
+        s.focused_window(),
+        Some(b),
+        "FocusDir(Down) must switch back to lower tab with a visible float"
+    );
+    assert!(!s.windows[&a].visible && s.windows[&b].visible);
+
+    // At the bottom tab `b`, pressing Down again exits the tab stack cleanly (reaches float or
+    // crosses to row below).
+    let row_below = s.outputs[&o].workspace_grid[1][0];
+    s.dispatch(WmAction::FocusDir(Direction::Down));
+    assert!(
+        s.focused_window() == Some(flt) || s.active_workspace() == Some(row_below),
+        "at bottom tab, Down should fall through to geometric focus / neighbor workspace"
+    );
+    assert!(s.workspaces[&w0].floating.contains(&flt) || s.active_workspace() == Some(row_below));
+}
+
+#[test]
+fn default_centered_float_over_single_pane_is_reachable_and_never_ping_pongs() {
+    let (mut s, o, w0) = wm();
+    let a = open(&mut s, 40);
+    let f = open(&mut s, 41);
+    s.dispatch(WmAction::FocusWindow(f));
+    s.dispatch(WmAction::ToggleFloating);
+    // `f` is default-centered directly over lone full-width tiled pane `a`.
+    assert_eq!(s.workspaces[&w0].floating, vec![f]);
+
+    // Horizontal cycle: a --Right--> f --Right--> (0, 1); back Left -> a; no ping-pong!
+    s.dispatch(WmAction::FocusWindow(a));
+    s.dispatch(WmAction::FocusDir(Direction::Right));
+    assert_eq!(
+        s.focused_window(),
+        Some(f),
+        "Right from lone tiled pane must reach default-centered float"
+    );
+    s.dispatch(WmAction::FocusDir(Direction::Right));
+    assert_eq!(
+        s.active_grid_pos(o),
+        Some((0, 1)),
+        "second Right from centered float must cross to (0, 1) without ping-ponging back to a"
+    );
+
+    // Return to w0, focus centered `f`, then Left steps cleanly back onto `a`.
+    s.dispatch(WmAction::SwitchWorkspace(w0));
+    s.dispatch(WmAction::FocusWindow(f));
+    s.dispatch(WmAction::FocusDir(Direction::Left));
+    assert_eq!(
+        s.focused_window(),
+        Some(a),
+        "Left from centered float must step back onto underlying tiled pane a"
+    );
+
+    // Vertical cycle: a --Down--> f --Down--> (1, 0); from f, Up -> a!
+    s.dispatch(WmAction::FocusDir(Direction::Down));
+    assert_eq!(
+        s.focused_window(),
+        Some(f),
+        "Down from lone tiled pane must reach default-centered float"
+    );
+    s.dispatch(WmAction::FocusDir(Direction::Up));
+    assert_eq!(
+        s.focused_window(),
+        Some(a),
+        "Up from centered float must step back onto underlying tiled pane a"
+    );
+    s.dispatch(WmAction::FocusDir(Direction::Down));
+    assert_eq!(s.focused_window(), Some(f));
+    s.dispatch(WmAction::FocusDir(Direction::Down));
+    assert_eq!(
+        s.active_grid_pos(o),
+        Some((1, 0)),
+        "second Down from centered float must cross to (1, 0) without ping-pong"
+    );
+
+    // Off-center float shifted right inside `a` ALSO must never ping-pong on repeated Right!
+    s.dispatch(WmAction::SwitchWorkspace(w0));
+    s.dispatch(WmAction::ResizeFloating {
+        window: f,
+        x: 240.0,
+        y: 90.0,
+        width: 600.0,
+        height: 400.0,
+    });
+    s.dispatch(WmAction::FocusWindow(a));
+    s.dispatch(WmAction::FocusDir(Direction::Right));
+    assert_eq!(s.focused_window(), Some(f));
+    s.dispatch(WmAction::FocusDir(Direction::Right));
+    assert_eq!(
+        s.active_grid_pos(o),
+        Some((0, 1)),
+        "off-center float inside lone pane must not ping-pong back to a on Right"
+    );
+}
+
+#[test]
 fn unfloating_settles_into_column_slot_by_horizontal_center_and_resets_pin() {
     let (mut s, _o, w0) = wm();
     // Two columns [a | b]: col 0 center ~252.5, col 1 center ~747.5.

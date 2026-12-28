@@ -680,4 +680,69 @@ mod world_origin_shift_tests {
             "mid-flight window must continue moving forward after shift: {mid_after} -> {next_x}"
         );
     }
+
+    #[test]
+    fn real_left_prepend_drains_world_origin_shift_and_keeps_stationary_pane_locked() {
+        let dir = private_dir("effects-real-prepend-drain");
+        let mut app = test_app(&dir.0);
+        let out = *app.wm.outputs.keys().next().expect("output");
+        let vp = app.wm.outputs[&out].logical_size;
+        app.screens.register_test_camera(out, vp);
+        app.live_config.anim.enabled = true;
+        app.sync_and_snap_camera(out);
+
+        // Two panes on col 0: moving `w1` Left prepends a new col 0, shifting `w2`'s world origin
+        // right and emitting a real `WmEffect::WorldOriginShift` through `drain_wm_effects`.
+        let w1 = app
+            .wm
+            .open_window(WindowSpec::new(SurfaceId(1), "w1", "term"))
+            .unwrap();
+        let w2 = app
+            .wm
+            .open_window(WindowSpec::new(SurfaceId(2), "w2", "term"))
+            .unwrap();
+        app.wm.dispatch(glyph_wm::WmAction::FocusWindow(w1));
+        app.drain_wm_effects();
+        app.wm.snap_views();
+        app.animator.snap_all(&app.wm);
+        app.sync_and_snap_camera(out);
+
+        let ws0 = app.wm.outputs[&out].active_workspace;
+        let (cam_before, _) = app.screens.test_camera(out).unwrap();
+        let w2_before = app
+            .animator
+            .visual_window(&app.wm.windows[&w2])
+            .transform
+            .translation;
+        let w2_rel_before = w2_before - cam_before.target;
+        let ws0_origin_before = app.wm.workspaces[&ws0].world_origin;
+
+        app.wm
+            .dispatch(glyph_wm::WmAction::MoveDir(glyph_wm::Direction::Left));
+        app.drain_wm_effects();
+
+        let (cam_after, _) = app.screens.test_camera(out).unwrap();
+        let w2_after = app
+            .animator
+            .visual_window(&app.wm.windows[&w2])
+            .transform
+            .translation;
+        let ws0_origin_after = app.wm.workspaces[&ws0].world_origin;
+        let shift_x = ws0_origin_after.x - ws0_origin_before.x;
+        assert!(
+            shift_x > 100.0,
+            "Left prepend must shift original workspace right in world space: shift_x={shift_x}"
+        );
+        assert!(
+            (cam_after.target.x - (cam_before.target.x + shift_x)).abs() < 1e-2,
+            "drained WorldOriginShift must shift live camera by exact world shift {shift_x}: before={} after={}",
+            cam_before.target.x,
+            cam_after.target.x
+        );
+        let w2_rel_after = w2_after - cam_after.target;
+        assert!(
+            (w2_rel_after - w2_rel_before).length() < 1e-2,
+            "stationary pane w2 must stay screen-locked with 0-pixel jump across drained Left prepend: before={w2_rel_before:?} after={w2_rel_after:?}"
+        );
+    }
 }

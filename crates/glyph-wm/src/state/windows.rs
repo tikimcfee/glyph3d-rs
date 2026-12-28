@@ -428,6 +428,7 @@ impl WmState {
             _ => None,
         };
         if !self.move_window_to_workspace_edge(id, new_ws, entry_edge) {
+            self.normalize_workspaces(output);
             return false;
         }
         self.show_workspace(new_ws);

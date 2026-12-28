@@ -524,6 +524,35 @@ impl WmState {
             return;
         };
 
+        // Preserve keyboard tab switching (`Up`/`Down`) inside a tabbed column even while a
+        // floating window (e.g. a follow-me Visitor) is visible on this workspace. Only when
+        // already at the top/bottom tab (or moving Left/Right, or focused on a floating pane)
+        // does navigation proceed to geometric candidate selection.
+        if !self.is_floating_window(cur_id) && matches!(dir, Direction::Up | Direction::Down) {
+            let tabs = self
+                .workspaces
+                .get(&ws_id)
+                .map(|ws| ws.layout.tab_siblings(cur_id))
+                .unwrap_or_default();
+            if let Some(pos) = tabs.iter().position(|&id| id == cur_id) {
+                let next_tab = match dir {
+                    Direction::Up if pos > 0 => Some(tabs[pos - 1]),
+                    Direction::Down if pos + 1 < tabs.len() => Some(tabs[pos + 1]),
+                    _ => None,
+                };
+                if let Some(next_tab) = next_tab {
+                    if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+                        ws.layout.focus_window(next_tab);
+                        restore_full_width_for_dir(ws, next_tab, dir);
+                    }
+                    let focus_fx = self.update_focus_state(Some(next_tab));
+                    self.after_change(ws_id, true);
+                    self.push_effect_opt(focus_fx);
+                    return;
+                }
+            }
+        }
+
         let Some(next_id) = self.pick_geometric_focus_candidate(ws_id, cur_id, dir) else {
             self.cross_focus_to_neighbour_workspace(ws_id, dir);
             return;
@@ -697,52 +726,59 @@ impl WmState {
             return Some(id);
         }
 
-        // Tier 2: when leaving a floating window that sits concentrically over an enclosing tiled
-        // pane (e.g. centered visitor over a single full-width pane), step onto the underlying
-        // tiled pane that overlaps `cur` and extends strictly further in `dir`.
-        if cur.floating_rank.is_some() {
-            let mut best_enclosing: Option<(f32, bool, WindowId)> = None;
-            for cand in &panes {
-                if cand.floating_rank.is_some() {
-                    continue;
-                }
-                let extends_in_dir = match dir {
-                    Direction::Left => cand.rect.x < cur.rect.x - AXIS_EPS,
-                    Direction::Right => cand.rect.right() > cur.rect.right() + AXIS_EPS,
-                    Direction::Up => cand.rect.y < cur.rect.y - AXIS_EPS,
-                    Direction::Down => cand.rect.bottom() > cur.rect.bottom() + AXIS_EPS,
-                };
-                if !extends_in_dir {
-                    continue;
-                }
-                let ox = (cur.rect.right().min(cand.rect.right()) - cur.rect.x.max(cand.rect.x))
-                    .max(0.0);
-                let oy = (cur.rect.bottom().min(cand.rect.bottom()) - cur.rect.y.max(cand.rect.y))
-                    .max(0.0);
-                let area = ox * oy;
-                if area <= 0.0 {
-                    continue;
-                }
-                let is_active_tiled = active_tiled == Some(cand.id);
-                let better = match best_enclosing {
-                    None => true,
-                    Some((b_area, b_act, b_id)) => {
-                        if (area - b_area).abs() > 1e-2 {
-                            area > b_area
-                        } else if is_active_tiled != b_act {
-                            is_active_tiled
-                        } else {
-                            cand.id.0 < b_id.0
-                        }
+        // Tier 2: concentric 2D-overlapping panes whose centers align within `AXIS_EPS` along the
+        // primary axis (e.g. a default centered float over a lone full-width tiled pane, or two
+        // identically centered floats). Ordered strictly by `(is_floating, WindowId)` — forward
+        // (`tiled -> float`) on `Right`/`Down` and backward (`float -> tiled`) on `Left`/`Up` — so
+        // every centered float is reachable by keyboard, `Left`/`Right` and `Up`/`Down` are exact
+        // inverses, and repeated presses never ping-pong or trap workspace crossing.
+        let cur_key = (cur.floating_rank.is_some(), cur.id.0);
+        let forward = matches!(dir, Direction::Right | Direction::Down);
+        let mut best_concentric: Option<((bool, u64), WindowId)> = None;
+        for cand in &panes {
+            if cand.id == cur.id {
+                continue;
+            }
+            let cand_c = cand.rect.center();
+            let primary_delta = match dir {
+                Direction::Right | Direction::Left => (cand_c.x - cur_c.x).abs(),
+                Direction::Down | Direction::Up => (cand_c.y - cur_c.y).abs(),
+            };
+            if primary_delta > AXIS_EPS {
+                continue;
+            }
+            let ox =
+                (cur.rect.right().min(cand.rect.right()) - cur.rect.x.max(cand.rect.x)).max(0.0);
+            let oy =
+                (cur.rect.bottom().min(cand.rect.bottom()) - cur.rect.y.max(cand.rect.y)).max(0.0);
+            if ox <= 0.0 || oy <= 0.0 {
+                continue;
+            }
+            let cand_key = (cand.floating_rank.is_some(), cand.id.0);
+            let ordered = if forward {
+                cand_key > cur_key
+            } else {
+                cand_key < cur_key
+            };
+            if !ordered {
+                continue;
+            }
+            let better = match best_concentric {
+                None => true,
+                Some((best_key, _)) => {
+                    if forward {
+                        cand_key < best_key
+                    } else {
+                        cand_key > best_key
                     }
-                };
-                if better {
-                    best_enclosing = Some((area, is_active_tiled, cand.id));
                 }
+            };
+            if better {
+                best_concentric = Some((cand_key, cand.id));
             }
-            if let Some((_, _, id)) = best_enclosing {
-                return Some(id);
-            }
+        }
+        if let Some((_, id)) = best_concentric {
+            return Some(id);
         }
 
         None
