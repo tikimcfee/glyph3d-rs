@@ -165,6 +165,12 @@ impl StageApp {
                 draw_list: dl.as_ref(),
             })
             .collect();
+        let floor_grid_alpha = self.floor_grid_alpha_for_output(target_out);
+        let hovered_empty = self
+            .outputs
+            .get(&target_out)
+            .and_then(|o| o.overview_hovered_empty_ws);
+        let world_empty_slots = self.collect_world_empty_slots(target_out, hovered_empty);
         let compose_frame = ComposeFrame {
             output_id: target_out,
             camera,
@@ -179,6 +185,8 @@ impl StageApp {
         else {
             return Err("GPU compositor not initialized".to_owned());
         };
+        compositor.set_floor_grid_alpha(floor_grid_alpha);
+        compositor.set_world_empty_slots(world_empty_slots);
         let world_field = &mut self.world_field;
         let rgba = compositor.try_render_to_rgba_scaled_with_bg(
             gpu,
@@ -284,10 +292,19 @@ impl StageApp {
             })
             .collect();
 
+        let floor_grid_alpha = self.floor_grid_alpha_for_output(output_id);
+        let hovered_empty = self
+            .outputs
+            .get(&output_id)
+            .and_then(|o| o.overview_hovered_empty_ws);
+        let world_empty_slots = self.collect_world_empty_slots(output_id, hovered_empty);
+
         let (Some(gpu), Some(compositor)) = (self.gpu.as_ref(), self.compositor.as_mut()) else {
             self.screens.clear_redraw(output_id);
             return;
         };
+        compositor.set_floor_grid_alpha(floor_grid_alpha);
+        compositor.set_world_empty_slots(world_empty_slots);
         let Some(screen) = self.screens.get_mut(output_id) else {
             self.screens.clear_redraw(output_id);
             return;

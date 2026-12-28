@@ -769,17 +769,21 @@ impl StageCompositor {
             });
         }
 
+        let gles_draw_fn = |plan: &mut Plan| {
+            self.gles_downlevel.then(|| {
+                plan.push_gles_draw(GlesDrawUniform::new(
+                    slab.group_row,
+                    current_item,
+                    slab.clip_box_arr,
+                    slab.group_id,
+                ))
+            })
+        };
+
         if slab.atlas.is_none() {
             self.telemetry.stats.terminal_instances += grid_slots;
             if grid_slots > 0 {
-                let gles_draw = self.gles_downlevel.then(|| {
-                    plan.push_gles_draw(GlesDrawUniform::new(
-                        slab.group_row,
-                        current_item,
-                        slab.clip_box_arr,
-                        slab.group_id,
-                    ))
-                });
+                let gles_draw = gles_draw_fn(plan);
                 cmds.ink = Some(Cmd::TerminalInk {
                     draw: fills_draw,
                     window,
@@ -802,14 +806,7 @@ impl StageCompositor {
             });
         }
         if field_non_blank > 0 {
-            let gles_draw = self.gles_downlevel.then(|| {
-                plan.push_gles_draw(GlesDrawUniform::new(
-                    slab.group_row,
-                    current_item,
-                    slab.clip_box_arr,
-                    slab.group_id,
-                ))
-            });
+            let gles_draw = gles_draw_fn(plan);
             cmds.overflow = Some(Cmd::TerminalOverflow {
                 draw: fills_draw,
                 window,

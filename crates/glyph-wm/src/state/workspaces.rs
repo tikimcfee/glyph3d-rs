@@ -583,21 +583,16 @@ impl WmState {
             return false;
         }
         self.snapshot_outgoing_output_focus();
-        let was_fullscreen_floating = self.workspaces.get(&from_ws).is_some_and(|ws| {
-            ws.fullscreen_window == Some(id)
-                && ws
-                    .fullscreen_restore
-                    .as_ref()
-                    .is_some_and(|r| r.was_floating)
+        let fullscreen_restore = self.workspaces.get(&from_ws).and_then(|ws| {
+            if ws.fullscreen_window == Some(id) {
+                ws.fullscreen_restore.as_ref()
+            } else {
+                None
+            }
         });
+        let was_fullscreen_floating = fullscreen_restore.is_some_and(|r| r.was_floating);
         let was_float_pinned = self.windows.get(&id).is_some_and(|w| w.flags.float_pinned)
-            || self.workspaces.get(&from_ws).is_some_and(|ws| {
-                ws.fullscreen_window == Some(id)
-                    && ws
-                        .fullscreen_restore
-                        .as_ref()
-                        .is_some_and(|r| r.was_float_pinned)
-            });
+            || fullscreen_restore.is_some_and(|r| r.was_float_pinned);
         let was_floating = self.is_floating_window(id) || was_fullscreen_floating;
         let saved_float_rect = if was_floating {
             self.windows.get(&id).and_then(|w| w.floating_rect)

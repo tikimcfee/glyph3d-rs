@@ -203,6 +203,15 @@ pub struct StageThemeBundle {
     pub terminal_selection_fg: [f32; 4],
 }
 
+fn apply_terminal_colors(bundle: &StageThemeBundle, cfg: &mut StageLiveConfig) {
+    cfg.terminal.override_colors = true;
+    cfg.terminal.bg_color = bundle.terminal_bg;
+    cfg.terminal.fg_color = bundle.terminal_fg;
+    cfg.terminal.cursor_color = bundle.terminal_cursor;
+    cfg.terminal.selection_bg = bundle.terminal_selection_bg;
+    cfg.terminal.selection_fg = bundle.terminal_selection_fg;
+}
+
 impl StageThemeBundle {
     /// Apply this bundle onto `cfg` restricted to `scope`.
     pub fn apply_to(&self, cfg: &mut StageLiveConfig, scope: ThemeApplyScope) {
@@ -212,12 +221,7 @@ impl StageThemeBundle {
                 cfg.theme = self.theme.clone();
                 cfg.compose.clear_color = self.clear_color;
                 cfg.compose.floor_grid_color = self.floor_grid_color;
-                cfg.terminal.override_colors = true;
-                cfg.terminal.bg_color = self.terminal_bg;
-                cfg.terminal.fg_color = self.terminal_fg;
-                cfg.terminal.cursor_color = self.terminal_cursor;
-                cfg.terminal.selection_bg = self.terminal_selection_bg;
-                cfg.terminal.selection_fg = self.terminal_selection_fg;
+                apply_terminal_colors(self, cfg);
             }
             ThemeApplyScope::UiChrome => {
                 cfg.theme.bg_bar = self.theme.bg_bar;
@@ -236,14 +240,7 @@ impl StageThemeBundle {
                 cfg.theme.text_muted = self.theme.text_muted;
                 cfg.theme.accent = self.theme.accent;
             }
-            ThemeApplyScope::TerminalColors => {
-                cfg.terminal.override_colors = true;
-                cfg.terminal.bg_color = self.terminal_bg;
-                cfg.terminal.fg_color = self.terminal_fg;
-                cfg.terminal.cursor_color = self.terminal_cursor;
-                cfg.terminal.selection_bg = self.terminal_selection_bg;
-                cfg.terminal.selection_fg = self.terminal_selection_fg;
-            }
+            ThemeApplyScope::TerminalColors => apply_terminal_colors(self, cfg),
         }
     }
 }

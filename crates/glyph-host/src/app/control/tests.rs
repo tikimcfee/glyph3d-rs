@@ -1112,19 +1112,25 @@ fn empty_viewport_cue_shows_on_empty_grid_viewport_and_vanishes_when_populated()
     assert!(cue_dl.texts.iter().any(|t| t.text == "+ Terminal"));
     let pad = app.wm.pad.round();
     assert!(
-        cue_dl
+        !cue_dl
             .rects
             .iter()
             .any(|r| (r.rect[1] - pad).abs() < 0.5 && (r.rect[3] - 1.0).abs() < 0.1),
-        "dashed border top edge should align with wm.pad ({pad})"
+        "2D cue must omit duplicate dashed border when the world-space empty slot draws it"
     );
+    let world_slots = app.collect_world_empty_slots(out, None);
+    let la = app.wm.layout_area(out);
+    assert_eq!(world_slots.len(), 1);
+    assert!((world_slots[0].size.0 - (la.width - 2.0 * app.wm.pad)).abs() < 0.5);
+    assert!((world_slots[0].size.1 - (la.height - 2.0 * app.wm.pad)).abs() < 0.5);
     assert!(cue_dl
         .hit_boxes
         .iter()
         .any(|h| h.id == glyph_ui::EMPTY_VIEWPORT_SPAWN_HIT_ID));
     assert!(!app.is_wm_hud_hit_layer(app.empty_viewport_layer));
 
-    // Overview suppresses the empty-viewport cue and resets fade state.
+    // Overview suppresses the 2D cue and resets fade state, while world-space empty slots stay
+    // visible in zoomed-out Overview.
     app.wm.dispatch(WmAction::ToggleOverview);
     let _ = app.step_animations(0.016);
     assert_eq!(app.outputs[&out].empty_cue_opacity, 0.0);
@@ -1132,6 +1138,11 @@ fn empty_viewport_cue_shows_on_empty_grid_viewport_and_vanishes_when_populated()
     assert!(!built_ov
         .iter()
         .any(|(lid, _, _)| *lid == app.empty_viewport_layer));
+    let ov_slots = app.collect_world_empty_slots(out, None);
+    assert!(
+        !ov_slots.is_empty() && ov_slots.iter().all(|s| s.zoomed_out),
+        "Overview must still render world-space empty slots"
+    );
     app.wm.dispatch(WmAction::ToggleOverview);
 
     // With animations disabled, cue snaps immediately to 1.0 without polling.

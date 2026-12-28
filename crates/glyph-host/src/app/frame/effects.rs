@@ -531,10 +531,7 @@ impl StageApp {
             return;
         }
         self.screens.shift_camera_origin(output, shift);
-        // Keep stationary window poses aligned 1:1 with the shifted world origin (zero visual
-        // jump). Coordinator may upgrade this to `WindowAnimator::shift_output_poses` during
-        // integration to preserve mid-flight window velocity across origin prepends.
-        self.animator.snap_output(&self.wm, output);
+        self.animator.shift_output_poses(&self.wm, output, shift);
     }
 }
 
@@ -603,6 +600,84 @@ mod world_origin_shift_tests {
         assert!(
             (rel_after - rel_before).length() < 1e-4,
             "relative window-to-camera position must have 0-pixel jump: before={rel_before:?} after={rel_after:?}"
+        );
+    }
+
+    #[test]
+    fn world_origin_shift_preserves_mid_flight_window_spring_velocity() {
+        let dir = private_dir("effects-origin-shift-win-vel");
+        let mut app = test_app(&dir.0);
+        let out = *app.wm.outputs.keys().next().expect("output");
+        let vp = app.wm.outputs[&out].logical_size;
+        app.screens.register_test_camera(out, vp);
+        app.live_config.anim.enabled = true;
+        app.sync_and_snap_camera(out);
+
+        let w1 = app
+            .wm
+            .open_window(WindowSpec::new(SurfaceId(1), "w1", "term"))
+            .unwrap();
+        app.drain_wm_effects();
+        app.wm.snap_views();
+        app.animator.snap_all(&app.wm);
+
+        // Start a spring translation on `w1` so it is mid-flight.
+        let orig_x = app.wm.windows[&w1].pose.translation.x;
+        app.wm.windows.get_mut(&w1).unwrap().pose.translation.x = orig_x + 400.0;
+        for _ in 0..4 {
+            assert!(app
+                .animator
+                .sync_and_step_output(&app.wm, out, 1.0 / 60.0, None));
+        }
+        let mid_before = app
+            .animator
+            .visual_window(&app.wm.windows[&w1])
+            .transform
+            .translation
+            .x;
+        let target_before = app.wm.windows[&w1].pose.translation.x;
+        assert!(
+            mid_before > orig_x + 10.0 && mid_before < target_before - 20.0,
+            "expected w1 mid-flight before shift: orig={orig_x} mid={mid_before} target={target_before}"
+        );
+
+        // Shift world origin by +1560 px in X: both WM target and animator shift by +1560 px
+        // without snapping `w1` to its final target!
+        let delta = Vec3::new(1560.0, 0.0, 0.0);
+        app.wm.windows.get_mut(&w1).unwrap().pose.translation += delta;
+        app.apply_world_origin_shift(out, delta.to_array());
+
+        let mid_after = app
+            .animator
+            .visual_window(&app.wm.windows[&w1])
+            .transform
+            .translation
+            .x;
+        let target_after = app.wm.windows[&w1].pose.translation.x;
+        assert!(
+            (mid_after - (mid_before + delta.x)).abs() < 1e-3,
+            "mid-flight window must shift seamlessly without snapping: got {mid_after}, expected {}",
+            mid_before + delta.x
+        );
+        assert!(
+            mid_after < target_after - 20.0,
+            "mid-flight window must stay in flight after WorldOriginShift (not snapped)"
+        );
+        assert!(app.animator.has_pending_for_output(&app.wm, out, None));
+
+        // Next spring frame continues advancing forward smoothly toward `target_after`.
+        assert!(app
+            .animator
+            .sync_and_step_output(&app.wm, out, 1.0 / 60.0, None));
+        let next_x = app
+            .animator
+            .visual_window(&app.wm.windows[&w1])
+            .transform
+            .translation
+            .x;
+        assert!(
+            next_x > mid_after + 5.0,
+            "mid-flight window must continue moving forward after shift: {mid_after} -> {next_x}"
         );
     }
 }

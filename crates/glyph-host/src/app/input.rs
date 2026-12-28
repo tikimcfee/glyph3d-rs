@@ -658,6 +658,12 @@ impl StageApp {
         let mut unhovered = false;
         for out in self.outputs.values_mut() {
             unhovered |= out.dock.set_hovered(None);
+            if out.minimap_hovered_ws.take().is_some() {
+                unhovered = true;
+            }
+            if out.overview_hovered_empty_ws.take().is_some() {
+                unhovered = true;
+            }
         }
         if unhovered {
             self.screens.mark_redraw_all();

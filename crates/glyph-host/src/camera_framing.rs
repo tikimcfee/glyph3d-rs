@@ -292,13 +292,6 @@ pub fn effective_camera_zoom(camera: &StageCamera, logical_h: f32) -> f32 {
 /// perspective tilt: `0.0` in Ortho and on straight-on Frame 0 (`yaw = 0, pitch = 0`), ramping
 /// smoothly via cubic Hermite smoothstep to `1.0` at full 3D landing/orbited tilt and fading
 /// cleanly to `0.0` before a `Perspective -> Ortho` handoff completes.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by StageApp::floor_grid_alpha_for_output integration hook"
-    )
-)]
 #[must_use]
 pub fn compute_floor_grid_alpha(camera: &StageCamera, cfg: &ComposeConfig) -> f32 {
     if camera.projection != CameraProjection::Perspective {

@@ -236,17 +236,17 @@ impl StageApp {
         output_id: OutputId,
     ) -> Vec<PreparedWindow> {
         let mut win_ids = Vec::new();
+        let show_neighbors = self.camera_shows_neighbor_workspaces(output_id);
         {
             let Some(out) = self.wm.outputs.get(&output_id) else {
                 return Vec::new();
             };
             let single = [out.active_workspace];
-            let ws_slice: &[WorkspaceId] =
-                if out.overview || self.wm.projection == CameraProjection::Perspective {
-                    out.workspaces.as_slice()
-                } else {
-                    &single
-                };
+            let ws_slice: &[WorkspaceId] = if show_neighbors {
+                out.workspaces.as_slice()
+            } else {
+                &single
+            };
             for &ws_id in ws_slice {
                 if let Some(ws) = self.wm.workspaces.get(&ws_id) {
                     ws.layout.for_each_window(&mut |wid| win_ids.push(wid));

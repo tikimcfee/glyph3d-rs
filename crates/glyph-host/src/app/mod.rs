@@ -46,9 +46,9 @@ use glyph_port::{
     CompositorMessage, DebugOverlayFlags, ShaderSource, StageShaderKind, SurfaceMessage, WmEvent,
 };
 use glyph_ui::{
-    build_dock_collapsed_tab, build_dock_sidebar_with_bounds, build_empty_viewport_cue,
-    DockHiddenTerminalEntry, DockLiveAppEntry, DockLiveSummary, DockSidebarModel,
-    EmptyViewportCueModel, MinimapModel, MinimapWindow, MinimapWorkspace, UiDrawList, UiTemplate,
+    build_dock_collapsed_tab, build_dock_sidebar_with_bounds, DockHiddenTerminalEntry,
+    DockLiveAppEntry, DockLiveSummary, DockSidebarModel, EmptyViewportCueModel, MinimapModel,
+    UiDrawList, UiTemplate,
 };
 use glyph_wm::{
     CameraProjection, KeyboardInteractivity, LayerAnchor, LayerSurfaceId, LayerZ, OutputId, Rect2D,

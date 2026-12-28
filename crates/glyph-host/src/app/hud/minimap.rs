@@ -4,18 +4,12 @@ use glyph_ui::{MinimapModel, MinimapWindow, MinimapWorkspace};
 use glyph_wm::{Output, OutputId, WindowId, WmAction, WmState, WorkspaceId};
 
 use crate::app::StageApp;
+use crate::input::parse_minimap_ws_hit_id;
 
 impl StageApp {
     /// Build a [`MinimapModel`] for `out` preserving each workspace's 2D `(grid_row, grid_col)`
     /// coordinates, `layout_area` `(width, height)`, visible tiled and floating windows, and
     /// optional hovered workspace feedback.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired into app/hud/layers.rs during t700 integration"
-        )
-    )]
     pub(in crate::app) fn build_minimap_model_for(
         &self,
         out: &Output,
@@ -81,26 +75,12 @@ impl StageApp {
     /// Handle a left-click on a minimap hit box (`minimap:ws:<id>` or `minimap:win:<id>`).
     ///
     /// Returns `true` when the hit box matched a live workspace or window and dispatched navigation.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired into app/input/pointer.rs during t700 integration"
-        )
-    )]
     pub(in crate::app) fn handle_minimap_hit_click(
         &mut self,
         output_id: OutputId,
         hit_id: &str,
     ) -> bool {
-        if let Some(rest) = hit_id
-            .strip_prefix("minimap:ws:")
-            .or_else(|| hit_id.strip_prefix("minimap:track:"))
-            .or_else(|| hit_id.strip_prefix("minimap:label:"))
-        {
-            let Ok(id) = rest.parse::<u64>() else {
-                return false;
-            };
+        if let Some(id) = parse_minimap_ws_hit_id(hit_id) {
             let ws_id = WorkspaceId(id);
             if !self.wm.workspaces.contains_key(&ws_id) {
                 return false;
@@ -135,24 +115,13 @@ impl StageApp {
 
     /// Resolve which workspace is hovered from a minimap hit box id (`minimap:ws:<id>` or
     /// `minimap:win:<id>`), returning `None` for non-minimap or unknown ids.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired into app/input/pointer.rs during t700 integration"
-        )
-    )]
     pub(in crate::app) fn parse_minimap_hovered_workspace(
         hit_id: Option<&str>,
         wm: &WmState,
     ) -> Option<WorkspaceId> {
         let hit_id = hit_id?;
-        if let Some(rest) = hit_id
-            .strip_prefix("minimap:ws:")
-            .or_else(|| hit_id.strip_prefix("minimap:track:"))
-            .or_else(|| hit_id.strip_prefix("minimap:label:"))
-        {
-            let ws_id = WorkspaceId(rest.parse::<u64>().ok()?);
+        if let Some(id) = parse_minimap_ws_hit_id(hit_id) {
+            let ws_id = WorkspaceId(id);
             return wm.workspaces.contains_key(&ws_id).then_some(ws_id);
         }
         if let Some(rest) = hit_id.strip_prefix("minimap:win:") {
@@ -376,5 +345,64 @@ mod tests {
             StageApp::parse_minimap_hovered_workspace(None, &app.wm),
             None
         );
+    }
+
+    #[test]
+    fn minimap_hover_invalidates_cached_draw_list_and_leave_hover_clears_it() {
+        let dir = private_dir("minimap-hover-cache");
+        let mut app = test_app(&dir.0);
+        let out_id = *app.wm.outputs.keys().next().expect("primary output");
+        app.install_output_hud_layers(out_id);
+        let _ = open_dummy(&mut app, "win-0", SplitPlacement::Default);
+        let ws1 = app.wm.outputs[&out_id].workspace_grid[0][1];
+
+        // Build minimap twice at rest -> Arc cache hit (identical pointer).
+        let built1 = app.build_hud_for_output(out_id, None);
+        let minimap_lid = app.outputs[&out_id].hud.minimap;
+        let dl1 = built1
+            .iter()
+            .find(|(lid, _, _)| *lid == minimap_lid)
+            .map(|(_, _, dl)| std::sync::Arc::clone(dl))
+            .expect("minimap built");
+        let built2 = app.build_hud_for_output(out_id, None);
+        let dl2 = built2
+            .iter()
+            .find(|(lid, _, _)| *lid == minimap_lid)
+            .map(|(_, _, dl)| std::sync::Arc::clone(dl))
+            .expect("minimap cached");
+        assert!(std::sync::Arc::ptr_eq(&dl1, &dl2));
+
+        // Setting `minimap_hovered_ws` must invalidate `cached_minimap` and rebuild.
+        app.outputs.get_mut(&out_id).unwrap().minimap_hovered_ws = Some(ws1);
+        let built3 = app.build_hud_for_output(out_id, None);
+        let dl3 = built3
+            .iter()
+            .find(|(lid, _, _)| *lid == minimap_lid)
+            .map(|(_, _, dl)| std::sync::Arc::clone(dl))
+            .expect("minimap rebuilt on hover");
+        assert!(
+            !std::sync::Arc::ptr_eq(&dl1, &dl3),
+            "hovering a minimap workspace must invalidate the cached draw list"
+        );
+        assert_eq!(
+            app.outputs[&out_id]
+                .cached_minimap
+                .as_ref()
+                .unwrap()
+                .key
+                .hovered_workspace,
+            Some(ws1.0)
+        );
+
+        // `leave_hover` clears `minimap_hovered_ws` back to `None` and rebuilds clean.
+        app.leave_hover();
+        assert_eq!(app.outputs[&out_id].minimap_hovered_ws, None);
+        let built4 = app.build_hud_for_output(out_id, None);
+        let dl4 = built4
+            .iter()
+            .find(|(lid, _, _)| *lid == minimap_lid)
+            .map(|(_, _, dl)| std::sync::Arc::clone(dl))
+            .expect("minimap rebuilt on leave");
+        assert!(!std::sync::Arc::ptr_eq(&dl3, &dl4));
     }
 }

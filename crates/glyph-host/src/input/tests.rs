@@ -678,6 +678,10 @@ fn pointer_router_hits_hud_first_and_emits_pointer_leave_on_transition() {
         Some(WmAction::FocusWindow(WindowId(7)))
     );
     assert_eq!(
+        parse_hud_hit_action("titlebar:pin:12"),
+        Some(WmAction::ToggleFloatPin(WindowId(12)))
+    );
+    assert_eq!(
         parse_hud_hit_action("tab:9"),
         Some(WmAction::FocusWindow(WindowId(9)))
     );

@@ -469,6 +469,47 @@ impl WindowAnimator {
         changed
     }
 
+    /// Shift every tracked window's animated translation and in-flight translation spring segment
+    /// on `output` uniformly by `delta` when `WmState` emits [`glyph_wm::WmEffect::WorldOriginShift`].
+    ///
+    /// Stationary windows stay screen-locked with zero visual jump, while any window already
+    /// mid-flight (or moving into the newly prepended slot) preserves exact velocity without
+    /// snapping.
+    pub fn shift_output_poses(&mut self, wm: &WmState, output: OutputId, delta: Vec3) {
+        if !delta.is_finite() || delta == Vec3::ZERO {
+            return;
+        }
+        let d = delta.to_array();
+        for (&id, entry) in &mut self.entries {
+            let on_output = wm
+                .window_workspace
+                .get(&id)
+                .and_then(|ws| wm.workspaces.get(ws))
+                .map(|ws| ws.output)
+                .or(entry.last_output)
+                == Some(output);
+            if !on_output {
+                continue;
+            }
+            entry.pose.translation += delta;
+            let cur = entry.pose.translation.to_array();
+            for axis in 0..3 {
+                if d[axis] == 0.0 {
+                    continue;
+                }
+                let ch = &mut entry.springs.translation[axis];
+                if ch.is_active() {
+                    let vel = ch.current_vel();
+                    let next_target = ch.seg.target + d[axis];
+                    ch.seg = segment(ch.spring, cur[axis], vel, next_target);
+                    ch.elapsed = 0.0;
+                } else {
+                    ch.snap(cur[axis]);
+                }
+            }
+        }
+    }
+
     /// Remove a single window from the animator.
     pub fn forget(&mut self, id: WindowId) {
         self.entries.remove(&id);

@@ -316,13 +316,6 @@ impl CameraSpringState {
 
     /// Whether the camera's `target.{x,y,z}` is currently in flight (either active spring segment
     /// or displaced past [`CAMERA_POS_EPS`]).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called by ScreenSet::camera_target_is_moving integration hook"
-        )
-    )]
     #[must_use]
     pub fn target_is_moving(&self, cur: &StageCamera, target: &StageCamera) -> bool {
         self.target.iter().any(CameraSpringChannel::is_active)
@@ -806,13 +799,6 @@ impl ScreenSet {
     }
 
     /// Read live `(camera, logical_size)` for `output_id` (including headless test cameras).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called by StageApp floor_grid_alpha/neighbor/empty_slot integration hooks"
-        )
-    )]
     #[must_use]
     pub fn live_camera(&self, output_id: OutputId) -> Option<(StageCamera, (f32, f32))> {
         if let Some(screen) = self.screens.get(&output_id) {
@@ -855,13 +841,6 @@ impl ScreenSet {
 
     /// Whether `output_id`'s camera `target.{x,y,z}` is currently in flight (active spring
     /// trajectory or displaced from `target_camera.target`).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called by StageApp::camera_shows_neighbor_workspaces integration hook"
-        )
-    )]
     #[must_use]
     pub fn camera_target_is_moving(&self, output_id: OutputId) -> bool {
         if let Some(screen) = self.screens.get(&output_id) {

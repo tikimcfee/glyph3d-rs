@@ -34,13 +34,6 @@ impl StageApp {
     /// camera perspective tilt (`0.0` in Flat/Ortho and on straight-on Frame 0, ramping smoothly
     /// to `1.0` when tilted in 3D, and fading cleanly to `0.0` during `Perspective -> Ortho`
     /// unwind).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "integration hook called by app/render.rs during t700 coordinator merge"
-        )
-    )]
     #[must_use]
     pub(in crate::app) fn floor_grid_alpha_for_output(&self, output_id: OutputId) -> f32 {
         if !self.live_config.compose.floor_grid {
@@ -60,13 +53,6 @@ impl StageApp {
     /// Keeping neighbor workspaces included in window preparation and world empty slots while
     /// this returns `true` guarantees exiting Overview or 3D never culls neighbor rows on
     /// Frame 0.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "integration hook called by app/render/prepare.rs during t700 coordinator merge"
-        )
-    )]
     #[must_use]
     pub(in crate::app) fn camera_shows_neighbor_workspaces(&self, output_id: OutputId) -> bool {
         let Some(out) = self.wm.outputs.get(&output_id) else {
@@ -88,13 +74,6 @@ impl StageApp {
     /// workspace in settled Flat mode; all empty workspaces on `output_id` in Overview, 3D,
     /// unwind, or workspace-switch transitions) at the exact `pad`-inset landing rectangle where
     /// a newly spawned pane will appear.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "integration hook called by app/render.rs during t700 coordinator merge"
-        )
-    )]
     #[must_use]
     pub(in crate::app) fn collect_world_empty_slots(
         &self,
@@ -180,13 +159,6 @@ impl StageApp {
     /// Project logical `screen_px` through `output_id`'s live camera onto the `z = slot.origin.z`
     /// plane of each visible empty slot, returning the closest hit [`WorkspaceId`] (for Overview
     /// / 3D hover highlight, click-to-jump, and double-click-to-spawn).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "integration hook called by app/input/pointer.rs during t700 coordinator merge"
-        )
-    )]
     #[must_use]
     pub(in crate::app) fn hit_test_world_empty_slot(
         &self,

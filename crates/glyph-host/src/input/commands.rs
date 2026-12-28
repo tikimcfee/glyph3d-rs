@@ -157,6 +157,17 @@ pub fn mouse_button_from_winit(btn: WinitMouseButton) -> MouseButton {
     }
 }
 
+/// Parse a workspace id from a minimap workspace hit box id (`minimap:ws:<id>`,
+/// `minimap:track:<id>`, or `minimap:label:<id>`).
+#[must_use]
+pub(crate) fn parse_minimap_ws_hit_id(hit_id: &str) -> Option<u64> {
+    hit_id
+        .strip_prefix("minimap:ws:")
+        .or_else(|| hit_id.strip_prefix("minimap:track:"))
+        .or_else(|| hit_id.strip_prefix("minimap:label:"))
+        .and_then(|rest| rest.parse::<u64>().ok())
+}
+
 /// Interpret standard `glyph-ui` HUD hit box ids into [`WmAction`]s.
 #[must_use]
 pub fn parse_hud_hit_action(hit_id: &str) -> Option<WmAction> {
@@ -170,17 +181,16 @@ pub fn parse_hud_hit_action(hit_id: &str) -> Option<WmAction> {
         let id = rest.parse::<u64>().ok()?;
         return Some(WmAction::SwitchWorkspace(WorkspaceId(id)));
     }
-    if let Some(rest) = hit_id
-        .strip_prefix("minimap:ws:")
-        .or_else(|| hit_id.strip_prefix("minimap:track:"))
-        .or_else(|| hit_id.strip_prefix("minimap:label:"))
-    {
-        let id = rest.parse::<u64>().ok()?;
+    if let Some(id) = parse_minimap_ws_hit_id(hit_id) {
         return Some(WmAction::SwitchWorkspace(WorkspaceId(id)));
     }
     if let Some(rest) = hit_id.strip_prefix("minimap:win:") {
         let id = rest.parse::<u64>().ok()?;
         return Some(WmAction::FocusWindow(WindowId(id)));
+    }
+    if let Some(rest) = hit_id.strip_prefix("titlebar:pin:") {
+        let id = rest.parse::<u64>().ok()?;
+        return Some(WmAction::ToggleFloatPin(WindowId(id)));
     }
     if let Some(rest) = hit_id.strip_prefix("tab:") {
         let id = rest.parse::<u64>().ok()?;

@@ -12,8 +12,8 @@ use glyph_wm::{LayerSurfaceId, OutputId, PlacedLayer, SurfaceId, WindowId};
 
 use crate::app::output::{CachedDockDraw, CachedMinimapDraw, MinimapCacheKey};
 use crate::app::{
-    build_dock_collapsed_tab, build_dock_sidebar_with_bounds, build_empty_viewport_cue,
-    EmptyViewportCueModel, LayerZ, MinimapModel, MinimapWindow, MinimapWorkspace, Rect2D, StageApp,
+    build_dock_collapsed_tab, build_dock_sidebar_with_bounds, EmptyViewportCueModel, LayerZ,
+    MinimapModel, Rect2D, StageApp,
 };
 use crate::keybinds::KeybindAction;
 
@@ -72,7 +72,7 @@ impl StageApp {
             let (working_area, placed_slice) = self.wm.layers_for_output_cached(output_id);
             let placed_buf = PlacedLayerBuf::from_slice(placed_slice);
             let logical_size = out.logical_size;
-            let active_empty_cue = (!out.overview
+            let active_empty_cue = (!self.camera_shows_neighbor_workspaces(output_id)
                 && !self.world_field.is_active()
                 && working_area.width >= 120.0
                 && working_area.height >= 96.0
@@ -104,10 +104,10 @@ impl StageApp {
                     opacity: cue_opacity,
                     fleet_enabled: self.fleet.is_enabled(),
                 };
-                Arc::new(build_empty_viewport_cue(
-                    &cue_model,
+                Arc::new(cue_model.build_draw_list(
                     (working_area.width, working_area.height),
                     &self.live_config.theme,
+                    true,
                 ))
             });
             (working_area, placed_buf, logical_size, active_empty_cue)
@@ -282,24 +282,37 @@ impl StageApp {
     }
 
     fn compute_minimap_cache_key(&self, out: &glyph_wm::Output, rect: Rect2D) -> MinimapCacheKey {
-        let view_width = self.wm.layout_area(out.id).width.max(1.0);
+        let la = self.wm.layout_area(out.id);
+        let view_width = la.width.max(1.0);
+        let view_height = la.height.max(1.0);
+        let hovered_workspace = self
+            .outputs
+            .get(&out.id)
+            .and_then(|o| o.minimap_hovered_ws)
+            .map(|ws_id| ws_id.0);
         let mut h = DefaultHasher::new();
+        la.x.to_bits().hash(&mut h);
+        la.y.to_bits().hash(&mut h);
         out.workspaces.len().hash(&mut h);
         for &ws_id in &out.workspaces {
             ws_id.0.hash(&mut h);
             if let Some(ws) = self.wm.workspaces.get(&ws_id) {
                 ws.name.hash(&mut h);
+                ws.grid_row.hash(&mut h);
+                ws.grid_col.hash(&mut h);
                 (ws_id == out.active_workspace).hash(&mut h);
                 ws.view_offset.to_bits().hash(&mut h);
                 let hash_win = |h: &mut DefaultHasher, wid: WindowId| {
                     wid.0.hash(h);
                     if let Some(w) = self.wm.windows.get(&wid) {
+                        w.visible.hash(h);
                         w.local_rect.x.to_bits().hash(h);
                         w.local_rect.y.to_bits().hash(h);
                         w.local_rect.width.to_bits().hash(h);
                         w.local_rect.height.to_bits().hash(h);
                         w.flags.focused.hash(h);
                         w.flags.urgent.hash(h);
+                        w.flags.floating.hash(h);
                     }
                 };
                 ws.layout.for_each_window(&mut |wid| hash_win(&mut h, wid));
@@ -312,6 +325,8 @@ impl StageApp {
         MinimapCacheKey {
             rect_bits: [rect.width.to_bits(), rect.height.to_bits()],
             view_width_bits: view_width.to_bits(),
+            view_height_bits: view_height.to_bits(),
+            hovered_workspace,
             config_gen: self.config_gen,
             plugin_gen: self.ui_plugins.plugin_gen(),
             wm_sig: h.finish(),
@@ -319,55 +334,8 @@ impl StageApp {
     }
 
     pub(in crate::app) fn minimap_model(&self, out: &glyph_wm::Output) -> MinimapModel {
-        let la = self.wm.layout_area(out.id);
-        let view_width = la.width.max(1.0);
-        let view_height = la.height.max(1.0);
-        let workspaces: Vec<MinimapWorkspace> = out
-            .workspaces
-            .iter()
-            .filter_map(|ws_id| {
-                let ws = self.wm.workspaces.get(ws_id)?;
-                let mut windows = Vec::new();
-                let mut push_win = |wid: WindowId| {
-                    if let Some(w) = self.wm.windows.get(&wid) {
-                        if !w.visible {
-                            return;
-                        }
-                        windows.push(MinimapWindow {
-                            window_id: wid.0,
-                            rect: [
-                                w.local_rect.x,
-                                w.local_rect.y,
-                                w.local_rect.width,
-                                w.local_rect.height,
-                            ],
-                            focused: w.flags.focused,
-                            urgent: w.flags.urgent,
-                            floating: w.flags.floating,
-                        });
-                    }
-                };
-                ws.layout.for_each_window(&mut push_win);
-                for &wid in &ws.floating {
-                    push_win(wid);
-                }
-                Some(MinimapWorkspace {
-                    workspace_id: ws.id.0,
-                    name: ws.name.clone(),
-                    active: *ws_id == out.active_workspace,
-                    view_offset: ws.view_offset,
-                    view_width,
-                    view_height,
-                    grid_row: ws.grid_row,
-                    grid_col: ws.grid_col,
-                    windows,
-                })
-            })
-            .collect();
-        MinimapModel {
-            workspaces,
-            hovered_workspace: None,
-        }
+        let hovered_ws = self.outputs.get(&out.id).and_then(|o| o.minimap_hovered_ws);
+        self.build_minimap_model_for(out, hovered_ws)
     }
 
     /// Top-of-stack overlays on the active output:

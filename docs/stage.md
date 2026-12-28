@@ -532,6 +532,36 @@ interactive scope chips `All / Recent / @ Fleet / Layout / # View / / Repos / > 
 `Tab`/`Shift+Tab`, jumped directly with `Alt+1..7` or `Ctrl+1..7`, or auto-scoped by typing
 `@`/`#`/`/`/`>`, leading glyph column, and individual per-key outlined keycaps).
 
+**Workspace canvas, camera motion, floating visitors, and minimap.**
+- **Spring camera & world-space empty slots (`screens/camera.rs`, `app/frame/animate.rs`,
+  `glyph-compose/src/renderer/plan.rs`):** Camera transitions across all four combinable modes
+  (`Flat`, `Flat Overview`, `3D`, `3D Overview`) run on persistent `glyph-motion` analytical
+  springs (`target`, `zoom`/`distance`, `yaw`, `pitch`), unwind `Perspective <-> Ortho` along a
+  continuous 0-pixel-pop trajectory while keeping neighbor workspaces visible and fading the 3D
+  floor grid smoothly, and preserve a user's custom 3D orbit distance across Fit-All toggles.
+  Empty workspaces draw a faded world-space landing-rect frame at the exact `pad`-inset target
+  geometry in Flat, Overview, and 3D modes (with cell labels, pointer hover, and click-to-jump
+  when zoomed out); `EmptyViewportCueModel` omits its redundant 2D border when the world slot is
+  drawn and hides its 2D action pills while zoomed out.
+- **Omnidirectional move & floating Visitor model (`glyph-wm`, `glyph-ui/src/chrome/title_bar.rs`,
+  `glyph-host/src/drag/`):** `MoveDir(Left)` at column 0 and `MoveDir(Up)` at row 0 prepend a
+  leading column/row (guarded against empty-origin churn) and emit `WmEffect::WorldOriginShift`
+  so stationary panes stay visually planted with zero jump while both camera and moved pane
+  glide smoothly via `ScreenSet::shift_camera_origin` + `WindowAnimator::shift_output_poses`.
+  Floating windows default to **Visitor** mode (`float_pinned = false`), traveling across
+  viewport switches and participating geometrically in `FocusDir`; clicking a floating pane's
+  `FLT`/`PIN` titlebar chip (`titlebar:pin:<id>`) or invoking `ToggleFloatPin` pins it to one
+  workspace, dragging a floating pane in Overview/3D moves it across viewports, and
+  `ToggleFloating` settles a floating pane back into the active viewport by column insertion.
+- **2D spatial minimap & pane display polish (`glyph-ui/src/chrome/minimap.rs`,
+  `app/hud/minimap.rs`, `glyph-compose/src/renderer/window*.rs`):** The minimap projects
+  `workspace_grid` in uniform aspect-preserving 2D coordinates (columns side-by-side, splits
+  stacked, floating windows projected on top, inactive tabs omitted) with live hover highlight
+  and click-to-jump (`minimap:ws:<id>`, `minimap:win:<id>`). Focused border width, unfocused
+  border width (`0` = off), focus glow width/alpha, rounded unfocused dim scrim
+  (`compose.unfocused_dim`), and elevated SDF drop shadows on floating slabs
+  (`compose.floating_shadow`) are live-configurable in Settings and `stage.json`.
+
 **On a hidden display.** Run Stage inside a virtual KWin session so nothing shows on screen,
 with every path private, then read pixels with `stagectl shot`:
 

@@ -308,6 +308,48 @@ impl StageApp {
         if dock_hover_changed {
             self.screens.mark_redraw(output_id);
         }
+        let minimap_hit = self.outputs.get(&output_id).and_then(|o| {
+            let r = o.hit_regions.iter().find(|r| r.layer_id == o.hud.minimap)?;
+            (!over_popup && res.owner == Some(HoverOwner::HudLayer(r.layer_id)))
+                .then(|| r.draw_list.hit_test(pt.x - r.rect.x, pt.y - r.rect.y))
+                .flatten()
+                .map(str::to_owned)
+        });
+        let minimap_hovered =
+            StageApp::parse_minimap_hovered_workspace(minimap_hit.as_deref(), &self.wm);
+        let minimap_hover_changed = self.outputs.get_mut(&output_id).is_some_and(|o| {
+            if o.minimap_hovered_ws != minimap_hovered {
+                o.minimap_hovered_ws = minimap_hovered;
+                true
+            } else {
+                false
+            }
+        });
+        if minimap_hover_changed {
+            self.screens.mark_redraw(output_id);
+        }
+        let zoomed_out_for_empty = self.wm.outputs.get(&output_id).is_some_and(|o| o.overview)
+            || self.wm.projection == CameraProjection::Perspective;
+        let empty_slot_hovered = if !over_popup
+            && zoomed_out_for_empty
+            && res.owner.is_none()
+            && !self.world_field.is_active()
+        {
+            self.hit_test_world_empty_slot(output_id, pt)
+        } else {
+            None
+        };
+        let empty_slot_hover_changed = self.outputs.get_mut(&output_id).is_some_and(|o| {
+            if o.overview_hovered_empty_ws != empty_slot_hovered {
+                o.overview_hovered_empty_ws = empty_slot_hovered;
+                true
+            } else {
+                false
+            }
+        });
+        if empty_slot_hover_changed {
+            self.screens.mark_redraw(output_id);
+        }
         let over_terminal_link = !over_popup
             && matches!(res.owner, Some(HoverOwner::WindowSurface(_, _)))
             && self.update_hovered_terminal_link(output_id, pt);
@@ -321,7 +363,11 @@ impl StageApp {
         let mut remote_cursor_unchanged = false;
         let icon = if let Some(icon) = dock_cursor {
             icon
-        } else if over_empty_cue_btn || over_terminal_link {
+        } else if minimap_hovered.is_some()
+            || empty_slot_hovered.is_some()
+            || over_empty_cue_btn
+            || over_terminal_link
+        {
             CursorIcon::Pointer
         } else if drag_cursor != DragCursorHint::Default {
             drag_cursor.to_winit_cursor()
@@ -1118,11 +1164,61 @@ impl StageApp {
             };
             self.dismiss_grabbing_popups_except(hit_surface);
         }
+        let minimap_click_hit = if pressed && btn == MouseButton::Left {
+            self.outputs.get(&output_id).and_then(|o| {
+                (self.pointer_router.hovered() == Some(HoverOwner::HudLayer(o.hud.minimap)))
+                    .then(|| {
+                        o.hit_regions
+                            .iter()
+                            .find(|r| r.layer_id == o.hud.minimap)
+                            .and_then(|r| r.draw_list.hit_test(pt.x - r.rect.x, pt.y - r.rect.y))
+                            .map(str::to_owned)
+                    })
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        if let Some(hit_id) = minimap_click_hit {
+            self.route_surface_events(res.surface_events);
+            if !self.handle_minimap_hit_click(output_id, &hit_id) {
+                self.drain_wm_effects();
+                self.screens.mark_redraw(output_id);
+            }
+            return;
+        }
         if let Some(win_id) = res.focus_window {
             self.world_field.set_focused(false);
             self.wm.dispatch(WmAction::FocusWindow(win_id));
         } else if pressed && !res.surface_events.is_empty() {
             self.world_field.set_focused(false);
+        } else if pressed
+            && btn == MouseButton::Left
+            && res.wm_action.is_none()
+            && !self.world_field.is_active()
+            && self.pointer_router.hovered().is_none()
+            && (self.wm.outputs.get(&output_id).is_some_and(|o| o.overview)
+                || self.wm.projection == CameraProjection::Perspective)
+        {
+            if let Some(ws_id) = self.hit_test_world_empty_slot(output_id, pt) {
+                if let Some(out_state) = self.outputs.get_mut(&output_id) {
+                    out_state.overview_hovered_empty_ws = None;
+                }
+                self.dispatch_wm_action(WmAction::SwitchWorkspace(ws_id));
+                if let Some(fit_all) = self
+                    .wm
+                    .outputs
+                    .get(&output_id)
+                    .filter(|o| o.overview)
+                    .map(|o| o.overview_fit_all)
+                {
+                    self.dispatch_wm_action(if fit_all {
+                        WmAction::ToggleFitAllOverview
+                    } else {
+                        WmAction::ToggleOverview
+                    });
+                }
+            }
         } else if pressed
             && self.world_field.is_active()
             && res.wm_action.is_none()
@@ -1132,6 +1228,7 @@ impl StageApp {
             self.set_output_cursor(output_id, CursorIcon::Grabbing);
         }
         if let Some(action) = res.wm_action {
+            self.world_field.set_focused(false);
             self.dispatch_wm_action(action);
         }
         self.route_surface_events(res.surface_events);
@@ -1323,5 +1420,161 @@ impl StageApp {
             self.world_field.push_scroll(dy);
             self.screens.mark_redraw(output_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod t700_pointer_integration_tests {
+    use glam::{Vec2, Vec3};
+    use glyph_port::MouseButton;
+    use glyph_wm::{SplitPlacement, WindowSpec, WmAction, WorkspaceId};
+
+    use crate::app::control::tests::{private_dir, test_app};
+
+    fn project_px(cam: &glyph_compose::StageCamera, world: Vec3, vp: (f32, f32)) -> Vec2 {
+        let ndc = cam.view_proj(vp).project_point3(world);
+        Vec2::new((ndc.x + 1.0) * 0.5 * vp.0, (1.0 - ndc.y) * 0.5 * vp.1)
+    }
+
+    #[test]
+    fn titlebar_pin_chip_click_toggles_float_pin_and_body_click_raises_floating_window() {
+        let dir = private_dir("t700-float-pin-raise");
+        let mut app = test_app(&dir.0);
+        let out = *app.wm.outputs.keys().next().expect("output");
+        let vp = app.wm.outputs[&out].logical_size;
+        app.screens.register_test_camera(out, vp);
+        app.install_output_hud_layers(out);
+        app.live_config.anim.enabled = false;
+
+        let s1 = app.alloc_surface_id();
+        let w1 = app
+            .wm
+            .open_window_split(
+                WindowSpec::new(s1, "flt-back", "term"),
+                SplitPlacement::Default,
+            )
+            .unwrap();
+        app.wm.dispatch(WmAction::ToggleFloating);
+        app.wm.dispatch(WmAction::MoveFloating {
+            window: w1,
+            x: 320.0,
+            y: 120.0,
+        });
+
+        let s2 = app.alloc_surface_id();
+        let w2 = app
+            .wm
+            .open_window_split(
+                WindowSpec::new(s2, "flt-front", "term"),
+                SplitPlacement::Default,
+            )
+            .unwrap();
+        app.wm.dispatch(WmAction::ToggleFloating);
+        app.wm.dispatch(WmAction::MoveFloating {
+            window: w2,
+            x: 420.0,
+            y: 180.0,
+        });
+        app.drain_wm_effects();
+        app.wm.snap_views();
+        app.animator.snap_all(&app.wm);
+        app.sync_and_snap_camera(out);
+
+        // Prepare frame tables so `window_titlebars` has `titlebar:pin:<w2>`.
+        let (prepared, _, built_huds) = app.run_presentation_forward_pass(out);
+        app.store_frame_tables(out, &prepared, &built_huds);
+
+        let ws_id = app.wm.outputs[&out].active_workspace;
+        assert_eq!(app.wm.workspaces[&ws_id].floating.last().copied(), Some(w2));
+        assert!(!app.wm.windows[&w2].flags.float_pinned);
+
+        // Click `w2`'s FLT/PIN titlebar chip -> toggles `float_pinned` from false to true.
+        let pin_hit = app.window_titlebars[&w2]
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == format!("titlebar:pin:{}", w2.0))
+            .expect("floating title bar must expose titlebar:pin hit box")
+            .rect;
+        let (cam, _) = app.screens.test_camera(out).unwrap();
+        let w2_origin = app.wm.windows[&w2].pose.translation;
+        let pin_world = Vec3::new(
+            w2_origin.x + pin_hit[0] + pin_hit[2] * 0.5,
+            w2_origin.y - (pin_hit[1] + pin_hit[3] * 0.5),
+            w2_origin.z,
+        );
+        let pin_px = project_px(&cam, pin_world, vp);
+        app.router_button(out, pin_px, true, MouseButton::Left);
+        assert!(
+            app.wm.windows[&w2].flags.float_pinned,
+            "clicking titlebar:pin chip must toggle float_pinned on"
+        );
+
+        // Click exposed top-left body of background floating window `w1` -> focuses AND raises w1.
+        let w1_origin = app.wm.windows[&w1].pose.translation;
+        let body_world = Vec3::new(w1_origin.x + 30.0, w1_origin.y - 45.0, w1_origin.z);
+        let body_px = project_px(&cam, body_world, vp);
+        app.router_button(out, body_px, true, MouseButton::Left);
+        assert_eq!(app.wm.seat.keyboard_focus, Some(w1));
+        assert_eq!(
+            app.wm.workspaces[&ws_id].floating.last().copied(),
+            Some(w1),
+            "clicking body of background floating window must raise it to top"
+        );
+    }
+
+    #[test]
+    fn overview_empty_slot_hover_and_click_jumps_to_workspace_and_exits_overview() {
+        let dir = private_dir("t700-overview-empty-click");
+        let mut app = test_app(&dir.0);
+        let out = *app.wm.outputs.keys().next().expect("output");
+        let vp = app.wm.outputs[&out].logical_size;
+        app.screens.register_test_camera(out, vp);
+        app.install_output_hud_layers(out);
+        app.live_config.anim.enabled = false;
+
+        let s1 = app.alloc_surface_id();
+        let _w1 = app
+            .wm
+            .open_window_split(WindowSpec::new(s1, "root", "term"), SplitPlacement::Default)
+            .unwrap();
+        app.wm.dispatch(WmAction::ToggleFitAllOverview);
+        app.drain_wm_effects();
+        app.wm.snap_views();
+        app.animator.snap_all(&app.wm);
+        app.sync_and_snap_camera(out);
+
+        let (prepared, _, built_huds) = app.run_presentation_forward_pass(out);
+        app.store_frame_tables(out, &prepared, &built_huds);
+
+        let slots = app.collect_world_empty_slots(out, None);
+        assert!(!slots.is_empty(), "Overview should expose empty slots");
+        let target_slot = slots[0].clone();
+        let target_ws = WorkspaceId(target_slot.workspace_id);
+        let (cam, _) = app.screens.test_camera(out).unwrap();
+        let slot_px = project_px(
+            &cam,
+            Vec3::new(
+                target_slot.origin.x + target_slot.size.0 * 0.5,
+                target_slot.origin.y - target_slot.size.1 * 0.5,
+                target_slot.origin.z,
+            ),
+            vp,
+        );
+
+        // Hover sets `overview_hovered_empty_ws` and lights up `slot.hovered` for rendering.
+        app.hover_motion(None, out, slot_px);
+        assert_eq!(app.outputs[&out].overview_hovered_empty_ws, Some(target_ws));
+        let hovered_slots =
+            app.collect_world_empty_slots(out, app.outputs[&out].overview_hovered_empty_ws);
+        assert!(hovered_slots
+            .iter()
+            .find(|s| s.workspace_id == target_ws.0)
+            .is_some_and(|s| s.hovered));
+
+        // Left-click jumps to `target_ws`, exits Overview, and clears hover.
+        app.router_button(out, slot_px, true, MouseButton::Left);
+        assert_eq!(app.wm.outputs[&out].active_workspace, target_ws);
+        assert!(!app.wm.outputs[&out].overview);
+        assert_eq!(app.outputs[&out].overview_hovered_empty_ws, None);
     }
 }

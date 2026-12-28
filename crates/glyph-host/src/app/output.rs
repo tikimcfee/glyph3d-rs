@@ -63,6 +63,8 @@ pub(super) struct CachedDockDraw {
 pub(super) struct MinimapCacheKey {
     pub(super) rect_bits: [u32; 2],
     pub(super) view_width_bits: u32,
+    pub(super) view_height_bits: u32,
+    pub(super) hovered_workspace: Option<u64>,
     pub(super) config_gen: u64,
     pub(super) plugin_gen: u64,
     pub(super) wm_sig: u64,
@@ -111,6 +113,10 @@ pub(super) struct OutputState {
     pub(super) cached_dock: Option<CachedDockDraw>,
     /// Cached Minimap draw list when inputs are unchanged across frames.
     pub(super) cached_minimap: Option<CachedMinimapDraw>,
+    /// Workspace currently hovered in this output's 2D spatial minimap (for cell highlight).
+    pub(super) minimap_hovered_ws: Option<WorkspaceId>,
+    /// Empty workspace slot currently hovered in Overview or 3D mode (for slot glow & click).
+    pub(super) overview_hovered_empty_ws: Option<WorkspaceId>,
     /// Animated fade-in opacity (`0.0..=1.0`) for the active empty-viewport content-boundary cue.
     pub(super) empty_cue_opacity: f32,
     /// Workspace currently driving [`Self::empty_cue_opacity`] so entering a new empty viewport
@@ -160,6 +166,8 @@ impl OutputState {
             empty_viewport_cue: None,
             cached_dock: None,
             cached_minimap: None,
+            minimap_hovered_ws: None,
+            overview_hovered_empty_ws: None,
             empty_cue_opacity: 0.0,
             empty_cue_workspace: None,
             template_cards: Vec::new(),
@@ -296,6 +304,8 @@ mod tests {
             empty_viewport_cue: None,
             cached_dock: None,
             cached_minimap: None,
+            minimap_hovered_ws: None,
+            overview_hovered_empty_ws: None,
             empty_cue_opacity: 0.0,
             empty_cue_workspace: None,
             template_cards: vec![RenderedTemplate {

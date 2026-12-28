@@ -2,6 +2,21 @@
 
 use super::*;
 
+fn restore_full_width_for_dir(ws: &mut Workspace, id: WindowId, dir: Direction) {
+    match dir {
+        Direction::Left | Direction::Right => ws.full_width_restore = None,
+        Direction::Up | Direction::Down => {
+            if let Some(restore) = ws.full_width_restore.as_mut() {
+                if ws.layout.is_window_full_width(id) {
+                    restore.window = id;
+                } else {
+                    ws.full_width_restore = None;
+                }
+            }
+        }
+    }
+}
+
 impl WmState {
     /// Execute a [`WmAction`] and emit resulting [`WmEffect`]s.
     pub fn dispatch(&mut self, action: WmAction) {
@@ -458,20 +473,7 @@ impl WmState {
         }
         match ws.layout.focus_dir(dir) {
             FocusResult::Moved(id) => {
-                match dir {
-                    Direction::Left | Direction::Right => {
-                        ws.full_width_restore = None;
-                    }
-                    Direction::Up | Direction::Down => {
-                        if let Some(restore) = ws.full_width_restore.as_mut() {
-                            if ws.layout.is_window_full_width(id) {
-                                restore.window = id;
-                            } else {
-                                ws.full_width_restore = None;
-                            }
-                        }
-                    }
-                }
+                restore_full_width_for_dir(ws, id, dir);
                 let focus_fx = self.update_focus_state(Some(id));
                 self.after_change(ws_id, true);
                 self.push_effect_opt(focus_fx);
@@ -542,20 +544,7 @@ impl WmState {
         } else {
             if let Some(ws) = self.workspaces.get_mut(&ws_id) {
                 ws.layout.focus_window(next_id);
-                match dir {
-                    Direction::Left | Direction::Right => {
-                        ws.full_width_restore = None;
-                    }
-                    Direction::Up | Direction::Down => {
-                        if let Some(restore) = ws.full_width_restore.as_mut() {
-                            if ws.layout.is_window_full_width(next_id) {
-                                restore.window = next_id;
-                            } else {
-                                ws.full_width_restore = None;
-                            }
-                        }
-                    }
-                }
+                restore_full_width_for_dir(ws, next_id, dir);
             }
             let focus_fx = self.update_focus_state(Some(next_id));
             self.after_change(ws_id, true);

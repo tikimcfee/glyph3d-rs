@@ -505,6 +505,17 @@ impl StageCompositor {
         let tick_t = (1.5 * scale_w).clamp(1.25, 3.0);
 
         // Optional corner coordinate badge geometry when zoomed out (`Overview` / `3D`).
+        #[derive(Clone, Copy)]
+        struct BadgeInfo {
+            bx: f32,
+            by: f32,
+            badge_w: f32,
+            badge_h: f32,
+            pad_x: f32,
+            pad_y: f32,
+            font_px: f32,
+            max_text_w: f32,
+        }
         let badge_info = if slot.zoomed_out && !slot.label.is_empty() {
             let font_px = (self.theme.font_px * 1.75).clamp(18.0, 34.0).min(h * 0.25);
             let pad_x = (font_px * 0.45).clamp(8.0, 16.0);
@@ -512,7 +523,11 @@ impl StageCompositor {
             let max_text_w = (w - 2.0 * (inset + pad_x + 8.0)).max(0.0);
             let text_w = metrics
                 .map_or_else(
-                    || slot.label.len() as f32 * font_px * self.theme.char_aspect.max(0.45),
+                    || {
+                        slot.label.chars().count() as f32
+                            * font_px
+                            * self.theme.char_aspect.max(0.45)
+                    },
                     |m| m.measure(&slot.label, font_px),
                 )
                 .min(max_text_w);
@@ -520,8 +535,18 @@ impl StageCompositor {
             let badge_h = font_px + 2.0 * pad_y;
             let bx = inset + 10.0;
             let by = inset + 10.0;
-            (text_w > 2.0 && bx + badge_w + inset <= w && by + badge_h + inset <= h)
-                .then_some((bx, by, badge_w, badge_h, pad_x, pad_y, font_px, max_text_w))
+            (text_w > 2.0 && bx + badge_w + inset <= w && by + badge_h + inset <= h).then_some(
+                BadgeInfo {
+                    bx,
+                    by,
+                    badge_w,
+                    badge_h,
+                    pad_x,
+                    pad_y,
+                    font_px,
+                    max_text_w,
+                },
+            )
         } else {
             None
         };
@@ -620,7 +645,7 @@ impl StageCompositor {
             }
 
             // 5. Optional corner tag pill behind the zoomed-out coordinate label.
-            if let Some((bx, by, badge_w, badge_h, _, _, _, _)) = badge_info {
+            if let Some(badge) = badge_info {
                 let badge_fill = if slot.hovered {
                     [
                         raised[0] * 0.6 + accent[0] * 0.4,
@@ -641,7 +666,7 @@ impl StageCompositor {
                     [subtle[0], subtle[1], subtle[2], 0.36]
                 };
                 out.push(ShapeInstance::new(
-                    [bx, by, badge_w, badge_h],
+                    [badge.bx, badge.by, badge.badge_w, badge.badge_h],
                     badge_fill,
                     badge_border,
                     1.0 * scale_w,
@@ -688,9 +713,7 @@ impl StageCompositor {
         }
 
         // Draw 3: crisp world-space corner label when zoomed out (Overview / 3D).
-        if let (Some(metrics), Some((bx, by, _, _, pad_x, pad_y, font_px, max_text_w))) =
-            (metrics, badge_info)
-        {
+        if let (Some(metrics), Some(badge)) = (metrics, badge_info) {
             let label_color = if slot.hovered {
                 [primary[0], primary[1], primary[2], 0.96]
             } else if slot.active {
@@ -710,11 +733,11 @@ impl StageCompositor {
             let mut gles_spans = Vec::new();
             let run = UiTextRun {
                 text: &slot.label,
-                x: bx + pad_x,
-                y: by + pad_y,
-                font_px,
+                x: badge.bx + badge.pad_x,
+                y: badge.by + badge.pad_y,
+                font_px: badge.font_px,
                 color: label_color,
-                max_width: Some(max_text_w),
+                max_width: Some(badge.max_text_w),
                 z: Z_LABEL,
             };
             self.append_ui_text_runs(
