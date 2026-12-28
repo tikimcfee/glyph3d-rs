@@ -26,6 +26,7 @@ fn live_pose_override_updates_transform_opacity_and_oriented_clip_box() {
         clip: Some(ClipBox::from_slab(initial, bounds)),
         focused: true,
         urgent: false,
+        floating: false,
         kill_arm_progress: 0.0,
         fullscreen: false,
         opacity: 1.0,

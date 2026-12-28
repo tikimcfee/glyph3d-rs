@@ -163,6 +163,9 @@ impl StageApp {
                     self.sync_camera_for_output(output);
                     policy.mark_output(&mut self.screens, output);
                 }
+                WmEffect::WorldOriginShift { output, .. } => {
+                    policy.mark_output(&mut self.screens, output);
+                }
                 WmEffect::Damage { output } => policy.mark_output(&mut self.screens, output),
             }
         }

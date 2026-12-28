@@ -311,6 +311,7 @@ mod tests {
             tabs: vec![(7, "shell".into(), true), (8, "build".into(), false)],
             status_badge: Some(("busy".into(), [0.2, 0.4, 0.6, 1.0])),
             leading_inset: 0.0,
+            ..TitleBarModel::default()
         }
     }
 
@@ -330,13 +331,18 @@ mod tests {
                     active: true,
                     view_offset: 12.5,
                     view_width: 1920.0,
+                    view_height: 1080.0,
+                    grid_row: 0,
+                    grid_col: 0,
                     windows: vec![MinimapWindow {
                         window_id: 3,
                         rect: [0.0, 0.0, 800.0, 600.0],
                         focused: true,
                         urgent: true,
+                        floating: false,
                     }],
                 }],
+                hovered_workspace: None,
             },
             size: (240.0, 80.0),
             theme: theme.clone(),

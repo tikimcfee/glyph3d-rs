@@ -231,7 +231,7 @@ pub use damage::{
 };
 pub use frame::{
     snap_row_span_to_wide, CellSelection, ComposeFrame, GlyphRenderMode, HudLayerDraw,
-    RowSelection, SurfaceOverlay, WindowContent, WindowDraw,
+    RowSelection, SurfaceOverlay, WindowContent, WindowDraw, WorldEmptySlot,
 };
 #[cfg(feature = "wgpu")]
 pub use renderer::{

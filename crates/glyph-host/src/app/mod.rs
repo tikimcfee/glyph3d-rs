@@ -952,6 +952,7 @@ mod tests {
             clip: None,
             focused: true,
             urgent: false,
+            floating: false,
             kill_arm_progress: 0.0,
             opacity: 1.0,
             title_bar: None,

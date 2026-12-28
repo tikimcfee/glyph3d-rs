@@ -319,7 +319,9 @@ impl StageApp {
     }
 
     pub(in crate::app) fn minimap_model(&self, out: &glyph_wm::Output) -> MinimapModel {
-        let view_width = self.wm.layout_area(out.id).width.max(1.0);
+        let la = self.wm.layout_area(out.id);
+        let view_width = la.width.max(1.0);
+        let view_height = la.height.max(1.0);
         let workspaces: Vec<MinimapWorkspace> = out
             .workspaces
             .iter()
@@ -328,6 +330,9 @@ impl StageApp {
                 let mut windows = Vec::new();
                 let mut push_win = |wid: WindowId| {
                     if let Some(w) = self.wm.windows.get(&wid) {
+                        if !w.visible {
+                            return;
+                        }
                         windows.push(MinimapWindow {
                             window_id: wid.0,
                             rect: [
@@ -338,6 +343,7 @@ impl StageApp {
                             ],
                             focused: w.flags.focused,
                             urgent: w.flags.urgent,
+                            floating: w.flags.floating,
                         });
                     }
                 };
@@ -351,11 +357,17 @@ impl StageApp {
                     active: *ws_id == out.active_workspace,
                     view_offset: ws.view_offset,
                     view_width,
+                    view_height,
+                    grid_row: ws.grid_row,
+                    grid_col: ws.grid_col,
                     windows,
                 })
             })
             .collect();
-        MinimapModel { workspaces }
+        MinimapModel {
+            workspaces,
+            hovered_workspace: None,
+        }
     }
 
     /// Top-of-stack overlays on the active output:

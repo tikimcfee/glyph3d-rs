@@ -51,7 +51,7 @@ pub const MAX_PLUGIN_NAME_BYTES: usize = 128;
 
 /// Explicit wire schema version for `glyph_ui::plugin_wire` + `UiDrawList` payloads.
 /// Bump whenever any request/response struct field changes so old plugins fail at descriptor check.
-pub const UI_CHROME_WIRE_VERSION: u32 = 3;
+pub const UI_CHROME_WIRE_VERSION: u32 = 4;
 
 /// Canonical nominal identity of the `PLUGIN_KIND_UI_CHROME` contract.
 pub const UI_CHROME_NOMINAL_NAME: &str = "glyph_plugin_abi::ui_chrome";
@@ -59,7 +59,7 @@ pub const UI_CHROME_NOMINAL_NAME: &str = "glyph_plugin_abi::ui_chrome";
 /// Canonical versioned contract schema tag for `PLUGIN_KIND_UI_CHROME` (manually versioned
 /// alongside `glyph_ui::plugin_wire`).
 pub const UI_CHROME_SCHEMA_TAG: &str =
-    "glyph-ui-chrome:abi=2:wire=3:ops=title_bar=2,minimap=3,palette=4,perf_hud=5";
+    "glyph-ui-chrome:abi=2:wire=4:ops=title_bar=2,minimap=3,palette=4,perf_hud=5";
 
 /// Compile-time 128-bit BLAKE3 nominal + versioned contract digest for `PLUGIN_KIND_UI_CHROME`.
 pub const UI_CHROME_ABI_DIGEST: AbiDigest =

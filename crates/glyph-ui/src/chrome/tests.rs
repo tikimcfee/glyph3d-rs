@@ -72,6 +72,7 @@ fn title_bar_styling_and_tabbed_chips_hit_priority() {
         tabs: vec![],
         status_badge: None,
         leading_inset: 0.0,
+        ..TitleBarModel::default()
     };
     let dl = build_title_bar(&single, 520.0, &theme);
     assert_valid_draw_list(&dl);
@@ -139,6 +140,7 @@ fn title_bar_styling_and_tabbed_chips_hit_priority() {
         ],
         status_badge: None,
         leading_inset: 0.0,
+        ..TitleBarModel::default()
     };
     let dl_tabs = build_title_bar(&tabbed, 640.0, &theme);
     assert_valid_draw_list(&dl_tabs);
@@ -184,6 +186,7 @@ fn title_bar_status_badge_renders_cleanly_without_overlap_and_preserves_close_hi
         tabs: vec![],
         status_badge: Some(("RUN".into(), accent)),
         leading_inset: 0.0,
+        ..TitleBarModel::default()
     };
     let dl = build_title_bar(&model, 520.0, &theme);
     assert_valid_draw_list(&dl);
@@ -230,6 +233,7 @@ fn title_bar_status_badge_renders_cleanly_without_overlap_and_preserves_close_hi
         ],
         status_badge: Some(("WAIT".into(), wait_accent)),
         leading_inset: 0.0,
+        ..TitleBarModel::default()
     };
     for width in [640.0, 120.0] {
         let dl_tabs = build_title_bar(&tabbed, width, &theme);
@@ -279,6 +283,7 @@ fn title_bar_status_badge_omitted_on_narrow_width_and_empty_label() {
         tabs: vec![],
         status_badge: None,
         leading_inset: 0.0,
+        ..TitleBarModel::default()
     };
     let with_badge = TitleBarModel {
         status_badge: Some(("RUN".into(), accent)),
@@ -321,27 +326,34 @@ fn minimap_scales_viewport_outline_and_windows_proportionally() {
             active: true,
             view_offset: 1000.0,
             view_width: 1000.0,
+            view_height: 1000.0,
+            grid_row: 0,
+            grid_col: 0,
             windows: vec![
                 MinimapWindow {
                     window_id: 101,
                     rect: [0.0, 0.0, 1000.0, 1000.0],
                     focused: false,
                     urgent: false,
+                    floating: false,
                 },
                 MinimapWindow {
                     window_id: 102,
                     rect: [1000.0, 0.0, 1000.0, 1000.0],
                     focused: true,
                     urgent: false,
+                    floating: false,
                 },
                 MinimapWindow {
                     window_id: 103,
                     rect: [2000.0, 0.0, 2000.0, 1000.0],
                     focused: false,
                     urgent: true,
+                    floating: false,
                 },
             ],
         }],
+        hovered_workspace: None,
     };
 
     let dl = build_minimap(&model, (320.0, 96.0), &theme);
@@ -527,6 +539,7 @@ fn tiny_and_degenerate_viewports_never_emit_nan_or_negative_rects() {
         tabs: vec![(1, "A".into(), true), (2, "B".into(), false)],
         status_badge: None,
         leading_inset: 0.0,
+        ..TitleBarModel::default()
     };
     let minimap = MinimapModel {
         workspaces: vec![MinimapWorkspace {
@@ -535,13 +548,18 @@ fn tiny_and_degenerate_viewports_never_emit_nan_or_negative_rects() {
             active: true,
             view_offset: 0.0,
             view_width: 1000.0,
+            view_height: 600.0,
+            grid_row: 0,
+            grid_col: 0,
             windows: vec![MinimapWindow {
                 window_id: 1,
                 rect: [0.0, 0.0, 500.0, 500.0],
                 focused: true,
                 urgent: false,
+                floating: false,
             }],
         }],
+        hovered_workspace: None,
     };
     let palette = PaletteModel {
         query: "q".into(),
@@ -742,6 +760,7 @@ fn chrome_models_and_layout_types_round_trip_through_json() {
             name: "w".into(),
             ..MinimapWorkspace::default()
         }],
+        ..MinimapModel::default()
     });
     round_trip(&PaletteModel {
         query: "q".into(),
@@ -961,6 +980,7 @@ fn title_bar_leading_inset_shifts_content_and_excludes_inset_from_drag_bar() {
         tabs: vec![],
         status_badge: None,
         leading_inset: 0.0,
+        ..TitleBarModel::default()
     };
     let shifted = TitleBarModel {
         leading_inset: 72.0,

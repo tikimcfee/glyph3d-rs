@@ -164,6 +164,27 @@ pub struct SurfaceOverlay {
     pub z_order: i32,
 }
 
+/// One world-space empty-slot visual cue rendered where a new content pane will land
+/// (visible across Flat, Overview, and 3D views).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorldEmptySlot {
+    pub workspace_id: u64,
+    /// World-space top-left origin `(x, y, z)` (`+X` right, `+Y` up) of the slot's landing rect.
+    pub origin: glam::Vec3,
+    /// Logical `(width, height)` of the landing rect where a newly spawned pane appears.
+    pub size: (f32, f32),
+    /// Short cell coordinate or name tag (e.g. `"1.2"` or `"2"`).
+    pub label: String,
+    /// True when this slot belongs to the output's active workspace.
+    pub active: bool,
+    /// True when the pointer hovers this slot (e.g. in Overview).
+    pub hovered: bool,
+    /// True when rendered in an overview or 3D zoomed-out view (elevates corner tag legibility).
+    pub zoomed_out: bool,
+    /// Animated opacity multiplier in `0.0..=1.0`.
+    pub opacity: f32,
+}
+
 /// One window slab submitted to the 3D compositor.
 pub struct WindowDraw<'a> {
     pub id: WindowId,
@@ -172,6 +193,8 @@ pub struct WindowDraw<'a> {
     pub clip: Option<ClipBox>,
     pub focused: bool,
     pub urgent: bool,
+    /// True when this window floats above the tiled plane (eligible for elevated SDF drop shadow).
+    pub floating: bool,
     /// Remaining fraction of the permanent-kill confirmation window in `0.0..=1.0`
     /// (`0.0` = unarmed / strictly output-neutral; `1.0` = freshly armed, depleting toward `0.0`).
     pub kill_arm_progress: f32,

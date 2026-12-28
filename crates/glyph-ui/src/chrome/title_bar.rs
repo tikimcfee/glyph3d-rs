@@ -25,6 +25,13 @@ pub struct TitleBarModel {
     /// native macOS window traffic lights when the dock is collapsed or on the right.
     #[serde(default)]
     pub leading_inset: f32,
+    /// True while this window is floating above the tiled strip.
+    #[serde(default)]
+    pub floating: bool,
+    /// True when a floating window is parked on a single workspace instead of following the
+    /// active viewport as a visitor.
+    #[serde(default)]
+    pub float_pinned: bool,
 }
 
 /// Precomputed horizontal row geometry for a single titlebar frame.

@@ -83,6 +83,10 @@ pub struct WindowStateFlags {
     pub maximized: bool,
     pub fullscreen: bool,
     pub floating: bool,
+    /// When `floating` is true: `false` = visitor (follows the active viewport across workspaces),
+    /// `true` = parked on its owning workspace.
+    #[serde(default)]
+    pub float_pinned: bool,
     pub urgent: bool,
     pub resizing: bool,
 }

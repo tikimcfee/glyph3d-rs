@@ -705,6 +705,7 @@ pub fn window_fixtures() -> Vec<WindowFixture> {
                 ],
                 status_badge: None,
                 leading_inset: 0.0,
+                ..TitleBarModel::default()
             },
             body: body(&[
                 "$ cargo nextest run -p glyph-ui",
@@ -728,6 +729,7 @@ pub fn window_fixtures() -> Vec<WindowFixture> {
                 ],
                 status_badge: Some(("WAIT".to_owned(), PILL_WAIT)),
                 leading_inset: 0.0,
+                ..TitleBarModel::default()
             },
             body: body(&[
                 "birch: the migration touches 14 files.",
@@ -744,6 +746,7 @@ pub fn window_fixtures() -> Vec<WindowFixture> {
                 tabs: Vec::new(),
                 status_badge: Some(("RUN".to_owned(), PILL_RUN)),
                 leading_inset: 0.0,
+                ..TitleBarModel::default()
             },
             body: body(&[
                 "atlas: reading services/api-gateway/src/retry.rs",

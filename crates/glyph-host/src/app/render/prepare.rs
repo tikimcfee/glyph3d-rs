@@ -26,6 +26,8 @@ struct TitleBarCacheKey {
     app_id: String,
     focused: bool,
     urgent: bool,
+    floating: bool,
+    float_pinned: bool,
     width_bits: u32,
     leading_inset_bits: u32,
     tabs: Vec<(u64, String, bool)>,
@@ -48,6 +50,7 @@ pub(in crate::app) struct PreparedWindow {
     pub(in crate::app) clip: Option<glyph_wm::ClipBox>,
     pub(in crate::app) focused: bool,
     pub(in crate::app) urgent: bool,
+    pub(in crate::app) floating: bool,
     pub(in crate::app) kill_arm_progress: f32,
     pub(in crate::app) fullscreen: bool,
     pub(in crate::app) opacity: f32,
@@ -129,6 +132,8 @@ struct TitleBarLookup {
     surface: SurfaceId,
     focused: bool,
     urgent: bool,
+    floating: bool,
+    float_pinned: bool,
     width: f32,
     leading_inset: f32,
 }
@@ -275,7 +280,15 @@ impl StageApp {
         let mut fleet_view: Option<crate::fleet_bridge::FleetView> = None;
         let mut prepared = Vec::with_capacity(win_ids.len());
         for win_id in win_ids {
-            let (win_surface, win_focused, win_urgent, win_fullscreen, anim) = {
+            let (
+                win_surface,
+                win_focused,
+                win_urgent,
+                win_floating,
+                win_float_pinned,
+                win_fullscreen,
+                anim,
+            ) = {
                 let Some(win) = self.wm.windows.get(&win_id) else {
                     continue;
                 };
@@ -286,6 +299,8 @@ impl StageApp {
                     win.surface,
                     win.flags.focused,
                     win.flags.urgent,
+                    win.flags.floating,
+                    win.flags.float_pinned,
                     win.flags.fullscreen,
                     self.animator.visual_window(win),
                 )
@@ -297,6 +312,8 @@ impl StageApp {
                     surface: win_surface,
                     focused: win_focused,
                     urgent: win_urgent,
+                    floating: win_floating,
+                    float_pinned: win_float_pinned,
                     width: anim.bounds.width,
                     leading_inset,
                 },
@@ -326,6 +343,7 @@ impl StageApp {
                 clip: anim.clip,
                 focused: win_focused,
                 urgent: win_urgent,
+                floating: win_floating,
                 kill_arm_progress,
                 fullscreen: win_fullscreen,
                 opacity: anim.opacity,
@@ -352,6 +370,8 @@ impl StageApp {
             surface: win_surface,
             focused: win_focused,
             urgent: win_urgent,
+            floating: win_floating,
+            float_pinned: win_float_pinned,
             width,
             leading_inset,
         } = lookup;
@@ -380,6 +400,8 @@ impl StageApp {
             (k.surface_id == win_surface.0
                 && k.focused == win_focused
                 && k.urgent == win_urgent
+                && k.floating == win_floating
+                && k.float_pinned == win_float_pinned
                 && k.width_bits == width_bits
                 && k.leading_inset_bits == leading_inset_bits
                 && k.fleet_gen == ctx.fleet_gen
@@ -414,6 +436,8 @@ impl StageApp {
             tabs: tabs.clone(),
             status_badge,
             leading_inset,
+            floating: win_floating,
+            float_pinned: win_float_pinned,
         };
         let dl = Arc::new(self.ui_plugins.build_title_bar(
             &title_model,
@@ -426,6 +450,8 @@ impl StageApp {
             app_id: title_model.app_id,
             focused: win_focused,
             urgent: win_urgent,
+            floating: win_floating,
+            float_pinned: win_float_pinned,
             width_bits,
             leading_inset_bits,
             tabs,
@@ -580,6 +606,7 @@ impl StageApp {
                     clip: pw.clip,
                     focused: pw.focused,
                     urgent: pw.urgent,
+                    floating: pw.floating,
                     kill_arm_progress: pw.kill_arm_progress,
                     opacity: pw.opacity,
                     title_bar: (!pw.fullscreen).then_some(pw.title_bar.as_ref()),

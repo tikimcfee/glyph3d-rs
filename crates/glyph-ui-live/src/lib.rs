@@ -157,6 +157,7 @@ mod tests {
             tabs: vec![(7, "build".into(), true), (8, "test".into(), false)],
             status_badge: Some(("2".into(), [0.9, 0.4, 0.1, 1.0])),
             leading_inset: 0.0,
+            ..TitleBarModel::default()
         }
     }
 
@@ -168,13 +169,18 @@ mod tests {
                 active: true,
                 view_offset: 0.0,
                 view_width: 1600.0,
+                view_height: 900.0,
+                grid_row: 0,
+                grid_col: 0,
                 windows: vec![MinimapWindow {
                     window_id: 7,
                     rect: [0.0, 0.0, 800.0, 600.0],
                     focused: true,
                     urgent: false,
+                    floating: false,
                 }],
             }],
+            hovered_workspace: None,
         }
     }
 

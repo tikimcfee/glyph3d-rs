@@ -56,6 +56,10 @@ pub const DEFAULT_FONT_FAMILY: &str = "monaspace-neon";
 fn default_font_family() -> String {
     DEFAULT_FONT_FAMILY.to_owned()
 }
+
+const fn default_floating_shadow() -> bool {
+    true
+}
 /// Minimum allowed `compose.frame_latency` (`wgpu::SurfaceConfiguration::desired_maximum_frame_latency`).
 pub const MIN_FRAME_LATENCY: u32 = crate::screens::MIN_FRAME_LATENCY;
 /// Maximum allowed `compose.frame_latency`.
@@ -136,6 +140,12 @@ pub struct ComposeConfig {
     /// Primary bundled font family (`"monaspace-neon"`, `"monaspace-argon"`, or `"cousine"`).
     #[serde(default = "default_font_family")]
     pub font_family: String,
+    /// Subtle dimming scrim (`0.0..=0.5`) drawn over unfocused window panes (`0.0` = off).
+    #[serde(default)]
+    pub unfocused_dim: f32,
+    /// Whether floating window slabs render an elevated SDF drop shadow.
+    #[serde(default = "default_floating_shadow")]
+    pub floating_shadow: bool,
     /// Desired maximum swapchain frame latency passed to `wgpu::SurfaceConfiguration`
     /// (`1..=3`, defaulting to `glyph_config::settings().gpu.frame_latency()`, i.e. `2`).
     #[serde(deserialize_with = "deserialize_frame_latency")]
@@ -157,6 +167,8 @@ impl Default for ComposeConfig {
             text_softness: DEFAULT_TEXT_SOFTNESS,
             font_weight: DEFAULT_FONT_WEIGHT,
             font_family: default_font_family(),
+            unfocused_dim: 0.0,
+            floating_shadow: true,
             frame_latency: glyph_config::settings().gpu.frame_latency(),
         }
     }

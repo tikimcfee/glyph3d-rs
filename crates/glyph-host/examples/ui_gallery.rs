@@ -411,6 +411,7 @@ impl Renderer {
                         clip: Some(ClipBox::from_slab(transform, bounds)),
                         focused: window.focused,
                         urgent: window.urgent,
+                        floating: false,
                         kill_arm_progress: 0.0,
                         opacity: 1.0,
                         title_bar: Some(&layer.draw_list),

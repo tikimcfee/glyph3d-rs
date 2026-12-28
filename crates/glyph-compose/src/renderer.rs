@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::batch::{StageFont, StageFontMetrics, TextRenderConfig, DRAW_UNIFORM_SIZE};
 use crate::fonts::load_stage_font;
-use crate::frame::{ComposeFrame, GlyphRenderMode};
+use crate::frame::{ComposeFrame, GlyphRenderMode, WorldEmptySlot};
 
 mod atlas;
 mod debug;
@@ -321,6 +321,10 @@ pub struct StageCompositor {
     theme: ThemeTokens,
     floor_grid: bool,
     floor_grid_color: [f32; 4],
+    floor_grid_alpha: f32,
+    unfocused_dim: f32,
+    floating_shadow: bool,
+    world_empty_slots: Vec<WorldEmptySlot>,
     glyph_mode: GlyphRenderMode,
     text_config: TextRenderConfig,
     debug_overlay: DebugOverlayFlags,
@@ -491,6 +495,10 @@ impl StageCompositor {
             theme: ThemeTokens::default(),
             floor_grid: true,
             floor_grid_color: [0.28, 0.32, 0.40, 0.5],
+            floor_grid_alpha: 1.0,
+            unfocused_dim: 0.0,
+            floating_shadow: true,
+            world_empty_slots: Vec::new(),
             glyph_mode: GlyphRenderMode::default(),
             text_config,
             debug_overlay: DebugOverlayFlags::default(),
@@ -645,6 +653,58 @@ impl StageCompositor {
     #[must_use]
     pub const fn floor_grid_color(&self) -> [f32; 4] {
         self.floor_grid_color
+    }
+
+    /// Set the smooth opacity multiplier (`0.0..=1.0`) for the 3D floor grid during transitions.
+    pub fn set_floor_grid_alpha(&mut self, alpha: f32) {
+        self.floor_grid_alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Current 3D floor grid opacity multiplier (`0.0..=1.0`).
+    #[must_use]
+    pub const fn floor_grid_alpha(&self) -> f32 {
+        self.floor_grid_alpha
+    }
+
+    /// Set subtle dimming scrim (`0.0..=0.5`) drawn over unfocused window panes (`0.0` = off).
+    pub fn set_unfocused_dim(&mut self, dim: f32) {
+        self.unfocused_dim = if dim.is_finite() {
+            dim.clamp(0.0, 0.5)
+        } else {
+            0.0
+        };
+    }
+
+    /// Current unfocused pane dimming scrim strength (`0.0..=0.5`).
+    #[must_use]
+    pub const fn unfocused_dim(&self) -> f32 {
+        self.unfocused_dim
+    }
+
+    /// Enable or disable elevated SDF drop shadows beneath floating window slabs.
+    pub fn set_floating_shadow(&mut self, on: bool) {
+        self.floating_shadow = on;
+    }
+
+    /// Whether elevated SDF drop shadows beneath floating window slabs are enabled.
+    #[must_use]
+    pub const fn floating_shadow(&self) -> bool {
+        self.floating_shadow
+    }
+
+    /// Replace the world-space empty-slot cues rendered during the world pass.
+    pub fn set_world_empty_slots(&mut self, slots: Vec<WorldEmptySlot>) {
+        self.world_empty_slots = slots;
+    }
+
+    /// World-space empty-slot cues currently staged for the world pass.
+    #[must_use]
+    pub fn world_empty_slots(&self) -> &[WorldEmptySlot] {
+        &self.world_empty_slots
     }
 
     /// Default [`GlyphRenderMode`] used when [`ComposeFrame::glyph_mode`] and

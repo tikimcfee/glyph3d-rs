@@ -9,16 +9,19 @@ use crate::draw::{
 use crate::layout::clean_non_neg;
 use crate::theme::ThemeTokens;
 
-/// One window entry inside a minimap workspace row.
+/// One window entry inside a minimap workspace cell.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MinimapWindow {
     pub window_id: u64,
     pub rect: [f32; 4],
     pub focused: bool,
     pub urgent: bool,
+    /// True when this window floats above the tiled plane.
+    #[serde(default)]
+    pub floating: bool,
 }
 
-/// One workspace row in the minimap HUD surface.
+/// One workspace cell in the minimap HUD surface.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MinimapWorkspace {
     pub workspace_id: u64,
@@ -26,6 +29,15 @@ pub struct MinimapWorkspace {
     pub active: bool,
     pub view_offset: f32,
     pub view_width: f32,
+    /// Viewport logical height (`0.0` falls back to 16:10 aspect from `view_width`).
+    #[serde(default)]
+    pub view_height: f32,
+    /// 0-based row index in `Output::workspace_grid`.
+    #[serde(default)]
+    pub grid_row: usize,
+    /// 0-based column index in `Output::workspace_grid[grid_row]`.
+    #[serde(default)]
+    pub grid_col: usize,
     pub windows: Vec<MinimapWindow>,
 }
 
@@ -33,6 +45,9 @@ pub struct MinimapWorkspace {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MinimapModel {
     pub workspaces: Vec<MinimapWorkspace>,
+    /// Optional hovered workspace id (`minimap:ws:<id>`) for hover highlight feedback.
+    #[serde(default)]
+    pub hovered_workspace: Option<u64>,
 }
 
 /// Affine world-to-track projection computed across a workspace's viewport and windows.

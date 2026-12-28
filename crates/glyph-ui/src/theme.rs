@@ -299,6 +299,25 @@ fn default_char_aspect() -> f32 {
     DEFAULT_UI_CHAR_ASPECT
 }
 
+/// Default focused pane outer border width in logical pixels.
+pub const DEFAULT_FOCUS_BORDER_WIDTH: f32 = 1.5;
+/// Default focused pane outer halo width in logical pixels (`0.0` disables the glow).
+pub const DEFAULT_FOCUS_GLOW_WIDTH: f32 = 2.75;
+/// Default focused pane outer halo alpha multiplier in `0.0..=1.0`.
+pub const DEFAULT_FOCUS_GLOW_ALPHA: f32 = 0.22;
+
+fn default_focus_border_width() -> f32 {
+    DEFAULT_FOCUS_BORDER_WIDTH
+}
+
+fn default_focus_glow_width() -> f32 {
+    DEFAULT_FOCUS_GLOW_WIDTH
+}
+
+fn default_focus_glow_alpha() -> f32 {
+    DEFAULT_FOCUS_GLOW_ALPHA
+}
+
 /// Complete theme token set used by all native `glyph-ui` surfaces.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ThemeTokens {
@@ -318,6 +337,15 @@ pub struct ThemeTokens {
     pub spacing: f32,
     pub titlebar_height: f32,
     pub border_width: f32,
+    /// Outer border width (logical px) drawn around the focused window pane (`0.0..=8.0`).
+    #[serde(default = "default_focus_border_width")]
+    pub focus_border_width: f32,
+    /// Soft outer halo width (logical px) drawn outside the focused pane border (`0.0..=12.0`).
+    #[serde(default = "default_focus_glow_width")]
+    pub focus_glow_width: f32,
+    /// Opacity multiplier (`0.0..=1.0`) for the focused pane outer halo.
+    #[serde(default = "default_focus_glow_alpha")]
+    pub focus_glow_alpha: f32,
     pub font_px: f32,
     /// Advance of one column of the font the chrome is drawn with, in em (`advance / font_px`,
     /// `StageFont::aspect`): what every builder estimates a text's width with. A fact of the
@@ -409,6 +437,9 @@ impl ThemeTokens {
             spacing: 8.0,
             titlebar_height: 24.0,
             border_width: 1.0,
+            focus_border_width: DEFAULT_FOCUS_BORDER_WIDTH,
+            focus_glow_width: DEFAULT_FOCUS_GLOW_WIDTH,
+            focus_glow_alpha: DEFAULT_FOCUS_GLOW_ALPHA,
             font_px: 13.0,
             char_aspect: DEFAULT_UI_CHAR_ASPECT,
         }
@@ -434,6 +465,9 @@ impl ThemeTokens {
             spacing: 8.0,
             titlebar_height: 26.0,
             border_width: 2.0,
+            focus_border_width: 2.5,
+            focus_glow_width: 3.5,
+            focus_glow_alpha: 0.32,
             font_px: 13.5,
             char_aspect: DEFAULT_UI_CHAR_ASPECT,
         }
@@ -459,6 +493,9 @@ impl ThemeTokens {
             spacing: 8.0,
             titlebar_height: 24.0,
             border_width: 1.0,
+            focus_border_width: DEFAULT_FOCUS_BORDER_WIDTH,
+            focus_glow_width: DEFAULT_FOCUS_GLOW_WIDTH,
+            focus_glow_alpha: DEFAULT_FOCUS_GLOW_ALPHA,
             font_px: 13.0,
             char_aspect: DEFAULT_UI_CHAR_ASPECT,
         }

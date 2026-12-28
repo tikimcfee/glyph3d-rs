@@ -123,7 +123,14 @@ impl WmState {
                     self.after_change(ws, true);
                 }
             }
+            WmAction::ToggleFloatPin(_) => {}
             WmAction::MoveFloating { window, x, y } => self.move_floating(window, x, y),
+            WmAction::MoveFloatingToWorkspace {
+                window,
+                workspace: _,
+                x,
+                y,
+            } => self.move_floating(window, x, y),
             WmAction::ResizeFloating {
                 window,
                 x,

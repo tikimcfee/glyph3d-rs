@@ -562,6 +562,7 @@ mod tests {
                         maximized: false,
                         fullscreen: false,
                         floating: false,
+                        float_pinned: false,
                         urgent: false,
                         resizing: true,
                     },

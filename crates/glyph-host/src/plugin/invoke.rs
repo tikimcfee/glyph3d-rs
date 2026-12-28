@@ -79,6 +79,7 @@ pub(super) fn smoke_test(backend: &dyn ByteSlicePlugin) -> Result<(), String> {
         tabs: vec![(1, "smoke tab".into(), true), (2, "other".into(), false)],
         status_badge: Some(("3".into(), [0.9, 0.5, 0.1, 1.0])),
         leading_inset: 0.0,
+        ..TitleBarModel::default()
     };
     let minimap = MinimapModel {
         workspaces: vec![MinimapWorkspace {
@@ -87,13 +88,18 @@ pub(super) fn smoke_test(backend: &dyn ByteSlicePlugin) -> Result<(), String> {
             active: true,
             view_offset: 0.0,
             view_width: 1280.0,
+            view_height: 800.0,
+            grid_row: 0,
+            grid_col: 0,
             windows: vec![MinimapWindow {
                 window_id: 1,
                 rect: [0.0, 0.0, 640.0, 480.0],
                 focused: true,
                 urgent: false,
+                floating: false,
             }],
         }],
+        hovered_workspace: None,
     };
     let perf = PerfHudModel {
         fps: 60.0,

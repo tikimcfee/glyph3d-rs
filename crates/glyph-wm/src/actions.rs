@@ -94,8 +94,19 @@ pub enum WmAction {
     ToggleTabbed,
     ToggleFullscreen,
     ToggleFloating,
+    /// Toggle whether a floating window is parked on its current workspace (`float_pinned = true`)
+    /// or rides along as a visitor across viewports (`float_pinned = false`).
+    ToggleFloatPin(WindowId),
     MoveFloating {
         window: WindowId,
+        x: f32,
+        y: f32,
+    },
+    /// Move floating `window` to output-local `(x, y)` on `workspace` (e.g. dragging across
+    /// viewports in Overview or 3D).
+    MoveFloatingToWorkspace {
+        window: WindowId,
+        workspace: WorkspaceId,
         x: f32,
         y: f32,
     },
@@ -184,6 +195,13 @@ pub enum WmEffect {
     WorkingAreaChanged {
         output: OutputId,
         working_area: Rect2D,
+    },
+    /// Existing workspace `world_origin` coordinates on `output` shifted uniformly by `delta`
+    /// (`[dx, dy, dz]`) after prepending a column or row at index 0; hosts apply the same delta
+    /// to live camera targets and animator poses so stationary panes never jump visually.
+    WorldOriginShift {
+        output: OutputId,
+        delta: [f32; 3],
     },
     Damage {
         output: OutputId,

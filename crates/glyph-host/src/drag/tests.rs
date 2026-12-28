@@ -125,6 +125,7 @@ fn titlebar_close_and_tab_buttons_are_not_consumed_by_drag() {
             tabs: vec![],
             status_badge: None,
             leading_inset: 0.0,
+            ..TitleBarModel::default()
         },
         w1_bounds.width,
         &theme,
@@ -1051,6 +1052,7 @@ fn titlebar_leading_inset_zone_suppresses_grab_cursor_and_drag_capture() {
             tabs: vec![],
             status_badge: None,
             leading_inset,
+            ..TitleBarModel::default()
         },
         w1_bounds.width,
         &theme,

@@ -550,8 +550,9 @@ fn pointer_router_hits_hud_first_and_emits_pointer_leave_on_transition() {
                 active: true,
                 view_offset: 0.0,
                 view_width: viewport.0,
-                windows: Vec::new(),
+                ..MinimapWorkspace::default()
             }],
+            ..MinimapModel::default()
         },
         (viewport.0, 28.0),
         &theme,
