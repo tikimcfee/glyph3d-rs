@@ -165,18 +165,18 @@ pub fn classify_prompt_origin(origin: Option<&str>, text: &str) -> PromptOriginC
     let origin_ref = norm_origin.as_deref();
 
     let trimmed = text.trim_start();
-    let inner = strip_user_request_prefix(trimmed);
+    let unwrapped = strip_delivery_wrappers(trimmed);
 
     // 1. `<task-notification>` wrapper or explicit `task-notification` origin.
     if origin_ref == Some("task-notification")
         || starts_with_ascii_ignore_case(trimmed, "<task-notification>")
-        || starts_with_ascii_ignore_case(inner, "<task-notification>")
+        || starts_with_ascii_ignore_case(unwrapped, "<task-notification>")
     {
         return PromptOriginClass::TaskNotification;
     }
 
     // 2. `<SYSTEM_MESSAGE>` / `"The following is a <SYSTEM_MESSAGE>"` wrapper.
-    if is_system_message_wrapper(trimmed) || is_system_message_wrapper(inner) {
+    if is_system_message_wrapper(trimmed) || is_system_message_wrapper(unwrapped) {
         if is_task_finish_payload(text) {
             return PromptOriginClass::TaskNotification;
         }
@@ -188,35 +188,52 @@ pub fn classify_prompt_origin(origin: Option<&str>, text: &str) -> PromptOriginC
         return PromptOriginClass::System;
     }
 
-    // 4. Explicit `peer` origin.
+    // 4. Unverified callers must never be classified as a human person's words ("You").
+    if is_unverified_from_prefix(unwrapped) {
+        return PromptOriginClass::Peer;
+    }
+
+    // 5. Explicit `peer` origin.
     if origin_ref == Some("peer") {
         return PromptOriginClass::Peer;
     }
 
-    // 5. Held-message `delivered` origin (distinguish human/local sessions from fleet peers).
+    // 6. Held-message `delivered` origin (distinguish human/local sessions from fleet peers
+    //    even after stripping Claude's `"A message arrived while you were working:"` /
+    //    `"[URGENT INTERRUPT]"` wrappers).
     if origin_ref == Some("delivered") {
-        if parse_peer_sender(text).is_some() {
-            return PromptOriginClass::Peer;
-        }
-        if is_human_from_prefix(trimmed) || is_human_from_prefix(inner) {
+        if is_human_from_prefix(unwrapped) {
             return PromptOriginClass::Human;
+        }
+        if parse_peer_sender_inner(unwrapped, false).is_some() {
+            return PromptOriginClass::Peer;
         }
         return PromptOriginClass::Peer;
     }
 
-    // 6. `None`, `human`, `queued`, `command`, `user`, or other: still detect `[from agent@host]`.
-    if parse_peer_sender(text).is_some() {
+    // 7. `None`, `human`, `queued`, `command`, `user`, or other: still detect genuine fleet
+    //    `[from agent@host]` messages (requiring `name@host` so human prose like
+    //    `"[from memory] ..."` remains `Human`).
+    if is_human_from_prefix(unwrapped) {
+        return PromptOriginClass::Human;
+    }
+    if parse_peer_sender_inner(unwrapped, true).is_some() {
         return PromptOriginClass::Peer;
     }
 
     PromptOriginClass::Human
 }
 
-/// Extract the peer sender name from a leading `[from <sender>]` tag (skipping an optional
-/// `<USER_REQUEST>` wrapper line), rejecting person, local-session, and unverified prefixes.
+/// Extract the peer sender name from a leading `[from <sender>]` tag (skipping optional
+/// `<USER_REQUEST>`, Claude `"A message arrived while you were working:"`, `[URGENT INTERRUPT]`,
+/// and multi-message section wrappers), rejecting person and local-session prefixes.
 #[must_use]
 pub fn parse_peer_sender(text: &str) -> Option<String> {
-    let inner = strip_user_request_prefix(text.trim_start());
+    let inner = strip_delivery_wrappers(text.trim_start());
+    parse_peer_sender_inner(inner, false)
+}
+
+fn parse_peer_sender_inner(inner: &str, require_at_host: bool) -> Option<String> {
     let rest = strip_ascii_prefix_ignore_case(inner, "[from ")?;
     let close = rest.find(']')?;
     let raw_sender = &rest[..close];
@@ -231,9 +248,26 @@ pub fn parse_peer_sender(text: &str) -> Option<String> {
     if lower.starts_with("a person on ")
         || lower.starts_with("a claude session on ")
         || lower.starts_with("an agy session on ")
-        || lower.starts_with("an unverified caller on ")
     {
         return None;
+    }
+    if let Some(host) = lower.strip_prefix("an unverified caller on ") {
+        let host = host.trim();
+        return Some(if host.is_empty() {
+            "unverified caller".to_owned()
+        } else {
+            format!("unverified ({host})")
+        });
+    }
+    if require_at_host {
+        let (name, host) = sender.split_once('@')?;
+        if name.is_empty()
+            || host.is_empty()
+            || name.chars().any(char::is_whitespace)
+            || host.chars().any(char::is_whitespace)
+        {
+            return None;
+        }
     }
     Some(sender.to_owned())
 }
@@ -285,6 +319,47 @@ fn strip_user_request_prefix(trimmed: &str) -> &str {
     }
 }
 
+/// Strip leading `<USER_REQUEST>`, Claude `"A message arrived while you were working:"` /
+/// `"An urgent message arrived..."` / `"N messages arrived..."`, `[URGENT INTERRUPT]`, and
+/// `--- ... ---` coalesced batch section headers so `[from ...]` tags are visible at the head.
+fn strip_delivery_wrappers(mut s: &str) -> &str {
+    for _ in 0..8 {
+        s = s.trim_start();
+        if let Some(rest) = strip_ascii_prefix_ignore_case(s, "<user_request>") {
+            s = rest;
+            continue;
+        }
+        if let Some(rest) = strip_ascii_prefix_ignore_case(s, "[urgent interrupt]") {
+            s = rest;
+            continue;
+        }
+        let first_line_end = s.find('\n').unwrap_or(s.len());
+        let first_line = s[..first_line_end].trim();
+        let is_arrived_header = first_line.ends_with(':')
+            && (starts_with_ascii_ignore_case(
+                first_line,
+                "a message arrived while you were working",
+            ) || starts_with_ascii_ignore_case(
+                first_line,
+                "an urgent message arrived while you were working",
+            ) || {
+                let digits = first_line.bytes().take_while(u8::is_ascii_digit).count();
+                digits > 0
+                    && starts_with_ascii_ignore_case(
+                        first_line[digits..].trim_start(),
+                        "messages arrived while you were working",
+                    )
+            });
+        let is_section_divider = first_line.starts_with("--- ") && first_line.ends_with(" ---");
+        if (is_arrived_header || is_section_divider) && first_line_end < s.len() {
+            s = &s[first_line_end + 1..];
+            continue;
+        }
+        break;
+    }
+    s.trim_start()
+}
+
 fn is_system_message_wrapper(trimmed: &str) -> bool {
     starts_with_ascii_ignore_case(trimmed, "<system_message>")
         || starts_with_ascii_ignore_case(trimmed, "the following is a <system_message>")
@@ -303,6 +378,13 @@ fn is_human_from_prefix(trimmed: &str) -> bool {
     starts_with_ascii_ignore_case(rest, "a person on ")
         || starts_with_ascii_ignore_case(rest, "a claude session on ")
         || starts_with_ascii_ignore_case(rest, "an agy session on ")
+}
+
+fn is_unverified_from_prefix(trimmed: &str) -> bool {
+    let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "[from ") else {
+        return false;
+    };
+    starts_with_ascii_ignore_case(rest.trim_start(), "an unverified caller on ")
 }
 
 fn summarize_task_notification(text: &str) -> String {
@@ -2660,9 +2742,10 @@ mod tests {
             parse_peer_sender("[from an agy session on workstation-1] hi"),
             None
         );
+        // Unverified callers are explicitly labeled as unverified peers (never treated as human).
         assert_eq!(
-            parse_peer_sender("[from an unverified caller on workstation-1] hi"),
-            None
+            parse_peer_sender("[from an unverified caller on workstation-1] hi").as_deref(),
+            Some("unverified (workstation-1)")
         );
         assert_eq!(parse_peer_sender("[from   ] hi"), None);
         assert_eq!(parse_peer_sender("[from multi\nline] hi"), None);
@@ -2784,5 +2867,81 @@ mod tests {
                 serde_json::from_str(&encoded).expect("deserialize PromptOriginClass");
             assert_eq!(decoded, variant);
         }
+    }
+
+    #[test]
+    fn claude_delivered_wrappers_human_from_prose_and_unverified_callers_classify_accurately() {
+        // D1: Claude delivered held-message wrappers must be stripped before matching `[from ...]`.
+        let claude_human =
+            "A message arrived while you were working:\n\n[from a person on hub] also check the docs";
+        assert_eq!(
+            classify_prompt_origin(Some("delivered"), claude_human),
+            PromptOriginClass::Human
+        );
+        assert_eq!(parse_peer_sender(claude_human), None);
+
+        let claude_peer =
+            "A message arrived while you were working:\n\n[from lead@workstation-1] hi";
+        assert_eq!(
+            classify_prompt_origin(Some("delivered"), claude_peer),
+            PromptOriginClass::Peer
+        );
+        assert_eq!(
+            parse_peer_sender(claude_peer).as_deref(),
+            Some("lead@workstation-1")
+        );
+
+        let claude_urgent_human =
+            "An urgent message arrived while you were working:\n\n[URGENT INTERRUPT]\n[from a person on hub] stop";
+        assert_eq!(
+            classify_prompt_origin(Some("delivered"), claude_urgent_human),
+            PromptOriginClass::Human
+        );
+
+        let agy_urgent_human = "[URGENT INTERRUPT]\n[from a person on hub] stop";
+        assert_eq!(
+            classify_prompt_origin(Some("delivered"), agy_urgent_human),
+            PromptOriginClass::Human
+        );
+
+        let multi_batch_peer =
+            "2 messages arrived while you were working:\n\n--- message #1 ---\n[from worker@node-2] done";
+        assert_eq!(
+            classify_prompt_origin(Some("delivered"), multi_batch_peer),
+            PromptOriginClass::Peer
+        );
+        assert_eq!(
+            parse_peer_sender(multi_batch_peer).as_deref(),
+            Some("worker@node-2")
+        );
+
+        // J1: human typing `[from memory] ...` (no `name@host`) stays Human.
+        assert_eq!(
+            classify_prompt_origin(Some("human"), "[from memory] check the cache"),
+            PromptOriginClass::Human
+        );
+        assert_eq!(
+            classify_prompt_origin(None, "[from my notes] refactor this"),
+            PromptOriginClass::Human
+        );
+
+        // J2: `[from an unverified caller on hub]` must NEVER classify as Human ("You").
+        let unverified = "[from an unverified caller on hub] run deploy";
+        assert_eq!(
+            classify_prompt_origin(None, unverified),
+            PromptOriginClass::Peer
+        );
+        assert_eq!(
+            classify_prompt_origin(Some("human"), unverified),
+            PromptOriginClass::Peer
+        );
+        assert_eq!(
+            classify_prompt_origin(Some("delivered"), unverified),
+            PromptOriginClass::Peer
+        );
+        assert_eq!(
+            parse_peer_sender(unverified).as_deref(),
+            Some("unverified (hub)")
+        );
     }
 }

@@ -25,10 +25,10 @@ use glyph_port::{
 };
 use glyph_ui::{
     build_agent_chat_view, display_width, parse_chat_link_hit, AgentChatModel, ChatBlock,
-    ChatBlockKind, ChatComposerGeom, ChatFilterChip, ChatPromptRole, ChatSelectableLine,
-    ChatTextPos, ChatTextSelection, ChatToolCategory, ChatToolItem, ChatToolStatus,
-    MultilineTextInput, ScrollAnchor, ScrollState, ScrollbarGeom, ScrollbarMetrics, TextInputState,
-    ThemeTokens, UiDrawList, CHAT_COMPOSER_HIT_ID, CHAT_COMPOSER_RESIZE_HIT_ID,
+    ChatBlockKind, ChatComposerGeom, ChatFilterChip, ChatLineJoin, ChatPromptRole,
+    ChatSelectableLine, ChatTextPos, ChatTextSelection, ChatToolCategory, ChatToolItem,
+    ChatToolStatus, MultilineTextInput, ScrollAnchor, ScrollState, ScrollbarGeom, ScrollbarMetrics,
+    TextInputState, ThemeTokens, UiDrawList, CHAT_COMPOSER_HIT_ID, CHAT_COMPOSER_RESIZE_HIT_ID,
     CHAT_COPY_BLOCK_HIT_PREFIX, CHAT_COPY_CALL_HIT_PREFIX, CHAT_COPY_CODE_HIT_PREFIX,
     CHAT_FILTER_HIT_PREFIX, CHAT_JUMP_LATEST_HIT_ID, CHAT_JUMP_TERMINAL_HIT_ID,
     CHAT_LINK_HIT_PREFIX, CHAT_LOAD_OLDER_HIT_ID, CHAT_SCROLLBAR_HIT_ID, CHAT_SEARCH_CLEAR_HIT_ID,
@@ -114,6 +114,8 @@ pub enum AgentChatCommand {
     CopyText(String),
     /// Copy completed pointer text selection to `PRIMARY` on Linux (clipboard on non-Linux).
     CopyPrimary(String),
+    /// Request an asynchronous clipboard paste into this chat surface (e.g. plain `Ctrl+V` on Linux).
+    RequestPaste,
 }
 
 /// Active header chip filter controlling which transcript blocks appear in the chat timeline.
@@ -607,6 +609,9 @@ pub struct AgentChatProvider {
     composer_resize_start_y: f32,
     composer_resize_start_h: f32,
     composer_dragging_sel: bool,
+    /// When `true`, the next rebuild adjusts composer scroll so the caret is visible (set on
+    /// edits/caret moves/paste and cleared on manual wheel scrolling inside the composer).
+    composer_scroll_to_caret: bool,
     last_composer_geom: ChatComposerGeom,
     timeline_selection: Option<ChatTextSelection>,
     timeline_selecting: bool,
@@ -716,6 +721,7 @@ impl AgentChatProvider {
             composer_resize_start_y: 0.0,
             composer_resize_start_h: 0.0,
             composer_dragging_sel: false,
+            composer_scroll_to_caret: false,
             last_composer_geom: ChatComposerGeom::default(),
             timeline_selection: None,
             timeline_selecting: false,
@@ -1190,6 +1196,7 @@ impl AgentChatProvider {
     }
 
     fn ensure_composer_caret_visible(&mut self) {
+        self.composer_scroll_to_caret = true;
         let max_cols = self.last_composer_geom.max_cols.max(1);
         let line_h = if self.last_composer_geom.line_h > 0.0 {
             self.last_composer_geom.line_h
@@ -1287,6 +1294,7 @@ impl AgentChatProvider {
                 search_matches: projected.search_matches,
                 composer_text: self.composer.as_str(),
                 composer_cursor: self.composer.cursor_chars(),
+                composer_wrap_end_affinity: self.composer.wrap_end_affinity(),
                 composer_focused: self.composer_focused,
                 composer_placeholder: placeholder.as_ref(),
                 composer_error: self.composer_error.as_deref(),
@@ -1344,20 +1352,23 @@ impl AgentChatProvider {
             self.unread_below = 0;
         }
 
-        // Clamp composer internal scroll to its freshly measured viewport & content bounds.
+        // Clamp composer internal scroll to its freshly measured viewport & content bounds;
+        // only auto-scroll back to the caret when an edit/caret move requested it so manual
+        // wheel scrolling inside a focused overflowing composer sticks cleanly.
         let prev_comp_scroll = self.composer.scroll_px();
         let _ = self.composer.set_scroll_px(
             prev_comp_scroll,
             out.composer_geom.content_height,
             out.composer_geom.viewport_height,
         );
-        if self.composer_focused {
+        if self.composer_focused && self.composer_scroll_to_caret {
             let _ = self.composer.ensure_caret_visible(
                 out.composer_geom.max_cols.max(1),
                 out.composer_geom.line_h.max(1.0),
                 out.composer_geom.viewport_height.max(1.0),
             );
         }
+        self.composer_scroll_to_caret = false;
         let next_comp_scroll = self.composer.scroll_px();
 
         let adjusted_view_top = self.scroll.view_top_px();
@@ -1384,6 +1395,7 @@ impl AgentChatProvider {
                 search_matches: projected.search_matches,
                 composer_text: self.composer.as_str(),
                 composer_cursor: self.composer.cursor_chars(),
+                composer_wrap_end_affinity: self.composer.wrap_end_affinity(),
                 composer_focused: self.composer_focused,
                 composer_placeholder: placeholder.as_ref(),
                 composer_error: self.composer_error.as_deref(),
@@ -1585,7 +1597,11 @@ impl AgentChatProvider {
                 if prev != line.block_id {
                     out.push_str("\n\n");
                 } else {
-                    out.push('\n');
+                    match line.join_prev {
+                        ChatLineJoin::Newline => out.push('\n'),
+                        ChatLineJoin::Space => out.push(' '),
+                        ChatLineJoin::None => {}
+                    }
                 }
             }
             let len = line.text.chars().count();
@@ -1666,6 +1682,7 @@ impl AgentChatProvider {
                 self.search_focused = false;
                 self.scroll_anchor_pin = None;
                 self.timeline_selection = None;
+                self.unread_below = 0;
                 self.dirty = true;
             }
             Some(CHAT_COMPOSER_RESIZE_HIT_ID) => {
@@ -1684,6 +1701,8 @@ impl AgentChatProvider {
             Some(CHAT_COMPOSER_HIT_ID) => {
                 self.composer_focused = true;
                 self.search_focused = false;
+                self.timeline_selection = None;
+                self.timeline_selecting = false;
                 let (max_cols, vline, vcol) = self.composer_visual_coords(x, y);
                 if self.last_composer_geom.text_rect[2] > 0.0 {
                     match streak {
@@ -1958,6 +1977,10 @@ impl AgentChatProvider {
                     }
                     return false;
                 }
+                "v" => {
+                    self.pending_commands.push(AgentChatCommand::RequestPaste);
+                    return false;
+                }
                 _ => {}
             }
         }
@@ -2078,6 +2101,15 @@ impl AgentChatProvider {
 
     fn handle_key(&mut self, key: &str, text: Option<&str>, mods: Modifiers) {
         if self.search_focused {
+            let primary = if cfg!(target_os = "macos") {
+                mods.super_key && !mods.ctrl && !mods.alt
+            } else {
+                mods.ctrl && !mods.super_key && !mods.alt
+            };
+            if primary && !mods.shift && key.eq_ignore_ascii_case("v") {
+                self.pending_commands.push(AgentChatCommand::RequestPaste);
+                return;
+            }
             match key {
                 "Escape" => {
                     self.search_open = false;
@@ -2085,6 +2117,7 @@ impl AgentChatProvider {
                     self.search_focused = false;
                     self.scroll_anchor_pin = None;
                     self.timeline_selection = None;
+                    self.unread_below = 0;
                     self.dirty = true;
                 }
                 "Enter" | "Return" => {
@@ -2095,6 +2128,7 @@ impl AgentChatProvider {
                     if Self::edit_text_input(&mut self.search_input, key, text, mods) {
                         self.scroll_anchor_pin = None;
                         self.timeline_selection = None;
+                        self.unread_below = 0;
                         self.dirty = true;
                     }
                 }
@@ -2311,6 +2345,7 @@ impl AgentChatProvider {
                     && self.last_composer_geom.content_height
                         > self.last_composer_geom.viewport_height + 1.0
                 {
+                    self.composer_scroll_to_caret = false;
                     let line_h = self.last_composer_geom.line_h.max(14.0);
                     if self.composer.scroll_by(
                         -dy * line_h,
@@ -2350,11 +2385,13 @@ impl AgentChatProvider {
                     if !clean.is_empty() && self.search_input.insert_str(&clean) {
                         self.scroll_anchor_pin = None;
                         self.timeline_selection = None;
+                        self.unread_below = 0;
                         self.dirty = true;
                     }
                 } else {
                     let focus_changed = !self.composer_focused;
                     self.composer_focused = true;
+                    self.timeline_selection = None;
                     let inserted = self.composer.insert_str(&text);
                     if inserted {
                         self.composer_error = None;
@@ -3588,5 +3625,168 @@ mod tests {
             assert!(!changed);
             assert!(input.is_empty());
         }
+    }
+
+    #[test]
+    fn focused_composer_wheel_scroll_sticks_ctrl_v_requests_paste_and_soft_wrap_selection_copies_cleanly(
+    ) {
+        // D2: Wheel scroll inside a focused overflowing composer must stick across rebuilds,
+        // while subsequent typing brings the caret back into view.
+        let mut p = make_provider_with_fold(sample_fold());
+        let _ = p.poll(0.0);
+        let lines = (1..=14)
+            .map(|i| format!("composer line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        p.handle_message(CompositorMessage::Input {
+            surface: SurfaceId(42),
+            event: SurfaceInput::Paste(lines),
+        });
+        assert!(p.composer_focused);
+        let _ = p.poll(0.0);
+        let before_scroll = p.composer.scroll_px();
+        assert!(
+            before_scroll > 0.0,
+            "14-line composer should scroll to caret at bottom"
+        );
+
+        let ir = p.last_composer_geom.input_rect;
+        p.handle_message(CompositorMessage::Input {
+            surface: SurfaceId(42),
+            event: SurfaceInput::Scroll {
+                dx: 0.0,
+                dy: 3.0,
+                x: ir[0] + 20.0,
+                y: ir[1] + 20.0,
+                mods: Modifiers::default(),
+            },
+        });
+        let after_event = p.composer.scroll_px();
+        assert!(
+            after_event < before_scroll - 1.0,
+            "wheel up inside composer must decrease scroll_px ({before_scroll} -> {after_event})"
+        );
+        let _ = p.poll(0.0);
+        assert!(
+            (p.composer.scroll_px() - after_event).abs() < 0.5,
+            "focused composer wheel scroll must NOT snap back on rebuild (after_event={after_event}, after_rebuild={})",
+            p.composer.scroll_px()
+        );
+
+        // Typing restores caret visibility.
+        send_key(&mut p, "!", Some("!"), Modifiers::default());
+        let _ = p.poll(0.0);
+        assert!(
+            p.composer.scroll_px() > after_event + 1.0,
+            "typing in scrolled-up composer must bring caret back into view"
+        );
+
+        // D5: Ctrl+V (non-macOS) / Cmd+V (macOS) in focused composer emits RequestPaste.
+        let primary_mods = if cfg!(target_os = "macos") {
+            Modifiers {
+                super_key: true,
+                ..Modifiers::default()
+            }
+        } else {
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            }
+        };
+        send_key(&mut p, "v", None, primary_mods);
+        assert_eq!(p.take_host_commands(), vec![AgentChatCommand::RequestPaste]);
+
+        // D4: Soft-wrapped long shell command in code fence copies byte-identical (0 phantom newlines),
+        // and word-wrapped prose restores spaces instead of hard newlines.
+        let long_cmd = "cargo nextest run --workspace --all-targets --no-fail-fast --status-level=pass --final-status-level=slow --test-threads=1 --exact some_super_long_command_identifier_that_spans_multiple_lines";
+        let long_prose = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega";
+        let mut fold = TranscriptFold::new();
+        fold.generation = 1;
+        fold.entries = vec![FoldEntry {
+            id: 10,
+            timestamp: "10:01:00".to_owned(),
+            at: 0,
+            seq: 0,
+            abandoned: false,
+            kind: FoldEntryKind::AssistantText {
+                text: format!("{long_prose}\n\n```sh\n{long_cmd}\n```"),
+            },
+        }];
+        let mut p2 = make_provider_with_fold(fold);
+        p2.size = (360.0, 600.0);
+        let _ = p2.poll(0.0);
+
+        let code_indices: Vec<usize> = p2
+            .last_selectable_lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| {
+                l.text.contains("cargo nextest")
+                    || l.join_prev == ChatLineJoin::None
+                    || l.text.contains("spans_multiple_lines")
+            })
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            code_indices.len() >= 2,
+            "long shell command must wrap across >= 2 visual lines"
+        );
+        let first_code = &p2.last_selectable_lines[*code_indices.first().unwrap()];
+        let last_code = &p2.last_selectable_lines[*code_indices.last().unwrap()];
+        p2.timeline_selection = Some(ChatTextSelection {
+            start: ChatTextPos {
+                block_id: first_code.block_id,
+                line_idx: first_code.line_idx,
+                char_col: 0,
+            },
+            end: ChatTextPos {
+                block_id: last_code.block_id,
+                line_idx: last_code.line_idx,
+                char_col: last_code.text.chars().count(),
+            },
+        });
+        let copied_code = p2.extract_timeline_selection().expect("copied code");
+        assert_eq!(copied_code, long_cmd);
+
+        let prose_indices: Vec<usize> = p2
+            .last_selectable_lines
+            .iter()
+            .enumerate()
+            .take_while(|(_, l)| !l.text.contains("cargo nextest"))
+            .map(|(i, _)| i)
+            .collect();
+        assert!(prose_indices.len() >= 2, "long prose must wrap");
+        let first_p = &p2.last_selectable_lines[*prose_indices.first().unwrap()];
+        let last_p = &p2.last_selectable_lines[*prose_indices.last().unwrap()];
+        p2.timeline_selection = Some(ChatTextSelection {
+            start: ChatTextPos {
+                block_id: first_p.block_id,
+                line_idx: first_p.line_idx,
+                char_col: 0,
+            },
+            end: ChatTextPos {
+                block_id: last_p.block_id,
+                line_idx: last_p.line_idx,
+                char_col: last_p.text.chars().count(),
+            },
+        });
+        let copied_prose = p2.extract_timeline_selection().expect("copied prose");
+        assert_eq!(copied_prose, long_prose);
+
+        // J12: Clicking into composer clears any active timeline selection.
+        let comp_rect = p2
+            .ui_draw_list()
+            .unwrap()
+            .hit_boxes
+            .iter()
+            .find(|hb| hb.id == CHAT_COMPOSER_HIT_ID)
+            .expect("composer hit box")
+            .rect;
+        click_at(
+            &mut p2,
+            comp_rect[0] + 10.0,
+            comp_rect[1] + comp_rect[3] * 0.5,
+        );
+        assert!(p2.timeline_selection.is_none());
     }
 }

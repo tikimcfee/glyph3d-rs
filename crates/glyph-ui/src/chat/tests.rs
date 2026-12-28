@@ -188,6 +188,7 @@ fn sample_model<'a>(filters: &'a [ChatFilterChip], blocks: &'a [ChatBlock]) -> A
         search_matches: 0,
         composer_text: "looks good",
         composer_cursor: 5,
+        composer_wrap_end_affinity: false,
         composer_focused: true,
         composer_placeholder: "Message agent…",
         composer_error: None,
@@ -1172,5 +1173,85 @@ fn scrolled_selection_alignment_detail_only_tool_and_cjk_composer_wrapping() {
         (sel_rect.rect[1] - expected_screen_y).abs() < 0.5,
         "expected selection rect y={expected_screen_y}, got {}",
         sel_rect.rect[1]
+    );
+}
+
+#[test]
+fn composer_wrap_end_affinity_and_selectable_line_joins_preserve_soft_wraps() {
+    let theme = ThemeTokens::default();
+    let filters = sample_filters();
+
+    // D3: soft-wrapped composer caret at seam paints on line 0 when `composer_wrap_end_affinity` is true.
+    let mut editor = crate::MultilineTextInput::new();
+    let _ = editor.insert_str("alpha beta gamma delta epsilon zeta");
+    let probe = build_agent_chat_view(&sample_model(&filters, &[]), 220.0, 300.0, &theme);
+    let max_cols = probe.composer_geom.max_cols.max(1);
+    assert!(editor.wrap_lines(max_cols).len() >= 2);
+    let _ = editor.move_doc_start(false);
+    let _ = editor.move_line_end(max_cols, false);
+    assert!(editor.wrap_end_affinity());
+    let (ed_line, _) = editor.caret_visual_pos(max_cols);
+    assert_eq!(ed_line, 0, "End on first soft-wrapped line stays on line 0");
+
+    let mut m_end = sample_model(&filters, &[]);
+    m_end.composer_text = editor.as_str();
+    m_end.composer_cursor = editor.cursor_chars();
+    m_end.composer_wrap_end_affinity = editor.wrap_end_affinity();
+    m_end.composer_focused = true;
+    let out_end = build_agent_chat_view(&m_end, 220.0, 300.0, &theme);
+    let mut m_next = m_end.clone();
+    m_next.composer_wrap_end_affinity = false;
+    let out_next = build_agent_chat_view(&m_next, 220.0, 300.0, &theme);
+
+    let find_caret = |out: &AgentChatOutput| {
+        out.draw_list
+            .clips
+            .iter()
+            .flat_map(|c| c.rects.iter())
+            .find(|r| (r.rect[2] - 1.5).abs() < 0.1 && (r.z - 0.50).abs() < 1e-3)
+            .expect("painted composer caret rect")
+            .rect
+    };
+    let caret_end = find_caret(&out_end);
+    let caret_next = find_caret(&out_next);
+    assert!(
+        caret_next[1] >= caret_end[1] + out_end.composer_geom.line_h - 1.0,
+        "affinity=true must paint caret on line 0 (y={}), affinity=false on line 1 (y={})",
+        caret_end[1],
+        caret_next[1]
+    );
+    assert!(
+        caret_end[0] > caret_next[0] + out_end.composer_geom.char_advance * 3.0,
+        "affinity=true caret must be at end of line 0 (x={}) vs line 1 start (x={})",
+        caret_end[0],
+        caret_next[0]
+    );
+
+    // D4: wrapped code fence emits ChatLineJoin::None; word-wrapped prose emits ChatLineJoin::Space.
+    let long_cmd = "cargo test --workspace --all-targets -- --nocapture --test-threads=1 --exact some_very_long_command_flag_value_that_must_wrap_across_multiple_visual_lines_without_newlines";
+    let long_prose = "This is a deliberately long prose paragraph that wraps smoothly across multiple visual lines so copying it restores spaces instead of hard newlines.";
+    let blocks = vec![ChatBlock {
+        id: 1,
+        timestamp: "10:00".into(),
+        abandoned: false,
+        kind: ChatBlockKind::Assistant {
+            text: format!("{long_prose}\n\n```sh\n{long_cmd}\n```"),
+        },
+    }];
+    let m_join = sample_model(&filters, &blocks);
+    let out_join = build_agent_chat_view(&m_join, 360.0, 600.0, &theme);
+    assert!(
+        out_join
+            .selectable_lines
+            .iter()
+            .any(|l| l.join_prev == ChatLineJoin::Space),
+        "word-wrapped prose must emit ChatLineJoin::Space"
+    );
+    assert!(
+        out_join
+            .selectable_lines
+            .iter()
+            .any(|l| l.join_prev == ChatLineJoin::None),
+        "hard-wrapped code fence must emit ChatLineJoin::None"
     );
 }

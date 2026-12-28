@@ -1191,8 +1191,11 @@ impl<'a> ChatPainter<'a> {
 
                         if self.model.composer_focused {
                             let caret_chars = self.model.composer_cursor.min(total_chars);
-                            let (caret_line, caret_col) =
-                                composer_cursor_visual_pos(&composer.wrapped, caret_chars);
+                            let (caret_line, caret_col) = composer_cursor_visual_pos(
+                                &composer.wrapped,
+                                caret_chars,
+                                self.model.composer_wrap_end_affinity,
+                            );
                             let caret_line_y =
                                 g.text_rect[1] + caret_line as f32 * g.line_h - cscroll;
                             let caret_h = (g.font_px + 2.0).min(g.line_h.max(6.0));
@@ -1520,6 +1523,7 @@ impl<'a> ChatPainter<'a> {
                     full_body_h,
                     anim_body_h,
                     reveal,
+                    ..
                 },
             ) => {
                 self.paint_thinking_card(

@@ -559,6 +559,12 @@ impl StageApp {
                         self.write_stage_clipboard(text);
                     }
                 }
+                AgentChatCommand::RequestPaste => {
+                    self.queue_clipboard_paste(
+                        crate::app::PasteTarget::Surface(sid),
+                        crate::clipboard::ClipboardTarget::Clipboard,
+                    );
+                }
             }
         }
         self.screens.mark_redraw_all();

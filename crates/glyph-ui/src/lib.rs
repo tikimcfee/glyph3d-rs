@@ -33,7 +33,7 @@ pub mod theme;
 pub use audit::{audit_draw_list, AuditConfig, AuditKind, AuditWarning};
 pub use chat::{
     build_agent_chat_view, parse_chat_link_hit, AgentChatModel, AgentChatOutput, ChatBlock,
-    ChatBlockKind, ChatComposerGeom, ChatCopySnippet, ChatFilterChip, ChatPromptRole,
+    ChatBlockKind, ChatComposerGeom, ChatCopySnippet, ChatFilterChip, ChatLineJoin, ChatPromptRole,
     ChatSelectableLine, ChatTextPos, ChatTextSelection, ChatToolCategory, ChatToolItem,
     ChatToolStatus, CHAT_COMPOSER_HIT_ID, CHAT_COMPOSER_RESIZE_HIT_ID, CHAT_COPY_BLOCK_HIT_PREFIX,
     CHAT_COPY_CALL_HIT_PREFIX, CHAT_COPY_CODE_HIT_PREFIX, CHAT_FILTER_HIT_PREFIX,

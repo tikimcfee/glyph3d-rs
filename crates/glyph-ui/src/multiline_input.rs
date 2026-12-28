@@ -209,6 +209,14 @@ impl MultilineTextInput {
     // Soft-wrapping & visual coordinate mapping
     // -------------------------------------------------------------------------
 
+    /// Whether the caret is currently bound to the end of a soft-wrapped visual line (`End` /
+    /// click-past-end disambiguation at soft-wrap seams).
+    #[inline]
+    #[must_use]
+    pub const fn wrap_end_affinity(&self) -> bool {
+        self.wrap_end_affinity
+    }
+
     /// Split on `'\n'` and soft word-wrap each logical paragraph to `max_cols.max(1)` display
     /// columns without dropping or duplicating any character. Always returns at least one line.
     #[must_use]
@@ -238,31 +246,12 @@ impl MultilineTextInput {
     }
 
     fn caret_visual_pos_in(&self, lines: &[WrappedEditorLine]) -> (usize, usize) {
-        let cursor = self.cursor_chars();
-        let mut chosen_idx = lines.len().saturating_sub(1);
-
-        for (i, line) in lines.iter().enumerate() {
-            if cursor < line.start_char {
-                chosen_idx = i.saturating_sub(1);
-                break;
-            }
-            if cursor < line.end_char {
-                chosen_idx = i;
-                break;
-            }
-            if cursor == line.end_char {
-                let is_soft_seam =
-                    !line.hard_break && i + 1 < lines.len() && lines[i + 1].start_char == cursor;
-                if !is_soft_seam || self.wrap_end_affinity {
-                    chosen_idx = i;
-                    break;
-                }
-            }
-        }
-
-        let line = &lines[chosen_idx];
-        let col = visual_col_for_char_in_line(&self.text, line, cursor);
-        (chosen_idx, col)
+        caret_visual_pos_for_lines(
+            &self.text,
+            lines,
+            self.cursor_chars(),
+            self.wrap_end_affinity,
+        )
     }
 
     fn char_idx_at_visual_in(
@@ -989,6 +978,44 @@ struct ClusterSpan {
 
 /// Split on `'\n'` and soft word-wrap each logical paragraph to `max_cols.max(1)` display
 /// columns without dropping or duplicating any character. Always returns at least one line.
+/// Shared single-source-of-truth mapping from scalar cursor + soft-wrap affinity to
+/// `(visual_line_idx, display_col)` inside `lines`.
+pub(crate) fn caret_visual_pos_for_lines(
+    text: &str,
+    lines: &[WrappedEditorLine],
+    cursor_chars: usize,
+    wrap_end_affinity: bool,
+) -> (usize, usize) {
+    if lines.is_empty() {
+        return (0, 0);
+    }
+    let cursor = cursor_chars.min(text.chars().count());
+    let mut chosen_idx = lines.len().saturating_sub(1);
+
+    for (i, line) in lines.iter().enumerate() {
+        if cursor < line.start_char {
+            chosen_idx = i.saturating_sub(1);
+            break;
+        }
+        if cursor < line.end_char {
+            chosen_idx = i;
+            break;
+        }
+        if cursor == line.end_char {
+            let is_soft_seam =
+                !line.hard_break && i + 1 < lines.len() && lines[i + 1].start_char == cursor;
+            if !is_soft_seam || wrap_end_affinity {
+                chosen_idx = i;
+                break;
+            }
+        }
+    }
+
+    let line = &lines[chosen_idx];
+    let col = visual_col_for_char_in_line(text, line, cursor);
+    (chosen_idx, col)
+}
+
 pub(crate) fn wrap_editor_text(text: &str, max_cols: usize) -> Vec<WrappedEditorLine> {
     let limit = max_cols.max(1);
     let mut out = Vec::new();

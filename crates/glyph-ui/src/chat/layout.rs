@@ -2,8 +2,8 @@
 //! the native Agent Chat view.
 
 use super::{
-    AgentChatModel, ChatBlock, ChatBlockKind, ChatComposerGeom, ChatPromptRole, ChatSelectableLine,
-    ChatToolItem,
+    AgentChatModel, ChatBlock, ChatBlockKind, ChatComposerGeom, ChatLineJoin, ChatPromptRole,
+    ChatSelectableLine, ChatToolItem,
 };
 use crate::display_width::{display_width, grapheme_clusters};
 use crate::layout::clean_non_neg;
@@ -178,6 +178,7 @@ pub(super) struct ComposerWrappedLine {
     pub text: String,
     pub char_start: usize,
     pub char_end: usize,
+    pub hard_break: bool,
 }
 
 /// Soft word-wrap editable multiline text into lines of at most `max_cols` display columns,
@@ -190,14 +191,17 @@ pub(super) fn wrap_composer_lines(text: &str, max_cols: usize) -> Vec<ComposerWr
             text: line.slice(text).to_owned(),
             char_start: line.start_char,
             char_end: line.end_char,
+            hard_break: line.hard_break,
         })
         .collect()
 }
 
-/// Map a scalar cursor index into `(visual_line_idx, display_col)` inside `lines`.
+/// Map a scalar cursor index + soft-wrap end affinity into `(visual_line_idx, display_col)`
+/// inside `lines`, matching [`crate::multiline_input::MultilineTextInput::caret_visual_pos`].
 pub(super) fn composer_cursor_visual_pos(
     lines: &[ComposerWrappedLine],
     cursor_chars: usize,
+    wrap_end_affinity: bool,
 ) -> (usize, usize) {
     if lines.is_empty() {
         return (0, 0);
@@ -205,11 +209,20 @@ pub(super) fn composer_cursor_visual_pos(
     let mut best_idx = lines.len() - 1;
     for (i, line) in lines.iter().enumerate() {
         if cursor_chars < line.char_start {
+            best_idx = i.saturating_sub(1);
             break;
         }
-        best_idx = i;
         if cursor_chars < line.char_end {
+            best_idx = i;
             break;
+        }
+        if cursor_chars == line.char_end {
+            let is_soft_seam =
+                !line.hard_break && i + 1 < lines.len() && lines[i + 1].char_start == cursor_chars;
+            if !is_soft_seam || wrap_end_affinity {
+                best_idx = i;
+                break;
+            }
         }
     }
     let line = &lines[best_idx];
@@ -483,12 +496,14 @@ pub(super) enum MarkdownItem {
     Heading {
         level: u8,
         lines: Vec<StyledLine>,
+        joins: Vec<ChatLineJoin>,
         font_px: f32,
         line_h: f32,
         height: f32,
     },
     Paragraph {
         lines: Vec<StyledLine>,
+        joins: Vec<ChatLineJoin>,
         font_px: f32,
         line_h: f32,
         height: f32,
@@ -498,6 +513,7 @@ pub(super) enum MarkdownItem {
         lang: String,
         raw_code: String,
         lines: Vec<String>,
+        joins: Vec<ChatLineJoin>,
         header_h: f32,
         height: f32,
     },
@@ -505,12 +521,14 @@ pub(super) enum MarkdownItem {
         marker: String,
         indent: u8,
         lines: Vec<StyledLine>,
+        joins: Vec<ChatLineJoin>,
         font_px: f32,
         line_h: f32,
         height: f32,
     },
     Quote {
         lines: Vec<StyledLine>,
+        joins: Vec<ChatLineJoin>,
         font_px: f32,
         line_h: f32,
         height: f32,
@@ -559,6 +577,7 @@ impl MarkdownItem {
 pub(super) struct MeasuredToolRow {
     pub item_idx: usize,
     pub output_lines: Vec<String>,
+    pub output_joins: Vec<ChatLineJoin>,
     pub row_h: f32,
     pub full_detail_h: f32,
     pub anim_detail_h: f32,
@@ -587,6 +606,7 @@ pub(super) enum MeasuredBlockContent {
     Thinking {
         line_count: usize,
         lines: Vec<String>,
+        line_joins: Vec<ChatLineJoin>,
         full_body_h: f32,
         anim_body_h: f32,
         reveal: f32,
@@ -645,18 +665,70 @@ pub(super) fn wrap_literal_line(line: &str, max_cols: usize) -> Vec<String> {
     out
 }
 
+fn classify_wrapped_joins<T>(
+    raw: &str,
+    segments: &[T],
+    seg_text: impl Fn(&T) -> &str,
+) -> Vec<ChatLineJoin> {
+    let mut joins = Vec::with_capacity(segments.len());
+    let mut pos = 0usize;
+    for (idx, seg) in segments.iter().enumerate() {
+        let s = seg_text(seg);
+        if idx == 0 {
+            joins.push(ChatLineJoin::Newline);
+            let skipped = raw[pos..].trim_start();
+            let ws_len = raw[pos..].len() - skipped.len();
+            if skipped.starts_with(s) {
+                pos += ws_len + s.len();
+            } else if raw[pos..].starts_with(s) {
+                pos += s.len();
+            }
+            continue;
+        }
+        let rem = &raw[pos..];
+        if !s.is_empty() && rem.starts_with(s) {
+            joins.push(ChatLineJoin::None);
+            pos += s.len();
+        } else {
+            let trimmed = rem.trim_start();
+            let ws_len = rem.len() - trimmed.len();
+            if ws_len > 0 && trimmed.starts_with(s) {
+                joins.push(ChatLineJoin::Space);
+                pos += ws_len + s.len();
+            } else if let Some(found) = rem.find(s) {
+                let between = &rem[..found];
+                if between.chars().any(char::is_whitespace) {
+                    joins.push(ChatLineJoin::Space);
+                } else {
+                    joins.push(ChatLineJoin::None);
+                }
+                pos += found + s.len();
+            } else {
+                joins.push(ChatLineJoin::Space);
+            }
+        }
+    }
+    joins
+}
+
 fn wrap_capped_literal_lines(
     raw_lines: impl Iterator<Item = impl AsRef<str>>,
     max_cols: usize,
     cap: usize,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<ChatLineJoin>) {
     let mut out = Vec::new();
+    let mut joins = Vec::new();
     let mut omitted = 0usize;
     for raw in raw_lines {
         let wrapped = wrap_literal_line(raw.as_ref(), max_cols);
-        for seg in wrapped {
+        for (seg_idx, seg) in wrapped.into_iter().enumerate() {
             if out.len() < cap {
                 out.push(seg);
+                joins.push(if seg_idx == 0 {
+                    ChatLineJoin::Newline
+                } else {
+                    ChatLineJoin::None
+                });
             } else {
                 omitted += 1;
             }
@@ -664,8 +736,9 @@ fn wrap_capped_literal_lines(
     }
     if omitted > 0 {
         out.push(format!("… (+{omitted} more lines)"));
+        joins.push(ChatLineJoin::Newline);
     }
-    out
+    (out, joins)
 }
 
 fn measure_markdown_items(
@@ -716,11 +789,13 @@ fn measure_markdown_items(
                 let cols = typo.cols_in(inner_w, font_px).max(1);
                 let (plain, styles, links) = parse_rich_inline(&text);
                 let lines = wrap_rich_text(&plain, &styles, &links, cols);
+                let joins = classify_wrapped_joins(&plain, &lines, |l| l.text.as_str());
                 let extra = if level <= 2 && !compact { 5.0 } else { 2.0 };
                 let height = lines.len().max(1) as f32 * line_h + extra;
                 items.push(MarkdownItem::Heading {
                     level,
                     lines,
+                    joins,
                     font_px,
                     line_h,
                     height,
@@ -729,9 +804,11 @@ fn measure_markdown_items(
             MarkdownBlock::ParagraphLine(s) => {
                 let (plain, styles, links) = parse_rich_inline(&s);
                 let lines = wrap_rich_text(&plain, &styles, &links, body_cols);
+                let joins = classify_wrapped_joins(&plain, &lines, |l| l.text.as_str());
                 let height = lines.len().max(1) as f32 * base_lh;
                 items.push(MarkdownItem::Paragraph {
                     lines,
+                    joins,
                     font_px: base_px,
                     line_h: base_lh,
                     height,
@@ -741,10 +818,11 @@ fn measure_markdown_items(
                 let fence_idx = next_fence_idx;
                 next_fence_idx += 1;
                 let raw_code = lines.join("\n");
-                let mut wrapped =
+                let (mut wrapped, mut joins) =
                     wrap_capped_literal_lines(lines.iter(), code_cols, MAX_CODE_BLOCK_LINES);
                 if wrapped.is_empty() {
                     wrapped.push(String::new());
+                    joins.push(ChatLineJoin::Newline);
                 }
                 let height = code_header_h
                     + CODE_PAD_Y * 2.0
@@ -755,6 +833,7 @@ fn measure_markdown_items(
                     lang,
                     raw_code,
                     lines: wrapped,
+                    joins,
                     header_h: code_header_h,
                     height,
                 });
@@ -777,11 +856,13 @@ fn measure_markdown_items(
                 let cols = typo.cols_in(text_w, base_px).max(1);
                 let (plain, styles, links) = parse_rich_inline(&text);
                 let lines = wrap_rich_text(&plain, &styles, &links, cols);
+                let joins = classify_wrapped_joins(&plain, &lines, |l| l.text.as_str());
                 let height = lines.len().max(1) as f32 * base_lh;
                 items.push(MarkdownItem::ListItem {
                     marker: marker_str,
                     indent,
                     lines,
+                    joins,
                     font_px: base_px,
                     line_h: base_lh,
                     height,
@@ -789,9 +870,12 @@ fn measure_markdown_items(
             }
             MarkdownBlock::Quote { lines: raw_lines } => {
                 let mut wrapped = Vec::new();
+                let mut joins = Vec::new();
                 for rl in raw_lines {
                     let (plain, styles, links) = parse_rich_inline(&rl);
-                    wrapped.extend(wrap_rich_text(&plain, &styles, &links, quote_cols));
+                    let segs = wrap_rich_text(&plain, &styles, &links, quote_cols);
+                    joins.extend(classify_wrapped_joins(&plain, &segs, |l| l.text.as_str()));
+                    wrapped.extend(segs);
                 }
                 if wrapped.is_empty() {
                     wrapped.push(StyledLine {
@@ -799,10 +883,12 @@ fn measure_markdown_items(
                         styles: Vec::new(),
                         links: Vec::new(),
                     });
+                    joins.push(ChatLineJoin::Newline);
                 }
                 let height = wrapped.len() as f32 * base_lh + 6.0;
                 items.push(MarkdownItem::Quote {
                     lines: wrapped,
+                    joins,
                     font_px: base_px,
                     line_h: base_lh,
                     height,
@@ -841,6 +927,7 @@ fn measure_markdown_items(
                 styles: Vec::new(),
                 links: Vec::new(),
             }],
+            joins: vec![ChatLineJoin::Newline],
             font_px: base_px,
             line_h: base_lh,
             height: base_lh,
@@ -859,6 +946,7 @@ fn measure_tool_row(
 ) -> MeasuredToolRow {
     let item_reveal = sanitize_reveal(item.reveal);
     let mut output_lines = Vec::new();
+    let mut output_joins = Vec::new();
     let mut full_detail_h = 0.0;
     if item_reveal > REVEAL_MIN_VISIBLE {
         let detail_src = item
@@ -872,7 +960,8 @@ fn measure_tool_row(
         if let Some(src) = detail_src {
             let code_w = (row_w - CODE_PAD_X * 2.0 - 8.0).max(8.0);
             let cols = typo.cols_in(code_w, typo.code_px).max(1);
-            output_lines = wrap_capped_literal_lines(src.lines(), cols, MAX_TOOL_OUTPUT_LINES);
+            (output_lines, output_joins) =
+                wrap_capped_literal_lines(src.lines(), cols, MAX_TOOL_OUTPUT_LINES);
             if !output_lines.is_empty() {
                 full_detail_h =
                     CODE_PAD_Y * 2.0 + output_lines.len() as f32 * typo.code_line_h + 4.0;
@@ -931,6 +1020,7 @@ fn measure_tool_row(
     MeasuredToolRow {
         item_idx,
         output_lines,
+        output_joins,
         row_h: TOOL_ROW_H,
         full_detail_h,
         anim_detail_h,
@@ -1015,6 +1105,7 @@ fn measure_block(
                 let think_w = (inner_w - 10.0).max(8.0);
                 let cols = typo.cols_in(think_w, typo.small_px).max(1);
                 let mut wrapped = Vec::new();
+                let mut line_joins = Vec::new();
                 let mut omitted = 0usize;
                 for raw in text.lines() {
                     let segs = if raw.trim().is_empty() {
@@ -1022,9 +1113,11 @@ fn measure_block(
                     } else {
                         wrap_chars(raw, cols)
                     };
-                    for seg in segs {
+                    let seg_joins = classify_wrapped_joins(raw, &segs, String::as_str);
+                    for (seg, join) in segs.into_iter().zip(seg_joins) {
                         if wrapped.len() < MAX_THINKING_LINES {
                             wrapped.push(seg);
+                            line_joins.push(join);
                         } else {
                             omitted += 1;
                         }
@@ -1032,6 +1125,7 @@ fn measure_block(
                 }
                 if omitted > 0 {
                     wrapped.push(format!("… (+{omitted} more lines)"));
+                    line_joins.push(ChatLineJoin::Newline);
                 }
                 let full_body_h = if wrapped.is_empty() {
                     0.0
@@ -1044,6 +1138,7 @@ fn measure_block(
                     MeasuredBlockContent::Thinking {
                         line_count,
                         lines: wrapped,
+                        line_joins,
                         full_body_h,
                         anim_body_h,
                         reveal: r,
@@ -1055,6 +1150,7 @@ fn measure_block(
                     MeasuredBlockContent::Thinking {
                         line_count,
                         lines: Vec::new(),
+                        line_joins: Vec::new(),
                         full_body_h: 0.0,
                         anim_body_h: 0.0,
                         reveal: r,
@@ -1126,13 +1222,14 @@ fn push_markdown_selectable_lines(
             MarkdownItem::Blank { .. } | MarkdownItem::Rule { .. } => {}
             MarkdownItem::Heading {
                 lines,
+                joins,
                 font_px,
                 line_h,
                 ..
             } => {
                 let adv = typo.advance(*font_px);
                 let mut ly = cy;
-                for line in lines {
+                for (i, line) in lines.iter().enumerate() {
                     out.push(ChatSelectableLine {
                         block_id,
                         line_idx: *line_idx,
@@ -1143,6 +1240,7 @@ fn push_markdown_selectable_lines(
                         font_px: *font_px,
                         char_advance: adv,
                         text: line.text.clone(),
+                        join_prev: joins.get(i).copied().unwrap_or(ChatLineJoin::Newline),
                     });
                     *line_idx += 1;
                     ly += *line_h;
@@ -1150,13 +1248,14 @@ fn push_markdown_selectable_lines(
             }
             MarkdownItem::Paragraph {
                 lines,
+                joins,
                 font_px,
                 line_h,
                 ..
             } => {
                 let adv = typo.advance(*font_px);
                 let mut ly = cy;
-                for line in lines {
+                for (i, line) in lines.iter().enumerate() {
                     out.push(ChatSelectableLine {
                         block_id,
                         line_idx: *line_idx,
@@ -1167,20 +1266,24 @@ fn push_markdown_selectable_lines(
                         font_px: *font_px,
                         char_advance: adv,
                         text: line.text.clone(),
+                        join_prev: joins.get(i).copied().unwrap_or(ChatLineJoin::Newline),
                     });
                     *line_idx += 1;
                     ly += *line_h;
                 }
             }
             MarkdownItem::CodeBlock {
-                lines, header_h, ..
+                lines,
+                joins,
+                header_h,
+                ..
             } => {
                 let box_y = cy + 2.0;
                 let code_x = tx + CODE_PAD_X + 2.0;
                 let code_w = (tw - CODE_PAD_X * 2.0 - 2.0).max(0.0);
                 let adv = typo.advance(typo.code_px);
                 let mut ly = box_y + *header_h + CODE_PAD_Y;
-                for code_line in lines {
+                for (i, code_line) in lines.iter().enumerate() {
                     out.push(ChatSelectableLine {
                         block_id,
                         line_idx: *line_idx,
@@ -1191,6 +1294,7 @@ fn push_markdown_selectable_lines(
                         font_px: typo.code_px,
                         char_advance: adv,
                         text: code_line.clone(),
+                        join_prev: joins.get(i).copied().unwrap_or(ChatLineJoin::Newline),
                     });
                     *line_idx += 1;
                     ly += typo.code_line_h;
@@ -1200,6 +1304,7 @@ fn push_markdown_selectable_lines(
                 marker,
                 indent,
                 lines,
+                joins,
                 font_px,
                 line_h,
                 ..
@@ -1211,7 +1316,7 @@ fn push_markdown_selectable_lines(
                 let body_w = (tx + tw - body_x).max(0.0);
                 let adv = typo.advance(*font_px);
                 let mut ly = cy;
-                for line in lines {
+                for (i, line) in lines.iter().enumerate() {
                     out.push(ChatSelectableLine {
                         block_id,
                         line_idx: *line_idx,
@@ -1222,6 +1327,7 @@ fn push_markdown_selectable_lines(
                         font_px: *font_px,
                         char_advance: adv,
                         text: line.text.clone(),
+                        join_prev: joins.get(i).copied().unwrap_or(ChatLineJoin::Newline),
                     });
                     *line_idx += 1;
                     ly += *line_h;
@@ -1229,6 +1335,7 @@ fn push_markdown_selectable_lines(
             }
             MarkdownItem::Quote {
                 lines,
+                joins,
                 font_px,
                 line_h,
                 ..
@@ -1237,7 +1344,7 @@ fn push_markdown_selectable_lines(
                 let qw = (tw - 14.0).max(0.0);
                 let adv = typo.advance(*font_px);
                 let mut ly = cy + 3.0;
-                for line in lines {
+                for (i, line) in lines.iter().enumerate() {
                     out.push(ChatSelectableLine {
                         block_id,
                         line_idx: *line_idx,
@@ -1248,6 +1355,7 @@ fn push_markdown_selectable_lines(
                         font_px: *font_px,
                         char_advance: adv,
                         text: line.text.clone(),
+                        join_prev: joins.get(i).copied().unwrap_or(ChatLineJoin::Newline),
                     });
                     *line_idx += 1;
                     ly += *line_h;
@@ -1269,6 +1377,7 @@ fn push_markdown_selectable_lines(
                     font_px: typo.code_px,
                     char_advance: adv,
                     text: header.clone(),
+                    join_prev: ChatLineJoin::Newline,
                 });
                 *line_idx += 1;
                 ly += row_h;
@@ -1283,6 +1392,7 @@ fn push_markdown_selectable_lines(
                         font_px: typo.code_px,
                         char_advance: adv,
                         text: row.clone(),
+                        join_prev: ChatLineJoin::Newline,
                     });
                     *line_idx += 1;
                     ly += row_h;
@@ -1337,14 +1447,17 @@ fn collect_block_selectable_lines(
             push_markdown_selectable_lines(out, block_id, &mut line_idx, [tx, cy], tw, items, typo);
         }
         MeasuredBlockContent::Thinking {
-            lines, anim_body_h, ..
+            lines,
+            line_joins,
+            anim_body_h,
+            ..
         } => {
             if *anim_body_h > 0.0 && !lines.is_empty() {
                 let tx = card_x + CARD_PAD_X + 10.0;
                 let tw = (card_w - CARD_PAD_X * 2.0 - 10.0).max(0.0);
                 let adv = typo.advance(typo.small_px);
                 let mut ly = y0 + TOOL_HEADER_H + 4.0;
-                for line in lines {
+                for (i, line) in lines.iter().enumerate() {
                     out.push(ChatSelectableLine {
                         block_id,
                         line_idx,
@@ -1355,6 +1468,7 @@ fn collect_block_selectable_lines(
                         font_px: typo.small_px,
                         char_advance: adv,
                         text: line.clone(),
+                        join_prev: line_joins.get(i).copied().unwrap_or(ChatLineJoin::Newline),
                     });
                     line_idx += 1;
                     ly += typo.small_line_h;
@@ -1382,6 +1496,7 @@ fn collect_block_selectable_lines(
                         font_px: typo.small_px,
                         char_advance: row_adv,
                         text: mr.row_selectable_text.clone(),
+                        join_prev: ChatLineJoin::Newline,
                     });
                     line_idx += 1;
                     cy += mr.row_h;
@@ -1390,7 +1505,7 @@ fn collect_block_selectable_lines(
                         let ox = row_x + 4.0 + CODE_PAD_X;
                         let ow = ((row_w - 8.0).max(4.0) - CODE_PAD_X * 2.0).max(0.0);
                         let mut ly = cy + 2.0 + CODE_PAD_Y;
-                        for oline in &mr.output_lines {
+                        for (oi, oline) in mr.output_lines.iter().enumerate() {
                             out.push(ChatSelectableLine {
                                 block_id,
                                 line_idx,
@@ -1401,6 +1516,11 @@ fn collect_block_selectable_lines(
                                 font_px: typo.code_px,
                                 char_advance: code_adv,
                                 text: oline.clone(),
+                                join_prev: mr
+                                    .output_joins
+                                    .get(oi)
+                                    .copied()
+                                    .unwrap_or(ChatLineJoin::Newline),
                             });
                             line_idx += 1;
                             ly += typo.code_line_h;
@@ -1434,6 +1554,7 @@ fn collect_block_selectable_lines(
                     font_px: typo.tiny_px,
                     char_advance: typo.advance(typo.tiny_px),
                     text: fitted.into_owned(),
+                    join_prev: ChatLineJoin::Newline,
                 });
             }
         }

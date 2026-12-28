@@ -202,6 +202,19 @@ pub struct ChatTextSelection {
     pub end: ChatTextPos,
 }
 
+/// How a visual [`ChatSelectableLine`] joins to the preceding visual line inside the same block
+/// when copied to the clipboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChatLineJoin {
+    /// Preceded by an explicit hard newline (`'\n'`).
+    #[default]
+    Newline,
+    /// Soft-wrapped prose continuation where whitespace was consumed at the wrap seam (`" "`).
+    Space,
+    /// Hard-broken soft continuation inside a long token or literal code line (`""`).
+    None,
+}
+
 /// One selectable visual text line emitted in timeline content-space coordinates.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChatSelectableLine {
@@ -214,6 +227,7 @@ pub struct ChatSelectableLine {
     pub font_px: f32,
     pub char_advance: f32,
     pub text: String,
+    pub join_prev: ChatLineJoin,
 }
 
 /// Raw copy payload paired with an emitted `chat:copy_*` hit box.
@@ -280,6 +294,7 @@ pub struct AgentChatModel<'a> {
     pub search_matches: usize,
     pub composer_text: &'a str,
     pub composer_cursor: usize,
+    pub composer_wrap_end_affinity: bool,
     pub composer_focused: bool,
     pub composer_placeholder: &'a str,
     pub composer_error: Option<&'a str>,
