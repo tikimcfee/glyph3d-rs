@@ -650,6 +650,9 @@ fn colors_tab_reset_preserves_geometry_theme_dimensions() {
     cfg.theme.radius_sm = 6.0;
     cfg.theme.radius_md = 14.0;
     cfg.theme.border_width = 3.5;
+    cfg.theme.focus_border_width = 4.5;
+    cfg.theme.focus_glow_width = 6.0;
+    cfg.theme.focus_glow_alpha = 0.45;
 
     win.open_tab(SettingsTab::Colors);
     let (_, reset_tab) = click_hit(&mut win, "settings:reset_tab", viewport, &cfg, &reg, &theme);
@@ -665,6 +668,9 @@ fn colors_tab_reset_preserves_geometry_theme_dimensions() {
     assert!((next.theme.radius_sm - 6.0).abs() < 1e-3);
     assert!((next.theme.radius_md - 14.0).abs() < 1e-3);
     assert!((next.theme.border_width - 3.5).abs() < 1e-3);
+    assert!((next.theme.focus_border_width - 4.5).abs() < 1e-3);
+    assert!((next.theme.focus_glow_width - 6.0).abs() < 1e-3);
+    assert!((next.theme.focus_glow_alpha - 0.45).abs() < 1e-3);
 }
 
 #[test]
@@ -2317,4 +2323,76 @@ fn color_picker_toggles_drags_hsv_and_applies_preset_swatch_live() {
     } else {
         panic!("expected ApplyConfig from preset swatch");
     }
+}
+
+#[test]
+fn pane_display_polish_settings_edit_validate_and_reset_in_geometry_tab() {
+    let viewport = (1440.0, 900.0);
+    let mut cfg = StageLiveConfig::default();
+    let reg = KeybindRegistry::default_for(StageModKey::Super);
+    let theme = ThemeTokens::dark();
+    let mut win = SettingsWindow::new();
+    win.open_tab(SettingsTab::Geometry);
+
+    // 1. Step focus_border_width (1.5 -> 2.0), focus_glow_width (2.75 -> 3.0),
+    //    focus_glow_alpha (0.22 -> 0.27), compose.unfocused_dim (0.0 -> 0.05).
+    for (hit_id, check) in [
+        (
+            "settings:prop:inc:theme.focus_border_width",
+            (|c: &StageLiveConfig| (c.theme.focus_border_width - 2.0).abs() < 1e-3)
+                as fn(&StageLiveConfig) -> bool,
+        ),
+        ("settings:prop:inc:theme.focus_glow_width", |c| {
+            (c.theme.focus_glow_width - 3.0).abs() < 1e-3
+        }),
+        ("settings:prop:inc:theme.focus_glow_alpha", |c| {
+            (c.theme.focus_glow_alpha - 0.27).abs() < 1e-3
+        }),
+        ("settings:prop:inc:compose.unfocused_dim", |c| {
+            (c.compose.unfocused_dim - 0.05).abs() < 1e-3
+        }),
+    ] {
+        scroll_to_hit(&mut win, hit_id, viewport, &cfg, &reg, &theme);
+        let (_, out) = click_hit(&mut win, hit_id, viewport, &cfg, &reg, &theme);
+        let SettingsOutcome::ApplyConfig { next, .. } = out else {
+            panic!("expected ApplyConfig for {hit_id}");
+        };
+        cfg = *next;
+        assert!(check(&cfg), "unexpected value after {hit_id}");
+    }
+
+    // 2. Toggle compose.floating_shadow (true -> false).
+    scroll_to_hit(
+        &mut win,
+        "settings:prop:toggle:compose.floating_shadow",
+        viewport,
+        &cfg,
+        &reg,
+        &theme,
+    );
+    let (_, out) = click_hit(
+        &mut win,
+        "settings:prop:toggle:compose.floating_shadow",
+        viewport,
+        &cfg,
+        &reg,
+        &theme,
+    );
+    let SettingsOutcome::ApplyConfig { next, .. } = out else {
+        panic!("expected ApplyConfig for compose.floating_shadow");
+    };
+    cfg = *next;
+    assert!(!cfg.compose.floating_shadow);
+
+    // 3. Reset Geometry tab restores all 5 pane display polish settings to defaults.
+    let (_, rst) = click_hit(&mut win, "settings:reset_tab", viewport, &cfg, &reg, &theme);
+    let SettingsOutcome::ApplyConfig { next, .. } = rst else {
+        panic!("expected ApplyConfig on Geometry reset_tab");
+    };
+    let def = StageLiveConfig::default();
+    assert!((next.theme.focus_border_width - def.theme.focus_border_width).abs() < 1e-4);
+    assert!((next.theme.focus_glow_width - def.theme.focus_glow_width).abs() < 1e-4);
+    assert!((next.theme.focus_glow_alpha - def.theme.focus_glow_alpha).abs() < 1e-4);
+    assert!((next.compose.unfocused_dim - def.compose.unfocused_dim).abs() < 1e-4);
+    assert_eq!(next.compose.floating_shadow, def.compose.floating_shadow);
 }

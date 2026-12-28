@@ -116,26 +116,64 @@ struct OutsetFrameStyle {
     glow_w: f32,
 }
 
+/// Local Z for the unfocused pane dimming scrim: strictly above content/titlebar (`z::TITLE = 0.6`),
+/// strictly below the outset focus/border frame (`z::FRAME = 0.9`).
+const UNFOCUSED_DIM_Z: f32 = 0.85;
+
+/// Elevated SDF drop shadow geometry for floating window slabs (`SHAPE_MODE_SHADOW`).
+const FLOATING_SHADOW_SPREAD: f32 = 2.0;
+const FLOATING_SHADOW_OFFSET_Y: f32 = 8.0;
+const FLOATING_SHADOW_BLUR: f32 = 28.0;
+const FLOATING_SHADOW_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 0.46];
+/// Slightly behind the slab's backing panel (`z::PANEL = 0.0`) so the panel and rounded corners
+/// render cleanly on top of the shadow penumbra.
+const FLOATING_SHADOW_Z: f32 = -0.05;
+
 fn outset_frame_style(theme: &ThemeTokens, w: &WindowDraw<'_>) -> Option<OutsetFrameStyle> {
-    let base_w = if theme.border_width.is_finite() {
-        theme.border_width.clamp(0.75, 2.0)
+    let border_w = if theme.border_width.is_finite() {
+        theme.border_width.clamp(0.0, 6.0)
     } else {
         1.0
     };
+    let focus_w = if theme.focus_border_width.is_finite() {
+        theme.focus_border_width.clamp(0.0, 8.0)
+    } else {
+        glyph_ui::theme::DEFAULT_FOCUS_BORDER_WIDTH
+    };
+    let focus_glow_w = if theme.focus_glow_width.is_finite() {
+        theme.focus_glow_width.clamp(0.0, 12.0)
+    } else {
+        glyph_ui::theme::DEFAULT_FOCUS_GLOW_WIDTH
+    };
+    let focus_glow_a = if theme.focus_glow_alpha.is_finite() {
+        theme.focus_glow_alpha.clamp(0.0, 1.0)
+    } else {
+        glyph_ui::theme::DEFAULT_FOCUS_GLOW_ALPHA
+    };
     let (color, width, glow, glow_w) = if w.urgent {
         let c = theme.border_urgent.0;
-        let bw = (base_w * 1.25).clamp(1.25, 1.75);
-        (c, bw, [c[0], c[1], c[2], c[3] * 0.28], 3.0_f32)
+        let bw = (focus_w.max(border_w) * 1.15).clamp(1.25, 8.0);
+        let (gw, ga) = if focus_glow_w > 0.0 && focus_glow_a > 0.0 {
+            (focus_glow_w.max(3.0), focus_glow_a.max(0.28))
+        } else {
+            (0.0, 0.0)
+        };
+        (c, bw, [c[0], c[1], c[2], c[3] * ga], gw)
     } else if w.focused {
         let c = theme.border_focused.0;
-        let bw = (base_w * 1.2).clamp(1.15, 1.5);
         let hairline = [c[0], c[1], c[2], (c[3] * 0.92).min(0.92)];
-        (hairline, bw, [c[0], c[1], c[2], c[3] * 0.22], 2.75_f32)
+        let (gw, ga) = if focus_glow_w > 0.0 && focus_glow_a > 0.0 {
+            (focus_glow_w, focus_glow_a)
+        } else {
+            (0.0, 0.0)
+        };
+        (hairline, focus_w, [c[0], c[1], c[2], c[3] * ga], gw)
     } else {
-        let bw = base_w.clamp(0.75, 1.25);
-        (theme.border_subtle.0, bw, [0.0; 4], 0.0_f32)
+        (theme.border_subtle.0, border_w, [0.0; 4], 0.0_f32)
     };
-    if color[3] <= 0.0 && glow[3] <= 0.0 {
+    let has_border = width > 0.0 && color[3] > 0.0;
+    let has_glow = glow_w > 0.0 && glow[3] > 0.0;
+    if !has_border && !has_glow {
         return None;
     }
     Some(OutsetFrameStyle {
@@ -156,25 +194,44 @@ fn window_batch_eligible(w: &WindowDraw<'_>) -> bool {
 }
 
 /// Conservative projected NDC 2D bounding box `[min_x, max_x, min_y, max_y]` of `w` including its
-/// outset frame margin (at both `z = 0` and `z = z::FRAME`). Returns `None` if any corner lies
-/// behind the camera (`clip.w <= 1e-4`), forcing conservative sequential painter's order.
+/// outset frame margin and (when enabled on a floating slab) elevated drop-shadow extent. Returns
+/// `None` if any corner lies behind the camera (`clip.w <= 1e-4`), forcing conservative sequential
+/// painter's order.
 fn projected_ndc_bounds(
     view_proj: Mat4,
     w: &WindowDraw<'_>,
     theme: &ThemeTokens,
+    floating_shadow: bool,
 ) -> Option<[f32; 4]> {
-    let pad =
+    let frame_pad =
         outset_frame_style(theme, w).map_or(0.0, |s| s.width.max(0.0) + s.glow_w.max(0.0) + 2.0);
-    let x0 = -pad;
-    let y0 = -pad;
-    let x1 = w.bounds.width + pad;
-    let y1 = w.bounds.height + pad;
+    let (pad_left, pad_right, pad_top, pad_bottom, min_z) = if floating_shadow && w.floating {
+        let shadow_x = FLOATING_SHADOW_SPREAD + FLOATING_SHADOW_BLUR + 1.5;
+        let shadow_top = (FLOATING_SHADOW_SPREAD + FLOATING_SHADOW_BLUR - FLOATING_SHADOW_OFFSET_Y
+            + 1.5)
+            .max(0.0);
+        let shadow_bottom =
+            FLOATING_SHADOW_SPREAD + FLOATING_SHADOW_OFFSET_Y + FLOATING_SHADOW_BLUR + 1.5;
+        (
+            frame_pad.max(shadow_x),
+            frame_pad.max(shadow_x),
+            frame_pad.max(shadow_top),
+            frame_pad.max(shadow_bottom),
+            FLOATING_SHADOW_Z,
+        )
+    } else {
+        (frame_pad, frame_pad, frame_pad, frame_pad, 0.0)
+    };
+    let x0 = -pad_left;
+    let y0 = -pad_top;
+    let x1 = w.bounds.width + pad_right;
+    let y1 = w.bounds.height + pad_bottom;
     let mvp = view_proj * slab_model(w.transform);
     let mut min_x = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
     let mut min_y = f32::INFINITY;
     let mut max_y = f32::NEG_INFINITY;
-    for lz in [0.0_f32, z::FRAME] {
+    for lz in [min_z, z::FRAME] {
         for (lx, ly) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
             let clip = mvp * Vec4::new(lx, ly, lz, 1.0);
             if !clip.w.is_finite() || clip.w <= 1e-4 {
@@ -296,7 +353,9 @@ impl StageCompositor {
                 self.plan_window(gpu, plan, pass, w);
                 continue;
             }
-            let Some(aabb) = projected_ndc_bounds(pass.view_proj, w, &self.theme) else {
+            let Some(aabb) =
+                projected_ndc_bounds(pass.view_proj, w, &self.theme, self.floating_shadow)
+            else {
                 self.flush_window_batch(gpu, plan, pass, windows, &mut bs);
                 self.plan_window(gpu, plan, pass, w);
                 continue;
@@ -370,10 +429,11 @@ impl StageCompositor {
             });
         }
 
-        // Phase 1 (shapes_pipe): backing panels and terminal hard-rect fills — one contiguous
-        // `shapes_pipe` burst before switching to quad/glyph pipelines.
+        // Phase 1 (shapes_pipe): floating drop shadows, backing panels, and terminal hard-rect
+        // fills — one contiguous `shapes_pipe` burst before switching to quad/glyph pipelines.
         for s in &bs.slabs {
             let slab = s.as_slab(&windows[s.window_idx]);
+            self.plan_floating_shadow(plan, pass, &slab);
             self.plan_panel(plan, &slab);
         }
         for s in &bs.slabs {
@@ -429,12 +489,14 @@ impl StageCompositor {
             });
         }
 
-        // Phase 5 (shapes_pipe): outset focus/border frames (`z::FRAME = 0.9`, depth-writing)
-        // drawn in one contiguous `shapes_pipe` burst after slab interiors so their half-pixel
-        // interior AA band (`-0.5 * aa < d <= 0.0`) blends over content instead of depth-rejecting
-        // lower-Z interior fragments.
+        // Phase 5 (shapes_pipe): optional unfocused dimming scrims (`UNFOCUSED_DIM_Z = 0.85`)
+        // and outset focus/border frames (`z::FRAME = 0.9`, depth-writing) drawn in one
+        // contiguous `shapes_pipe` burst after slab interiors so scrims darken unfocused content
+        // and frames' half-pixel interior AA band (`-0.5 * aa < d <= 0.0`) blends over content
+        // instead of depth-rejecting lower-Z interior fragments.
         for s in &bs.slabs {
             let slab = s.as_slab(&windows[s.window_idx]);
+            self.plan_unfocused_dim(plan, &slab);
             self.plan_frame(plan, pass, &slab);
         }
 
@@ -458,6 +520,7 @@ impl StageCompositor {
         w: &WindowDraw<'_>,
     ) {
         let slab = Self::build_slab(plan, pass, w);
+        self.plan_floating_shadow(plan, pass, &slab);
         self.plan_panel(plan, &slab);
         if !w.overlays.is_empty() {
             self.plan_overlays(plan, &slab, OverlayBand::Below, &slab.base);
@@ -468,11 +531,75 @@ impl StageCompositor {
             self.plan_overlays(plan, &slab, OverlayBand::Above, &slab.base);
         }
         self.plan_slab_text(plan, &slab);
+        self.plan_unfocused_dim(plan, &slab);
         self.plan_frame(plan, pass, &slab);
         self.plan_kill_warning(plan, &slab);
         if !w.overlays.is_empty() {
             self.plan_overlays(plan, &slab, OverlayBand::Popup, &pass.uniform(w, None));
         }
+    }
+
+    /// Elevated soft SDF drop shadow behind a floating window slab (`SHAPE_MODE_SHADOW`).
+    fn plan_floating_shadow(&self, plan: &mut Plan, pass: &PlanPass, slab: &Slab<'_>) {
+        if !self.floating_shadow || !slab.w.floating {
+            return;
+        }
+        let [x, y, w, h] = slab.rect();
+        if w <= 0.0 || h <= 0.0 || !slab.w.opacity.is_finite() || slab.w.opacity <= 0.0 {
+            return;
+        }
+        let pad_world =
+            (FLOATING_SHADOW_SPREAD + FLOATING_SHADOW_OFFSET_Y + FLOATING_SHADOW_BLUR + 1.5)
+                * slab.w.transform.scale.abs();
+        let clip = slab.w.clip.as_ref().map(|c| expand_clip_box(c, pad_world));
+        let draw = plan.push_draw(pass.uniform(slab.w, clip.as_ref()));
+        let shadow = glyph_ui::UiShadow {
+            rect: [
+                x - FLOATING_SHADOW_SPREAD,
+                y - FLOATING_SHADOW_SPREAD + FLOATING_SHADOW_OFFSET_Y,
+                w + 2.0 * FLOATING_SHADOW_SPREAD,
+                h + 2.0 * FLOATING_SHADOW_SPREAD,
+            ],
+            color: FLOATING_SHADOW_COLOR,
+            radius: self.theme.radius_md.max(0.0),
+            blur: FLOATING_SHADOW_BLUR,
+            z: 0.0,
+        };
+        let shapes = plan.shapes(draw, |out| {
+            out.push(ShapeInstance::from_shadow(
+                &shadow,
+                0.0,
+                0.0,
+                FLOATING_SHADOW_Z,
+            ));
+        });
+        plan.world.extend(shapes);
+    }
+
+    /// Subtle dark scrim over unfocused, non-urgent panes so the focused pane stands out.
+    fn plan_unfocused_dim(&self, plan: &mut Plan, slab: &Slab<'_>) {
+        if slab.w.focused || slab.w.urgent {
+            return;
+        }
+        let alpha = if self.unfocused_dim.is_finite() {
+            self.unfocused_dim.clamp(0.0, 0.5)
+        } else {
+            0.0
+        };
+        if alpha <= 0.001 || slab.w.bounds.width <= 0.0 || slab.w.bounds.height <= 0.0 {
+            return;
+        }
+        let scrim = plan.shapes(slab.draw, |out| {
+            out.push(ShapeInstance::new(
+                slab.rect(),
+                [0.0, 0.0, 0.0, alpha],
+                [0.0; 4],
+                0.0,
+                self.theme.radius_md,
+                UNFOCUSED_DIM_Z,
+            ));
+        });
+        plan.world.extend(scrim);
     }
 
     /// The backing panel, the content's own shapes and the title bar's.
@@ -1135,8 +1262,8 @@ mod frame_tests {
             ..StageCamera::default()
         };
         let vp = cam.view_proj((400.0, 200.0));
-        let b1 = projected_ndc_bounds(vp, &w1, &theme).expect("w1 bounds");
-        let b2 = projected_ndc_bounds(vp, &w2, &theme).expect("w2 bounds");
+        let b1 = projected_ndc_bounds(vp, &w1, &theme, false).expect("w1 bounds");
+        let b2 = projected_ndc_bounds(vp, &w2, &theme, false).expect("w2 bounds");
         assert!(
             aabbs_overlap(b1, b2),
             "projected_ndc_bounds must pad by full outer_pad ({outer_pad}) so close halos overlap under zoom-out: b1={b1:?}, b2={b2:?}"
@@ -1144,11 +1271,102 @@ mod frame_tests {
 
         // With gap strictly exceeding `2 * outer_pad + 1.0`, the two bounds remain disjoint.
         let w3 = make(3, 120.0 + 2.0 * outer_pad + 1.0);
-        let b3 = projected_ndc_bounds(vp, &w3, &theme).expect("w3 bounds");
+        let b3 = projected_ndc_bounds(vp, &w3, &theme, false).expect("w3 bounds");
         assert!(
             !aabbs_overlap(b1, b3),
             "slabs separated beyond 2 * outer_pad must stay disjoint: b1={b1:?}, b3={b3:?}"
         );
+
+        // A floating window with floating_shadow=true pads outward by the drop-shadow blur + spread
+        // so nearby slabs flush their batch before the shadow draws.
+        let mut wf = make(4, 20.0);
+        wf.floating = true;
+        let bf_off = projected_ndc_bounds(vp, &wf, &theme, false).expect("floating shadow off");
+        let bf_on = projected_ndc_bounds(vp, &wf, &theme, true).expect("floating shadow on");
+        assert!(bf_on[0] < bf_off[0] && bf_on[1] > bf_off[1]);
+        assert!(bf_on[2] < bf_off[2] && bf_on[3] > bf_off[3]);
+    }
+
+    #[test]
+    fn outset_frame_style_unclamps_focus_border_glow_and_allows_zero_unfocused() {
+        let ui = UiDrawList::new(100.0, 80.0);
+        let mk = |focused: bool, urgent: bool| WindowDraw {
+            id: WindowId(1),
+            transform: Transform3D::IDENTITY,
+            bounds: Bounds3D::flat(100.0, 80.0),
+            clip: None,
+            focused,
+            urgent,
+            floating: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Ui(&ui),
+            overlays: &[],
+            glyph_mode: None,
+        };
+
+        // Focused uses focus_border_width (up to 8.0), focus_glow_width (up to 12.0),
+        // and focus_glow_alpha (0..1) without the old 1.5px ceiling.
+        let mut theme = ThemeTokens::dark();
+        theme.border_focused = Color::rgba(0.2, 0.6, 1.0, 1.0);
+        theme.border_urgent = Color::rgba(1.0, 0.3, 0.2, 1.0);
+        theme.border_width = 0.0;
+        theme.focus_border_width = 4.5;
+        theme.focus_glow_width = 8.0;
+        theme.focus_glow_alpha = 0.5;
+
+        let focused = outset_frame_style(&theme, &mk(true, false)).expect("focused style");
+        assert!((focused.width - 4.5).abs() < 1e-4);
+        assert!((focused.glow_w - 8.0).abs() < 1e-4);
+        assert!((focused.glow[3] - 0.5).abs() < 1e-4);
+
+        // Unfocused with border_width == 0.0 returns None (genuinely disables border).
+        assert!(outset_frame_style(&theme, &mk(false, false)).is_none());
+
+        // Unfocused honors border_width up to 6.0 (clamped above 6.0).
+        theme.border_width = 5.0;
+        let unf = outset_frame_style(&theme, &mk(false, false)).expect("unfocused style");
+        assert!((unf.width - 5.0).abs() < 1e-4);
+        assert_eq!(unf.glow_w, 0.0);
+        theme.border_width = 10.0;
+        let unf_clamped = outset_frame_style(&theme, &mk(false, false)).expect("clamped");
+        assert!((unf_clamped.width - 6.0).abs() < 1e-4);
+
+        // Urgent scales off max(focus_border_width, border_width) and floors glow >= 3.0 when > 0.
+        theme.border_width = 1.0;
+        theme.focus_border_width = 4.0;
+        theme.focus_glow_width = 1.5;
+        theme.focus_glow_alpha = 0.2;
+        let urgent = outset_frame_style(&theme, &mk(false, true)).expect("urgent style");
+        assert!((urgent.width - 4.6).abs() < 1e-4);
+        assert!((urgent.glow_w - 3.0).abs() < 1e-4);
+        assert!(urgent.glow[3] >= 0.28 - 1e-4);
+
+        // Disabling glow (width == 0 or alpha == 0) disables glow on both focused and urgent.
+        theme.focus_glow_width = 0.0;
+        let focused_no_glow = outset_frame_style(&theme, &mk(true, false)).expect("focused");
+        assert_eq!(focused_no_glow.glow_w, 0.0);
+        assert_eq!(focused_no_glow.glow[3], 0.0);
+        let urgent_no_glow = outset_frame_style(&theme, &mk(false, true)).expect("urgent");
+        assert_eq!(urgent_no_glow.glow_w, 0.0);
+        assert_eq!(urgent_no_glow.glow[3], 0.0);
+
+        // Focused with border 0 and glow 0 returns None; urgent still keeps minimum 1.25px border.
+        theme.focus_border_width = 0.0;
+        theme.border_width = 0.0;
+        assert!(outset_frame_style(&theme, &mk(true, false)).is_none());
+        let urgent_min = outset_frame_style(&theme, &mk(false, true)).expect("urgent min");
+        assert!((urgent_min.width - 1.25).abs() < 1e-4);
+
+        // Clamps extreme/non-finite values safely.
+        theme.focus_border_width = 20.0;
+        theme.focus_glow_width = 30.0;
+        theme.focus_glow_alpha = 2.0;
+        let clamped = outset_frame_style(&theme, &mk(true, false)).expect("clamped focus");
+        assert!((clamped.width - 8.0).abs() < 1e-4);
+        assert!((clamped.glow_w - 12.0).abs() < 1e-4);
+        assert!((clamped.glow[3] - 1.0).abs() < 1e-4);
     }
 
     #[test]

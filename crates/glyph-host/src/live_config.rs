@@ -1631,4 +1631,114 @@ mod tests {
         assert_eq!(next.terminal.fg_color, nord.terminal_fg);
         assert_eq!(next.terminal.cursor_color, nord.terminal_cursor);
     }
+
+    #[test]
+    fn pane_display_polish_fields_validate_roundtrip_and_respect_theme_scopes() {
+        let base = StageLiveConfig::default();
+        assert!((base.theme.focus_border_width - 1.5).abs() < 1e-4);
+        assert!((base.theme.focus_glow_width - 2.75).abs() < 1e-4);
+        assert!((base.theme.focus_glow_alpha - 0.22).abs() < 1e-4);
+        assert_eq!(base.compose.unfocused_dim, 0.0);
+        assert!(base.compose.floating_shadow);
+
+        // Legacy stage.json omitting all 5 fields deserializes cleanly to defaults.
+        let legacy: StageLiveConfig =
+            serde_json::from_str(r#"{"compose":{"floor_grid":true}}"#).expect("legacy");
+        assert!(legacy.validate().is_ok());
+        assert!((legacy.theme.focus_border_width - 1.5).abs() < 1e-4);
+        assert!((legacy.theme.focus_glow_width - 2.75).abs() < 1e-4);
+        assert!((legacy.theme.focus_glow_alpha - 0.22).abs() < 1e-4);
+        assert_eq!(legacy.compose.unfocused_dim, 0.0);
+        assert!(legacy.compose.floating_shadow);
+
+        // Valid boundary values pass validation and patch cleanly.
+        let patch = StageConfigPatch::from_json_value(serde_json::json!({
+            "theme": {
+                "focus_border_width": 8.0,
+                "focus_glow_width": 12.0,
+                "focus_glow_alpha": 1.0
+            },
+            "compose": {
+                "unfocused_dim": 0.5,
+                "floating_shadow": false
+            }
+        }))
+        .expect("parse boundary patch");
+        let max_cfg = patch.apply_to(&base).expect("boundary values valid");
+        assert_eq!(max_cfg.theme.focus_border_width, 8.0);
+        assert_eq!(max_cfg.theme.focus_glow_width, 12.0);
+        assert_eq!(max_cfg.theme.focus_glow_alpha, 1.0);
+        assert_eq!(max_cfg.compose.unfocused_dim, 0.5);
+        assert!(!max_cfg.compose.floating_shadow);
+
+        let zero_patch = StageConfigPatch::from_json_value(serde_json::json!({
+            "theme": {
+                "focus_border_width": 0.0,
+                "focus_glow_width": 0.0,
+                "focus_glow_alpha": 0.0
+            },
+            "compose": {
+                "unfocused_dim": 0.0,
+                "floating_shadow": true
+            }
+        }))
+        .expect("parse zero patch");
+        let zero_cfg = zero_patch.apply_to(&max_cfg).expect("zero values valid");
+        assert_eq!(zero_cfg.theme.focus_border_width, 0.0);
+        assert_eq!(zero_cfg.theme.focus_glow_width, 0.0);
+        assert_eq!(zero_cfg.theme.focus_glow_alpha, 0.0);
+        assert_eq!(zero_cfg.compose.unfocused_dim, 0.0);
+        assert!(zero_cfg.compose.floating_shadow);
+
+        // Out-of-range values fail validation.
+        for bad in [
+            r#"{"theme":{"focus_border_width":-0.1}}"#,
+            r#"{"theme":{"focus_border_width":8.5}}"#,
+            r#"{"theme":{"focus_glow_width":-1.0}}"#,
+            r#"{"theme":{"focus_glow_width":12.5}}"#,
+            r#"{"theme":{"focus_glow_alpha":-0.05}}"#,
+            r#"{"theme":{"focus_glow_alpha":1.1}}"#,
+            r#"{"compose":{"unfocused_dim":-0.1}}"#,
+            r#"{"compose":{"unfocused_dim":0.55}}"#,
+        ] {
+            let p = StageConfigPatch::from_json_str(bad).expect("parse bad patch");
+            assert!(
+                p.apply_to(&base).is_err(),
+                "expected validation failure for {bad}"
+            );
+        }
+
+        // Non-finite floats also fail validation.
+        for mutate in [
+            |c: &mut StageLiveConfig| c.theme.focus_border_width = f32::NAN,
+            |c: &mut StageLiveConfig| c.theme.focus_glow_width = f32::INFINITY,
+            |c: &mut StageLiveConfig| c.theme.focus_glow_alpha = f32::NAN,
+            |c: &mut StageLiveConfig| c.compose.unfocused_dim = f32::NAN,
+        ] {
+            let mut c = base.clone();
+            mutate(&mut c);
+            assert!(c.validate().is_err());
+        }
+
+        // StageThemeBundle::apply_to: `All` applies preset focus border/glow tokens while
+        // preserving compose.unfocused_dim & compose.floating_shadow; partial scopes preserve
+        // custom focus border/glow dimensions.
+        let hc = resolve_theme_bundle("high_contrast").expect("high_contrast");
+        let mut scoped = max_cfg.clone();
+        hc.apply_to(&mut scoped, ThemeApplyScope::BordersAccent);
+        assert_eq!(scoped.theme.focus_border_width, 8.0);
+        assert_eq!(scoped.theme.focus_glow_width, 12.0);
+        assert_eq!(scoped.theme.focus_glow_alpha, 1.0);
+        assert_eq!(scoped.compose.unfocused_dim, 0.5);
+        assert!(!scoped.compose.floating_shadow);
+
+        let mut all = max_cfg.clone();
+        hc.apply_to(&mut all, ThemeApplyScope::All);
+        assert_eq!(all.theme.focus_border_width, 2.5);
+        assert_eq!(all.theme.focus_glow_width, 3.5);
+        assert_eq!(all.theme.focus_glow_alpha, 0.32);
+        assert_eq!(all.compose.unfocused_dim, 0.5);
+        assert!(!all.compose.floating_shadow);
+        assert!(all.validate().is_ok());
+    }
 }

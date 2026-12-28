@@ -763,3 +763,345 @@ fn single_pass_render_keeps_one_frame_slot_and_preserve_state_is_non_intrusive()
         "render_batch must double-buffer frame_slots for TBDR safety"
     );
 }
+
+#[test]
+fn gpu_focus_border_width_unclamped_and_unfocused_zero_disables_border() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    let slab = Transform3D::from_translation(Vec3::new(160.0, -100.0, 0.0));
+    let bounds = Bounds3D::flat(220.0, 140.0);
+    let clip = ClipBox::from_slab(slab, bounds);
+    let cam = ortho_camera();
+
+    let render = |comp: &mut StageCompositor, focused: bool| {
+        let windows = [WindowDraw {
+            id: WindowId(801),
+            transform: slab,
+            bounds,
+            clip: Some(clip),
+            focused,
+            urgent: false,
+            floating: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Placeholder {
+                color: [0.15, 0.25, 0.35, 1.0],
+                label: "",
+            },
+            overlays: &[],
+            glyph_mode: None,
+        }];
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: cam,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            windows: &windows,
+            hud_layers: &[],
+            drag_hint: None,
+            glyph_mode: None,
+        };
+        comp.render_to_rgba(&gpu, W, H, &frame)
+    };
+
+    // (a) Focused border at 4.0px vs 1.0px (with glow disabled so we measure pure border width):
+    // 3px outside the left slab edge (x=157, y=170) is bright blue at 4.0px and black at 1.0px.
+    let mut narrow = ThemeTokens::dark();
+    narrow.radius_md = 0.0;
+    narrow.border_focused = glyph_ui::Color::rgba(0.2, 0.6, 1.0, 1.0);
+    narrow.focus_border_width = 1.0;
+    narrow.focus_glow_width = 0.0;
+    comp.set_theme(narrow.clone());
+    let px_narrow = render(&mut comp, true);
+
+    let mut wide = narrow.clone();
+    wide.focus_border_width = 4.0;
+    comp.set_theme(wide);
+    let px_wide = render(&mut comp, true);
+
+    // Count bright blue exterior pixels along the mid-height scanline to the left of the slab.
+    let blue_span = |buf: &[u8]| {
+        (148..160)
+            .filter(|&x| {
+                let p = pixel(buf, x, 170);
+                p[2] > 180
+            })
+            .count()
+    };
+    assert_eq!(
+        blue_span(&px_narrow),
+        1,
+        "1.0px focused border should light 1px outside slab"
+    );
+    assert_eq!(
+        blue_span(&px_wide),
+        4,
+        "4.0px focused border must not clamp to 1.5px; expected 4px outside slab"
+    );
+    let p_3px_narrow = pixel(&px_narrow, 157, 170);
+    let p_3px_wide = pixel(&px_wide, 157, 170);
+    assert!(
+        p_3px_narrow[2] < 5 && p_3px_wide[2] > 180,
+        "3px outside edge: narrow={p_3px_narrow:?}, wide={p_3px_wide:?}"
+    );
+
+    // (b) Unfocused border_width = 0.0 genuinely disables unfocused borders.
+    let mut zero_unf = ThemeTokens::dark();
+    zero_unf.radius_md = 0.0;
+    zero_unf.border_subtle = glyph_ui::Color::rgba(0.9, 0.9, 0.9, 1.0);
+    zero_unf.border_width = 0.0;
+    comp.set_theme(zero_unf.clone());
+    let px_zero = render(&mut comp, false);
+    assert_eq!(
+        pixel(&px_zero, 159, 170),
+        [0, 0, 0, 255],
+        "unfocused border_width=0.0 must draw zero border outside slab"
+    );
+    zero_unf.border_width = 3.0;
+    comp.set_theme(zero_unf);
+    let px_three = render(&mut comp, false);
+    assert!(
+        pixel(&px_three, 157, 170)[0] > 180,
+        "unfocused border_width=3.0 must paint 3px outside slab"
+    );
+}
+
+#[test]
+fn gpu_unfocused_dim_darkens_unfocused_slab_only_in_single_and_batched_paths() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    let cam = ortho_camera();
+    let left = Transform3D::from_translation(Vec3::new(40.0, -80.0, 0.0));
+    let right = Transform3D::from_translation(Vec3::new(340.0, -80.0, 0.0));
+    let bounds = Bounds3D::flat(220.0, 160.0);
+
+    let make_win = |id: u64, transform: Transform3D, focused: bool, urgent: bool| WindowDraw {
+        id: WindowId(id),
+        transform,
+        bounds,
+        clip: Some(ClipBox::from_slab(transform, bounds)),
+        focused,
+        urgent,
+        floating: false,
+        kill_arm_progress: 0.0,
+        opacity: 1.0,
+        title_bar: None,
+        content: WindowContent::Placeholder {
+            color: [0.80, 0.80, 0.80, 1.0],
+            label: "",
+        },
+        overlays: &[],
+        glyph_mode: None,
+    };
+
+    let luma = |buf: &[u8], x: u32, y: u32| -> u32 {
+        let p = pixel(buf, x, y);
+        u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])
+    };
+    let (lx, ly) = slab_px(&cam, left, Vec2::new(110.0, 80.0));
+    let (rx, ry) = slab_px(&cam, right, Vec2::new(110.0, 80.0));
+
+    // Batched path (two disjoint windows: left unfocused, right focused).
+    let pair = [
+        make_win(811, left, false, false),
+        make_win(812, right, true, false),
+    ];
+    let frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: cam,
+        clear_color: CLEAR,
+        windows: &pair,
+        hud_layers: &[],
+        drag_hint: None,
+        glyph_mode: None,
+    };
+    comp.set_unfocused_dim(0.0);
+    let buf_clear = comp.render_to_rgba(&gpu, W, H, &frame);
+    comp.set_unfocused_dim(0.35);
+    let buf_dim = comp.render_to_rgba(&gpu, W, H, &frame);
+
+    assert!(
+        luma(&buf_dim, lx, ly) + 80 < luma(&buf_clear, lx, ly),
+        "unfocused slab must be noticeably darker with unfocused_dim=0.35: dim={} vs clear={}",
+        luma(&buf_dim, lx, ly),
+        luma(&buf_clear, lx, ly)
+    );
+    assert_eq!(
+        pixel(&buf_dim, rx, ry),
+        pixel(&buf_clear, rx, ry),
+        "focused slab must stay completely untouched by unfocused_dim"
+    );
+
+    // Urgent slab is also never dimmed (single-slab path).
+    let urgent_only = [make_win(813, left, false, true)];
+    let urgent_frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: cam,
+        clear_color: CLEAR,
+        windows: &urgent_only,
+        hud_layers: &[],
+        drag_hint: None,
+        glyph_mode: None,
+    };
+    comp.set_unfocused_dim(0.0);
+    let urgent_clear = comp.render_to_rgba(&gpu, W, H, &urgent_frame);
+    comp.set_unfocused_dim(0.45);
+    let urgent_dim = comp.render_to_rgba(&gpu, W, H, &urgent_frame);
+    assert_eq!(
+        pixel(&urgent_dim, lx, ly),
+        pixel(&urgent_clear, lx, ly),
+        "urgent slab must not be dimmed by unfocused_dim"
+    );
+}
+
+#[test]
+fn gpu_floating_drop_shadow_darkens_outside_slab_when_enabled() {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    let mut theme = ThemeTokens::dark();
+    theme.border_width = 0.0;
+    theme.focus_border_width = 0.0;
+    theme.focus_glow_width = 0.0;
+    comp.set_theme(theme);
+
+    let bg_clear = [0.65, 0.68, 0.72, 1.0];
+    let slab = Transform3D::from_translation(Vec3::new(180.0, -90.0, 8.0));
+    let bounds = Bounds3D::flat(240.0, 150.0);
+    let clip = ClipBox::from_slab(slab, bounds);
+    let luma = |buf: &[u8], x: u32, y: u32| -> u32 {
+        let p = pixel(buf, x, y);
+        u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])
+    };
+
+    for cam in [ortho_camera(), perspective_camera()] {
+        let mode = cam.projection;
+        let render = |comp: &mut StageCompositor, floating: bool, shadow_on: bool| {
+            comp.set_floating_shadow(shadow_on);
+            let windows = [WindowDraw {
+                id: WindowId(821),
+                transform: slab,
+                bounds,
+                clip: Some(clip),
+                focused: true,
+                urgent: false,
+                floating,
+                kill_arm_progress: 0.0,
+                opacity: 1.0,
+                title_bar: None,
+                content: WindowContent::Placeholder {
+                    color: [0.90, 0.90, 0.92, 1.0],
+                    label: "",
+                },
+                overlays: &[],
+                glyph_mode: None,
+            }];
+            let frame = ComposeFrame {
+                output_id: OutputId(1),
+                camera: cam,
+                clear_color: bg_clear,
+                windows: &windows,
+                hud_layers: &[],
+                drag_hint: None,
+                glyph_mode: None,
+            };
+            comp.render_to_rgba(&gpu, W, H, &frame)
+        };
+
+        let shadowed = render(&mut comp, true, true);
+        let shadow_disabled = render(&mut comp, true, false);
+        let tiled = render(&mut comp, false, true);
+
+        // floating=false and floating_shadow=false must be bit-identical (no shadow emitted).
+        assert_eq!(
+            tiled, shadow_disabled,
+            "{mode:?}: floating=false must match floating_shadow=false"
+        );
+
+        let (below_x, below_y) = slab_px(&cam, slab, Vec2::new(120.0, bounds.height + 10.0));
+        let (side_x, side_y) = slab_px(&cam, slab, Vec2::new(bounds.width + 8.0, 75.0));
+        let (far_x, far_y) = slab_px(&cam, slab, Vec2::new(120.0, bounds.height + 55.0));
+        let (inside_x, inside_y) = slab_px(&cam, slab, Vec2::new(120.0, 75.0));
+
+        let bg_below = luma(&shadow_disabled, below_x, below_y);
+        let bg_side = luma(&shadow_disabled, side_x, side_y);
+        assert!(
+            luma(&shadowed, below_x, below_y) + 40 < bg_below,
+            "{mode:?}: floating shadow must darken pixels below slab (shadow={} vs bg={bg_below})",
+            luma(&shadowed, below_x, below_y)
+        );
+        assert!(
+            luma(&shadowed, side_x, side_y) + 15 < bg_side,
+            "{mode:?}: floating shadow must darken pixels beside slab (shadow={} vs bg={bg_side})",
+            luma(&shadowed, side_x, side_y)
+        );
+        assert_eq!(
+            pixel(&shadowed, far_x, far_y),
+            pixel(&shadow_disabled, far_x, far_y),
+            "{mode:?}: shadow must fade cleanly to nothing past blur distance"
+        );
+        assert_eq!(
+            pixel(&shadowed, inside_x, inside_y),
+            pixel(&shadow_disabled, inside_x, inside_y),
+            "{mode:?}: shadow must stay behind the floating slab interior"
+        );
+    }
+
+    // Multi-slab batched path: two disjoint floating slabs both cast drop shadows, and a floating
+    // slab overlapping a tiled slab beneath it flushes its batch and darkens the tiled slab cleanly.
+    let cam = ortho_camera();
+    let tiled_under = Transform3D::from_translation(Vec3::new(40.0, -40.0, 0.0));
+    let tiled_bounds = Bounds3D::flat(260.0, 260.0);
+    let float_a = Transform3D::from_translation(Vec3::new(80.0, -70.0, 8.0));
+    let float_b = Transform3D::from_translation(Vec3::new(400.0, -70.0, 8.0));
+    let f_bounds = Bounds3D::flat(180.0, 120.0);
+    let mk = |id: u64, t: Transform3D, b: Bounds3D, floating: bool, color: [f32; 4]| WindowDraw {
+        id: WindowId(id),
+        transform: t,
+        bounds: b,
+        clip: Some(ClipBox::from_slab(t, b)),
+        focused: false,
+        urgent: false,
+        floating,
+        kill_arm_progress: 0.0,
+        opacity: 1.0,
+        title_bar: None,
+        content: WindowContent::Placeholder { color, label: "" },
+        overlays: &[],
+        glyph_mode: None,
+    };
+    let windows = [
+        mk(
+            822,
+            tiled_under,
+            tiled_bounds,
+            false,
+            [0.75, 0.78, 0.82, 1.0],
+        ),
+        mk(823, float_a, f_bounds, true, [0.20, 0.30, 0.45, 1.0]),
+        mk(824, float_b, f_bounds, true, [0.20, 0.30, 0.45, 1.0]),
+    ];
+    let frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: cam,
+        clear_color: bg_clear,
+        windows: &windows,
+        hud_layers: &[],
+        drag_hint: None,
+        glyph_mode: None,
+    };
+    comp.set_floating_shadow(false);
+    let multi_off = comp.render_to_rgba(&gpu, W, H, &frame);
+    comp.set_floating_shadow(true);
+    let multi_on = comp.render_to_rgba(&gpu, W, H, &frame);
+
+    let (a_x, a_y) = slab_px(&cam, float_a, Vec2::new(90.0, f_bounds.height + 10.0));
+    let (b_x, b_y) = slab_px(&cam, float_b, Vec2::new(90.0, f_bounds.height + 10.0));
+    assert!(
+        luma(&multi_on, a_x, a_y) + 40 < luma(&multi_off, a_x, a_y),
+        "floating slab over tiled window must darken tiled window beneath its bottom edge"
+    );
+    assert!(
+        luma(&multi_on, b_x, b_y) + 40 < luma(&multi_off, b_x, b_y),
+        "second batched floating slab must also cast its drop shadow"
+    );
+}

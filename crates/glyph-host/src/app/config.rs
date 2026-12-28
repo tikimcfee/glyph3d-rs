@@ -256,6 +256,8 @@ impl StageApp {
             comp.set_theme(next.theme.clone());
             comp.set_floor_grid(next.compose.floor_grid);
             comp.set_floor_grid_color(next.compose.floor_grid_color);
+            comp.set_unfocused_dim(next.compose.unfocused_dim);
+            comp.set_floating_shadow(next.compose.floating_shadow);
         }
         if clear_cli_wm_mod {
             self.wm_mod_cli_override = None;
@@ -1382,5 +1384,37 @@ mod config_save_tests {
         assert_eq!(app.live_config.wm.gap, 6.0);
         assert_eq!(app.status_bar_notice(), None);
         assert!(app.build_inspect_json(false)["config_error"].is_null());
+    }
+
+    #[test]
+    fn initial_boot_and_live_reload_sync_pane_display_polish_settings() {
+        let dir = private_dir("cfg-pane-polish");
+        let path = dir.0.join("stage.json");
+        let mut app = test_app(&dir.0);
+
+        let initial = br#"{"theme":{"focus_border_width":3.5,"focus_glow_width":5.0,"focus_glow_alpha":0.4},"compose":{"unfocused_dim":0.2,"floating_shadow":false}}"#;
+        std::fs::write(&path, initial).unwrap();
+        app.apply_watched_config_text(initial, true);
+        assert_eq!(app.config_status, ConfigStatus::Clean);
+        assert!((app.live_config.theme.focus_border_width - 3.5).abs() < 1e-4);
+        assert!((app.live_config.theme.focus_glow_width - 5.0).abs() < 1e-4);
+        assert!((app.live_config.theme.focus_glow_alpha - 0.4).abs() < 1e-4);
+        assert!((app.live_config.compose.unfocused_dim - 0.2).abs() < 1e-4);
+        assert!(!app.live_config.compose.floating_shadow);
+
+        let mut next = app.live_config.clone();
+        next.compose.unfocused_dim = 0.35;
+        next.compose.floating_shadow = true;
+        next.theme.focus_border_width = 5.0;
+        app.apply_live_config_inner(next, true, false)
+            .expect("live reload and persist");
+        assert!((app.live_config.compose.unfocused_dim - 0.35).abs() < 1e-4);
+        assert!(app.live_config.compose.floating_shadow);
+        assert!((app.live_config.theme.focus_border_width - 5.0).abs() < 1e-4);
+
+        let mut invalid = app.live_config.clone();
+        invalid.compose.unfocused_dim = 0.8;
+        assert!(app.apply_live_config_inner(invalid, false, false).is_err());
+        assert!((app.live_config.compose.unfocused_dim - 0.35).abs() < 1e-4);
     }
 }
