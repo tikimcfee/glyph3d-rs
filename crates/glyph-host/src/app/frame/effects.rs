@@ -462,7 +462,7 @@ impl StageApp {
         let overview_fit_all = out.overview_fit_all;
         let proj = self.wm.projection;
         let wa = self.wm.working_area(out_id);
-        let compose_cfg = self.live_config.compose.clone();
+        let compose_cfg = &self.live_config.compose;
         let user_orbited = self.user_orbited_3d(out_id);
 
         let Some((logical_size, target_cam_ref)) = self.screens.camera_target_info(out_id) else {
@@ -571,7 +571,7 @@ impl StageApp {
                         out_id,
                         logical_size,
                         wa,
-                        &compose_cfg,
+                        compose_cfg,
                         fov_y,
                     );
                     if let Some(target_cam) = self.screens.target_camera_mut(out_id) {

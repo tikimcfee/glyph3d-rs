@@ -277,6 +277,40 @@ fn hud_layer_bounds(
     Some([min_x, max_x, min_y, max_y])
 }
 
+/// Badge fill/border pair for the zoomed-out world-empty-slot corner pill.
+/// Returns `(badge_fill, badge_border)`; branch order and alphas match the
+/// inline three-way `hovered`/`active`/else shape.
+fn badge_colors(
+    slot: &WorldEmptySlot,
+    raised: [f32; 4],
+    accent: [f32; 4],
+    focused: [f32; 4],
+    panel: [f32; 4],
+    subtle: [f32; 4],
+) -> ([f32; 4], [f32; 4]) {
+    if slot.hovered {
+        (
+            [
+                raised[0] * 0.6 + accent[0] * 0.4,
+                raised[1] * 0.6 + accent[1] * 0.4,
+                raised[2] * 0.6 + accent[2] * 0.4,
+                0.72,
+            ],
+            [accent[0], accent[1], accent[2], 0.72],
+        )
+    } else if slot.active {
+        (
+            [raised[0], raised[1], raised[2], 0.62],
+            [focused[0], focused[1], focused[2], 0.48],
+        )
+    } else {
+        (
+            [panel[0], panel[1], panel[2], 0.52],
+            [subtle[0], subtle[1], subtle[2], 0.36],
+        )
+    }
+}
+
 impl StageCompositor {
     #[expect(
         clippy::too_many_arguments,
@@ -684,25 +718,8 @@ impl StageCompositor {
                 }
 
                 if let Some(badge) = badge_info {
-                    let badge_fill = if slot.hovered {
-                        [
-                            raised[0] * 0.6 + accent[0] * 0.4,
-                            raised[1] * 0.6 + accent[1] * 0.4,
-                            raised[2] * 0.6 + accent[2] * 0.4,
-                            0.72,
-                        ]
-                    } else if slot.active {
-                        [raised[0], raised[1], raised[2], 0.62]
-                    } else {
-                        [panel[0], panel[1], panel[2], 0.52]
-                    };
-                    let badge_border = if slot.hovered {
-                        [accent[0], accent[1], accent[2], 0.72]
-                    } else if slot.active {
-                        [focused[0], focused[1], focused[2], 0.48]
-                    } else {
-                        [subtle[0], subtle[1], subtle[2], 0.36]
-                    };
+                    let (badge_fill, badge_border) =
+                        badge_colors(slot, raised, accent, focused, panel, subtle);
                     out.push(ShapeInstance::new(
                         [badge.bx, badge.by, badge.badge_w, badge.badge_h],
                         badge_fill,
