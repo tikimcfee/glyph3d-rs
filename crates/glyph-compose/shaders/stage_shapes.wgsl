@@ -30,6 +30,13 @@
 //   - Shadow mode (`style.w == 5`): a soft drop shadow under a floating card. The quad grows by
 //     the blur (`style.x`); coverage is full a quarter blur inside the rounded box and falls
 //     off cubically to nothing `style.x` px outside it, in `fill` (no border).
+//   - Comet mode (`style.w == 6`): world-space tapered cursor comet trail (`CursorTrailDraw`)
+//     drawn above panes without clipping. `draw.rect` carries the head cursor rect `[0,0,hw,hh]`,
+//     `draw.aux = [tail_x, tail_y, tail_scale, glow_px]`, and `in.p` is surface-local px directly.
+//   - Empty-glow mode (`style.w == 7`): border-only luminous empty-slot perimeter glow with a
+//     smooth top-to-bottom vertical gradient, crisp centered hairline (`style.x`), bidirectional
+//     quadratic border glow (`draw.aux = [outer_glow_px, inner_glow_px, bottom_grad_min, top_grad_boost]`),
+//     and 0 interior fill (interior pixels discard so pure canvas shows through).
 
 const FLAG_CLIP: u32 = 1u;
 const FLAG_TARGET_SRGB: u32 = 2u;
@@ -60,7 +67,7 @@ struct ShapeIn {
     @location(0) rect: vec4<f32>,
     @location(1) fill: vec4<f32>,
     @location(2) border: vec4<f32>,
-    // x: border width (shadow: blur), y: corner radius, z: local z bias (larger = nearer), w: mode (0 rect, 1 grid, 2 hazard, 3 outset frame, 4 hard rect, 5 shadow).
+    // x: border width (shadow: blur), y: corner radius, z: local z bias (larger = nearer), w: mode (0 rect, 1 grid, 2 hazard, 3 outset frame, 4 hard rect, 5 shadow, 6 comet, 7 empty glow).
     @location(3) style: vec4<f32>,
     // Corner mask: 0 = all four; bits 1 = BL, 2 = BR, 4 = TR, 8 = TL.
     @location(4) corners: u32,
@@ -86,6 +93,8 @@ const MODE_HAZARD: f32 = 2.0;
 const MODE_OUTSET_FRAME: f32 = 3.0;
 const MODE_HARD_RECT: f32 = 4.0;
 const MODE_SHADOW: f32 = 5.0;
+const MODE_COMET: f32 = 6.0;
+const MODE_EMPTY_GLOW: f32 = 7.0;
 
 // Fringe (local px) added around every rect so the analytic AA edge is not cut off.
 const AA_MARGIN: f32 = 1.0;
@@ -134,12 +143,14 @@ fn vs_shape(@builtin(vertex_index) vi: u32, inst: ShapeIn) -> VsOut {
     let is_grid = inst.style.w == MODE_GRID;
     let is_outset = inst.style.w == MODE_OUTSET_FRAME;
     let is_shadow = inst.style.w == MODE_SHADOW;
+    let is_comet = inst.style.w == MODE_COMET;
+    let is_empty_glow = inst.style.w == MODE_EMPTY_GLOW;
     let use_outset_strip = is_outset && draw.rect.z > 0.0 && draw.rect.w > 0.0;
 
     let inst_half = 0.5 * max(inst.rect.zw, vec2<f32>(0.0));
     let inst_center = inst.rect.xy + inst_half;
     let glow_w = select(0.0, max(draw.aux.x, 0.0), is_outset);
-    let base_margin = select(AA_MARGIN, 0.0, is_hard || is_grid || use_outset_strip);
+    let base_margin = select(AA_MARGIN, 0.0, is_hard || is_grid || use_outset_strip || is_comet);
     var margin = select(
         base_margin,
         max(inst.style.x, 0.0) + glow_w + AA_MARGIN + 1.0,
@@ -148,11 +159,13 @@ fn vs_shape(@builtin(vertex_index) vi: u32, inst: ShapeIn) -> VsOut {
     if is_shadow {
         // The shadow fades out `blur` px past the box: the quad reaches that far.
         margin = max(inst.style.x, 0.0) + AA_MARGIN;
+    } else if is_empty_glow {
+        margin = max(draw.aux.x, 0.0) + max(inst.style.x, 0.0) + AA_MARGIN + 1.0;
     }
     let local_xy = inst_center + (corner * 2.0 - 1.0) * (inst_half + vec2<f32>(margin));
     let half = select(inst_half, 0.5 * max(draw.rect.zw, vec2<f32>(0.0)), use_outset_strip);
     let sdf_center = select(inst_center, draw.rect.xy + half, use_outset_strip);
-    let p = local_xy - sdf_center;
+    let p = select(local_xy - sdf_center, local_xy, is_comet);
     let local = vec4<f32>(local_xy, draw.params.y + inst.style.z, 1.0);
     let world = draw.model * local;
 
@@ -178,7 +191,7 @@ fn vs_shape(@builtin(vertex_index) vi: u32, inst: ShapeIn) -> VsOut {
     );
     out.border_width = max(inst.style.x, 0.0);
     out.grid = vec4<f32>(max(inst.style.x, 0.0), max(inst.style.y, 1.0), 0.0, inst.style.w);
-    if is_grid || is_hard {
+    if is_grid || is_hard || is_comet {
         out.radii = vec4<f32>(0.0);
     }
     if is_hard && (inst.rect.z <= 0.0 || inst.rect.w <= 0.0 || inst.fill.a <= 0.0) {
@@ -191,6 +204,36 @@ fn vs_shape(@builtin(vertex_index) vi: u32, inst: ShapeIn) -> VsOut {
 fn sd_round_box(p: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
     let q = abs(p) - half + vec2<f32>(r);
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+// Exact 2D analytic SDF for an uneven capsule from `pa` (radius `r1`) to `pb` (radius `r2`).
+// Handles short segments where one endpoint circle encloses the other without NaN.
+fn sd_uneven_capsule(p: vec2<f32>, pa: vec2<f32>, pb: vec2<f32>, r1: f32, r2: f32) -> f32 {
+    let ba = pb - pa;
+    let h = length(ba);
+    if h <= 1e-4 {
+        return length(p - pa) - max(r1, r2);
+    }
+    let dir = ba / h;
+    let perp = vec2<f32>(-dir.y, dir.x);
+    let rel = p - pa;
+    let q = vec2<f32>(abs(dot(rel, perp)), dot(rel, dir));
+    let b = (r1 - r2) / h;
+    if b >= 1.0 {
+        return length(q) - r1;
+    }
+    if b <= -1.0 {
+        return length(q - vec2<f32>(0.0, h)) - r2;
+    }
+    let a = sqrt(max(1.0 - b * b, 0.0));
+    let k = dot(q, vec2<f32>(-b, a));
+    if k < 0.0 {
+        return length(q) - r1;
+    }
+    if k > a * h {
+        return length(q - vec2<f32>(0.0, h)) - r2;
+    }
+    return dot(q, vec2<f32>(a, b)) - r1;
 }
 
 @fragment
@@ -409,6 +452,103 @@ fn fs_shape(in: VsOut) -> @location(0) vec4<f32> {
         let t = clamp((d + 0.25 * blur) / (1.25 * blur), 0.0, 1.0);
         let falloff = (1.0 - t) * (1.0 - t) * (1.0 - t);
         let c = in.fill * falloff * clamp(draw.params.x, 0.0, 1.0);
+        if c.a <= 1.0 / 1024.0 {
+            discard;
+        }
+        if (u32(draw.params.z) & FLAG_DEBUG_OVERDRAW) != 0u {
+            return OVERDRAW_HEAT;
+        }
+        return c;
+    }
+
+    if in.grid.w == MODE_COMET {
+        let head_half = 0.5 * max(draw.rect.zw, vec2<f32>(0.0));
+        let head_c = draw.rect.xy + head_half;
+        let tail_c = draw.aux.xy;
+        let head_r = min(1.0, min(head_half.x, head_half.y));
+        let d_head = sd_round_box(in.p - head_c, head_half, head_r);
+
+        let v = tail_c - head_c;
+        let len_v = length(v);
+        var d = d_head;
+        var tail_fade = 1.0;
+        if len_v > 0.5 {
+            let dir = v / len_v;
+            let perp = vec2<f32>(-dir.y, dir.x);
+            let r0 = abs(perp.x) * head_half.x + abs(perp.y) * head_half.y;
+            let r1 = max(r0 * clamp(draw.aux.z, 0.02, 1.0), 0.75);
+            let front_half = abs(dir.x) * head_half.x + abs(dir.y) * head_half.y;
+            let d_capsule = sd_uneven_capsule(in.p, head_c, tail_c, r0, r1);
+            let d_trail = max(d_capsule, -dot(in.p - head_c, dir) - front_half);
+            d = min(d_head, d_trail);
+            let t = clamp(dot(in.p - head_c, dir) / len_v, 0.0, 1.0);
+            tail_fade = mix(1.0, 0.42, t * t);
+        }
+
+        let core = clamp(0.5 - d / aa, 0.0, 1.0);
+        let glow_px = max(draw.aux.w, 0.0);
+        var glow = 0.0;
+        if glow_px > 0.0 {
+            let gt = 1.0 - clamp(d / glow_px, 0.0, 1.0);
+            glow = gt * gt * 0.28 * (1.0 - core);
+        }
+        let c = in.fill * (core + glow) * tail_fade * clamp(draw.params.x, 0.0, 1.0);
+        if c.a <= 1.0 / 1024.0 {
+            discard;
+        }
+        if (u32(draw.params.z) & FLAG_DEBUG_OVERDRAW) != 0u {
+            return OVERDRAW_HEAT;
+        }
+        return c;
+    }
+
+    if in.grid.w == MODE_EMPTY_GLOW {
+        // +Y is down: p.y < 0 is the top edge.
+        var r = in.radii.w;
+        if in.p.x < 0.0 && in.p.y < 0.0 {
+            r = in.radii.x;
+        } else if in.p.x >= 0.0 && in.p.y < 0.0 {
+            r = in.radii.y;
+        } else if in.p.x >= 0.0 && in.p.y >= 0.0 {
+            r = in.radii.z;
+        }
+
+        let d = sd_round_box(in.p, in.half_size, r);
+        let bw = in.border_width;
+        let outer_glow = max(draw.aux.x, 0.0);
+        let inner_glow = max(draw.aux.y, 0.0);
+
+        var hairline = 0.0;
+        if bw > 0.0 && in.border.a > 0.0 {
+            hairline = clamp(0.5 + (0.5 * bw - abs(d)) / aa, 0.0, 1.0);
+        }
+
+        var glow = 0.0;
+        if in.fill.a > 0.0 {
+            if d > 0.0 {
+                if outer_glow > 0.0 {
+                    let t = clamp(d / outer_glow, 0.0, 1.0);
+                    glow = (1.0 - t) * (1.0 - t);
+                }
+            } else if inner_glow > 0.0 {
+                let t = clamp(-d / inner_glow, 0.0, 1.0);
+                glow = (1.0 - t) * (1.0 - t);
+            } else if d == 0.0 && outer_glow > 0.0 {
+                glow = 1.0;
+            }
+        }
+
+        let v_norm = clamp(
+            (in.p.y + in.half_size.y) / max(2.0 * in.half_size.y, 1.0),
+            0.0,
+            1.0,
+        );
+        let base_grad = mix(1.0, clamp(draw.aux.z, 0.0, 1.0), smoothstep(0.0, 1.0, v_norm));
+        let top_boost = max(draw.aux.w, 0.0) * (1.0 - smoothstep(0.0, 0.35, v_norm));
+        let grad = base_grad + top_boost;
+
+        let raw = (in.border * hairline + in.fill * glow) * grad * clamp(draw.params.x, 0.0, 1.0);
+        let c = vec4<f32>(raw.rgb, min(raw.a, 1.0));
         if c.a <= 1.0 / 1024.0 {
             discard;
         }

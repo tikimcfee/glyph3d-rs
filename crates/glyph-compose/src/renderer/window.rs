@@ -30,6 +30,36 @@ pub(super) struct PlanPass {
     pub atlas: Option<AtlasPass>,
     /// Wall-clock timestamp of the render pass (stamps `TermCache::last_used_at`).
     pub now: Instant,
+    /// When `true`, skip the per-slab [`StageCompositor::plan_unfocused_dim`] scrim on unfocused
+    /// tiled panes because the unfocused-fx composite pass applies `unfocused_dim` instead
+    /// (unfocused floating slabs still keep their per-slab dimming scrim).
+    pub skip_tiled_unfocused_dim: bool,
+}
+
+/// Whether `w` belongs to the unfocused tiled background group eligible for `unfocused_blur` and
+/// `unfocused_desaturate` (floating, focused, and urgent panes stay razor-sharp in foreground).
+#[inline]
+pub(super) fn is_unfocused_tiled(w: &WindowDraw<'_>) -> bool {
+    !w.focused && !w.urgent && !w.floating
+}
+
+/// Partition filter for [`StageCompositor::plan_windows`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WindowFilter {
+    All,
+    UnfocusedTiledOnly,
+    ForegroundOnly,
+}
+
+impl WindowFilter {
+    #[inline]
+    fn matches(self, w: &WindowDraw<'_>) -> bool {
+        match self {
+            Self::All => true,
+            Self::UnfocusedTiledOnly => is_unfocused_tiled(w),
+            Self::ForegroundOnly => !is_unfocused_tiled(w),
+        }
+    }
 }
 
 impl PlanPass {
@@ -338,16 +368,22 @@ impl StageCompositor {
         plan: &mut Plan,
         pass: &PlanPass,
         windows: &[WindowDraw<'_>],
+        filter: WindowFilter,
     ) {
         if windows.len() <= 1 || self.debug_overlay.overdraw || self.is_batching_disabled() {
             for w in windows {
-                self.plan_window(gpu, plan, pass, w);
+                if filter.matches(w) {
+                    self.plan_window(gpu, plan, pass, w);
+                }
             }
             return;
         }
         let mut bs = std::mem::take(&mut self.window_batch_scratch);
         bs.clear();
         for (idx, w) in windows.iter().enumerate() {
+            if !filter.matches(w) {
+                continue;
+            }
             if !window_batch_eligible(w) {
                 self.flush_window_batch(gpu, plan, pass, windows, &mut bs);
                 self.plan_window(gpu, plan, pass, w);
@@ -496,7 +532,7 @@ impl StageCompositor {
         // instead of depth-rejecting lower-Z interior fragments.
         for s in &bs.slabs {
             let slab = s.as_slab(&windows[s.window_idx]);
-            self.plan_unfocused_dim(plan, &slab);
+            self.plan_unfocused_dim(plan, pass, &slab);
             self.plan_frame(plan, pass, &slab);
         }
 
@@ -531,7 +567,7 @@ impl StageCompositor {
             self.plan_overlays(plan, &slab, OverlayBand::Above, &slab.base);
         }
         self.plan_slab_text(plan, &slab);
-        self.plan_unfocused_dim(plan, &slab);
+        self.plan_unfocused_dim(plan, pass, &slab);
         self.plan_frame(plan, pass, &slab);
         self.plan_kill_warning(plan, &slab);
         if !w.overlays.is_empty() {
@@ -577,8 +613,11 @@ impl StageCompositor {
     }
 
     /// Subtle dark scrim over unfocused, non-urgent panes so the focused pane stands out.
-    fn plan_unfocused_dim(&self, plan: &mut Plan, slab: &Slab<'_>) {
+    fn plan_unfocused_dim(&self, plan: &mut Plan, pass: &PlanPass, slab: &Slab<'_>) {
         if slab.w.focused || slab.w.urgent {
+            return;
+        }
+        if pass.skip_tiled_unfocused_dim && !slab.w.floating {
             return;
         }
         let alpha = if self.unfocused_dim.is_finite() {

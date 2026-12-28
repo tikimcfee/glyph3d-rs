@@ -18,6 +18,7 @@ use super::pipelines::{
     CACHED_KEY, NV12_NORMAL_SET, NV12_OVERDRAW_KEY, OVERDRAW_CACHED_KEY, OVERDRAW_SET, OVERLAY_KEY,
 };
 use super::plan::{Cmd, Plan};
+use super::unfocused_fx::{FxPassSchedule, UnfocusedFxState};
 use super::{
     lock_or_recover, ComposeStats, StageBatchPass, StageCompositor, StageTarget, OFFSCREEN_FORMAT,
     STAGE_DEPTH_FORMAT,
@@ -407,6 +408,9 @@ impl StageCompositor {
         preserve_state: bool,
         min_ring_slots: usize,
     ) {
+        if !self.unfocused_fx_enabled() {
+            self.unfocused_fx = None;
+        }
         let field_targets: Vec<FieldTargets> = sub
             .iter()
             .map(|p| self.ensure_pass_resources(gpu, p.target, p.frame))
@@ -542,6 +546,42 @@ impl StageCompositor {
             }
         }
 
+        let any_unfocused_fx = prepared
+            .iter()
+            .any(|item| item.plan.world_bg_split.is_some());
+        let fx_schedules: Vec<Option<FxPassSchedule>> = if any_unfocused_fx {
+            let blur_logical = self.unfocused_blur;
+            let desaturate = self.unfocused_desaturate;
+            let dim = self.unfocused_dim;
+            let cache = self.stage_pipelines.cache();
+            let fx = self
+                .unfocused_fx
+                .get_or_insert_with(|| UnfocusedFxState::new(&gpu.device));
+            fx.begin_batch();
+            let schedules: Vec<Option<FxPassSchedule>> = sub
+                .iter()
+                .zip(&prepared)
+                .map(|(pass, item)| {
+                    item.plan.world_bg_split.map(|_| {
+                        fx.prepare_pass(
+                            &gpu.device,
+                            cache,
+                            pass.target,
+                            blur_logical,
+                            desaturate,
+                            dim,
+                            item.preserve_background,
+                            item.clear,
+                        )
+                    })
+                })
+                .collect();
+            fx.finish_batch_upload(&gpu.device, &gpu.queue);
+            schedules
+        } else {
+            vec![None; sub.len()]
+        };
+
         let encoder_label = if sub.len() == 1 && min_ring_slots == 1 {
             "glyph-compose-frame"
         } else {
@@ -578,8 +618,87 @@ impl StageCompositor {
         // Skip empty passes so TBDR GPUs (Adreno/Apple) never pay a redundant GMEM<->DRAM
         // load/store round-trip for a HUD-only or world-only frame; merge the colour clear into
         // `stage_hud` when `plan.world` is empty and `plan.hud` is non-empty.
-        for (i, (pass, item)) in sub.iter().zip(&prepared).enumerate() {
+        for (i, ((pass, item), fx_sched)) in sub.iter().zip(&prepared).zip(fx_schedules).enumerate()
+        {
             let slot_idx = (base_slot + i) % ring_len;
+            if let (Some(split), Some(sched)) = (item.plan.world_bg_split, fx_sched) {
+                let bg_cmds = &item.plan.world[..split];
+                let fg_cmds = &item.plan.world[split..];
+                let fx = self
+                    .unfocused_fx
+                    .as_ref()
+                    .expect("unfocused_fx prepared above");
+                let scene_target = fx.scene_target(sched.key, pass.target);
+                let bg_load = if item.preserve_background {
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                } else {
+                    wgpu::LoadOp::Clear(item.clear)
+                };
+                let bg_query = profiler.map(|p| {
+                    p.borrow()
+                        .begin_pass_query("stage_unfocused_scene", &mut encoder)
+                });
+                self.encode_pass(
+                    &mut encoder,
+                    slot_idx,
+                    &scene_target,
+                    item.field_targets,
+                    "stage_unfocused_scene",
+                    false,
+                    bg_load,
+                    bg_cmds,
+                    bg_query
+                        .as_ref()
+                        .and_then(|q| q.render_pass_timestamp_writes()),
+                );
+                if let (Some(p), Some(q)) = (profiler, bg_query) {
+                    p.borrow().end_query(&mut encoder, q);
+                }
+
+                fx.encode_blur_and_composite(
+                    gpu,
+                    &mut encoder,
+                    pass.target,
+                    sched,
+                    profiler.is_some(),
+                );
+
+                let post_passes: [Option<PassDesc<'_>>; 2] = [
+                    (!fg_cmds.is_empty()).then_some((
+                        "stage_world",
+                        false,
+                        wgpu::LoadOp::Load,
+                        fg_cmds,
+                    )),
+                    (!item.plan.hud.is_empty()).then_some((
+                        "stage_hud",
+                        true,
+                        wgpu::LoadOp::Load,
+                        &item.plan.hud,
+                    )),
+                ];
+                for (label, is_hud, load, cmds) in post_passes.into_iter().flatten() {
+                    let query = profiler.map(|p| p.borrow().begin_pass_query(label, &mut encoder));
+                    self.encode_pass(
+                        &mut encoder,
+                        slot_idx,
+                        pass.target,
+                        item.field_targets,
+                        label,
+                        is_hud,
+                        load,
+                        cmds,
+                        query
+                            .as_ref()
+                            .and_then(|q| q.render_pass_timestamp_writes()),
+                    );
+                    if let (Some(p), Some(q)) = (profiler, query) {
+                        p.borrow().end_query(&mut encoder, q);
+                    }
+                }
+                continue;
+            }
+
             let first_load = if item.preserve_background && !overdraw {
                 wgpu::LoadOp::Load
             } else {

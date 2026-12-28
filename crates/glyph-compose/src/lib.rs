@@ -28,6 +28,8 @@ pub mod shaders {
     pub const STAGE_QUAD_NV12_WGSL: &str = include_str!("../shaders/stage_quad_nv12.wgsl");
     /// Fast 1-sample cached-glyph shader sampling the Slug-baked `R8Unorm` coverage atlas.
     pub const STAGE_CELLS_CACHED_WGSL: &str = include_str!("../shaders/stage_cells_cached.wgsl");
+    /// Dual-Kawase blur + Rec.709 desaturate + dim post-pass shader for unfocused tiled panes.
+    pub const STAGE_UNFOCUSED_FX_WGSL: &str = include_str!("../shaders/stage_unfocused_fx.wgsl");
     /// Unified 4×4 banded Slug, cell-sprite, and sparse colour-emoji glyph-field shader.
     pub use glyph_field_derived::GLYPH_FIELD_DERIVED_WGSL;
 
@@ -91,6 +93,20 @@ pub mod shaders {
             assert_eq!(
                 entry_points(super::STAGE_CELLS_CACHED_WGSL),
                 ["vs_cell_cached", "fs_cell_cached"]
+            );
+        }
+
+        #[test]
+        fn stage_unfocused_fx_wgsl_validates() {
+            validate("stage_unfocused_fx.wgsl", super::STAGE_UNFOCUSED_FX_WGSL);
+            assert_eq!(
+                entry_points(super::STAGE_UNFOCUSED_FX_WGSL),
+                [
+                    "vs_fullscreen",
+                    "fs_kawase_down",
+                    "fs_kawase_up",
+                    "fs_composite",
+                ]
             );
         }
 

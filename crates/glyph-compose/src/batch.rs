@@ -1481,6 +1481,8 @@ mod tests {
             ("MODE_HAZARD", SHAPE_MODE_HAZARD),
             ("MODE_HARD_RECT", SHAPE_MODE_HARD_RECT),
             ("MODE_SHADOW", SHAPE_MODE_SHADOW),
+            ("MODE_COMET", SHAPE_MODE_COMET),
+            ("MODE_EMPTY_GLOW", SHAPE_MODE_EMPTY_GLOW),
         ] {
             let decl = format!("const {name}: f32 = {mode:.1};");
             assert!(src.contains(&decl), "stage_shapes.wgsl lacks `{decl}`");

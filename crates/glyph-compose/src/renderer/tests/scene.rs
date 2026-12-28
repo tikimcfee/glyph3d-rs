@@ -1108,3 +1108,730 @@ fn gpu_floating_drop_shadow_darkens_outside_slab_when_enabled() {
         "second batched floating slab must also cast its drop shadow"
     );
 }
+
+#[test]
+fn gpu_empty_slot_glow_is_border_only_with_vertical_gradient_and_hover_boost() {
+    use crate::frame::WorldEmptySlot;
+
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    comp.set_floor_grid(false);
+
+    let bg_clear = [0.06, 0.09, 0.14, 1.0];
+    let cam = ortho_camera();
+    let empty_frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: cam,
+        clear_color: bg_clear,
+        windows: &[],
+        hud_layers: &[],
+        drag_hint: None,
+        glyph_mode: None,
+    };
+
+    comp.set_world_empty_slots(Vec::new());
+    let base_buf = comp.render_to_rgba(&gpu, W, H, &empty_frame);
+    let clear_px = pixel(&base_buf, 160, 180);
+    let luma = |p: [u8; 4]| -> u32 { u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]) };
+    let clear_luma = luma(clear_px);
+
+    let left_origin = Vec3::new(30.0, -50.0, 0.0);
+    let right_origin = Vec3::new(340.0, -50.0, 0.0);
+    let slot_size = (260.0_f32, 260.0_f32);
+    comp.set_world_empty_slots(vec![
+        WorldEmptySlot {
+            workspace_id: 1,
+            origin: left_origin,
+            size: slot_size,
+            label: "1".to_owned(),
+            active: false,
+            hovered: false,
+            zoomed_out: false,
+            opacity: 1.0,
+        },
+        WorldEmptySlot {
+            workspace_id: 2,
+            origin: right_origin,
+            size: slot_size,
+            label: "2".to_owned(),
+            active: false,
+            hovered: true,
+            zoomed_out: false,
+            opacity: 1.0,
+        },
+    ]);
+    let glow_buf = comp.render_to_rgba(&gpu, W, H, &empty_frame);
+    dump("empty-slot-glow", &glow_buf);
+
+    // 1. Interior pixels (center + upper & lower interior where old stepped sheen bands used to
+    //    draw) MUST equal exact `clear_color` (0 interior fill / pure transparent canvas).
+    for (label, origin) in [("inactive", left_origin), ("hovered", right_origin)] {
+        let slab = Transform3D::from_translation(origin);
+        for sample in [
+            Vec2::new(130.0, 130.0),
+            Vec2::new(130.0, 50.0),
+            Vec2::new(130.0, 210.0),
+            Vec2::new(60.0, 130.0),
+            Vec2::new(200.0, 130.0),
+        ] {
+            let (px, py) = slab_px(&cam, slab, sample);
+            assert_eq!(
+                pixel(&glow_buf, px, py),
+                clear_px,
+                "{label} slot interior at {sample:?} must show pure clear_color (0 interior fill)"
+            );
+        }
+    }
+
+    // Helper: peak luma within ±1 px vertically around an edge sample.
+    let edge_peak_luma = |origin: Vec3, lx: f32, ly: f32| -> u32 {
+        let slab = Transform3D::from_translation(origin);
+        let (px, py) = slab_px(&cam, slab, Vec2::new(lx, ly));
+        ((py.saturating_sub(1))..=(py + 1).min(H - 1))
+            .map(|y| luma(pixel(&glow_buf, px, y)))
+            .max()
+            .unwrap_or(0)
+    };
+
+    // 2. Top border glows visibly and brighter than the bottom border (smooth vertical gradient).
+    let inactive_top = edge_peak_luma(left_origin, 130.0, 0.0);
+    let inactive_bot = edge_peak_luma(left_origin, 130.0, slot_size.1);
+    let hovered_top = edge_peak_luma(right_origin, 130.0, 0.0);
+    let hovered_bot = edge_peak_luma(right_origin, 130.0, slot_size.1);
+
+    assert!(
+        inactive_top > clear_luma + 15,
+        "inactive top border must glow above clear_color ({inactive_top} vs {clear_luma})"
+    );
+    assert!(
+        inactive_top > inactive_bot + 10,
+        "inactive top border ({inactive_top}) must glow brighter than bottom border ({inactive_bot})"
+    );
+    assert!(
+        hovered_top > hovered_bot + 40,
+        "hovered top border ({hovered_top}) must glow brighter than bottom border ({hovered_bot})"
+    );
+
+    // 3. Hovered slot glows noticeably brighter than inactive slot (both hairline and outer halo).
+    assert!(
+        hovered_top > inactive_top + 40,
+        "hovered top border ({hovered_top}) must glow brighter than inactive ({inactive_top})"
+    );
+    let (h_halo_x, h_halo_y) = slab_px(
+        &cam,
+        Transform3D::from_translation(right_origin),
+        Vec2::new(130.0, -4.0),
+    );
+    let (i_halo_x, i_halo_y) = slab_px(
+        &cam,
+        Transform3D::from_translation(left_origin),
+        Vec2::new(130.0, -4.0),
+    );
+    assert!(
+        luma(pixel(&glow_buf, h_halo_x, h_halo_y)) > luma(pixel(&glow_buf, i_halo_x, i_halo_y)),
+        "hovered outer border halo must glow brighter than inactive outer halo"
+    );
+
+    // 4. Perspective camera also preserves pure transparent interior.
+    let persp_cam = perspective_camera();
+    let persp_frame = ComposeFrame {
+        camera: persp_cam,
+        ..empty_frame
+    };
+    let persp_buf = comp.render_to_rgba(&gpu, W, H, &persp_frame);
+    let (cx, cy) = slab_px(
+        &persp_cam,
+        Transform3D::from_translation(right_origin),
+        Vec2::new(130.0, 130.0),
+    );
+    assert_eq!(
+        pixel(&persp_buf, cx, cy),
+        clear_px,
+        "perspective empty slot interior must remain pure clear_color"
+    );
+    comp.set_world_empty_slots(Vec::new());
+}
+
+#[test]
+fn gpu_cursor_comet_renders_vivid_head_tapered_trail_and_clean_outside() {
+    use crate::frame::CursorTrailDraw;
+
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    comp.set_floor_grid(false);
+
+    let cam = ortho_camera();
+    let luma = |p: [u8; 4]| -> u32 { u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]) };
+    let is_cyan = |p: [u8; 4]| -> bool { p[1] > 80 && p[2] > 90 && p[2] > p[0] + 40 };
+
+    // Part A: Horizontal comet streaking across the gap between two dark panes (no pane clipping).
+    let left_slab = Transform3D::from_translation(Vec3::new(30.0, -60.0, 0.0));
+    let right_slab = Transform3D::from_translation(Vec3::new(320.0, -60.0, 0.0));
+    let pane_bounds = Bounds3D::flat(220.0, 220.0);
+    let panes = [
+        WindowDraw {
+            id: WindowId(861),
+            transform: left_slab,
+            bounds: pane_bounds,
+            clip: Some(ClipBox::from_slab(left_slab, pane_bounds)),
+            focused: false,
+            urgent: false,
+            floating: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Placeholder {
+                color: [0.06, 0.07, 0.10, 1.0],
+                label: "",
+            },
+            overlays: &[],
+            glyph_mode: None,
+        },
+        WindowDraw {
+            id: WindowId(862),
+            transform: right_slab,
+            bounds: pane_bounds,
+            clip: Some(ClipBox::from_slab(right_slab, pane_bounds)),
+            focused: true,
+            urgent: false,
+            floating: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Placeholder {
+                color: [0.06, 0.07, 0.10, 1.0],
+                label: "",
+            },
+            overlays: &[],
+            glyph_mode: None,
+        },
+    ];
+    comp.set_cursor_trails(vec![CursorTrailDraw {
+        head_origin: Vec3::new(400.0, -140.0, 0.0),
+        head_size: (12.0, 22.0),
+        tail_center: Vec3::new(140.0, -151.0, 0.0),
+        tail_scale: 0.12,
+        color: [0.20, 0.95, 1.0, 1.0],
+        opacity: 1.0,
+        glow_px: 5.0,
+    }]);
+    let horiz_frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: cam,
+        clear_color: CLEAR,
+        windows: &panes,
+        hud_layers: &[],
+        drag_hint: None,
+        glyph_mode: None,
+    };
+    let horiz_buf = comp.render_to_rgba(&gpu, W, H, &horiz_frame);
+    dump("cursor-comet-horizontal", &horiz_buf);
+
+    let head_px = pixel(&horiz_buf, 406, 151);
+    let gap_mid_px = pixel(&horiz_buf, 285, 151);
+    let near_tail_px = pixel(&horiz_buf, 150, 151);
+    let ahead_px = pixel(&horiz_buf, 422, 151);
+    let outside_gap_px = pixel(&horiz_buf, 285, 80);
+
+    assert!(
+        head_px[1] > 210 && head_px[2] > 220,
+        "comet head must be vivid cyan, got {head_px:?}"
+    );
+    assert!(
+        is_cyan(gap_mid_px),
+        "comet trail must cross the inter-pane gap unclipped, got {gap_mid_px:?}"
+    );
+    assert!(
+        is_cyan(near_tail_px),
+        "comet trail near tail tip must still be visible, got {near_tail_px:?}"
+    );
+    assert!(
+        luma(head_px) > luma(near_tail_px) + 40,
+        "comet head ({head_px:?}) must be brighter than fading tail ({near_tail_px:?})"
+    );
+    assert!(
+        !is_cyan(ahead_px),
+        "comet must not bulge far ahead of cursor leading edge, got {ahead_px:?}"
+    );
+    assert!(
+        is_clear(outside_gap_px),
+        "pixels outside horizontal comet must remain clean clear_color, got {outside_gap_px:?}"
+    );
+
+    // Tapering check: vertical bright span near the head (x=380) must be wider than near tail (x=165).
+    let vertical_span = |x: u32| -> usize {
+        (125..178)
+            .filter(|&y| is_cyan(pixel(&horiz_buf, x, y)))
+            .count()
+    };
+    let head_span = vertical_span(380);
+    let tail_span = vertical_span(165);
+    assert!(
+        head_span > tail_span + 4,
+        "comet trail must taper cleanly toward tail (head_span={head_span}, tail_span={tail_span})"
+    );
+
+    // Part B: Diagonal comet on empty canvas (verifies diagonal SDF + clean outside inside AABB).
+    comp.set_cursor_trails(vec![CursorTrailDraw {
+        head_origin: Vec3::new(420.0, -80.0, 0.0),
+        head_size: (12.0, 22.0),
+        tail_center: Vec3::new(160.0, -280.0, 0.0),
+        tail_scale: 0.10,
+        color: [0.20, 0.95, 1.0, 1.0],
+        opacity: 1.0,
+        glow_px: 4.0,
+    }]);
+    let diag_frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: cam,
+        clear_color: CLEAR,
+        windows: &[],
+        hud_layers: &[],
+        drag_hint: None,
+        glyph_mode: None,
+    };
+    let diag_buf = comp.render_to_rgba(&gpu, W, H, &diag_frame);
+    dump("cursor-comet-diagonal", &diag_buf);
+
+    let diag_head = pixel(&diag_buf, 426, 91);
+    assert!(
+        diag_head[1] > 210 && diag_head[2] > 220,
+        "diagonal comet head must be vivid cyan, got {diag_head:?}"
+    );
+    for t in [0.25_f32, 0.50, 0.75] {
+        let x = (426.0 + (160.0 - 426.0) * t).round() as u32;
+        let y = (91.0 + (280.0 - 91.0) * t).round() as u32;
+        let p = pixel(&diag_buf, x, y);
+        assert!(
+            is_cyan(p),
+            "diagonal comet sample t={t} at ({x},{y}) must be cyan, got {p:?}"
+        );
+    }
+    let diag_tail = pixel(&diag_buf, 175, 268);
+    assert!(
+        luma(diag_head) > luma(diag_tail) + 30,
+        "diagonal comet head ({diag_head:?}) must outshine tail ({diag_tail:?})"
+    );
+    // Off-diagonal corners inside the AABB must stay pure clear_color (analytic SDF, not filled AABB).
+    assert!(
+        is_clear(pixel(&diag_buf, 426, 280)),
+        "off-diagonal AABB corner (426, 280) must be clear: {:?}",
+        pixel(&diag_buf, 426, 280)
+    );
+    assert!(
+        is_clear(pixel(&diag_buf, 160, 91)),
+        "off-diagonal AABB corner (160, 91) must be clear: {:?}",
+        pixel(&diag_buf, 160, 91)
+    );
+
+    // Part C: Short-jump degenerate capsule (`len_v < r0 - r1`) must not produce NaN.
+    comp.set_cursor_trails(vec![CursorTrailDraw {
+        head_origin: Vec3::new(200.0, -150.0, 0.0),
+        head_size: (12.0, 24.0),
+        tail_center: Vec3::new(203.0, -162.0, 0.0),
+        tail_scale: 0.08,
+        color: [0.20, 0.95, 1.0, 1.0],
+        opacity: 1.0,
+        glow_px: 3.0,
+    }]);
+    let short_buf = comp.render_to_rgba(&gpu, W, H, &diag_frame);
+    let short_head = pixel(&short_buf, 206, 162);
+    assert!(
+        short_head[1] > 210 && short_head[2] > 220,
+        "short-jump comet must render vivid head without NaN, got {short_head:?}"
+    );
+    comp.set_cursor_trails(Vec::new());
+}
+
+#[test]
+fn gpu_unfocused_fx_blurs_desaturates_dims_tiled_only_keeps_focused_and_floating_sharp_and_frees_vram(
+) {
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    comp.set_floor_grid(false);
+    comp.set_floating_shadow(false);
+    let mut theme = ThemeTokens::dark();
+    theme.radius_md = 0.0;
+    theme.border_width = 0.0;
+    theme.focus_border_width = 0.0;
+    theme.focus_glow_width = 0.0;
+    comp.set_theme(theme);
+
+    // High-contrast 1:1 6px alternating vivid red & cyan stripe texture: sensitive to blur
+    // across the full ramp (0.5px -> 1.5px -> 10px), desaturation (chroma collapses), and dim
+    // (linear luminance drops proportionally).
+    let tex_w = 192u32;
+    let tex_h = 192u32;
+    let stripe_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("unfocused-fx stripe test tex"),
+        size: wgpu::Extent3d {
+            width: tex_w,
+            height: tex_h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut tex_data = Vec::with_capacity((tex_w * tex_h * 4) as usize);
+    for _y in 0..tex_h {
+        for x in 0..tex_w {
+            let px = if (x / 6) % 2 == 0 {
+                [250u8, 20, 20, 255]
+            } else {
+                [20u8, 240, 250, 255]
+            };
+            tex_data.extend_from_slice(&px);
+        }
+    }
+    gpu.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &stripe_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &tex_data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(tex_w * 4),
+            rows_per_image: Some(tex_h),
+        },
+        wgpu::Extent3d {
+            width: tex_w,
+            height: tex_h,
+            depth_or_array_layers: 1,
+        },
+    );
+    const STRIPE_TEX_ID: u64 = 901;
+    comp.register_texture(STRIPE_TEX_ID, stripe_tex.create_view(&Default::default()));
+
+    let cam = ortho_camera();
+    let unfocused_tiled_t = Transform3D::from_translation(Vec3::new(20.0, -60.0, 0.0));
+    let focused_tiled_t = Transform3D::from_translation(Vec3::new(240.0, -60.0, 0.0));
+    let unfocused_float_t = Transform3D::from_translation(Vec3::new(460.0, -60.0, 8.0));
+    let tiled_b = Bounds3D::flat(192.0, 192.0);
+    let float_b = Bounds3D::flat(160.0, 192.0);
+
+    let mk_win = |id: u64, t: Transform3D, b: Bounds3D, focused: bool, floating: bool| WindowDraw {
+        id: WindowId(id),
+        transform: t,
+        bounds: b,
+        clip: Some(ClipBox::from_slab(t, b)),
+        focused,
+        urgent: false,
+        floating,
+        kill_arm_progress: 0.0,
+        opacity: 1.0,
+        title_bar: None,
+        content: WindowContent::Texture {
+            texture_id: STRIPE_TEX_ID,
+            size_px: (tex_w, tex_h),
+            expect_px: (tex_w, tex_h),
+            premultiplied: false,
+            src_rect: None,
+        },
+        overlays: &[],
+        glyph_mode: None,
+    };
+
+    let windows = [
+        mk_win(901, unfocused_tiled_t, tiled_b, false, false),
+        mk_win(902, focused_tiled_t, tiled_b, true, false),
+        mk_win(903, unfocused_float_t, float_b, false, true),
+    ];
+    let frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: cam,
+        clear_color: CLEAR,
+        windows: &windows,
+        hud_layers: &[],
+        drag_hint: None,
+        glyph_mode: None,
+    };
+
+    // Scanline metrics inside each pane interior (away from pane edges):
+    // (peak_stripe_contrast, mean_chroma, mean_linear_luma).
+    let srgb_to_lin = |b: u8| -> f32 {
+        let c = f32::from(b) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let measure = |buf: &[u8], x0: u32, x1: u32, y: u32| -> (u32, f32, f32) {
+        let mut min_r = 255u32;
+        let mut max_r = 0u32;
+        let mut chroma_sum = 0.0f32;
+        let mut lin_luma_sum = 0.0f32;
+        let mut count = 0.0f32;
+        for x in x0..x1 {
+            let p = pixel(buf, x, y);
+            let r = u32::from(p[0]);
+            let g = u32::from(p[1]);
+            let b = u32::from(p[2]);
+            min_r = min_r.min(r);
+            max_r = max_r.max(r);
+            let mx = r.max(g).max(b);
+            let mn = r.min(g).min(b);
+            chroma_sum += (mx - mn) as f32;
+            lin_luma_sum += 0.2126 * srgb_to_lin(p[0])
+                + 0.7152 * srgb_to_lin(p[1])
+                + 0.0722 * srgb_to_lin(p[2]);
+            count += 1.0;
+        }
+        (max_r - min_r, chroma_sum / count, lin_luma_sum / count)
+    };
+
+    // 1. Fast path (blur = 0, desat = 0): zero offscreen bytes before and after render.
+    assert_eq!(comp.unfocused_fx_bytes(), 0);
+    let mem_off_before = comp.gpu_memory_stats();
+    let buf_base = comp.render_to_rgba(&gpu, W, H, &frame);
+    assert_eq!(comp.unfocused_fx_bytes(), 0);
+
+    let base_unf = measure(&buf_base, 50, 180, 156);
+    let base_foc = measure(&buf_base, 270, 400, 156);
+    let base_flt = measure(&buf_base, 485, 595, 156);
+    assert!(
+        base_unf.0 > 180 && base_unf.1 > 180.0,
+        "baseline unfocused stripes must be sharp & vivid: {base_unf:?}"
+    );
+    assert!(base_foc.0 > 180 && base_flt.0 > 180);
+
+    // 2. Desaturate-only + dim (blur = 0, desat = 0.95, dim = 0.30): skips Kawase pyramid.
+    comp.set_unfocused_blur(0.0);
+    comp.set_unfocused_desaturate(0.95);
+    comp.set_unfocused_dim(0.30);
+    let buf_desat = comp.render_to_rgba(&gpu, W, H, &frame);
+    let desat_bytes = comp.unfocused_fx_bytes();
+    assert!(desat_bytes > 0, "desat-only must allocate scene target");
+    let mem_desat = comp.gpu_memory_stats();
+    assert!(
+        mem_desat.frame_buffer_bytes >= mem_off_before.frame_buffer_bytes + desat_bytes,
+        "gpu_memory_stats must account for unfocused_fx bytes"
+    );
+    assert_eq!(
+        mem_desat.total_tracked_bytes,
+        mem_desat.owned_texture_bytes
+            + mem_desat.terminal_buffer_bytes
+            + mem_desat.frame_buffer_bytes
+            + mem_desat.atlas_texture_bytes
+    );
+    let desat_unf = measure(&buf_desat, 50, 180, 156);
+    let desat_flt = measure(&buf_desat, 485, 595, 156);
+    assert!(
+        desat_unf.1 < 25.0,
+        "desat=0.95 must strip chroma from unfocused tiled pane: {desat_unf:?}"
+    );
+    assert!(
+        (desat_unf.2 - base_unf.2 * 0.70).abs() < 0.03,
+        "dim=0.30 must darken linear luminance by ~30% on unfocused tiled pane: {desat_unf:?} vs {base_unf:?}"
+    );
+    assert!(
+        desat_flt.1 > 130.0 && (desat_flt.2 - base_flt.2 * 0.70).abs() < 0.03,
+        "unfocused floating pane must stay full chroma and dim by ~30%: {desat_flt:?} vs {base_flt:?}"
+    );
+
+    // 3. Verify dim is NOT double-applied to unfocused tiled pane (compare fast-path pure dim vs
+    //    unfocused-fx composite dim with negligible desat).
+    comp.set_unfocused_blur(0.0);
+    comp.set_unfocused_desaturate(0.0);
+    comp.set_unfocused_dim(0.40);
+    let buf_dim_fast = comp.render_to_rgba(&gpu, W, H, &frame);
+    let luma_dim_fast = measure(&buf_dim_fast, 50, 180, 156).2;
+
+    comp.set_unfocused_desaturate(0.005);
+    let buf_dim_fx = comp.render_to_rgba(&gpu, W, H, &frame);
+    let luma_dim_fx = measure(&buf_dim_fx, 50, 180, 156).2;
+    assert!(
+        (luma_dim_fx - luma_dim_fast).abs() < 0.02,
+        "unfocused tiled pane must not be double-dimmed (fx={luma_dim_fx:.4} vs fast={luma_dim_fast:.4})"
+    );
+
+    // 4. Combined Dual-Kawase blur + desaturate + dim:
+    //    - unfocused tiled softens, desaturates, and dims;
+    //    - focused tiled stays pixel-identical to baseline (razor-sharp & full chroma);
+    //    - unfocused floating stays razor-sharp & full chroma (only dimmed!).
+    comp.set_unfocused_blur(12.0);
+    comp.set_unfocused_desaturate(0.85);
+    comp.set_unfocused_dim(0.25);
+    let buf_fx = comp.render_to_rgba(&gpu, W, H, &frame);
+    dump("unfocused-fx-combined", &buf_fx);
+    let blur_bytes = comp.unfocused_fx_bytes();
+    assert!(
+        blur_bytes > desat_bytes,
+        "enabling blur=12 must lazily allocate Kawase pyramid ({blur_bytes} > {desat_bytes})"
+    );
+
+    let fx_unf = measure(&buf_fx, 50, 180, 156);
+    let fx_flt = measure(&buf_fx, 485, 595, 156);
+    assert!(
+        fx_unf.0 < 35,
+        "blur=12 must strongly soften 4px stripe contrast on unfocused tiled pane: {fx_unf:?}"
+    );
+    assert!(
+        fx_unf.1 < 40.0,
+        "desat=0.85 must strongly reduce chroma on unfocused tiled pane: {fx_unf:?}"
+    );
+    assert!(
+        (fx_unf.2 - base_unf.2 * 0.75).abs() < 0.04,
+        "dim=0.25 must darken linear luminance by ~25% on unfocused tiled pane: {fx_unf:?} vs {base_unf:?}"
+    );
+    // Focused tiled pane must match baseline bit-for-bit across its entire interior!
+    for y in 70..240 {
+        for x in 250..420 {
+            assert_eq!(
+                pixel(&buf_fx, x, y),
+                pixel(&buf_base, x, y),
+                "focused pane pixel ({x},{y}) must stay untouched by unfocused_fx"
+            );
+        }
+    }
+    // Unfocused floating pane stays razor-sharp & chromatic (only dimmed).
+    assert!(
+        fx_flt.0 > 150 && fx_flt.1 > 140.0,
+        "unfocused floating pane must stay sharp & chromatic: {fx_flt:?}"
+    );
+    assert!(
+        (fx_flt.2 - base_flt.2 * 0.75).abs() < 0.03,
+        "unfocused floating pane must still receive unfocused_dim: {fx_flt:?} vs {base_flt:?}"
+    );
+
+    // 5. Smooth sub-radius ramp (0 -> 0.5 -> 1.5 -> 10.0) monotonically softens contrast.
+    comp.set_unfocused_desaturate(0.0);
+    comp.set_unfocused_dim(0.0);
+    comp.set_unfocused_blur(0.5);
+    let c_05 = measure(&comp.render_to_rgba(&gpu, W, H, &frame), 50, 180, 156).0;
+    comp.set_unfocused_blur(1.5);
+    let c_15 = measure(&comp.render_to_rgba(&gpu, W, H, &frame), 50, 180, 156).0;
+    comp.set_unfocused_blur(10.0);
+    let c_10 = measure(&comp.render_to_rgba(&gpu, W, H, &frame), 50, 180, 156).0;
+    assert!(
+        base_unf.0 > c_05 && c_05 > c_15 && c_15 > c_10,
+        "blur contrast must decay smoothly from 0 ({}) -> 0.5 ({c_05}) -> 1.5 ({c_15}) -> 10.0 ({c_10})",
+        base_unf.0
+    );
+
+    // 6. `preserve_background` composites blurred unfocused tiled pane with premultiplied alpha
+    //    over a pre-rendered background without erasing it.
+    comp.set_unfocused_blur(8.0);
+    comp.set_unfocused_desaturate(0.85);
+    comp.set_unfocused_dim(0.25);
+    let preserved = comp
+        .try_render_to_rgba_scaled_with_bg(&gpu, W, H, 1.0, &frame, |_tex, view, _d, _f, _w, _h| {
+            let mut enc = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("unfocused-fx preserve bg prefill"),
+                });
+            {
+                let _rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("prefill magenta"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.70,
+                                g: 0.02,
+                                b: 0.70,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            gpu.queue.submit(std::iter::once(enc.finish()));
+            true
+        })
+        .expect("preserve_background render");
+    let bg_px = pixel(&preserved, 10, 360);
+    assert!(
+        bg_px[0] > 180 && bg_px[1] < 60 && bg_px[2] > 180,
+        "preserve_background must keep live 3D background intact outside panes, got {bg_px:?}"
+    );
+    let preserved_unf = measure(&preserved, 50, 180, 156);
+    assert!(
+        preserved_unf.0 < 50 && preserved_unf.1 < 50.0,
+        "preserve_background must still blur & desaturate unfocused tiled pane: {preserved_unf:?}"
+    );
+
+    // 7. Ultra blur (3-level Kawase: half + quarter + eighth) + resize target eviction + non-sRGB
+    //    target desaturation branch.
+    comp.set_unfocused_blur(28.0);
+    comp.set_unfocused_desaturate(0.90);
+    comp.set_unfocused_dim(0.20);
+    let buf_ultra = comp.render_to_rgba(&gpu, W, H, &frame);
+    let ultra_bytes = comp.unfocused_fx_bytes();
+    assert!(
+        ultra_bytes > blur_bytes,
+        "blur=28 must allocate 3rd Kawase level ({ultra_bytes} > {blur_bytes})"
+    );
+    let ultra_unf = measure(&buf_ultra, 50, 180, 156);
+    assert!(
+        ultra_unf.0 < 12 && ultra_unf.1 < 25.0,
+        "blur=28 + desat=0.90 must strongly soften & desaturate: {ultra_unf:?}"
+    );
+    // Shrinking target evicts the stale 640x400 offscreen targets (no VRAM leak on resize).
+    let _ = comp.render_to_rgba(&gpu, 320, 200, &frame);
+    let small_bytes = comp.unfocused_fx_bytes();
+    assert!(
+        small_bytes > 0 && small_bytes * 2 < ultra_bytes,
+        "resize to 320x200 must evict 640x400 offscreen targets ({small_bytes} vs {ultra_bytes})"
+    );
+    // Non-sRGB target (`Rgba8Unorm`) exercises the explicit sRGB<->linear Rec.709 desat branch.
+    comp.set_unfocused_blur(4.0);
+    comp.set_unfocused_desaturate(0.95);
+    comp.set_unfocused_dim(0.20);
+    let unorm_buf = render_format(&mut comp, &gpu, wgpu::TextureFormat::Rgba8Unorm, &frame);
+    let unorm_unf = measure(&unorm_buf, 50, 180, 156);
+    assert!(
+        unorm_unf.1 < 25.0,
+        "non-sRGB target must still desaturate unfocused tiled pane cleanly: {unorm_unf:?}"
+    );
+
+    // 8. Setting blur = 0 & desat = 0 immediately frees offscreen textures (0 B VRAM) and
+    //    restores exact baseline pixels.
+    comp.set_unfocused_blur(0.0);
+    comp.set_unfocused_desaturate(0.0);
+    comp.set_unfocused_dim(0.0);
+    assert_eq!(
+        comp.unfocused_fx_bytes(),
+        0,
+        "disabling blur & desaturate must immediately drop offscreen fx textures"
+    );
+    let buf_restored = comp.render_to_rgba(&gpu, W, H, &frame);
+    assert_eq!(comp.unfocused_fx_bytes(), 0);
+    assert_eq!(
+        buf_restored, buf_base,
+        "disabling unfocused_fx must restore baseline frame bit-for-bit"
+    );
+
+    // 9. Frame with NO unfocused tiled windows skips offscreen allocation completely even when
+    //    blur & desat are enabled!
+    let focused_only = [mk_win(902, focused_tiled_t, tiled_b, true, false)];
+    let focused_frame = ComposeFrame {
+        windows: &focused_only,
+        ..frame
+    };
+    comp.set_unfocused_blur(14.0);
+    comp.set_unfocused_desaturate(0.8);
+    let _ = comp.render_to_rgba(&gpu, W, H, &focused_frame);
+    assert_eq!(
+        comp.unfocused_fx_bytes(),
+        0,
+        "frame with zero unfocused tiled windows must skip offscreen fx allocation"
+    );
+    comp.set_unfocused_blur(0.0);
+    comp.set_unfocused_desaturate(0.0);
+}

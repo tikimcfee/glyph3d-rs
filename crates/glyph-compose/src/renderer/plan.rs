@@ -11,11 +11,12 @@ use glyph_wm::{CameraProjection, ClipBox, Transform3D, WindowId};
 
 use crate::batch::{
     floor_grid, floor_model, hud_view_proj, push_text_unified_with_scratch, push_ui_rects,
-    slab_model, CellInstance, DrawUniform, ShapeInstance, StageFontMetrics,
+    slab_model, CellInstance, DrawUniform, ShapeInstance, StageFontMetrics, SHAPE_MODE_COMET,
+    SHAPE_MODE_EMPTY_GLOW,
 };
 use crate::frame::{ComposeFrame, HudLayerDraw, WorldEmptySlot};
 
-use super::window::PlanPass;
+use super::window::{is_unfocused_tiled, PlanPass, WindowFilter};
 use super::{lock_or_recover, StageCompositor};
 
 /// The coverage atlas as a plan found it: one that wraps while planning changes its epoch, and the
@@ -116,6 +117,10 @@ pub(super) struct Plan {
     pub ui_slots: Vec<DerivedSlot>,
     pub gles_draws: Vec<GlesDrawUniform>,
     pub world: Vec<Cmd>,
+    /// When `Some(split)`, `world[..split]` is the unfocused tiled background world pass rendered
+    /// into `unfocused_fx`'s offscreen scene target, while `world[split..]` renders razor-sharp
+    /// foreground panes, popups, drag hint, cursor trails, and debug overlays on top.
+    pub world_bg_split: Option<usize>,
     pub popups: Vec<Cmd>,
     pub hud: Vec<Cmd>,
 }
@@ -132,6 +137,7 @@ impl Default for Plan {
             ui_slots: Vec::new(),
             gles_draws: Vec::new(),
             world: Vec::new(),
+            world_bg_split: None,
             popups: Vec::new(),
             hud: Vec::new(),
         }
@@ -150,6 +156,7 @@ impl Plan {
         self.ui_slots.clear();
         self.gles_draws.clear();
         self.world.clear();
+        self.world_bg_split = None;
         self.popups.clear();
         self.hud.clear();
     }
@@ -289,7 +296,10 @@ impl StageCompositor {
         let mut plan = self.take_plan();
         let view_proj = frame.camera.view_proj(viewport);
         let atlas = self.glyph_cache.as_ref().filter(|_| !force_analytic);
-        let pass = PlanPass {
+        let use_unfocused_fx = self.unfocused_fx_enabled()
+            && !self.debug_overlay.overdraw
+            && frame.windows.iter().any(is_unfocused_tiled);
+        let mut pass = PlanPass {
             view_proj,
             viewport,
             target_srgb,
@@ -300,6 +310,7 @@ impl StageCompositor {
                 scale,
             }),
             now,
+            skip_tiled_unfocused_dim: use_unfocused_fx,
         };
 
         if self.floor_grid
@@ -338,7 +349,26 @@ impl StageCompositor {
 
         self.plan_world_empty_slots(&mut plan, &pass);
 
-        self.plan_windows(gpu, &mut plan, &pass, frame.windows);
+        if use_unfocused_fx {
+            self.plan_windows(
+                gpu,
+                &mut plan,
+                &pass,
+                frame.windows,
+                WindowFilter::UnfocusedTiledOnly,
+            );
+            plan.world_bg_split = Some(plan.world.len());
+            pass.skip_tiled_unfocused_dim = false;
+            self.plan_windows(
+                gpu,
+                &mut plan,
+                &pass,
+                frame.windows,
+                WindowFilter::ForegroundOnly,
+            );
+        } else {
+            self.plan_windows(gpu, &mut plan, &pass, frame.windows, WindowFilter::All);
+        }
         // Unclipped popups draw AFTER all window slabs (with depth-write disabled) so
         // translucent popup shadows/corners blend over neighboring windows without depth holes.
         plan.world.append(&mut plan.popups);
@@ -369,6 +399,8 @@ impl StageCompositor {
                 plan.world.push(c);
             }
         }
+
+        self.plan_cursor_trails(&mut plan, &pass);
 
         self.plan_hud_layers(&mut plan, frame.hud_layers, viewport, target_srgb, &pass);
 
@@ -408,6 +440,72 @@ impl StageCompositor {
         self.world_empty_slots = slots;
     }
 
+    /// Plan world-space cursor comet trails (`self.cursor_trails`) above every pane and border
+    /// with no clip box so streaks glide freely across pane boundaries (`SHAPE_MODE_COMET = 6.0`).
+    fn plan_cursor_trails(&self, plan: &mut Plan, pass: &PlanPass) {
+        if self.cursor_trails.is_empty() {
+            return;
+        }
+        for trail in &self.cursor_trails {
+            let (hw, hh) = trail.head_size;
+            if !trail.head_origin.is_finite()
+                || !trail.tail_center.is_finite()
+                || !hw.is_finite()
+                || !hh.is_finite()
+                || hw <= 0.0
+                || hh <= 0.0
+                || !trail.opacity.is_finite()
+                || trail.opacity <= 0.001
+                || !trail.tail_scale.is_finite()
+                || !trail.glow_px.is_finite()
+                || !trail.color.iter().all(|c| c.is_finite())
+                || trail.color[3] <= 0.001
+            {
+                continue;
+            }
+            let z = trail.head_origin.z.max(trail.tail_center.z) + 2.0;
+            let origin = Vec3::new(trail.head_origin.x, trail.head_origin.y, z);
+            let model = slab_model(Transform3D::from_translation(origin));
+            let tail_local = (
+                trail.tail_center.x - trail.head_origin.x,
+                trail.head_origin.y - trail.tail_center.y,
+            );
+            let glow_px = trail.glow_px.max(0.0);
+            let tail_scale = trail.tail_scale.clamp(0.0, 1.0);
+            let pad = hw.max(hh) + glow_px + 2.0;
+            let min_x = 0.0_f32.min(tail_local.0) - pad;
+            let max_x = hw.max(tail_local.0) + pad;
+            let min_y = 0.0_f32.min(tail_local.1) - pad;
+            let max_y = hh.max(tail_local.1) + pad;
+
+            let mut u = DrawUniform::new(
+                pass.view_proj,
+                model,
+                None,
+                trail.opacity.clamp(0.0, 1.0),
+                0.0,
+                pass.target_srgb,
+            );
+            u.rect = [0.0, 0.0, hw, hh];
+            u.aux = [tail_local.0, tail_local.1, tail_scale, glow_px];
+            let draw = plan.push_draw(u);
+            if let Some(cmd) = plan.shapes(draw, |out| {
+                let mut s = ShapeInstance::new(
+                    [min_x, min_y, max_x - min_x, max_y - min_y],
+                    trail.color,
+                    [0.0; 4],
+                    0.0,
+                    0.0,
+                    0.0,
+                );
+                s.style[3] = SHAPE_MODE_COMET;
+                out.push(s);
+            }) {
+                plan.world.push(cmd);
+            }
+        }
+    }
+
     fn plan_one_world_empty_slot(
         &mut self,
         plan: &mut Plan,
@@ -416,12 +514,8 @@ impl StageCompositor {
         metrics: Option<&StageFontMetrics>,
         slot_atlas: Option<AtlasPass>,
     ) {
-        const SHAPE_MODE_OUTSET_FRAME: f32 = 3.0;
-        const CORNERS_TOP: u32 = 8 | 4; // TL + TR
-        const Z_BASE: f32 = -0.25;
-        const Z_GRADIENT: f32 = -0.22;
+        const Z_GLOW: f32 = -0.20;
         const Z_TICKS: f32 = -0.18;
-        const Z_OUTSET: f32 = -0.16;
         const Z_BADGE: f32 = -0.14;
         const Z_LABEL: f32 = -0.10;
 
@@ -449,56 +543,50 @@ impl StageCompositor {
         let muted = self.theme.text_muted.0;
 
         let scale_w = if slot.zoomed_out { 1.45_f32 } else { 1.0_f32 };
-        let (fill_col, inner_border, sheen_col, tick_col, outset_hairline, outset_glow, glow_w, bw) =
-            if slot.hovered {
-                (
-                    [
-                        panel[0] * 0.65 + accent[0] * 0.35,
-                        panel[1] * 0.65 + accent[1] * 0.35,
-                        panel[2] * 0.65 + accent[2] * 0.35,
-                        if slot.zoomed_out { 0.14 } else { 0.10 },
-                    ],
-                    [accent[0], accent[1], accent[2], 0.42],
-                    [accent[0], accent[1], accent[2], 0.09],
-                    [accent[0], accent[1], accent[2], 0.85],
-                    [accent[0], accent[1], accent[2], 0.78],
-                    [accent[0], accent[1], accent[2], 0.28],
-                    16.0 * scale_w,
-                    2.0 * scale_w,
-                )
-            } else if slot.active {
-                (
-                    [
-                        panel[0] * 0.82 + focused[0] * 0.18,
-                        panel[1] * 0.82 + focused[1] * 0.18,
-                        panel[2] * 0.82 + focused[2] * 0.18,
-                        if slot.zoomed_out { 0.09 } else { 0.05 },
-                    ],
-                    [focused[0], focused[1], focused[2], 0.26],
-                    [focused[0], focused[1], focused[2], 0.055],
-                    [focused[0], focused[1], focused[2], 0.56],
-                    [focused[0], focused[1], focused[2], 0.46],
-                    [focused[0], focused[1], focused[2], 0.15],
-                    10.0 * scale_w,
-                    1.35 * scale_w,
-                )
-            } else {
-                (
-                    [
-                        panel[0] * 0.88 + subtle[0] * 0.12,
-                        panel[1] * 0.88 + subtle[1] * 0.12,
-                        panel[2] * 0.88 + subtle[2] * 0.12,
-                        if slot.zoomed_out { 0.065 } else { 0.04 },
-                    ],
-                    [subtle[0], subtle[1], subtle[2], 0.22],
-                    [subtle[0], subtle[1], subtle[2], 0.04],
-                    [muted[0], muted[1], muted[2], 0.42],
-                    [subtle[0], subtle[1], subtle[2], 0.30],
-                    [subtle[0], subtle[1], subtle[2], 0.08],
-                    6.0 * scale_w,
-                    1.0 * scale_w,
-                )
-            };
+        let max_inner = (0.22 * w.min(h)).max(1.0);
+        let (
+            hairline_col,
+            glow_col,
+            outer_glow,
+            inner_glow,
+            bw,
+            bottom_grad_min,
+            top_grad_boost,
+            tick_col,
+        ) = if slot.hovered {
+            (
+                [accent[0], accent[1], accent[2], 0.72],
+                [accent[0], accent[1], accent[2], 0.24],
+                16.0 * scale_w,
+                (14.0 * scale_w).min(max_inner),
+                1.75 * scale_w,
+                0.28_f32,
+                0.14_f32,
+                [accent[0], accent[1], accent[2], 0.55],
+            )
+        } else if slot.active {
+            (
+                [focused[0], focused[1], focused[2], 0.42],
+                [focused[0], focused[1], focused[2], 0.13],
+                11.0 * scale_w,
+                (10.0 * scale_w).min(max_inner),
+                1.25 * scale_w,
+                0.22_f32,
+                0.10_f32,
+                [focused[0], focused[1], focused[2], 0.34],
+            )
+        } else {
+            (
+                [subtle[0], subtle[1], subtle[2], 0.26],
+                [subtle[0], subtle[1], subtle[2], 0.08],
+                7.0 * scale_w,
+                (7.0 * scale_w).min(max_inner),
+                1.0 * scale_w,
+                0.18_f32,
+                0.06_f32,
+                [muted[0], muted[1], muted[2], 0.24],
+            )
+        };
 
         let inset = (radius * 0.55).clamp(5.0, 12.0);
         let tick_len = (16.0 * scale_w).min(w * 0.12).min(h * 0.12).max(4.0);
@@ -551,169 +639,89 @@ impl StageCompositor {
             None
         };
 
-        // Draw 1: subtle translucent landing rect, stepped top-to-bottom faded gradient sheen &
-        // edge bands, clean corner ticks, and optional zoomed-out corner label badge.
-        let base_u = DrawUniform::new(pass.view_proj, model, None, op, 0.0, pass.target_srgb);
-        let base_draw = plan.push_draw(AtlasPass::sampled_by(slot_atlas, base_u));
-        if let Some(cmd) = plan.shapes(base_draw, |out| {
-            // 1. Main rounded landing rect (subtle interior wash + soft hairline).
-            out.push(ShapeInstance::new(
-                [0.0, 0.0, w, h],
-                fill_col,
-                inner_border,
-                1.0 * scale_w,
-                radius,
-                Z_BASE,
-            ));
+        // Draw 1: border-only luminous perimeter glow (`SHAPE_MODE_EMPTY_GLOW = 7.0`) with smooth
+        // top-to-bottom vertical gradient and 0 interior fill (pure canvas shows through center).
+        let mut glow_u = DrawUniform::new(pass.view_proj, model, None, op, 0.0, pass.target_srgb);
+        glow_u.aux = [outer_glow, inner_glow, bottom_grad_min, top_grad_boost];
+        let glow_draw = plan.push_draw(glow_u);
+        if let Some(cmd) = plan.shapes(glow_draw, |out| {
+            let mut s =
+                ShapeInstance::new([0.0, 0.0, w, h], glow_col, hairline_col, bw, radius, Z_GLOW);
+            s.style[3] = SHAPE_MODE_EMPTY_GLOW;
+            out.push(s);
+        }) {
+            plan.world.push(cmd);
+        }
 
-            // 2. Stepped top-to-bottom faded sheen bands inside the rounded frame.
-            let inner_x = 1.0;
-            let inner_w = (w - 2.0).max(0.0);
-            if inner_w > 4.0 && h > 16.0 {
-                let band1_h = (h * 0.20).min(h - 2.0);
-                let band2_h = (h * 0.42).min(h - 2.0);
-                let inner_r = (radius - 1.0).max(0.0);
-                let mut band2 = ShapeInstance::new(
-                    [inner_x, 1.0, inner_w, band2_h],
-                    [
-                        sheen_col[0],
-                        sheen_col[1],
-                        sheen_col[2],
-                        sheen_col[3] * 0.45,
-                    ],
-                    [0.0; 4],
-                    0.0,
-                    inner_r,
-                    Z_GRADIENT - 0.01,
-                );
-                band2.corners = CORNERS_TOP;
-                out.push(band2);
+        // Draw 2: subtle L-shaped architectural corner ticks + optional zoomed-out coordinate
+        // badge pill.
+        let has_ticks = w > 2.0 * (inset + tick_len) + 4.0 && h > 2.0 * (inset + tick_len) + 4.0;
+        let base_draw = if has_ticks || badge_info.is_some() {
+            let base_u = DrawUniform::new(pass.view_proj, model, None, op, 0.0, pass.target_srgb);
+            let d = plan.push_draw(AtlasPass::sampled_by(slot_atlas, base_u));
+            if let Some(cmd) = plan.shapes(d, |out| {
+                if has_ticks {
+                    let v_leg = (tick_len - tick_t).max(1.0);
+                    let corner_segs = [
+                        // Top-left
+                        [inset, inset, tick_len, tick_t],
+                        [inset, inset + tick_t, tick_t, v_leg],
+                        // Top-right
+                        [w - inset - tick_len, inset, tick_len, tick_t],
+                        [w - inset - tick_t, inset + tick_t, tick_t, v_leg],
+                        // Bottom-left
+                        [inset, h - inset - tick_t, tick_len, tick_t],
+                        [inset, h - inset - tick_len, tick_t, v_leg],
+                        // Bottom-right
+                        [w - inset - tick_len, h - inset - tick_t, tick_len, tick_t],
+                        [w - inset - tick_t, h - inset - tick_len, tick_t, v_leg],
+                    ];
+                    for seg in corner_segs {
+                        out.push(ShapeInstance::new(
+                            seg, tick_col, [0.0; 4], 0.0, 0.0, Z_TICKS,
+                        ));
+                    }
+                }
 
-                let mut band1 = ShapeInstance::new(
-                    [inner_x, 1.0, inner_w, band1_h],
-                    sheen_col,
-                    [0.0; 4],
-                    0.0,
-                    inner_r,
-                    Z_GRADIENT,
-                );
-                band1.corners = CORNERS_TOP;
-                out.push(band1);
-            }
-
-            // 3. Multi-band top-edge luminous hairline fading cleanly along the upper sides.
-            let straight_w = (w - 2.0 * radius).max(0.0);
-            if straight_w > 8.0 {
-                let top_hi = [
-                    outset_hairline[0],
-                    outset_hairline[1],
-                    outset_hairline[2],
-                    outset_hairline[3] * 0.65,
-                ];
-                out.push(ShapeInstance::new(
-                    [radius, 0.0, straight_w, tick_t],
-                    top_hi,
-                    [0.0; 4],
-                    0.0,
-                    0.0,
-                    Z_GRADIENT + 0.01,
-                ));
-            }
-
-            // 4. Crisp L-shaped architectural corner ticks tucked cleanly inside the radius.
-            if w > 2.0 * (inset + tick_len) + 4.0 && h > 2.0 * (inset + tick_len) + 4.0 {
-                let v_leg = (tick_len - tick_t).max(1.0);
-                let corner_segs = [
-                    // Top-left
-                    [inset, inset, tick_len, tick_t],
-                    [inset, inset + tick_t, tick_t, v_leg],
-                    // Top-right
-                    [w - inset - tick_len, inset, tick_len, tick_t],
-                    [w - inset - tick_t, inset + tick_t, tick_t, v_leg],
-                    // Bottom-left
-                    [inset, h - inset - tick_t, tick_len, tick_t],
-                    [inset, h - inset - tick_len, tick_t, v_leg],
-                    // Bottom-right
-                    [w - inset - tick_len, h - inset - tick_t, tick_len, tick_t],
-                    [w - inset - tick_t, h - inset - tick_len, tick_t, v_leg],
-                ];
-                for seg in corner_segs {
+                if let Some(badge) = badge_info {
+                    let badge_fill = if slot.hovered {
+                        [
+                            raised[0] * 0.6 + accent[0] * 0.4,
+                            raised[1] * 0.6 + accent[1] * 0.4,
+                            raised[2] * 0.6 + accent[2] * 0.4,
+                            0.72,
+                        ]
+                    } else if slot.active {
+                        [raised[0], raised[1], raised[2], 0.62]
+                    } else {
+                        [panel[0], panel[1], panel[2], 0.52]
+                    };
+                    let badge_border = if slot.hovered {
+                        [accent[0], accent[1], accent[2], 0.72]
+                    } else if slot.active {
+                        [focused[0], focused[1], focused[2], 0.48]
+                    } else {
+                        [subtle[0], subtle[1], subtle[2], 0.36]
+                    };
                     out.push(ShapeInstance::new(
-                        seg, tick_col, [0.0; 4], 0.0, 0.0, Z_TICKS,
+                        [badge.bx, badge.by, badge.badge_w, badge.badge_h],
+                        badge_fill,
+                        badge_border,
+                        1.0 * scale_w,
+                        (radius * 0.75).clamp(4.0, 8.0),
+                        Z_BADGE,
                     ));
                 }
+            }) {
+                plan.world.push(cmd);
             }
-
-            // 5. Optional corner tag pill behind the zoomed-out coordinate label.
-            if let Some(badge) = badge_info {
-                let badge_fill = if slot.hovered {
-                    [
-                        raised[0] * 0.6 + accent[0] * 0.4,
-                        raised[1] * 0.6 + accent[1] * 0.4,
-                        raised[2] * 0.6 + accent[2] * 0.4,
-                        0.72,
-                    ]
-                } else if slot.active {
-                    [raised[0], raised[1], raised[2], 0.62]
-                } else {
-                    [panel[0], panel[1], panel[2], 0.52]
-                };
-                let badge_border = if slot.hovered {
-                    [accent[0], accent[1], accent[2], 0.72]
-                } else if slot.active {
-                    [focused[0], focused[1], focused[2], 0.48]
-                } else {
-                    [subtle[0], subtle[1], subtle[2], 0.36]
-                };
-                out.push(ShapeInstance::new(
-                    [badge.bx, badge.by, badge.badge_w, badge.badge_h],
-                    badge_fill,
-                    badge_border,
-                    1.0 * scale_w,
-                    (radius * 0.75).clamp(4.0, 8.0),
-                    Z_BADGE,
-                ));
-            }
-        }) {
-            plan.world.push(cmd);
-        }
-
-        // Draw 2: soft outer luminous halo + crisp perimeter hairline (`SHAPE_MODE_OUTSET_FRAME`)
-        // using 4 non-overlapping perimeter strips when large enough to avoid interior overdraw.
-        let mut outset_u = DrawUniform::new(pass.view_proj, model, None, op, 0.0, pass.target_srgb);
-        outset_u.aux[0] = glow_w;
-        let outer_pad = bw + glow_w + 2.0;
-        let inner_pad = radius + 6.0;
-        let use_strips = w > 2.0 * inner_pad + 1.0 && h > 2.0 * inner_pad + 1.0;
-        if use_strips {
-            outset_u.rect = [0.0, 0.0, w, h];
-        }
-        let outset_draw = plan.push_draw(outset_u);
-        if let Some(cmd) = plan.shapes(outset_draw, |out| {
-            let make_strip = |rect: [f32; 4]| {
-                let mut s =
-                    ShapeInstance::new(rect, outset_glow, outset_hairline, bw, radius, Z_OUTSET);
-                s.style[3] = SHAPE_MODE_OUTSET_FRAME;
-                s
-            };
-            if use_strips {
-                let (x0, x1) = (-outer_pad, w + outer_pad);
-                let (y0, y1) = (-outer_pad, h + outer_pad);
-                let (ix0, ix1) = (inner_pad, w - inner_pad);
-                let (iy0, iy1) = (inner_pad, h - inner_pad);
-                out.push(make_strip([x0, y0, x1 - x0, iy0 - y0]));
-                out.push(make_strip([x0, iy1, x1 - x0, y1 - iy1]));
-                out.push(make_strip([x0, iy0, ix0 - x0, iy1 - iy0]));
-                out.push(make_strip([ix1, iy0, x1 - ix1, iy1 - iy0]));
-            } else {
-                out.push(make_strip([0.0, 0.0, w, h]));
-            }
-        }) {
-            plan.world.push(cmd);
-        }
+            Some(d)
+        } else {
+            None
+        };
 
         // Draw 3: crisp world-space corner label when zoomed out (Overview / 3D).
-        if let (Some(metrics), Some(badge)) = (metrics, badge_info) {
+        if let (Some(metrics), Some(badge), Some(label_draw)) = (metrics, badge_info, base_draw) {
             let label_color = if slot.hovered {
                 [primary[0], primary[1], primary[2], 0.96]
             } else if slot.active {
@@ -754,13 +762,13 @@ impl StageCompositor {
             let field_end = plan.ui_slots.len() as u32;
             if cached_end > cached_start {
                 plan.world.push(Cmd::CellsCached {
-                    draw: base_draw,
+                    draw: label_draw,
                     range: cached_start..cached_end,
                 });
             }
             if field_end > field_start {
                 plan.world.push(Cmd::FieldText {
-                    draw: base_draw,
+                    draw: label_draw,
                     range: field_start..field_end,
                     gles_spans,
                 });
@@ -1362,10 +1370,10 @@ mod tests {
                 false,
                 Instant::now(),
             );
-            // Empty slots emit world shapes (base rect + sheen + ticks + badge + outset strips)
-            // ahead of the window slab draws!
+            // Empty slots emit border-only glow (`SHAPE_MODE_EMPTY_GLOW`) + subtle corner ticks +
+            // zoomed-out badge pill ahead of window slab draws (zero solid interior wash or sheen bands).
             assert!(
-                plan.shapes.len() >= base_shapes + 24,
+                plan.shapes.len() >= base_shapes + 20,
                 "{:?}: expected empty slot shapes, got {} vs base {base_shapes}",
                 cam.projection,
                 plan.shapes.len()
@@ -1377,20 +1385,28 @@ mod tests {
                 "{:?}: zoomed_out empty slots must emit corner label text",
                 cam.projection
             );
-            // Outset glow frames (`style[3] == 3.0`) exist for empty slots and hover brightens
-            // above inactive slots.
-            let slot_outsets: Vec<&ShapeInstance> = plan
+            // Exactly ONE border-only `SHAPE_MODE_EMPTY_GLOW` draw per empty slot, and hover
+            // brightens above inactive slots.
+            let slot_glows: Vec<&ShapeInstance> = plan
                 .shapes
                 .iter()
-                .filter(|s| s.style[3] == 3.0 && s.style[2] < 0.0)
+                .filter(|s| s.style[3] == SHAPE_MODE_EMPTY_GLOW && s.style[2] < 0.0)
                 .collect();
-            assert!(
-                slot_outsets.len() >= 8,
-                "expected outset glow strips for both empty slots, got {}",
-                slot_outsets.len()
+            assert_eq!(
+                slot_glows.len(),
+                2,
+                "expected 1 SHAPE_MODE_EMPTY_GLOW instance per empty slot, got {}",
+                slot_glows.len()
             );
-            let inactive_alpha = slot_outsets[0].border[3];
-            let hovered_alpha = slot_outsets.last().unwrap().border[3];
+            // Zero solid full-slot interior wash or top sheen bands (`style[3] == 0.0` covering slot).
+            assert!(
+                plan.shapes
+                    .iter()
+                    .all(|s| !(s.style[3] == 0.0 && s.style[2] < 0.0 && s.rect[2] > 400.0)),
+                "empty slot must not emit solid interior wash or sheen bands"
+            );
+            let inactive_alpha = slot_glows[0].border[3];
+            let hovered_alpha = slot_glows[1].border[3];
             assert!(
                 hovered_alpha > inactive_alpha + 0.2,
                 "hovered empty slot border ({hovered_alpha}) must brighten over inactive ({inactive_alpha})"

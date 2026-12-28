@@ -54,6 +54,7 @@ mod render;
 mod shader_state;
 mod terminal;
 mod textures;
+mod unfocused_fx;
 mod window;
 
 #[cfg(test)]
@@ -68,6 +69,7 @@ use plan::{AtlasPass, Cmd, Plan, UiTextRun};
 use shader_state::StagePipelines;
 use terminal::{CellScratch, TermCache};
 use textures::{RegisteredViews, TextureStore};
+use unfocused_fx::UnfocusedFxState;
 use window::WindowBatchScratch;
 
 /// Reverse-Z depth format shared by all `glyph-compose` output targets.
@@ -346,6 +348,9 @@ pub struct StageCompositor {
     glyph_cache_format: Option<wgpu::TextureFormat>,
     /// Lazily allocated on the first frame requesting [`GlyphRenderMode::CachedAtlas`].
     glyph_cache: Option<GlyphCacheGpu>,
+    /// Lazily allocated offscreen scene + Dual-Kawase blur/desaturate targets for unfocused tiled
+    /// panes (`None` = 0 B VRAM whenever both `unfocused_blur` and `unfocused_desaturate` are 0).
+    unfocused_fx: Option<UnfocusedFxState>,
     draw_stride: u64,
     /// Ring of disjoint per-pass GPU upload buffer sets (starts at len 1 for single-pass
     /// `render()`; lazily grows for `render_batch()`).
@@ -516,6 +521,7 @@ impl StageCompositor {
             gles_draw_stride,
             glyph_cache_format,
             glyph_cache: None,
+            unfocused_fx: None,
             draw_stride,
             frame_slots: vec![primary_slot],
             frame_slot_cursor: 0,
@@ -699,6 +705,9 @@ impl StageCompositor {
         } else {
             0.0
         };
+        if !self.unfocused_fx_enabled() {
+            self.unfocused_fx = None;
+        }
     }
 
     /// Current unfocused pane blur radius in logical pixels (`0.0..=64.0`).
@@ -714,12 +723,29 @@ impl StageCompositor {
         } else {
             0.0
         };
+        if !self.unfocused_fx_enabled() {
+            self.unfocused_fx = None;
+        }
     }
 
     /// Current unfocused pane desaturation strength (`0.0..=1.0`).
     #[must_use]
     pub const fn unfocused_desaturate(&self) -> f32 {
         self.unfocused_desaturate
+    }
+
+    /// Whether the offscreen unfocused-tiled-pane shader pass is active.
+    pub(super) fn unfocused_fx_enabled(&self) -> bool {
+        self.unfocused_blur > 0.001 || self.unfocused_desaturate > 0.001
+    }
+
+    /// GPU bytes currently held by the lazily allocated unfocused-pane offscreen scene/blur
+    /// targets (`0` whenever both `unfocused_blur` and `unfocused_desaturate` are disabled).
+    #[must_use]
+    pub fn unfocused_fx_bytes(&self) -> u64 {
+        self.unfocused_fx
+            .as_ref()
+            .map_or(0, UnfocusedFxState::gpu_bytes)
     }
 
     /// Enable or disable elevated SDF drop shadows beneath floating window slabs.
@@ -785,7 +811,11 @@ impl StageCompositor {
     /// Per-subsystem GPU allocation accounting for `ControlCommand::Inspect`.
     #[must_use]
     pub fn gpu_memory_stats(&self) -> GpuMemoryStats {
-        self.compute_memory_stats()
+        let mut s = self.compute_memory_stats();
+        let fx_bytes = self.unfocused_fx_bytes();
+        s.frame_buffer_bytes = s.frame_buffer_bytes.saturating_add(fx_bytes);
+        s.total_tracked_bytes = s.total_tracked_bytes.saturating_add(fx_bytes);
+        s
     }
 
     /// Snapshot of the last rendered CPU plan (`ControlCommand::DumpScene`); `None` before the
