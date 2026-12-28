@@ -141,6 +141,25 @@ fn check_wm_invariants(wm: &WmState) -> Result<(), String> {
         {
             return Err(format!("window {wid:?} non-finite 3D pose/bounds"));
         }
+        if let Some(home) = win.z_stack_home {
+            if home == wid || !wm.windows.contains_key(&home) {
+                return Err(format!(
+                    "window {wid:?} has invalid/dangling z_stack_home {home:?}"
+                ));
+            }
+        }
+        if (win.flags.floating || win.flags.fullscreen) && win.z_stack_depth != 0 {
+            return Err(format!(
+                "floating/fullscreen window {wid:?} has non-zero z_stack_depth {}",
+                win.z_stack_depth
+            ));
+        }
+        if wm.projection == CameraProjection::Ortho && win.z_stack_depth > 0 && win.visible {
+            return Err(format!(
+                "Ortho back-layer window {wid:?} (depth {}) must be hidden",
+                win.z_stack_depth
+            ));
+        }
     }
 
     // 3. Per-workspace exact partition (tiled ⊔ floating == assigned windows), fullscreen, and
@@ -339,6 +358,8 @@ fn check_strip_layout_invariants(
     expected_windows: &BTreeSet<WindowId>,
 ) -> Result<(), String> {
     let mut seen = BTreeSet::new();
+    let mut slot_of: BTreeMap<WindowId, (usize, usize)> = BTreeMap::new();
+    let mut depth_of_win: BTreeMap<WindowId, usize> = BTreeMap::new();
     for (ci, col) in strip.columns.iter().enumerate() {
         if col.panes.is_empty() {
             return Err(format!("column {ci} is empty"));
@@ -350,9 +371,13 @@ fn check_strip_layout_invariants(
                 col.panes.len()
             ));
         }
-        for p in &col.panes {
-            if !seen.insert(p.id) {
-                return Err(format!("duplicate window {:?} in StripLayout", p.id));
+        for (pi, p) in col.panes.iter().enumerate() {
+            for (d, id) in p.iter_layers().enumerate() {
+                if !seen.insert(id) {
+                    return Err(format!("duplicate window {id:?} in StripLayout"));
+                }
+                slot_of.insert(id, (ci, pi));
+                depth_of_win.insert(id, d);
             }
         }
     }
@@ -360,6 +385,15 @@ fn check_strip_layout_invariants(
         return Err(format!(
             "StripLayout window set {seen:?} != expected {expected_windows:?}"
         ));
+    }
+    let mut visited_set = BTreeSet::new();
+    strip.for_each_window(&mut |id| {
+        visited_set.insert(id);
+    });
+    if &visited_set != expected_windows || strip.windows().len() != expected_windows.len() {
+        return Err(
+            "StripLayout windows()/for_each_window() disagrees with pane layers".to_owned(),
+        );
     }
     if strip.columns.is_empty() && strip.active_pane().is_some() {
         return Err("empty StripLayout reported Some(active_pane)".to_owned());
@@ -378,11 +412,14 @@ fn check_strip_layout_invariants(
         ));
     }
 
-    // Check finite positive rects and zero pairwise overlap among shown panes.
+    // Check finite positive rects and zero pairwise overlap among shown 2D panes (back layers hidden).
     let shown: Vec<&PlacedPane> = placed.iter().filter(|p| p.shown).collect();
     for p in &placed {
         if !rect_is_finite_non_neg(p.rect) || p.rect.width <= 0.0 || p.rect.height <= 0.0 {
             return Err(format!("degenerate placed pane {p:?}"));
+        }
+        if depth_of_win.get(&p.id).copied().unwrap_or(0) > 0 && p.shown {
+            return Err(format!("2D placed back layer {:?} must be hidden", p.id));
         }
     }
     for i in 0..shown.len() {
@@ -391,6 +428,145 @@ fn check_strip_layout_invariants(
                 return Err(format!(
                     "overlapping shown panes {:?} ({:?}) and {:?} ({:?})",
                     shown[i].id, shown[i].rect, shown[j].id, shown[j].rect
+                ));
+            }
+        }
+    }
+
+    // Check 3D Flat mode (`z_stack_step: None`): back layers hidden at origin.z, shown panes disjoint.
+    let flat_input = LayoutInput {
+        z_stack_step: None,
+        ..input
+    };
+    let placed_flat = strip.layout(flat_input, Vec3::ZERO, &|_| 0.0);
+    if placed_flat.len() != expected_windows.len() {
+        return Err(format!(
+            "placed_flat len {} != expected {}",
+            placed_flat.len(),
+            expected_windows.len()
+        ));
+    }
+    for p in &placed_flat {
+        let expect_d = depth_of_win[&p.id] as u16;
+        if p.z_stack_depth != expect_d {
+            return Err(format!(
+                "flat placed {:?} z_stack_depth {} != {expect_d}",
+                p.id, p.z_stack_depth
+            ));
+        }
+        if expect_d > 0 && p.shown {
+            return Err(format!("flat back layer {:?} must have shown=false", p.id));
+        }
+        if p.pose.translation.z.abs() > 1e-3 {
+            return Err(format!(
+                "flat layer {:?} pose.z {} != 0.0",
+                p.id, p.pose.translation.z
+            ));
+        }
+    }
+
+    // Check 3D Perspective mode (`z_stack_step: Some(72.0)`): exact-XY overlap is permitted ONLY
+    // among layers sharing the same `(col, pane)` slot (with strictly decreasing `pose.translation.z`
+    // and distinct `z_stack_depth`, emitted back-to-front), while distinct `(col, pane)` slots
+    // remain strictly disjoint!
+    let step = input.z_stack_step.unwrap_or(72.0);
+    let persp_input = LayoutInput {
+        z_stack_step: Some(step),
+        ..input
+    };
+    let placed_3d = strip.layout(persp_input, Vec3::ZERO, &|_| 0.0);
+    if placed_3d.len() != expected_windows.len() {
+        return Err(format!(
+            "placed_3d len {} != expected {}",
+            placed_3d.len(),
+            expected_windows.len()
+        ));
+    }
+    let shown_3d: Vec<_> = placed_3d.iter().filter(|p| p.shown).collect();
+    let mut slot_depths: BTreeMap<(usize, usize), Vec<(u16, f32)>> = BTreeMap::new();
+    for p in &placed_3d {
+        let (ci, pi) = slot_of[&p.id];
+        let col = &strip.columns[ci];
+        let expect_d = depth_of_win[&p.id] as u16;
+        if p.z_stack_depth != expect_d {
+            return Err(format!(
+                "3D placed {:?} z_stack_depth {} != {expect_d}",
+                p.id, p.z_stack_depth
+            ));
+        }
+        let front_visible = col.display != Display::Tabbed || pi == col.active;
+        if p.shown != front_visible {
+            return Err(format!(
+                "3D placed {:?} shown={} != expected {front_visible}",
+                p.id, p.shown
+            ));
+        }
+        if p.shown {
+            let expect_z = -(expect_d as f32) * step;
+            if (p.pose.translation.z - expect_z).abs() > 1e-3 {
+                return Err(format!(
+                    "3D shown {:?} depth {expect_d} z={} != expected {expect_z}",
+                    p.id, p.pose.translation.z
+                ));
+            }
+            slot_depths
+                .entry((ci, pi))
+                .or_default()
+                .push((p.z_stack_depth, p.pose.translation.z));
+        }
+    }
+    for (&slot, layers) in &slot_depths {
+        // Back-to-front emission: depths strictly decrease down to 0, Z strictly increases to 0.
+        for pair in layers.windows(2) {
+            if pair[0].0 <= pair[1].0 || pair[0].1 >= pair[1].1 {
+                return Err(format!(
+                    "3D slot {slot:?} not back-to-front with strictly decreasing Z by depth: {layers:?}"
+                ));
+            }
+        }
+        if layers.last().map(|&(d, _)| d) != Some(0) {
+            return Err(format!(
+                "3D slot {slot:?} did not end at depth 0: {layers:?}"
+            ));
+        }
+    }
+    for i in 0..shown_3d.len() {
+        for j in (i + 1)..shown_3d.len() {
+            let a = shown_3d[i];
+            let b = shown_3d[j];
+            if slot_of[&a.id] == slot_of[&b.id] {
+                if (a.local_rect.x - b.local_rect.x).abs() > 1e-2
+                    || (a.local_rect.y - b.local_rect.y).abs() > 1e-2
+                    || (a.local_rect.width - b.local_rect.width).abs() > 1e-2
+                    || (a.local_rect.height - b.local_rect.height).abs() > 1e-2
+                {
+                    return Err(format!(
+                        "same-slot Z-stack layers {:?} and {:?} disagree on XY rect",
+                        a.id, b.id
+                    ));
+                }
+                if a.z_stack_depth == b.z_stack_depth {
+                    return Err(format!(
+                        "same-slot Z-stack layers {:?} and {:?} share z_stack_depth {}",
+                        a.id, b.id, a.z_stack_depth
+                    ));
+                }
+                let depth_z_ok = if a.z_stack_depth > b.z_stack_depth {
+                    a.pose.translation.z < b.pose.translation.z
+                } else {
+                    b.pose.translation.z < a.pose.translation.z
+                };
+                if !depth_z_ok {
+                    return Err(format!(
+                        "same-slot Z-stack layers {:?} (d={}, z={}) and {:?} (d={}, z={}) violated strict -Z ordering",
+                        a.id, a.z_stack_depth, a.pose.translation.z,
+                        b.id, b.z_stack_depth, b.pose.translation.z,
+                    ));
+                }
+            } else if rects_strictly_overlap(a.local_rect, b.local_rect, 0.25) {
+                return Err(format!(
+                    "overlapping distinct-slot 3D panes {:?} ({:?}) and {:?} ({:?})",
+                    a.id, a.local_rect, b.id, b.local_rect
                 ));
             }
         }
@@ -425,11 +601,19 @@ fn check_strip_layout_invariants(
                         shown_map.get(&p.id)
                     ));
                 }
+                for &back_id in &p.back {
+                    if shown_map.get(&back_id) != Some(&false) {
+                        return Err(format!(
+                            "tabbed back layer {back_id:?} shown={:?} != Some(false)",
+                            shown_map.get(&back_id)
+                        ));
+                    }
+                }
             }
         }
     }
 
-    // Check JSON layout_state save/restore round-trip preserves exact placement!
+    // Check JSON layout_state save/restore round-trip preserves exact placement & Z-stacks!
     if let Some(saved) = strip.save_state() {
         let mut restored = StripLayout::new();
         for &id in expected_windows {
@@ -452,6 +636,19 @@ fn check_strip_layout_invariants(
                 || (a.rect.height - b.rect.height).abs() > 1e-2
             {
                 return Err(format!("restore_state drifted: {a:?} vs {b:?}"));
+            }
+        }
+        let placed_3d_2 = restored.layout(persp_input, Vec3::ZERO, &|_| 0.0);
+        if placed_3d.len() != placed_3d_2.len() {
+            return Err("restored StripLayout 3D placed len mismatch".to_owned());
+        }
+        for (a, b) in placed_3d.iter().zip(&placed_3d_2) {
+            if a.id != b.id
+                || a.shown != b.shown
+                || a.z_stack_depth != b.z_stack_depth
+                || (a.pose.translation.z - b.pose.translation.z).abs() > 1e-2
+            {
+                return Err(format!("restore_state 3D drifted: {a:?} vs {b:?}"));
             }
         }
     }
@@ -2345,4 +2542,246 @@ fn damaged_snapshot_restore_never_loses_a_window_or_leaves_invalid_state() {
         },
     );
     verdict.assert_ok();
+}
+
+/// Promise: arbitrary sequences of Pane Z-Stack operations combined with splits, pivots,
+/// consume/expel, tabbing, full-width, floating, projection switches, drag previews, and snapshot
+/// restores preserve all `StripLayout` (disjoint slots + strict same-slot `-Z` depth ordering) and
+/// `WmState` invariants.
+///
+/// Method: 120-trial `glyph_verify::check` ShortLex-shrinking PBT over `StripLayout` + `WmState`.
+#[test]
+fn pane_z_stack_operations_preserve_strip_and_wm_invariants() {
+    let input = LayoutInput {
+        working_area: Rect2D::new(0.0, 0.0, 1280.0, 800.0),
+        gap: 8.0,
+        pad: 8.0,
+        z_stack_step: Some(72.0),
+        ..LayoutInput::default()
+    };
+
+    let strip_verdict = check(
+        &TrialOptions {
+            name: "strip_z_stack_pbt".to_owned(),
+            seed: 0x257a_c001,
+            trials: 120,
+            shrink_replays: 256,
+            ..TrialOptions::default()
+        },
+        |tape| {
+            let mut strip = StripLayout::new();
+            let mut live = BTreeSet::new();
+            let mut next_id = 1u64;
+            let steps = tape.uint_span(10, 32) as usize;
+            for _ in 0..steps {
+                if tape.draw_limit_hit() {
+                    break;
+                }
+                let ids: Vec<WindowId> = live.iter().copied().collect();
+                match tape.pick(16) {
+                    0 if live.len() < 10 => {
+                        let id = WindowId(next_id);
+                        next_id += 1;
+                        let near = strip.active_pane();
+                        let split = match tape.pick(3) {
+                            0 => SplitPlacement::Default,
+                            1 => SplitPlacement::Vertical,
+                            _ => SplitPlacement::Horizontal,
+                        };
+                        strip.insert_split_window(id, near, split, input, 0.0, true);
+                        live.insert(id);
+                    }
+                    1 | 2 if live.len() < 10 && !ids.is_empty() => {
+                        let target = ids[tape.pick(ids.len() as u64) as usize];
+                        let id = WindowId(next_id);
+                        next_id += 1;
+                        let promote = tape.bool();
+                        if !strip.insert_z_stack_layer(target, id, promote) {
+                            return false;
+                        }
+                        live.insert(id);
+                    }
+                    3 => {
+                        let _ = strip.cycle_z_stack(tape.bool());
+                    }
+                    4 if !ids.is_empty() => {
+                        let id = ids[tape.pick(ids.len() as u64) as usize];
+                        if !strip.promote_z_stack_layer(id) {
+                            return false;
+                        }
+                    }
+                    5 => {
+                        let _ = strip.swap_z_stack_layer(tape.bool());
+                    }
+                    6 if !ids.is_empty() => {
+                        let id = ids[tape.pick(ids.len() as u64) as usize];
+                        let _ = strip.pop_out_z_stack(id, input, 0.0);
+                    }
+                    7 if ids.len() >= 2 => {
+                        let target = ids[tape.pick(ids.len() as u64) as usize];
+                        let layer = ids[tape.pick(ids.len() as u64) as usize];
+                        let _ = strip.attach_to_z_stack(target, layer, tape.bool());
+                    }
+                    8 if !ids.is_empty() => {
+                        let victim = ids[tape.pick(ids.len() as u64) as usize];
+                        if !strip.remove(victim) {
+                            return false;
+                        }
+                        live.remove(&victim);
+                    }
+                    9 => {
+                        let side = if tape.bool() { Side::Left } else { Side::Right };
+                        let _ = strip.consume_or_expel(side);
+                    }
+                    10 => {
+                        let side = if tape.bool() { Side::Left } else { Side::Right };
+                        let _ = strip.pivot_window(side, input);
+                    }
+                    11 => {
+                        let side = if tape.bool() { Side::Left } else { Side::Right };
+                        let _ = strip.move_column(side);
+                    }
+                    12 => {
+                        let _ = strip.move_pane(tape.bool());
+                    }
+                    13 => {
+                        let _ = strip.toggle_tabbed();
+                    }
+                    14 => {
+                        let _ = strip.toggle_full_width();
+                    }
+                    _ if !ids.is_empty() => {
+                        // Verify drag_hint_rect_for parity against clone + remove even with Z-stacks.
+                        let dragged = ids[tape.pick(ids.len() as u64) as usize];
+                        let pt =
+                            Vec2::new(tape.int_span(0, 1280) as f32, tape.int_span(0, 800) as f32);
+                        let mut reference = strip.clone();
+                        reference.remove(dragged);
+                        let expected = reference.drag_hint(pt, input).map(|h| h.local_rect);
+                        let got = strip.drag_hint_rect_for(dragged, pt, input);
+                        if expected != got {
+                            tape.show(
+                                "drag_hint_z_stack_parity",
+                                format!("expected={expected:?} got={got:?}"),
+                            );
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+                if let Err(why) = check_strip_layout_invariants(&strip, input, &live) {
+                    tape.show("strip_z_stack_invariant", why);
+                    return false;
+                }
+            }
+            true
+        },
+    );
+    strip_verdict.assert_ok();
+
+    let wm_verdict = check(
+        &TrialOptions {
+            name: "wm_z_stack_pbt".to_owned(),
+            seed: 0x257a_c002,
+            trials: 96,
+            shrink_replays: 256,
+            ..TrialOptions::default()
+        },
+        |tape| {
+            let mut wm = WmState::new();
+            let (_out0, _ws0) = wm.add_output("dp-1", (1280.0, 800.0), 1.0);
+            let mut next_surf = 1u64;
+            let steps = tape.uint_span(12, 32) as usize;
+            for _ in 0..steps {
+                if tape.draw_limit_hit() {
+                    break;
+                }
+                let win_ids: Vec<WindowId> = wm.windows.keys().copied().collect();
+                match tape.pick(14) {
+                    0 if win_ids.len() < 8 => {
+                        let sid = SurfaceId(next_surf);
+                        next_surf += 1;
+                        let _ = wm.open_window(WindowSpec::new(sid, format!("w{next_surf}"), "t"));
+                    }
+                    1 | 2 if win_ids.len() < 8 && !win_ids.is_empty() => {
+                        let target = win_ids[tape.pick(win_ids.len() as u64) as usize];
+                        let sid = SurfaceId(next_surf);
+                        next_surf += 1;
+                        let _ = wm.open_window_in_z_stack(
+                            target,
+                            WindowSpec::new(sid, format!("z{next_surf}"), "chat"),
+                            tape.bool(),
+                        );
+                    }
+                    3 => wm.dispatch(WmAction::CycleZStack {
+                        forward: tape.bool(),
+                    }),
+                    4 if !win_ids.is_empty() => {
+                        let id = win_ids[tape.pick(win_ids.len() as u64) as usize];
+                        wm.dispatch(WmAction::PromoteZStackLayer(id));
+                    }
+                    5 => wm.dispatch(WmAction::SwapZStackLayer {
+                        forward: tape.bool(),
+                    }),
+                    6 => wm.dispatch(WmAction::ToggleZStackPopOut),
+                    7 if win_ids.len() >= 2 => {
+                        let target = win_ids[tape.pick(win_ids.len() as u64) as usize];
+                        let layer = win_ids[tape.pick(win_ids.len() as u64) as usize];
+                        wm.dispatch(WmAction::AttachToZStack { target, layer });
+                    }
+                    8 => wm.dispatch(WmAction::ToggleProjection),
+                    9 => wm.dispatch(WmAction::ToggleFloating),
+                    10 => {
+                        let dir = match tape.pick(4) {
+                            0 => Direction::Left,
+                            1 => Direction::Right,
+                            2 => Direction::Up,
+                            _ => Direction::Down,
+                        };
+                        if tape.bool() {
+                            wm.dispatch(WmAction::FocusDir(dir));
+                        } else {
+                            wm.dispatch(WmAction::MoveDir(dir));
+                        }
+                    }
+                    11 if !win_ids.is_empty() => {
+                        let victim = win_ids[tape.pick(win_ids.len() as u64) as usize];
+                        wm.dispatch(WmAction::CloseWindow(victim));
+                    }
+                    12 => wm.dispatch(WmAction::ToggleFullscreen),
+                    _ if !win_ids.is_empty() => {
+                        // Snapshot + restore round-trip must preserve all invariants!
+                        let snap = wm.snapshot();
+                        let mut fresh = WmState::new();
+                        let _ = fresh.add_output("dp-1", (1280.0, 800.0), 1.0);
+                        let mut remap = BTreeMap::new();
+                        for (idx, w) in snap.windows.iter().enumerate() {
+                            if let Some(lid) = fresh.open_window(WindowSpec::new(
+                                SurfaceId(10_000 + idx as u64),
+                                w.title.clone(),
+                                w.app_id.clone(),
+                            )) {
+                                remap.insert(w.id, lid);
+                            }
+                        }
+                        if !fresh.restore_snapshot(&snap, &remap) {
+                            tape.show("z_stack_restore_failed", "restore_snapshot returned false");
+                            return false;
+                        }
+                        if let Err(why) = check_wm_invariants(&fresh) {
+                            tape.show("z_stack_restored_invariant", why);
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+                if let Err(why) = check_wm_invariants(&wm) {
+                    tape.show("wm_z_stack_invariant", why);
+                    return false;
+                }
+            }
+            true
+        },
+    );
+    wm_verdict.assert_ok();
 }

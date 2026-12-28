@@ -1361,3 +1361,192 @@ fn title_bar_leading_inset_shifts_content_and_excludes_inset_from_drag_bar() {
     assert_eq!(drag_base.rect[0], 0.0);
     assert_eq!(drag_base.rect[2], 520.0);
 }
+
+#[test]
+fn title_bar_z_stack_pills_lazy_chat_and_popout_states_pass_strict_audit() {
+    let theme = ThemeTokens::dark();
+    let strict = crate::AuditConfig::strict().for_theme(&theme);
+
+    let assert_clean = |label: &str, dl: &UiDrawList| {
+        assert_valid_draw_list(dl);
+        crate::validate_draw_list(dl).unwrap_or_else(|e| panic!("{label}: validate failed: {e}"));
+        let mut warnings = Vec::new();
+        crate::audit_draw_list(dl, &strict, &mut warnings);
+        assert!(
+            warnings.is_empty(),
+            "{label}: strict audit reported warnings: {warnings:?}"
+        );
+    };
+
+    // State 1: Stacked pane (`z_layers.len() >= 2`) with urgent back-layer + `CanPopOut`.
+    let stacked = TitleBarModel {
+        window_id: 100,
+        title: "agent-alpha".into(),
+        app_id: "term".into(),
+        focused: true,
+        status_badge: Some(("RUN".into(), [0.25, 0.82, 0.52, 1.0])),
+        z_layers: vec![
+            TitleBarZLayer {
+                window_id: 100,
+                label: "TERM".into(),
+                active: true,
+                urgent: false,
+            },
+            TitleBarZLayer {
+                window_id: 101,
+                label: "CHAT".into(),
+                active: false,
+                urgent: true,
+            },
+        ],
+        z_chat_action: Some("CHAT".into()), // ignored when z_layers.len() >= 2
+        z_popout: TitleBarZPopout::CanPopOut,
+        ..TitleBarModel::default()
+    };
+    let dl_stacked = build_title_bar(&stacked, 560.0, &theme);
+    assert_clean("stacked", &dl_stacked);
+    let term_hb = dl_stacked
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "zlayer:100")
+        .expect("active zlayer hitbox");
+    let chat_hb = dl_stacked
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "zlayer:101")
+        .expect("urgent back zlayer hitbox");
+    let pop_hb = dl_stacked
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "zpop:100")
+        .expect("popout hitbox");
+    let close_hb = dl_stacked
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "close:100")
+        .expect("close hitbox");
+    assert!(!dl_stacked.hit_boxes.iter().any(|h| h.id == "zchat:100"));
+    // Hit-box precedence over base `titlebar:100`.
+    for (hb, expected) in [
+        (term_hb, "zlayer:100"),
+        (chat_hb, "zlayer:101"),
+        (pop_hb, "zpop:100"),
+        (close_hb, "close:100"),
+    ] {
+        let (x, y) = center_of(hb.rect);
+        assert_eq!(dl_stacked.hit_test(x, y), Some(expected));
+    }
+    // Non-overlapping left-to-right ordering: TERM -> CHAT -> pop -> close.
+    assert!(!rects_overlap(term_hb.rect, chat_hb.rect));
+    assert!(!rects_overlap(chat_hb.rect, pop_hb.rect));
+    assert!(!rects_overlap(pop_hb.rect, close_hb.rect));
+    assert!(term_hb.rect[0] + term_hb.rect[2] <= chat_hb.rect[0] + 1e-3);
+    assert!(chat_hb.rect[0] + chat_hb.rect[2] <= pop_hb.rect[0] + 1e-3);
+    assert!(pop_hb.rect[0] + pop_hb.rect[2] <= close_hb.rect[0] + 1e-3);
+    // Urgent back-layer pill renders a warm warning dot inside its rect and urgent-tinted text.
+    assert!(dl_stacked.rects.iter().any(|r| {
+        r.fill == theme.border_urgent.0
+            && r.rect[2] <= 5.0
+            && r.rect[0] >= chat_hb.rect[0]
+            && r.rect[0] + r.rect[2] <= chat_hb.rect[0] + chat_hb.rect[2]
+    }));
+    let chat_text = dl_stacked
+        .texts
+        .iter()
+        .find(|t| t.text == "CHAT")
+        .expect("CHAT label");
+    assert_eq!(chat_text.color, theme.border_urgent.with_alpha(0.98).0);
+
+    // State 2: Lazy fleet terminal (`z_layers` empty, `z_chat_action = Some("CHAT")`).
+    let lazy = TitleBarModel {
+        window_id: 200,
+        title: "builder-agent".into(),
+        app_id: "term".into(),
+        focused: true,
+        z_chat_action: Some("CHAT".into()),
+        z_popout: TitleBarZPopout::None,
+        ..TitleBarModel::default()
+    };
+    let dl_lazy = build_title_bar(&lazy, 440.0, &theme);
+    assert_clean("lazy-chat", &dl_lazy);
+    let lazy_hb = dl_lazy
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "zchat:200")
+        .expect("lazy zchat hitbox");
+    let (lx, ly) = center_of(lazy_hb.rect);
+    assert_eq!(dl_lazy.hit_test(lx, ly), Some("zchat:200"));
+    assert!(dl_lazy.texts.iter().any(|t| t.text == "CHAT"));
+    assert!(!dl_lazy
+        .hit_boxes
+        .iter()
+        .any(|h| h.id.starts_with(TITLEBAR_ZLAYER_HIT_PREFIX)));
+    assert!(!dl_lazy
+        .hit_boxes
+        .iter()
+        .any(|h| h.id.starts_with(TITLEBAR_ZPOP_HIT_PREFIX)));
+
+    // State 3: Popped-out linked companion (`z_popout = PoppedOut { home_label }`).
+    let popped = TitleBarModel {
+        window_id: 300,
+        title: "agent-alpha chat".into(),
+        app_id: "chat".into(),
+        focused: false,
+        z_popout: TitleBarZPopout::PoppedOut {
+            home_label: "TERM".into(),
+        },
+        ..TitleBarModel::default()
+    };
+    let dl_popped = build_title_bar(&popped, 480.0, &theme);
+    assert_clean("popped-out", &dl_popped);
+    let restack_hb = dl_popped
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "zrestack:300")
+        .expect("zrestack hitbox");
+    let (rx, ry) = center_of(restack_hb.rect);
+    assert_eq!(dl_popped.hit_test(rx, ry), Some("zrestack:300"));
+    assert!(dl_popped.texts.iter().any(|t| t.text.contains("TERM")));
+    // Accent-tinted linked-companion outline distinguishes popped-out panes.
+    assert!(dl_popped
+        .rects
+        .iter()
+        .any(|r| r.rect == restack_hb.rect && r.border == theme.accent.with_alpha(0.58).0));
+
+    // State 4: Unstacked standalone pane matches default behavior (no Z hitboxes).
+    let plain = TitleBarModel {
+        window_id: 400,
+        title: "plain-shell".into(),
+        app_id: "term".into(),
+        focused: true,
+        ..TitleBarModel::default()
+    };
+    let dl_plain = build_title_bar(&plain, 420.0, &theme);
+    assert_clean("plain", &dl_plain);
+    assert!(!dl_plain.hit_boxes.iter().any(|h| {
+        h.id.starts_with(TITLEBAR_ZLAYER_HIT_PREFIX)
+            || h.id.starts_with(TITLEBAR_ZCHAT_HIT_PREFIX)
+            || h.id.starts_with(TITLEBAR_ZPOP_HIT_PREFIX)
+            || h.id.starts_with(TITLEBAR_ZRESTACK_HIT_PREFIX)
+    }));
+
+    // Narrow & ultra-narrow widths gracefully hide/compact Z-chips with 0 strict audit warnings.
+    for width in [0.0, 48.0, 120.0, 170.0, 220.0, 300.0, 420.0] {
+        for (name, m) in [("stacked", &stacked), ("lazy", &lazy), ("popped", &popped)] {
+            let dl = build_title_bar(m, width, &theme);
+            assert_clean(&format!("{name}@{width}"), &dl);
+            if width < 175.0 {
+                // `inner_w = width - 20 < 160` hides all Z-chips cleanly.
+                assert!(
+                    !dl.hit_boxes.iter().any(|h| {
+                        h.id.starts_with(TITLEBAR_ZLAYER_HIT_PREFIX)
+                            || h.id.starts_with(TITLEBAR_ZCHAT_HIT_PREFIX)
+                            || h.id.starts_with(TITLEBAR_ZPOP_HIT_PREFIX)
+                            || h.id.starts_with(TITLEBAR_ZRESTACK_HIT_PREFIX)
+                    }),
+                    "{name}@{width} should hide Z-chips when inner_w < 160"
+                );
+            }
+        }
+    }
+}

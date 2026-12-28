@@ -138,22 +138,32 @@ impl StripLayout {
         }
     }
 
-    /// All window IDs in `left_col` and `left_col + 1` whose width is coupled to that vertical seam.
+    /// All window IDs (including Z-stack back layers) in `left_col` and `left_col + 1` whose width
+    /// is coupled to that vertical seam.
     #[must_use]
     pub fn column_seam_windows(&self, left_col: usize) -> Vec<WindowId> {
         if left_col + 1 >= self.columns.len() {
             return Vec::new();
         }
-        let mut out = Vec::with_capacity(
-            self.columns[left_col].panes.len() + self.columns[left_col + 1].panes.len(),
-        );
-        out.extend(self.columns[left_col].panes.iter().map(|p| p.id));
-        out.extend(self.columns[left_col + 1].panes.iter().map(|p| p.id));
+        let cap: usize = self.columns[left_col]
+            .panes
+            .iter()
+            .chain(self.columns[left_col + 1].panes.iter())
+            .map(|p| 1 + p.back.len())
+            .sum();
+        let mut out = Vec::with_capacity(cap);
+        for pane in &self.columns[left_col].panes {
+            out.extend(pane.iter_layers());
+        }
+        for pane in &self.columns[left_col + 1].panes {
+            out.extend(pane.iter_layers());
+        }
         out
     }
 
-    /// The two stacked window IDs (`top_idx` and `top_idx + 1`) in column `col_idx` coupled to
-    /// that horizontal seam (empty if `col_idx` is out of range, tabbed, or `top_idx + 1` is absent).
+    /// All window IDs (including Z-stack back layers) in stacked panes `top_idx` and `top_idx + 1`
+    /// of column `col_idx` coupled to that horizontal seam (empty if `col_idx` is out of range,
+    /// tabbed, or `top_idx + 1` is absent).
     #[must_use]
     pub fn stack_seam_windows(&self, col_idx: usize, top_idx: usize) -> Vec<WindowId> {
         let Some(col) = self.columns.get(col_idx) else {
@@ -162,7 +172,12 @@ impl StripLayout {
         if col.display == Display::Tabbed || top_idx + 1 >= col.panes.len() {
             return Vec::new();
         }
-        vec![col.panes[top_idx].id, col.panes[top_idx + 1].id]
+        let mut out = Vec::with_capacity(
+            2 + col.panes[top_idx].back.len() + col.panes[top_idx + 1].back.len(),
+        );
+        out.extend(col.panes[top_idx].iter_layers());
+        out.extend(col.panes[top_idx + 1].iter_layers());
+        out
     }
 
     /// Coupled horizontal drag of the seam between columns `left_col` and `left_col + 1`: grows

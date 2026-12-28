@@ -106,6 +106,68 @@ pub(super) fn pane_heights(col: &Column, work: f32, gap: f32, presets: &[f32]) -
         .collect()
 }
 
+/// Emit one pane's front and back Z-stack layers into `out`.
+///
+/// - In 3D Perspective mode (`z_stack_step == Some(step)`) on a shown pane, back layers are
+///   emitted back-to-front (`depth = len..=1`) at `origin.z - depth * step` with `shown = true`,
+///   followed by the front layer at `origin.z` with `z_stack_depth = 0`.
+/// - In Flat mode (`z_stack_step == None`) or for an inactive tab (`!front_shown`), the front
+///   layer is emitted at `origin.z` (`shown = front_shown`, `z_stack_depth = 0`) followed by each
+///   back layer compressed at `origin.z` with `shown = false` and `z_stack_depth = 1..=len`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper factoring shared tabbed/normal 3D Z-stack emission"
+)]
+fn emit_pane_3d(
+    pane: &Pane,
+    local_rect: Rect2D,
+    workspace_origin: Vec3,
+    front_shown: bool,
+    tab_info: Option<(usize, usize)>,
+    z_stack_step: Option<f32>,
+    depth_of: &dyn Fn(WindowId) -> f32,
+    out: &mut Vec<PlacedWindow>,
+) {
+    let base_x = workspace_origin.x + local_rect.x;
+    let base_y = workspace_origin.y - local_rect.y;
+    let base_z = workspace_origin.z;
+
+    let push_layer =
+        |out: &mut Vec<PlacedWindow>, id: WindowId, z: f32, shown: bool, z_stack_depth: u16| {
+            let pose = Transform3D::from_translation(Vec3::new(base_x, base_y, z));
+            let bounds =
+                Bounds3D::volume(local_rect.width, local_rect.height, depth_of(id).max(0.0));
+            out.push(PlacedWindow {
+                id,
+                local_rect,
+                pose,
+                bounds,
+                clip: ClipBox::from_slab(pose, bounds),
+                shown,
+                tab_info,
+                z_stack_depth,
+            });
+        };
+
+    match z_stack_step {
+        Some(step) if front_shown => {
+            for (idx, &back_id) in pane.back.iter().enumerate().rev() {
+                let k = idx + 1;
+                let z = base_z - (k as f32) * step;
+                push_layer(out, back_id, z, true, k as u16);
+            }
+            push_layer(out, pane.id, base_z, true, 0);
+        }
+        _ => {
+            push_layer(out, pane.id, base_z, front_shown, 0);
+            for (idx, &back_id) in pane.back.iter().enumerate() {
+                let k = idx + 1;
+                push_layer(out, back_id, base_z, false, k as u16);
+            }
+        }
+    }
+}
+
 impl StripLayout {
     // --- geometry ---
 
@@ -127,14 +189,19 @@ impl StripLayout {
 
     /// Every pane's rect in strip coordinates for a view of `view` (w, h), with whether it is
     /// drawn and its tab info: columns side by side from `pad`, `gap` apart; panes down each
-    /// column. A tabbed column's inactive panes come back `shown: false` with the active pane's
-    /// rect (they take no room).
+    /// column. A tabbed column's inactive panes and any Z-stack back layers come back
+    /// `shown: false` with their slot's rect (they take no room in flat 2D).
     #[must_use]
     pub fn place(&self, view: (f32, f32), gap: f32, pad: f32) -> Vec<PlacedPane> {
         let work_w = work_of(view.0, pad);
         let work_h = work_of(view.1, pad);
-        let pane_count: usize = self.columns.iter().map(|c| c.panes.len()).sum();
-        let mut out = Vec::with_capacity(pane_count);
+        let win_count: usize = self
+            .columns
+            .iter()
+            .flat_map(|c| c.panes.iter())
+            .map(|p| 1 + p.back.len())
+            .sum();
+        let mut out = Vec::with_capacity(win_count);
         let mut x = pad;
         for col in &self.columns {
             let w = column_width(col, work_w, gap);
@@ -148,18 +215,35 @@ impl StripLayout {
                         shown: i == col.active,
                         tab_info: tabs,
                     });
+                    for &back_id in &pane.back {
+                        out.push(PlacedPane {
+                            id: back_id,
+                            rect,
+                            shown: false,
+                            tab_info: tabs,
+                        });
+                    }
                 }
             } else {
                 let heights = PaneHeightLayout::for_column(col, work_h, gap, &self.height_presets);
                 let mut y = pad;
                 for (i, pane) in col.panes.iter().enumerate() {
                     let h = heights.height_at(i, pane);
+                    let rect = Rect2D::new(x, y, w, h);
                     out.push(PlacedPane {
                         id: pane.id,
-                        rect: Rect2D::new(x, y, w, h),
+                        rect,
                         shown: true,
                         tab_info: None,
                     });
+                    for &back_id in &pane.back {
+                        out.push(PlacedPane {
+                            id: back_id,
+                            rect,
+                            shown: false,
+                            tab_info: None,
+                        });
+                    }
                     y += h + gap;
                 }
             }
@@ -186,26 +270,17 @@ impl StripLayout {
             if col.display == Display::Tabbed {
                 let local_rect = Rect2D::new(x, pad, w, work_h);
                 let tabs = Some((col.active, col.panes.len()));
-                let pose = Transform3D::from_translation(Vec3::new(
-                    workspace_origin.x + local_rect.x,
-                    workspace_origin.y - local_rect.y,
-                    workspace_origin.z,
-                ));
                 for (i, pane) in col.panes.iter().enumerate() {
-                    let bounds = Bounds3D::volume(
-                        local_rect.width,
-                        local_rect.height,
-                        depth_of(pane.id).max(0.0),
-                    );
-                    out.push(PlacedWindow {
-                        id: pane.id,
+                    emit_pane_3d(
+                        pane,
                         local_rect,
-                        pose,
-                        bounds,
-                        clip: ClipBox::from_slab(pose, bounds),
-                        shown: i == col.active,
-                        tab_info: tabs,
-                    });
+                        workspace_origin,
+                        i == col.active,
+                        tabs,
+                        input.z_stack_step,
+                        depth_of,
+                        out,
+                    );
                 }
             } else {
                 let heights = PaneHeightLayout::for_column(col, work_h, gap, &self.height_presets);
@@ -213,25 +288,16 @@ impl StripLayout {
                 for (i, pane) in col.panes.iter().enumerate() {
                     let h = heights.height_at(i, pane);
                     let local_rect = Rect2D::new(x, y, w, h);
-                    let pose = Transform3D::from_translation(Vec3::new(
-                        workspace_origin.x + local_rect.x,
-                        workspace_origin.y - local_rect.y,
-                        workspace_origin.z,
-                    ));
-                    let bounds = Bounds3D::volume(
-                        local_rect.width,
-                        local_rect.height,
-                        depth_of(pane.id).max(0.0),
-                    );
-                    out.push(PlacedWindow {
-                        id: pane.id,
+                    emit_pane_3d(
+                        pane,
                         local_rect,
-                        pose,
-                        bounds,
-                        clip: ClipBox::from_slab(pose, bounds),
-                        shown: true,
-                        tab_info: None,
-                    });
+                        workspace_origin,
+                        true,
+                        None,
+                        input.z_stack_step,
+                        depth_of,
+                        out,
+                    );
                     y += h + gap;
                 }
             }

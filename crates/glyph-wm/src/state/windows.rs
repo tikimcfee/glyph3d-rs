@@ -83,6 +83,68 @@ impl WmState {
         Some(win_id)
     }
 
+    /// Open a new window directly inside `target`'s pane Z-stack (behind `target` when `!promote`,
+    /// or promoted to front and focused when `promote`), setting `z_stack_home = Some(target)`.
+    ///
+    /// Requires `target` to be a live tiled window on a workspace; returns `None` if `target`
+    /// does not exist or is floating.
+    pub fn open_window_in_z_stack(
+        &mut self,
+        target: WindowId,
+        spec: WindowSpec,
+        promote: bool,
+    ) -> Option<WindowId> {
+        if !self.windows.contains_key(&target) || self.is_floating_window(target) {
+            return None;
+        }
+        let ws_id = self.workspace_of(target)?;
+        if !self
+            .workspaces
+            .get(&ws_id)
+            .is_some_and(|ws| ws.layout.z_stack_front_of(target).is_some())
+        {
+            return None;
+        }
+        let win_id = WindowId(self.alloc_id());
+        let inserted = self.workspaces.get_mut(&ws_id).is_some_and(|ws| {
+            let ok = ws.layout.insert_z_stack_layer(target, win_id, promote);
+            if ok && promote && ws.full_width_restore.is_some_and(|r| r.window != win_id) {
+                if ws.layout.is_window_full_width(win_id) {
+                    if let Some(r) = ws.full_width_restore.as_mut() {
+                        r.window = win_id;
+                    }
+                } else {
+                    ws.full_width_restore = None;
+                }
+            }
+            ok
+        });
+        if !inserted {
+            return None;
+        }
+        let mut win = Window::new(
+            win_id,
+            spec.surface,
+            spec.title,
+            spec.app_id,
+            spec.constraints,
+            spec.initial_depth,
+            spec.takes_key_focus,
+        );
+        win.z_stack_home = Some(target);
+        self.windows.insert(win_id, win);
+        self.window_workspace.insert(win_id, ws_id);
+        self.surface_window.insert(spec.surface, win_id);
+        let focus_fx = if promote && spec.takes_key_focus && self.is_active_workspace(ws_id) {
+            self.update_focus_state(Some(win_id))
+        } else {
+            None
+        };
+        self.after_change(ws_id, promote);
+        self.push_effect_opt(focus_fx);
+        Some(win_id)
+    }
+
     /// Record a surface's commit acknowledgement and actual committed size. Returns whether an
     /// output has to be drawn again for it, and pushes that output's [`WmEffect::Damage`].
     ///
@@ -212,6 +274,11 @@ impl WmState {
         let Some(win) = self.windows.remove(&id) else {
             return false;
         };
+        for other in self.windows.values_mut() {
+            if other.z_stack_home == Some(id) {
+                other.z_stack_home = None;
+            }
+        }
         self.surface_window.remove(&win.surface);
         self.effects.push(WmEffect::CloseSurface {
             window: id,
@@ -287,6 +354,19 @@ impl WmState {
             return false;
         };
         let to_input = self.layout_input(to_out);
+        let back_layers: Vec<WindowId> = if !self.is_floating_window(id) {
+            self.workspaces
+                .get(&from)
+                .map(|ws| ws.layout.z_stack_siblings(id))
+                .filter(|sibs| sibs.first() == Some(&id))
+                .map(|sibs| sibs.into_iter().skip(1).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for &b in back_layers.iter().rev() {
+            self.detach_from_workspace(b, from);
+        }
         self.detach_from_workspace(id, from);
         if let Some(ws) = self.workspaces.get_mut(&to) {
             let view_offset = ws.target_view_offset;
@@ -306,8 +386,14 @@ impl WmState {
                     );
                 }
             }
+            for &b in &back_layers {
+                let _ = ws.layout.insert_z_stack_layer(id, b, false);
+            }
         }
         self.window_workspace.insert(id, to);
+        for &b in &back_layers {
+            self.window_workspace.insert(b, to);
+        }
         self.update_view_target(from);
         self.update_view_target(to);
         true
@@ -586,7 +672,11 @@ impl WmState {
         self.exit_fullscreen_inner(ws_id, true)
     }
 
-    fn exit_fullscreen_inner(&mut self, ws_id: WorkspaceId, restore_floating: bool) -> bool {
+    pub(super) fn exit_fullscreen_inner(
+        &mut self,
+        ws_id: WorkspaceId,
+        restore_floating: bool,
+    ) -> bool {
         let (id, was_presented, restore) = {
             let Some(ws) = self.workspaces.get_mut(&ws_id) else {
                 return false;

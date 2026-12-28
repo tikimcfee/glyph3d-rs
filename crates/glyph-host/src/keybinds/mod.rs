@@ -57,6 +57,10 @@ pub enum KeybindAction {
     ToggleFullWidth,
     ToggleFloating,
     ToggleTabbed,
+    CycleZStackNext,
+    CycleZStackPrev,
+    ToggleZStackPopOut,
+    SwapZStackLayer,
     ToggleFullscreen,
     CloseFocused,
     KillFocused,
@@ -93,7 +97,7 @@ pub enum KeybindAction {
 
 impl KeybindAction {
     /// Complete ordered list of every bindable Stage action.
-    pub const ALL: [Self; 56] = [
+    pub const ALL: [Self; 60] = [
         Self::FocusLeft,
         Self::FocusRight,
         Self::FocusUp,
@@ -118,6 +122,10 @@ impl KeybindAction {
         Self::ToggleFullWidth,
         Self::ToggleFloating,
         Self::ToggleTabbed,
+        Self::CycleZStackNext,
+        Self::CycleZStackPrev,
+        Self::ToggleZStackPopOut,
+        Self::SwapZStackLayer,
         Self::ToggleFullscreen,
         Self::CloseFocused,
         Self::KillFocused,
@@ -180,6 +188,10 @@ impl KeybindAction {
             Self::ToggleFullWidth => "toggle_full_width",
             Self::ToggleFloating => "toggle_floating",
             Self::ToggleTabbed => "toggle_tabbed",
+            Self::CycleZStackNext => "cycle_z_stack_next",
+            Self::CycleZStackPrev => "cycle_z_stack_prev",
+            Self::ToggleZStackPopOut => "toggle_z_stack_pop_out",
+            Self::SwapZStackLayer => "swap_z_stack_layer",
             Self::ToggleFullscreen => "toggle_fullscreen",
             Self::CloseFocused => "close_focused",
             Self::KillFocused => "kill_focused",
@@ -249,6 +261,10 @@ impl KeybindAction {
             Self::ToggleFullWidth => "Toggle Full Width",
             Self::ToggleFloating => "Toggle Floating",
             Self::ToggleTabbed => "Toggle Tabbed Column",
+            Self::CycleZStackNext => "Cycle Pane Z-Stack (Next)",
+            Self::CycleZStackPrev => "Cycle Pane Z-Stack (Prev)",
+            Self::ToggleZStackPopOut => "Pop Out / Re-Stack Pane Layer",
+            Self::SwapZStackLayer => "Reorder Pane Z-Stack Layer",
             Self::ToggleFullscreen => "Toggle Fullscreen",
             Self::CloseFocused => "Close Focused Window",
             Self::KillFocused => "Kill Focused (Permanent)",
@@ -320,6 +336,18 @@ impl KeybindAction {
             Self::ToggleFullWidth => "Toggle full viewport width on the focused column",
             Self::ToggleFloating => "Switch focused window between tiled and floating",
             Self::ToggleTabbed => "Switch focused column between stacked and tabbed mode",
+            Self::CycleZStackNext => {
+                "Cycle to the next layer in the focused pane's Z-stack (opens Agent Chat on fleet terminals)"
+            }
+            Self::CycleZStackPrev => {
+                "Cycle to the previous layer in the focused pane's Z-stack"
+            }
+            Self::ToggleZStackPopOut => {
+                "Pop a Z-stack companion layer out side-by-side or tuck a popped-out pane back into its stack"
+            }
+            Self::SwapZStackLayer => {
+                "Swap the active layer one step deeper inside the focused pane's Z-stack"
+            }
             Self::ToggleFullscreen => "Toggle fullscreen presentation for focused window",
             Self::CloseFocused => "Hide focused terminal (keeps PTY running) or close window",
             Self::KillFocused => {
@@ -397,6 +425,10 @@ impl KeybindAction {
             | Self::ToggleFullWidth
             | Self::ToggleFloating
             | Self::ToggleTabbed
+            | Self::CycleZStackNext
+            | Self::CycleZStackPrev
+            | Self::ToggleZStackPopOut
+            | Self::SwapZStackLayer
             | Self::ToggleFullscreen
             | Self::CloseFocused
             | Self::KillFocused => "Window",
@@ -479,6 +511,12 @@ impl KeybindAction {
             Self::ToggleFullWidth => HostKeyCommand::Wm(WmAction::ToggleFullWidth),
             Self::ToggleFloating => HostKeyCommand::Wm(WmAction::ToggleFloating),
             Self::ToggleTabbed => HostKeyCommand::Wm(WmAction::ToggleTabbed),
+            Self::CycleZStackNext => HostKeyCommand::CycleZStack { forward: true },
+            Self::CycleZStackPrev => HostKeyCommand::CycleZStack { forward: false },
+            Self::ToggleZStackPopOut => HostKeyCommand::ToggleZStackPopOut,
+            Self::SwapZStackLayer => {
+                HostKeyCommand::Wm(WmAction::SwapZStackLayer { forward: true })
+            }
             Self::ToggleFullscreen => HostKeyCommand::Wm(WmAction::ToggleFullscreen),
             Self::CloseFocused => HostKeyCommand::Wm(WmAction::CloseFocused),
             Self::KillFocused => HostKeyCommand::KillFocused,
@@ -557,6 +595,14 @@ impl KeybindAction {
             Self::ToggleFullWidth => (KeyCode::KeyF, false),
             Self::ToggleFloating => (KeyCode::KeyF, true),
             Self::ToggleTabbed => (KeyCode::KeyE, false),
+            Self::CycleZStackNext => (KeyCode::KeyZ, false),
+            Self::CycleZStackPrev => (KeyCode::KeyZ, true),
+            Self::ToggleZStackPopOut => {
+                return Some(KeyChord::with_wm_mod_alt(KeyCode::KeyZ, wm_mod));
+            }
+            Self::SwapZStackLayer => {
+                return Some(KeyChord::with_wm_mod_ctrl(KeyCode::KeyZ, wm_mod));
+            }
             Self::ToggleFullscreen => (KeyCode::Enter, false),
             Self::CloseFocused => (KeyCode::KeyW, false),
             Self::KillFocused => (KeyCode::KeyX, false),

@@ -573,6 +573,26 @@ interactive scope chips `All / Recent / @ Fleet / Layout / # View / / Repos / > 
   `compose.cursor_trail_duration`, strict `0 Hz` idle at rest). Opening and closing panes animate
   via `anim.pane_transition` (`off`, `scale_fade`, `unfurl`, `pop_3d`) with visual-only
   `ClosingGhostSet` snapshots keeping `WmState` close and neighbor reflow instant on Frame 0.
+- **Pane Z-Stacks & Live Agent Chat / Transcript Layer
+  (`glyph-wm/src/strip/`, `fleet-client/src/transcript_{fold,stream}.rs`,
+  `glyph-ui/src/chat.rs`, `glyph-host/src/providers/agent_chat.rs`,
+  `glyph-host/src/app/terminals/agent_chat.rs`):** Every tiled pane slot owns an ordered depth
+  stack (`Pane::back: Vec<WindowId>`) that moves, splits, resizes, and persists as one logical
+  unit while staying agent-agnostic in `glyph-wm`, `glyph-compose`, and `glyph-ui`. Flat
+  (`Ortho`) mode renders only the front layer with compact clickable titlebar layer pills
+  (`zlayer:<id>`, including urgent dots for back layers), a lazy `CHAT` chip (`zchat:<id>`) on
+  fleet-matched terminals, and pop-out / linked-home chips (`zpop:<id>`, `zrestack:<id>`); 3D
+  (`Perspective`) mode fans back layers smoothly along `-Z` (`wm.z_stack_step`, default `72.0` u)
+  drawn back-to-front so back cards are live-visible and directly raycast-clickable. `Mod+Z` /
+  `Mod+Shift+Z` cycle the focused pane's Z-stack (lazily mounting & flipping to live `AgentChat`
+  on fleet-matched terminals unless `fleet.auto_attach_chat` is enabled), `Mod+Alt+Z` pops a
+  companion out side-by-side and tucks it back behind its remembered `z_stack_home`, and
+  `Mod+Ctrl+Z` reorders layers inside the stack. `AgentChatProvider` streams live transcripts
+  directly over `<bus_dir>/stream.sock` (`transcript/<agent>` / `transcript-session/<id>`,
+  zero-poll `poll(2)` + `SocketWatcher` + gapless `(from, from_seq, session_token)` resume +
+  `OP_TRANSCRIPT` backward paging) with native Markdown blocks, collapsible categorized tool
+  groups clipped by 3D oriented `ClipBox` (`WindowContent::Ui`), filter chips, search, quiet
+  `Waiting` terminal cue, and inline composer (`OP_SEND`).
 
 **On a hidden display.** Run Stage inside a virtual KWin session so nothing shows on screen,
 with every path private, then read pixels with `stagectl shot`:
@@ -595,6 +615,7 @@ its PID, then `g3d --ns <unique> stop` with the same `G3D_TERMD_DIR`. Judge the 
   transport.
 - `SurfaceInput::Key` is one event with `pressed: bool`, not separate press and release.
 - A slow event subscriber is dropped without a closing frame (`control_server.rs`).
-- `stream.sock` carries terminals only; cross-host pixel (`data://`), media (`media://`),
-  desktop KVM (`desk://`), and 3D state (`scene://`) streams require the bus's authenticated
-  `<bus_dir>/data.sock`, while direct unauthenticated TCP remote streams remain loopback-only.
+- `stream.sock` carries terminals and live agent transcripts; cross-host pixel (`data://`),
+  media (`media://`), desktop KVM (`desk://`), and 3D state (`scene://`) streams require the
+  bus's authenticated `<bus_dir>/data.sock`, while direct unauthenticated TCP remote streams
+  remain loopback-only.

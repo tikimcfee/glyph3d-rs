@@ -808,12 +808,14 @@ impl WindowAnimator {
             }
             let is_direct = direct_drag_window == Some(id);
             let shown = wm.window_shown(id);
+            let z_fanout_origin = z_stack_fanout_origin(wm, id, win);
             let win_moved = step_one_window(
                 &mut self.entries,
                 id,
                 win,
                 Some(output),
                 win_workspace,
+                z_fanout_origin,
                 is_direct || !shown,
                 params,
             );
@@ -854,12 +856,14 @@ impl WindowAnimator {
             let win_output = win_workspace
                 .and_then(|ws| wm.workspaces.get(&ws))
                 .map(|ws| ws.output);
+            let z_fanout_origin = z_stack_fanout_origin(wm, id, win);
             let win_moved = step_one_window(
                 &mut self.entries,
                 id,
                 win,
                 win_output,
                 win_workspace,
+                z_fanout_origin,
                 is_direct,
                 params,
             );
@@ -986,12 +990,44 @@ impl StepParams {
     }
 }
 
+/// Resolve the front pane's world translation from which a newly revealed Z-stacked back layer
+/// (`win.z_stack_depth > 0`) should fan out along `-Z`.
+///
+/// Prefers the live front pane (`wm.z_stack_front_of(id)`) when distinct from `id`, falling back
+/// to `win.pose.translation.z + z_stack_depth * wm.z_stack_step` so isolated/synthetic layouts
+/// animate identically.
+fn z_stack_fanout_origin(wm: &WmState, id: WindowId, win: &Window) -> Option<Vec3> {
+    if win.z_stack_depth == 0 {
+        return None;
+    }
+    if let Some(front_id) = wm.z_stack_front_of(id).filter(|&f| f != id) {
+        if let Some(front) = wm.windows.get(&front_id) {
+            return Some(front.pose.translation);
+        }
+    }
+    let step = if wm.z_stack_step.is_finite() && wm.z_stack_step > 0.0 {
+        wm.z_stack_step
+    } else {
+        glyph_wm::WmConfig::default().z_stack_step
+    };
+    Some(Vec3::new(
+        win.pose.translation.x,
+        win.pose.translation.y,
+        win.pose.translation.z + f32::from(win.z_stack_depth) * step,
+    ))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal per-window animation step carrying WM placement context"
+)]
 fn step_one_window(
     entries: &mut HashMap<WindowId, WindowAnimState>,
     id: WindowId,
     win: &Window,
     win_output: Option<OutputId>,
     win_workspace: Option<WorkspaceId>,
+    z_fanout_origin: Option<Vec3>,
     snap_directly: bool,
     p: StepParams,
 ) -> bool {
@@ -1081,19 +1117,32 @@ fn step_one_window(
         return false;
     }
 
-    // Tab reveal transition: start at a subtle cross-fade opacity without flying in from Z.
+    // Tab reveal / 3D Z-stack fan-out transition:
+    // - Z-stacked back layers (`z_stack_depth > 0`) fan out smoothly from their front pane's
+    //   translation at opacity 0 -> win.opacity so toggling Flat -> 3D glides back layers along -Z.
+    // - Regular hidden tabs cross-fade cleanly in place without flying in from Z.
     if !entry.was_visible {
         entry.was_visible = true;
-        entry.pose = win.pose;
         entry.bounds = win.bounds;
         entry.clip_bounds = target_clip;
-        entry.springs.clear(win.pose, win.bounds, target_clip);
         entry.open_scale = 1.0;
         entry.unfurl_t = 1.0;
-        if snap_directly {
-            entry.opacity = win.opacity;
+        if !snap_directly && win.z_stack_depth > 0 {
+            let mut fan_pose = win.pose;
+            if let Some(origin) = z_fanout_origin {
+                fan_pose.translation = origin;
+            }
+            entry.pose = fan_pose;
+            entry.springs.clear(fan_pose, win.bounds, target_clip);
+            entry.opacity = 0.0;
         } else {
-            entry.opacity = (win.opacity * p.tab_reveal).min(win.opacity);
+            entry.pose = win.pose;
+            entry.springs.clear(win.pose, win.bounds, target_clip);
+            if snap_directly {
+                entry.opacity = win.opacity;
+            } else {
+                entry.opacity = (win.opacity * p.tab_reveal).min(win.opacity);
+            }
         }
     }
 
@@ -2686,6 +2735,87 @@ mod tests {
             assert_eq!(done.transform, wm.windows[&w_new].pose);
             assert_eq!(done.clip, wm.windows[&w_new].clip);
             assert_eq!(done.opacity, wm.windows[&w_new].opacity);
+        }
+    }
+
+    #[test]
+    fn z_stack_back_layer_fans_out_smoothly_along_minus_z_when_revealed_in_3d() {
+        for curve in [AnimCurveMode::Spring, AnimCurveMode::Exponential] {
+            let (mut wm, out) = empty_wm();
+            let front = wm
+                .open_window(WindowSpec::new(SurfaceId(90), "term", "term"))
+                .unwrap();
+            let back = wm
+                .open_window(WindowSpec::new(SurfaceId(91), "chat", "chat"))
+                .unwrap();
+
+            let front_pose = wm.windows[&front].pose;
+            // Flat (Ortho) state: back layer shares front XY/Z=0 and is hidden (`visible = false`).
+            {
+                let b = wm.windows.get_mut(&back).unwrap();
+                b.pose = front_pose;
+                b.z_stack_depth = 1;
+                b.visible = false;
+            }
+
+            let mut anim = WindowAnimator::new();
+            anim.set_config(AnimConfig {
+                curve,
+                ..AnimConfig::default()
+            });
+            anim.snap_all(&wm);
+            assert!(!anim.has_pending_for_output(&wm, out, None));
+
+            // Switch Flat -> 3D: back layer becomes visible at `z = front.z - 72.0`.
+            let target_z = front_pose.translation.z - 72.0;
+            {
+                let b = wm.windows.get_mut(&back).unwrap();
+                b.visible = true;
+                b.pose.translation.z = target_z;
+            }
+            assert!(anim.has_pending_for_output(&wm, out, None));
+
+            // Frame 1 must glide from z=front.z toward -72 (never snap directly to -72) and fade 0 -> 1.
+            assert!(anim.sync_and_step_output(&wm, out, 1.0 / 60.0, None));
+            let frame1 = anim.visual_window(&wm.windows[&back]);
+            assert!(
+                frame1.transform.translation.z < front_pose.translation.z
+                    && frame1.transform.translation.z > target_z + 10.0,
+                "curve={curve:?}: back layer must fan out smoothly from z={} -> {target_z}, got {}",
+                front_pose.translation.z,
+                frame1.transform.translation.z
+            );
+            assert!(
+                frame1.opacity > 0.0 && frame1.opacity < 0.5,
+                "curve={curve:?}: back layer opacity must fade in from 0, got {}",
+                frame1.opacity
+            );
+
+            // Steps monotonically to settle cleanly at target Z and 0 Hz idle.
+            let mut prev_z = frame1.transform.translation.z;
+            let mut settled = false;
+            for _ in 0..240 {
+                let moving = anim.sync_and_step_output(&wm, out, 1.0 / 60.0, None);
+                let cur_z = anim
+                    .visual_window(&wm.windows[&back])
+                    .transform
+                    .translation
+                    .z;
+                assert!(
+                    cur_z <= prev_z + 1e-4,
+                    "curve={curve:?}: critically damped Z fan-out should move monotonically: prev={prev_z}, cur={cur_z}"
+                );
+                prev_z = cur_z;
+                if !moving {
+                    settled = true;
+                    break;
+                }
+            }
+            assert!(settled, "curve={curve:?}: Z fan-out must settle cleanly");
+            assert!(!anim.has_pending_for_output(&wm, out, None));
+            let done = anim.visual_window(&wm.windows[&back]);
+            assert_eq!(done.transform.translation.z, target_z);
+            assert_eq!(done.opacity, wm.windows[&back].opacity);
         }
     }
 }

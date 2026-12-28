@@ -64,11 +64,48 @@ pub enum Display {
     Tabbed,
 }
 
-/// One pane of a column.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+/// One pane of a column: a front window (`id`) plus zero or more companion layers (`back`)
+/// stacked behind it in `-Z` at the exact same XY slot.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pane {
     pub id: WindowId,
     pub height: PaneHeight,
+    /// Companion windows stacked behind `id` in Z-order (`back[0]` is immediately behind front).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub back: Vec<WindowId>,
+}
+
+impl Pane {
+    /// Construct a single-layer pane with no back stack.
+    #[must_use]
+    pub const fn new(id: WindowId, height: PaneHeight) -> Self {
+        Self {
+            id,
+            height,
+            back: Vec::new(),
+        }
+    }
+
+    /// Whether `window` is the front or any back layer of this pane.
+    #[must_use]
+    pub fn contains(&self, window: WindowId) -> bool {
+        self.id == window || self.back.contains(&window)
+    }
+
+    /// 0-based Z-stack depth of `window` inside this pane (`0` = front, `1..` = back index + 1).
+    #[must_use]
+    pub fn depth_of(&self, window: WindowId) -> Option<usize> {
+        if self.id == window {
+            Some(0)
+        } else {
+            self.back.iter().position(|&w| w == window).map(|i| i + 1)
+        }
+    }
+
+    /// Ordered layers `[front, ..back]`.
+    pub fn iter_layers(&self) -> impl Iterator<Item = WindowId> + '_ {
+        std::iter::once(self.id).chain(self.back.iter().copied())
+    }
 }
 
 /// Saved pre-split sizing for a column narrowed during `Mod+D` vertical split so closing
@@ -122,11 +159,16 @@ impl Column {
     /// A column of one pane, at `width`.
     #[must_use]
     pub fn of(id: WindowId, width: ColumnWidth) -> Self {
+        Self::from_pane(Pane::new(id, PaneHeight::Auto(1.0)), width)
+    }
+
+    /// A column wrapping an existing [`Pane`] (preserving any Z-stack `back` layers), reset to
+    /// `PaneHeight::Auto(1.0)`.
+    #[must_use]
+    pub fn from_pane(mut pane: Pane, width: ColumnWidth) -> Self {
+        pane.height = PaneHeight::Auto(1.0);
         Self {
-            panes: vec![Pane {
-                id,
-                height: PaneHeight::Auto(1.0),
-            }],
+            panes: vec![pane],
             active: 0,
             width,
             preset: None,
@@ -326,13 +368,26 @@ impl StripLayout {
         self.active = c;
     }
 
-    /// The column and pane index of `id`.
+    /// The column and pane index of `id` (whether `id` is the front or a back layer).
     #[must_use]
     pub fn find(&self, id: WindowId) -> Option<(usize, usize)> {
-        self.columns
-            .iter()
-            .enumerate()
-            .find_map(|(c, col)| col.panes.iter().position(|p| p.id == id).map(|p| (c, p)))
+        self.columns.iter().enumerate().find_map(|(c, col)| {
+            col.panes
+                .iter()
+                .position(|p| p.contains(id))
+                .map(|p| (c, p))
+        })
+    }
+
+    /// The `(column, pane, z_depth)` coordinates of `id` (`z_depth == 0` for front, `1..` for back).
+    #[must_use]
+    pub fn find_depth(&self, id: WindowId) -> Option<(usize, usize, usize)> {
+        self.columns.iter().enumerate().find_map(|(c, col)| {
+            col.panes
+                .iter()
+                .enumerate()
+                .find_map(|(p, pane)| pane.depth_of(id).map(|d| (c, p, d)))
+        })
     }
 
     /// The active column's active pane.

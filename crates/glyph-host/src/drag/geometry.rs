@@ -340,6 +340,17 @@ pub(super) fn hits_hud(hud_layers: &[HudHitRegion], screen_px: Vec2) -> bool {
     hud_layers.iter().any(|h| h.rect.contains(screen_px))
 }
 
+#[inline]
+fn is_titlebar_button_hit_id(id: &str) -> bool {
+    id.starts_with("close:")
+        || id.starts_with("tab:")
+        || id.starts_with("titlebar:pin:")
+        || id.starts_with(glyph_ui::TITLEBAR_ZLAYER_HIT_PREFIX)
+        || id.starts_with(glyph_ui::TITLEBAR_ZCHAT_HIT_PREFIX)
+        || id.starts_with(glyph_ui::TITLEBAR_ZPOP_HIT_PREFIX)
+        || id.starts_with(glyph_ui::TITLEBAR_ZRESTACK_HIT_PREFIX)
+}
+
 pub(super) fn is_titlebar_button<D: Borrow<UiDrawList>>(
     title_bars: &HashMap<WindowId, D>,
     win_id: WindowId,
@@ -348,14 +359,12 @@ pub(super) fn is_titlebar_button<D: Borrow<UiDrawList>>(
     title_bars
         .get(&win_id)
         .and_then(|dl| dl.borrow().hit_test(local_pos.x, local_pos.y))
-        .is_some_and(|id| {
-            id.starts_with("close:") || id.starts_with("tab:") || id.starts_with("titlebar:pin:")
-        })
+        .is_some_and(is_titlebar_button_hit_id)
 }
 
 /// Returns `true` when `local_pos` lies on the window's draggable `titlebar:` handle (excluding
-/// close/tab/pin buttons and any leading cutout reserved for native macOS window traffic lights).
-/// Falls back to `true` when no built `UiDrawList` was supplied (headless tests).
+/// close/tab/pin/Z-stack buttons and any leading cutout reserved for native macOS window traffic
+/// lights). Falls back to `true` when no built `UiDrawList` was supplied (headless tests).
 pub(super) fn is_titlebar_drag_handle<D: Borrow<UiDrawList>>(
     title_bars: &HashMap<WindowId, D>,
     win_id: WindowId,
@@ -365,7 +374,7 @@ pub(super) fn is_titlebar_drag_handle<D: Borrow<UiDrawList>>(
         Some(dl) => dl
             .borrow()
             .hit_test(local_pos.x, local_pos.y)
-            .is_some_and(|id| id.starts_with("titlebar:") && !id.starts_with("titlebar:pin:")),
+            .is_some_and(|id| id.starts_with("titlebar:") && !is_titlebar_button_hit_id(id)),
         None => true,
     }
 }
@@ -491,4 +500,59 @@ pub(super) fn screen_to_workspace_strip(
     camera: &StageCamera,
 ) -> Option<(WorkspaceId, Vec2)> {
     PointerContext::new(output_id, screen_px, viewport, camera, wm).screen_to_workspace_strip()
+}
+
+#[cfg(test)]
+mod tests {
+    use glyph_ui::{
+        UiHitBox, TITLEBAR_ZCHAT_HIT_PREFIX, TITLEBAR_ZLAYER_HIT_PREFIX, TITLEBAR_ZPOP_HIT_PREFIX,
+        TITLEBAR_ZRESTACK_HIT_PREFIX,
+    };
+
+    use super::*;
+
+    #[test]
+    fn z_stack_titlebar_chips_are_buttons_and_never_drag_handles() {
+        let win_id = WindowId(7);
+        let mut dl = UiDrawList::new(600.0, 28.0);
+        dl.hit_boxes.push(UiHitBox {
+            id: "titlebar:7".to_owned(),
+            rect: [0.0, 0.0, 600.0, 28.0],
+        });
+        let buttons = [
+            (format!("{TITLEBAR_ZLAYER_HIT_PREFIX}7"), 100.0),
+            (format!("{TITLEBAR_ZCHAT_HIT_PREFIX}7"), 160.0),
+            (format!("{TITLEBAR_ZPOP_HIT_PREFIX}7"), 220.0),
+            (format!("{TITLEBAR_ZRESTACK_HIT_PREFIX}7"), 280.0),
+            ("close:7".to_owned(), 560.0),
+            ("tab:7".to_owned(), 340.0),
+            ("titlebar:pin:7".to_owned(), 400.0),
+        ];
+        for (id, x) in &buttons {
+            dl.hit_boxes.push(UiHitBox {
+                id: id.clone(),
+                rect: [*x, 2.0, 48.0, 24.0],
+            });
+        }
+        let mut bars = HashMap::new();
+        bars.insert(win_id, dl);
+
+        // Bare titlebar area is draggable and not a button.
+        let handle_pt = Vec2::new(40.0, 14.0);
+        assert!(!is_titlebar_button(&bars, win_id, handle_pt));
+        assert!(is_titlebar_drag_handle(&bars, win_id, handle_pt));
+
+        // Every Z-stack chip (and close/tab/pin) is a button and never starts a drag.
+        for (id, x) in &buttons {
+            let pt = Vec2::new(*x + 12.0, 14.0);
+            assert!(
+                is_titlebar_button(&bars, win_id, pt),
+                "{id} must be recognized as a titlebar button"
+            );
+            assert!(
+                !is_titlebar_drag_handle(&bars, win_id, pt),
+                "{id} must never initiate a titlebar drag"
+            );
+        }
+    }
 }

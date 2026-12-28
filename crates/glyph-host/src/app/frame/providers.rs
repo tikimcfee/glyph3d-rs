@@ -426,15 +426,16 @@ impl StageApp {
         }
         let owner_out = self.output_of_window(win_id);
         let win_shown = self.wm.window_shown(win_id);
-        // Active tab titlebars display all sibling tab titles, so a title change on an inactive
-        // tab must redraw its owning output whenever a sibling tab is shown there.
-        let tab_title_shown = title_changed
-            && (win_shown
-                || self
-                    .wm
-                    .tab_siblings(win_id)
-                    .into_iter()
-                    .any(|sib| self.wm.window_shown(sib)));
+        // Active tab and Z-stack titlebars display sibling labels and urgent indicators, so a
+        // title or urgency change on a hidden sibling must redraw its owning output whenever a
+        // sibling is shown there.
+        let sibling_shown = self
+            .wm
+            .tab_siblings(win_id)
+            .into_iter()
+            .chain(self.wm.z_stack_siblings(win_id))
+            .any(|sib| sib != win_id && self.wm.window_shown(sib));
+        let tab_title_shown = (title_changed || urgent_changed) && (win_shown || sibling_shown);
         let is_focused = self.wm.seat.keyboard_focus == Some(win_id);
         let has_live_render = self.has_live_render_work();
         let active_overlay_out = self.active_overlay_output();
@@ -596,6 +597,9 @@ impl StageApp {
         }
         self.schedule_pending_gpu_releases();
         if self.drain_terminal_side_effects() {
+            any_changed = true;
+        }
+        if self.drain_agent_chat_commands() {
             any_changed = true;
         }
         if hovered_surface_committed {

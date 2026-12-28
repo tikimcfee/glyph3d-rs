@@ -1737,7 +1737,7 @@ fn reference_match_restored_windows(
                 .iter()
                 .find(|(lid, lp)| !claimed.contains(lid) && lp == path)
                 .map(|(lid, _)| *lid),
-            WindowBindingKind::Ephemeral { .. } => None,
+            WindowBindingKind::AgentChat { .. } | WindowBindingKind::Ephemeral { .. } => None,
         };
         if let Some(lid) = matched {
             claimed.insert(lid);
@@ -2148,7 +2148,7 @@ fn match_restored_windows_bijects_each_group_and_preserves_remote_namespaces() {
                         }
                         reach.sometimes("matched_repo3d", true);
                     }
-                    WindowBindingKind::Ephemeral { .. } => {
+                    WindowBindingKind::AgentChat { .. } | WindowBindingKind::Ephemeral { .. } => {
                         no_ephemeral = false;
                     }
                 }

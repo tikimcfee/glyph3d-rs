@@ -915,6 +915,18 @@ pub static SETTINGS: &[Setting] = &[
             set: |c, v| c.wm.floating_z_step = v,
         },
     },
+    Setting {
+        key: "wm.z_stack_step",
+        label: "Pane Z-Stack Depth Step",
+        description: "Z separation between companion layers behind a pane in 3D mode",
+        tab: Geometry,
+        section: "Workspaces & Depth",
+        kind: Kind::Float {
+            range: range(24.0, 200.0, 8.0, "u").accept(16.0, 400.0),
+            get: |c| c.wm.z_stack_step,
+            set: |c, v| c.wm.z_stack_step = v,
+        },
+    },
     // Layout & 3D — 3D Camera & Overview
     Setting {
         key: "compose.floor_grid",
@@ -1130,6 +1142,18 @@ pub static SETTINGS: &[Setting] = &[
                 c.dock.row_style = DockRowStyle::ALL[i];
             },
             reset: None,
+        },
+    },
+    // Behavior & Dock — Fleet & Agents
+    Setting {
+        key: "fleet.auto_attach_chat",
+        label: "Auto-Attach Agent Chat Layer",
+        description: "Automatically mount a live Agent Chat Z-stack layer behind fleet agent terminals (off = lazy on Mod+Z or CHAT chip)",
+        tab: Behavior,
+        section: "Fleet & Agents",
+        kind: Kind::Bool {
+            get: |c| c.fleet.auto_attach_chat,
+            set: |c, v| c.fleet.auto_attach_chat = v,
         },
     },
     // Behavior & Dock — Input & Terminal

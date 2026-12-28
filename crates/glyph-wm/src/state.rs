@@ -50,6 +50,9 @@ pub const FULLSCREEN_Z_LIFT: f32 = 4.0;
 pub const FLOATING_Z_LIFT: f32 = 8.0;
 /// Spacing between stacked floating windows (front-most last).
 pub const FLOATING_Z_STEP: f32 = 1.0;
+/// Default `-Z` spacing between layers of a pane's Z-stack in 3D Perspective mode (world units).
+/// Exceeds `Pop3d` closing-ghost Z dip so closing the front layer never clips layer 1.
+pub const Z_STACK_STEP_DEFAULT: f32 = 72.0;
 /// Exponential easing rate (per second) of a workspace's view offset toward its target.
 pub const VIEW_EASE_RATE: f32 = 14.0;
 /// Within this distance (logical units) the view offset snaps to its target.
@@ -81,6 +84,7 @@ pub struct WmConfig {
     pub fullscreen_z_lift: f32,
     pub floating_z_lift: f32,
     pub floating_z_step: f32,
+    pub z_stack_step: f32,
     pub view_ease_rate: f32,
     pub view_snap: f32,
 }
@@ -98,6 +102,7 @@ impl Default for WmConfig {
             fullscreen_z_lift: FULLSCREEN_Z_LIFT,
             floating_z_lift: FLOATING_Z_LIFT,
             floating_z_step: FLOATING_Z_STEP,
+            z_stack_step: Z_STACK_STEP_DEFAULT,
             view_ease_rate: VIEW_EASE_RATE,
             view_snap: VIEW_SNAP,
         }
@@ -172,6 +177,7 @@ pub struct WmState {
     pub fullscreen_z_lift: f32,
     pub floating_z_lift: f32,
     pub floating_z_step: f32,
+    pub z_stack_step: f32,
     pub view_ease_rate: f32,
     pub view_snap: f32,
     pub outputs: BTreeMap<OutputId, Output>,
@@ -216,6 +222,7 @@ impl WmState {
             fullscreen_z_lift: cfg.fullscreen_z_lift,
             floating_z_lift: cfg.floating_z_lift,
             floating_z_step: cfg.floating_z_step,
+            z_stack_step: cfg.z_stack_step,
             view_ease_rate: cfg.view_ease_rate,
             view_snap: cfg.view_snap,
             outputs: BTreeMap::new(),
@@ -365,6 +372,7 @@ impl WmState {
             fullscreen_z_lift: self.fullscreen_z_lift,
             floating_z_lift: self.floating_z_lift,
             floating_z_step: self.floating_z_step,
+            z_stack_step: self.z_stack_step,
             view_ease_rate: self.view_ease_rate,
             view_snap: self.view_snap,
         }
@@ -382,6 +390,7 @@ impl WmState {
         self.fullscreen_z_lift = cfg.fullscreen_z_lift;
         self.floating_z_lift = cfg.floating_z_lift;
         self.floating_z_step = cfg.floating_z_step;
+        self.z_stack_step = cfg.z_stack_step;
         self.view_ease_rate = cfg.view_ease_rate;
         self.view_snap = cfg.view_snap;
         let ws_ids: Vec<WorkspaceId> = self.workspaces.keys().copied().collect();
@@ -426,6 +435,43 @@ impl WmState {
     /// Drain all pending host effects since the last drain.
     pub fn drain_effects(&mut self) -> Vec<WmEffect> {
         std::mem::take(&mut self.effects)
+    }
+
+    // --- store ---
+
+    /// Ordered Z-stack layers `[front, ..back]` for the pane containing `id`, or `[id]` when
+    /// unstacked/floating.
+    #[must_use]
+    pub fn z_stack_siblings(&self, id: WindowId) -> Vec<WindowId> {
+        self.window_workspace
+            .get(&id)
+            .and_then(|ws| self.workspaces.get(ws))
+            .map_or_else(|| vec![id], |ws| ws.layout.z_stack_siblings(id))
+    }
+
+    /// Front layer window of the pane containing `id` (`Some(id)` when unstacked or floating).
+    #[must_use]
+    pub fn z_stack_front_of(&self, id: WindowId) -> Option<WindowId> {
+        if !self.windows.contains_key(&id) {
+            return None;
+        }
+        self.window_workspace
+            .get(&id)
+            .and_then(|ws| self.workspaces.get(ws))
+            .and_then(|ws| ws.layout.z_stack_front_of(id))
+            .or(Some(id))
+    }
+
+    /// 0-based Z-stack depth of `id` (`0` = front/unstacked, `1..` = back layer behind front).
+    #[must_use]
+    pub fn z_stack_depth_of(&self, id: WindowId) -> u16 {
+        self.windows.get(&id).map_or(0, |w| w.z_stack_depth)
+    }
+
+    /// Whether `id` is the front-most layer of its pane (always `true` for floating/unstacked).
+    #[must_use]
+    pub fn is_z_stack_front(&self, id: WindowId) -> bool {
+        self.z_stack_depth_of(id) == 0
     }
 
     // --- store ---
@@ -486,6 +532,7 @@ impl WmState {
                 floating: w.flags.floating,
                 float_pinned: w.flags.float_pinned,
                 urgent: w.flags.urgent,
+                z_stack_home: w.z_stack_home,
             })
             .collect();
         WmSnapshot {

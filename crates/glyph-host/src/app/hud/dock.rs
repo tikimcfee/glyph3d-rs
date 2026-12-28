@@ -59,6 +59,7 @@ impl<'a> DockCacheHasher<'a> {
                 Some(HostProvider::ExternalRing(_)) => 4u8.hash(h),
                 Some(HostProvider::RemoteStream(_)) => 5u8.hash(h),
                 Some(HostProvider::RemoteMedia(_)) => 6u8.hash(h),
+                Some(HostProvider::AgentChat(_)) => 7u8.hash(h),
                 None => 0u8.hash(h),
             }
         }

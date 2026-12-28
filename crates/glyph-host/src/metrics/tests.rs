@@ -187,6 +187,7 @@ fn inspect_snapshot_serializes_expected_schema() {
             workspace_count: 2,
             providers: ProviderCounts {
                 terminal: 2,
+                agent_chat: 0,
                 scene3d: 0,
                 wayland: 1,
                 external_ring: 0,

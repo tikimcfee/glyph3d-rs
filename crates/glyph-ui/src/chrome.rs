@@ -20,4 +20,7 @@ pub use empty_cue::{
 };
 pub use minimap::{build_minimap, MinimapModel, MinimapWindow, MinimapWorkspace};
 pub use perf_hud::{build_perf_hud, PerfHudModel, PERF_HUD_WIDTH};
-pub use title_bar::{build_title_bar, TitleBarModel};
+pub use title_bar::{
+    build_title_bar, TitleBarModel, TitleBarZLayer, TitleBarZPopout, TITLEBAR_ZCHAT_HIT_PREFIX,
+    TITLEBAR_ZLAYER_HIT_PREFIX, TITLEBAR_ZPOP_HIT_PREFIX, TITLEBAR_ZRESTACK_HIT_PREFIX,
+};

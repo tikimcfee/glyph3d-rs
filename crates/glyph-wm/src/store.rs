@@ -29,6 +29,10 @@ pub struct WindowSnapshot {
     #[serde(default)]
     pub float_pinned: bool,
     pub urgent: bool,
+    /// Original anchor window for a popped-out or companion Z-stack layer (default `None` for
+    /// legacy snapshots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_stack_home: Option<WindowId>,
 }
 
 /// Serializable summary of one workspace.
@@ -196,6 +200,7 @@ mod tests {
                 floating: false,
                 float_pinned: false,
                 urgent: false,
+                z_stack_home: None,
             }],
         }
     }

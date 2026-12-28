@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use glyph_compose::{CellSelection, SurfaceOverlay, WindowContent, WindowDraw};
 use glyph_live_api::{HookKind, HostSnapshot, PoseOverride};
-use glyph_ui::{TitleBarModel, UiDrawList};
+use glyph_ui::{TitleBarModel, TitleBarZLayer, TitleBarZPopout, UiDrawList};
 use glyph_wm::{CameraProjection, ClipBox, OutputId, SurfaceId, WindowId, WorkspaceId};
 use term_cells::Screen;
 
@@ -31,6 +31,9 @@ struct TitleBarCacheKey {
     width_bits: u32,
     leading_inset_bits: u32,
     tabs: Vec<(u64, String, bool)>,
+    z_layers: Vec<TitleBarZLayer>,
+    z_chat_action: Option<String>,
+    z_popout: TitleBarZPopout,
     fleet_gen: u64,
     config_gen: u64,
     plugin_gen: u64,
@@ -57,6 +60,7 @@ pub(in crate::app) struct PreparedWindow {
     pub(in crate::app) title_bar: Arc<UiDrawList>,
     pub(in crate::app) screen: Option<(Arc<Screen>, (f32, f32))>,
     pub(in crate::app) selection: Option<CellSelection>,
+    pub(in crate::app) ui_draw_list: Option<Arc<UiDrawList>>,
     pub(in crate::app) texture: Option<glyph_port::ExternalTextureDesc>,
     pub(in crate::app) src_rect: Option<[f32; 4]>,
     pub(in crate::app) overlays: Vec<SurfaceOverlay>,
@@ -143,6 +147,7 @@ struct TitleBarLookup {
 struct WindowProviderContent {
     screen: Option<(Arc<Screen>, (f32, f32))>,
     selection: Option<CellSelection>,
+    ui_draw_list: Option<Arc<UiDrawList>>,
     texture: Option<glyph_port::ExternalTextureDesc>,
     src_rect: Option<[f32; 4]>,
     overlays: Vec<SurfaceOverlay>,
@@ -249,7 +254,16 @@ impl StageApp {
             };
             for &ws_id in ws_slice {
                 if let Some(ws) = self.wm.workspaces.get(&ws_id) {
+                    let tiled_start = win_ids.len();
                     ws.layout.for_each_window(&mut |wid| win_ids.push(wid));
+                    // Emit tiled Z-stack layers back-to-front (higher `z_stack_depth` first) so
+                    // translucent borders, shadows, and 3D back cards always composite behind the
+                    // front card of each pane slot.
+                    win_ids[tiled_start..].sort_by(|a, b| {
+                        let da = self.wm.windows.get(a).map_or(0, |w| w.z_stack_depth);
+                        let db = self.wm.windows.get(b).map_or(0, |w| w.z_stack_depth);
+                        db.cmp(&da)
+                    });
                     win_ids.extend_from_slice(&ws.floating);
                 }
             }
@@ -350,6 +364,7 @@ impl StageApp {
                 title_bar,
                 screen: content.screen,
                 selection: content.selection,
+                ui_draw_list: content.ui_draw_list,
                 texture: content.texture,
                 src_rect: content.src_rect,
                 overlays: content.overlays,
@@ -378,9 +393,13 @@ impl StageApp {
         let width_bits = width.to_bits();
         let leading_inset_bits = leading_inset.to_bits();
         let tab_ids = self.wm.tab_siblings(win_id);
-        let Some(win) = self.wm.windows.get(&win_id) else {
-            return Arc::new(UiDrawList::default());
+        let (win_title, win_app_id) = match self.wm.windows.get(&win_id) {
+            Some(win) => (win.title.clone(), win.app_id.clone()),
+            None => return Arc::new(UiDrawList::default()),
         };
+        let fv = fleet_view.get_or_insert_with(|| self.fleet.view());
+        let (z_layers, z_chat_action, z_popout) =
+            self.build_titlebar_z_stack_state(win_id, win_surface, &win_title, fv);
 
         let cached_hit = self.titlebar_cache.get(&win_id).and_then(|cached| {
             let k = &cached.key;
@@ -407,8 +426,11 @@ impl StageApp {
                 && k.fleet_gen == ctx.fleet_gen
                 && k.config_gen == ctx.config_gen
                 && k.plugin_gen == ctx.plugin_gen
-                && k.title == win.title
-                && k.app_id == win.app_id
+                && k.title == win_title
+                && k.app_id == win_app_id
+                && k.z_layers == z_layers
+                && k.z_chat_action == z_chat_action
+                && k.z_popout == z_popout
                 && tabs_match)
                 .then(|| Arc::clone(&cached.draw_list))
         });
@@ -424,13 +446,12 @@ impl StageApp {
                 Some((tid.0, tw.title.clone(), tid == win_id))
             })
             .collect();
-        let fv = fleet_view.get_or_insert_with(|| self.fleet.view());
         let status_badge =
-            local_terminal_badge_with_view(fv, self.providers.get(&win_surface), &win.title);
+            local_terminal_badge_with_view(fv, self.providers.get(&win_surface), &win_title);
         let title_model = TitleBarModel {
             window_id: win_id.0,
-            title: win.title.clone(),
-            app_id: win.app_id.clone(),
+            title: win_title,
+            app_id: win_app_id,
             focused: win_focused,
             urgent: win_urgent,
             tabs: tabs.clone(),
@@ -438,6 +459,9 @@ impl StageApp {
             leading_inset,
             floating: win_floating,
             float_pinned: win_float_pinned,
+            z_layers: z_layers.clone(),
+            z_chat_action: z_chat_action.clone(),
+            z_popout: z_popout.clone(),
         };
         let dl = Arc::new(self.ui_plugins.build_title_bar(
             &title_model,
@@ -455,6 +479,9 @@ impl StageApp {
             width_bits,
             leading_inset_bits,
             tabs,
+            z_layers,
+            z_chat_action,
+            z_popout,
             fleet_gen: ctx.fleet_gen,
             config_gen: ctx.config_gen,
             plugin_gen: ctx.plugin_gen,
@@ -474,7 +501,10 @@ impl StageApp {
         win_id: WindowId,
         win_surface: SurfaceId,
     ) -> WindowProviderContent {
-        let (raw_screen, selection, texture, src_rect, overlays) =
+        if let Some(HostProvider::AgentChat(chat)) = self.providers.get_mut(&win_surface) {
+            chat.sync_theme(&self.live_config.theme);
+        }
+        let (raw_screen, selection, ui_draw_list, texture, src_rect, overlays) =
             match self.providers.get(&win_surface) {
                 Some(slot) => {
                     let s = slot.as_provider().cell_screen().zip(slot.cell_size());
@@ -503,12 +533,13 @@ impl StageApp {
                         }
                         _ => None,
                     };
+                    let ui_dl = slot.ui_draw_list();
                     let t = slot.as_provider().external_texture();
                     let sr = slot.as_provider().texture_src_rect();
                     let o = slot.overlays();
-                    (s, sel, t, sr, o)
+                    (s, sel, ui_dl, t, sr, o)
                 }
-                None => (None, None, None, None, Vec::new()),
+                None => (None, None, None, None, None, Vec::new()),
             };
         let screen = raw_screen.map(|(scr, cell_size)| {
             let hovered = self.screen_with_hovered_link(win_id, win_surface, &scr);
@@ -518,6 +549,7 @@ impl StageApp {
         WindowProviderContent {
             screen,
             selection,
+            ui_draw_list,
             texture,
             src_rect,
             overlays,
@@ -620,6 +652,8 @@ impl StageApp {
                     cursor_focused: false,
                     selection: None,
                 }
+            } else if let Some(dl) = &g.ui_draw_list {
+                WindowContent::Ui(dl.as_ref())
             } else {
                 WindowContent::Placeholder {
                     color: placeholder_color,
@@ -658,6 +692,8 @@ impl StageApp {
                     cursor_focused: pw.focused,
                     selection: pw.selection,
                 }
+            } else if let Some(dl) = &pw.ui_draw_list {
+                WindowContent::Ui(dl.as_ref())
             } else if let Some(tex) = pw.texture {
                 WindowContent::Texture {
                     texture_id: tex.texture_id,

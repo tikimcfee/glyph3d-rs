@@ -218,7 +218,7 @@ impl StageApp {
                         .get(&window)
                         .map(std::sync::Arc::clone)
                         .unwrap_or_else(|| std::sync::Arc::new(glyph_ui::UiDrawList::default()));
-                    let (screen, label) = match self.providers.get(&surface) {
+                    let (screen, ui_draw_list, label) = match self.providers.get(&surface) {
                         Some(slot) => {
                             let scr = slot.as_provider().cell_screen().zip(slot.cell_size()).map(
                                 |(s, cell)| {
@@ -231,10 +231,11 @@ impl StageApp {
                                     )
                                 },
                             );
+                            let ui_dl = slot.ui_draw_list();
                             let lbl = slot.as_provider().meta().title.clone();
-                            (scr, lbl)
+                            (scr, ui_dl, lbl)
                         }
-                        None => (None, String::new()),
+                        None => (None, None, String::new()),
                     };
                     let snap = crate::closing_ghost::ClosingGhostSnapshot {
                         output_id: pose.output_id,
@@ -248,6 +249,7 @@ impl StageApp {
                         opacity: pose.opacity,
                         title_bar,
                         screen,
+                        ui_draw_list,
                         label,
                     };
                     let evicted = self.closing_ghosts.spawn(

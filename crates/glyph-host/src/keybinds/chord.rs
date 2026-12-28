@@ -101,6 +101,19 @@ impl KeyChord {
         }
     }
 
+    /// Construct a `Mod+Alt` chord (`Alt+Super` under both `Super` and `CtrlAlt` so it never
+    /// collides with `Ctrl+Alt`, `Ctrl+Alt+Shift`, or `Ctrl+Alt+Super`).
+    #[must_use]
+    pub const fn with_wm_mod_alt(code: KeyCode, _wm_mod: StageModKey) -> Self {
+        Self {
+            ctrl: false,
+            alt: true,
+            shift: false,
+            super_key: true,
+            code,
+        }
+    }
+
     /// Modifier flags carried by this chord.
     #[must_use]
     pub const fn modifiers(self) -> Modifiers {

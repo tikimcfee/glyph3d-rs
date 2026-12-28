@@ -3,11 +3,45 @@
 use serde::{Deserialize, Serialize};
 
 use crate::draw::{
-    clean_finite, clip_to_bounds, join_prefix_u64, safe_border, safe_radius, text_y_centered,
-    UiDrawList, UiHitBox, UiRect, UiText,
+    clean_finite, clip_to_bounds, join_prefix_str, join_prefix_u64, safe_border, safe_radius,
+    text_y_centered, UiDrawList, UiHitBox, UiRect, UiText,
 };
 use crate::layout::clean_non_neg;
 use crate::theme::ThemeTokens;
+
+/// Hit-box prefix for clicking a Z-stack layer pill in the titlebar (`"zlayer:<window_id>"`).
+pub const TITLEBAR_ZLAYER_HIT_PREFIX: &str = "zlayer:";
+/// Hit-box prefix for lazily opening an agent's Chat layer from its terminal titlebar
+/// (`"zchat:<window_id>"`).
+pub const TITLEBAR_ZCHAT_HIT_PREFIX: &str = "zchat:";
+/// Hit-box prefix for popping a Z-stack companion layer out side-by-side (`"zpop:<window_id>"`).
+pub const TITLEBAR_ZPOP_HIT_PREFIX: &str = "zpop:";
+/// Hit-box prefix for tucking a popped-out companion pane back into its home Z-stack
+/// (`"zrestack:<window_id>"`).
+pub const TITLEBAR_ZRESTACK_HIT_PREFIX: &str = "zrestack:";
+
+/// One compact layer pill representing a window in a pane's Z-stack.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TitleBarZLayer {
+    pub window_id: u64,
+    pub label: String,
+    pub active: bool,
+    #[serde(default)]
+    pub urgent: bool,
+}
+
+/// Pop-out / linked-companion affordance shown in the titlebar of a Z-stacked or popped-out pane.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TitleBarZPopout {
+    /// Unstacked standalone pane with no home stack.
+    #[default]
+    None,
+    /// Stacked pane with `>= 2` layers that can pop a companion out side-by-side (`Mod+Alt+Z`).
+    CanPopOut,
+    /// Popped-out companion pane linked to its parent stack (click or `Mod+Alt+Z` tucks it back).
+    PoppedOut { home_label: String },
+}
 
 /// Data model for one window's native titlebar surface.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -32,10 +66,271 @@ pub struct TitleBarModel {
     /// active viewport as a visitor.
     #[serde(default)]
     pub float_pinned: bool,
+    /// Ordered Z-stack companion layer pills (`len >= 2` when stacked behind this pane).
+    #[serde(default)]
+    pub z_layers: Vec<TitleBarZLayer>,
+    /// Quiet lazy-attach chip label (e.g. `"CHAT"`) on a fleet-matched terminal without a Chat
+    /// layer mounted yet.
+    #[serde(default)]
+    pub z_chat_action: Option<String>,
+    /// Pop-out or popped-out-link affordance chip for Z-stack side-by-side toggling.
+    #[serde(default)]
+    pub z_popout: TitleBarZPopout,
+}
+
+/// One laid-out Z-stack layer pill in the titlebar.
+struct ZLayerChip<'a> {
+    window_id: u64,
+    label: &'a str,
+    active: bool,
+    urgent: bool,
+    width: f32,
+}
+
+/// Laid-out pop-out or linked-companion affordance chip in the titlebar.
+enum ZPopoutChip {
+    None,
+    CanPopOut { width: f32 },
+    PoppedOut { label: String, width: f32 },
+}
+
+impl ZPopoutChip {
+    fn width(&self) -> f32 {
+        match self {
+            Self::None => 0.0,
+            Self::CanPopOut { width } | Self::PoppedOut { width, .. } => *width,
+        }
+    }
+
+    fn is_some(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Complete laid-out Z-stack pill cluster (either `>= 2` layer pills OR lazy chat chip, plus
+/// optional pop-out / linked-companion badge).
+struct ZChipPlan<'a> {
+    layers: Vec<ZLayerChip<'a>>,
+    chat_action: Option<(&'a str, f32)>,
+    popout: ZPopoutChip,
+    pill_gap: f32,
+    total_w: f32,
+}
+
+impl<'a> ZChipPlan<'a> {
+    fn empty() -> Self {
+        Self {
+            layers: Vec::new(),
+            chat_action: None,
+            popout: ZPopoutChip::None,
+            pill_gap: 3.0,
+            total_w: 0.0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.layers.is_empty() && self.chat_action.is_none() && !self.popout.is_some()
+    }
+
+    fn chip_count(&self) -> usize {
+        self.layers.len()
+            + usize::from(self.chat_action.is_some())
+            + usize::from(self.popout.is_some())
+    }
+
+    fn compute(
+        model: &'a TitleBarModel,
+        inner_w: f32,
+        inner_h: f32,
+        badge_font_px: f32,
+        gap: f32,
+        budget: f32,
+        theme: &ThemeTokens,
+    ) -> Self {
+        if inner_w < 160.0 || inner_h < 6.0 || budget < 24.0 {
+            return Self::empty();
+        }
+        let pill_gap = 3.0_f32.min(gap);
+
+        let mut popout = match &model.z_popout {
+            TitleBarZPopout::None => ZPopoutChip::None,
+            TitleBarZPopout::CanPopOut => ZPopoutChip::CanPopOut {
+                width: inner_h.clamp(18.0, 22.0),
+            },
+            TitleBarZPopout::PoppedOut { home_label } => {
+                let home = home_label.trim();
+                let label = if home.is_empty() {
+                    "↩".to_owned()
+                } else {
+                    join_prefix_str("↩ ", home)
+                };
+                let est = theme.text_width(&label, badge_font_px);
+                let width = (est + 10.0).clamp(26.0, 112.0);
+                ZPopoutChip::PoppedOut { label, width }
+            }
+        };
+
+        // Deduplicate non-empty layer pills by `window_id` so malformed models never produce
+        // duplicate `zlayer:<id>` hit boxes.
+        let mut raw_layers: Vec<ZLayerChip<'a>> = Vec::new();
+        for layer in &model.z_layers {
+            let label = layer.label.trim();
+            if label.is_empty() || raw_layers.iter().any(|l| l.window_id == layer.window_id) {
+                continue;
+            }
+            let dot_w = if !layer.active && layer.urgent {
+                8.0
+            } else {
+                0.0
+            };
+            let est = theme.text_width(label, badge_font_px);
+            let width = (est + 10.0 + dot_w).clamp(24.0, 96.0);
+            raw_layers.push(ZLayerChip {
+                window_id: layer.window_id,
+                label,
+                active: layer.active,
+                urgent: layer.urgent,
+                width,
+            });
+        }
+
+        let mut layers: Vec<ZLayerChip<'a>> = Vec::new();
+        let mut chat_action: Option<(&'a str, f32)> = None;
+
+        if raw_layers.len() >= 2 {
+            let n = raw_layers.len();
+            let layer_gaps = pill_gap * (n - 1) as f32;
+            let raw_sum: f32 = raw_layers.iter().map(|l| l.width).sum();
+            let pop_extra = if popout.is_some() {
+                popout.width() + pill_gap
+            } else {
+                0.0
+            };
+            if raw_sum + layer_gaps + pop_extra <= budget {
+                layers = raw_layers;
+            } else {
+                // First try compacting each layer pill equally while keeping popout.
+                let avail_with_pop = budget - pop_extra - layer_gaps;
+                let cap_with_pop = (avail_with_pop / n as f32).floor();
+                if popout.is_some() && cap_with_pop >= 26.0 {
+                    for l in &mut raw_layers {
+                        l.width = l.width.min(cap_with_pop);
+                    }
+                    layers = raw_layers;
+                } else {
+                    // Drop `CanPopOut` before dropping Z-layer pills on tight widths.
+                    if matches!(popout, ZPopoutChip::CanPopOut { .. }) {
+                        popout = ZPopoutChip::None;
+                    }
+                    let rem_pop = if popout.is_some() {
+                        popout.width() + pill_gap
+                    } else {
+                        0.0
+                    };
+                    let avail_no_pop = budget - rem_pop - layer_gaps;
+                    let cap_no_pop = (avail_no_pop / n as f32).floor();
+                    if raw_sum + layer_gaps + rem_pop <= budget {
+                        layers = raw_layers;
+                    } else if cap_no_pop >= 26.0 {
+                        for l in &mut raw_layers {
+                            l.width = l.width.min(cap_no_pop);
+                        }
+                        layers = raw_layers;
+                    } else if matches!(popout, ZPopoutChip::PoppedOut { .. }) {
+                        if let ZPopoutChip::PoppedOut { width, .. } = &mut popout {
+                            *width = (*width).min(budget);
+                        }
+                    } else {
+                        popout = ZPopoutChip::None;
+                    }
+                }
+            }
+        } else {
+            let lazy = model
+                .z_chat_action
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|label| {
+                    let est = theme.text_width(label, badge_font_px);
+                    let cw = (est + 12.0).clamp(28.0, 76.0);
+                    (label, cw)
+                });
+            match (lazy, &mut popout) {
+                (Some((label, cw)), ZPopoutChip::None) => {
+                    if cw <= budget {
+                        chat_action = Some((label, cw));
+                    }
+                }
+                (Some((label, cw)), ZPopoutChip::CanPopOut { width }) => {
+                    if cw + pill_gap + *width <= budget {
+                        chat_action = Some((label, cw));
+                    } else if cw <= budget {
+                        chat_action = Some((label, cw));
+                        popout = ZPopoutChip::None;
+                    } else {
+                        popout = ZPopoutChip::None;
+                    }
+                }
+                (Some((label, cw)), ZPopoutChip::PoppedOut { width, .. }) => {
+                    if cw + pill_gap + *width <= budget {
+                        chat_action = Some((label, cw));
+                    } else if budget - cw - pill_gap >= 26.0 {
+                        *width = (budget - cw - pill_gap).floor();
+                        chat_action = Some((label, cw));
+                    } else if budget >= 26.0 {
+                        *width = (*width).min(budget).floor();
+                    } else {
+                        popout = ZPopoutChip::None;
+                    }
+                }
+                (None, ZPopoutChip::CanPopOut { width }) => {
+                    if *width > budget {
+                        popout = ZPopoutChip::None;
+                    }
+                }
+                (None, ZPopoutChip::PoppedOut { width, .. }) => {
+                    if *width > budget {
+                        if budget >= 26.0 {
+                            *width = budget.floor();
+                        } else {
+                            popout = ZPopoutChip::None;
+                        }
+                    }
+                }
+                (None, ZPopoutChip::None) => {}
+            }
+        }
+
+        let mut total_w = 0.0_f32;
+        let mut count = 0usize;
+        for l in &layers {
+            total_w += l.width;
+            count += 1;
+        }
+        if let Some((_, cw)) = chat_action {
+            total_w += cw;
+            count += 1;
+        }
+        if popout.is_some() {
+            total_w += popout.width();
+            count += 1;
+        }
+        if count > 1 {
+            total_w += pill_gap * (count - 1) as f32;
+        }
+        Self {
+            layers,
+            chat_action,
+            popout,
+            pill_gap,
+            total_w,
+        }
+    }
 }
 
 /// Precomputed horizontal row geometry for a single titlebar frame.
-struct TitleBarMetrics {
+struct TitleBarMetrics<'a> {
     w: f32,
     h: f32,
     font_px: f32,
@@ -57,11 +352,12 @@ struct TitleBarMetrics {
     status_badge_w: f32,
     pin_est_w: f32,
     pin_w: f32,
+    z_chips: ZChipPlan<'a>,
     center_w: f32,
 }
 
-impl TitleBarMetrics {
-    fn compute<'a>(
+impl<'a> TitleBarMetrics<'a> {
+    fn compute(
         model: &'a TitleBarModel,
         w: f32,
         h: f32,
@@ -139,17 +435,34 @@ impl TitleBarMetrics {
             (0.0, 0.0)
         };
 
-        let child_count = base_child_count + usize::from(show_pin);
-        let total_gaps = if child_count > 1 {
-            gap * (child_count - 1) as f32
+        let non_z_child_count = base_child_count + usize::from(show_pin);
+        let non_z_gaps = if non_z_child_count > 1 {
+            gap * (non_z_child_count - 1) as f32
         } else {
             0.0
         };
-        let used_w = total_gaps
+        let non_z_used_w = non_z_gaps
             + app_badge_w
             + status_badge_w
             + pin_w
             + if has_close { close_sz } else { 0.0 };
+
+        let min_center_w = if !model.title.is_empty() || has_tabs {
+            44.0
+        } else {
+            0.0
+        };
+        let z_budget = (inner_w - non_z_used_w - gap - min_center_w)
+            .max(0.0)
+            .min(inner_w * 0.56);
+        let z_chips =
+            ZChipPlan::compute(model, inner_w, inner_h, badge_font_px, gap, z_budget, theme);
+
+        let used_w = if z_chips.is_empty() {
+            non_z_used_w
+        } else {
+            non_z_used_w + gap + z_chips.total_w
+        };
         let center_w = (inner_w - used_w).max(0.0);
 
         let metrics = Self {
@@ -174,6 +487,7 @@ impl TitleBarMetrics {
             status_badge_w,
             pin_est_w,
             pin_w,
+            z_chips,
             center_w,
         };
         (metrics, status_badge)
@@ -184,7 +498,7 @@ impl TitleBarMetrics {
 struct TitleBarPainter<'a> {
     dl: UiDrawList,
     theme: &'a ThemeTokens,
-    m: TitleBarMetrics,
+    m: TitleBarMetrics<'a>,
 }
 
 impl TitleBarPainter<'_> {
@@ -406,6 +720,210 @@ impl TitleBarPainter<'_> {
         }
     }
 
+    fn draw_z_chips(&mut self, mut x: f32, model: &TitleBarModel) {
+        let theme = self.theme;
+        let pill_gap = self.m.z_chips.pill_gap;
+        let badge_px = self.m.badge_font_px;
+
+        for i in 0..self.m.z_chips.layers.len() {
+            let (window_id, label, active, urgent, width) = {
+                let l = &self.m.z_chips.layers[i];
+                (l.window_id, l.label, l.active, l.urgent, l.width)
+            };
+            let raw_rect = [x, self.m.inner_y, width, self.m.inner_h];
+            x += width + pill_gap;
+            let Some(rect) = clip_to_bounds(raw_rect, self.bounds()) else {
+                continue;
+            };
+            let back_urgent = !active && urgent;
+            let (fill, border, text_color) = if active {
+                if model.focused {
+                    (
+                        theme.accent.with_alpha(0.22).0,
+                        theme.accent.with_alpha(0.68).0,
+                        theme.text_primary.0,
+                    )
+                } else {
+                    (
+                        theme.bg_selected.with_alpha(0.72).0,
+                        theme.border_subtle.with_alpha(0.45).0,
+                        theme.text_primary.with_alpha(0.85).0,
+                    )
+                }
+            } else if back_urgent {
+                (
+                    theme.border_urgent.with_alpha(0.20).0,
+                    theme.border_urgent.with_alpha(0.75).0,
+                    theme.border_urgent.with_alpha(0.98).0,
+                )
+            } else {
+                (
+                    theme.bg_panel.with_alpha(0.44).0,
+                    theme.border_subtle.with_alpha(0.36).0,
+                    theme.text_muted.with_alpha(0.84).0,
+                )
+            };
+            self.dl.rects.push(UiRect {
+                rect,
+                fill,
+                border,
+                border_width: safe_border(1.0, rect),
+                radius: safe_radius(theme.radius_sm, rect),
+                corners: 0,
+                z: 0.13,
+            });
+            let mut left_pad = 5.0;
+            if back_urgent && rect[2] >= 16.0 && rect[3] >= 6.0 {
+                let dot_sz = 4.0_f32.min(rect[3] - 2.0);
+                let dot_rect = [
+                    rect[0] + 4.0,
+                    rect[1] + (rect[3] - dot_sz) * 0.5,
+                    dot_sz,
+                    dot_sz,
+                ];
+                if let Some(dr) = clip_to_bounds(dot_rect, self.bounds()) {
+                    self.dl.rects.push(UiRect {
+                        rect: dr,
+                        fill: theme.border_urgent.0,
+                        border: [0.0; 4],
+                        border_width: 0.0,
+                        radius: safe_radius(dot_sz * 0.5, dr),
+                        corners: 0,
+                        z: 0.21,
+                    });
+                    left_pad = 10.0;
+                }
+            }
+            let avail = (rect[2] - left_pad - 5.0).max(0.0);
+            if avail > 2.0 {
+                let fitted = theme.fit(label, avail, badge_px);
+                if !fitted.is_empty() {
+                    let fitted_w = theme.text_width(&fitted, badge_px).min(avail);
+                    let tx = rect[0] + left_pad + ((avail - fitted_w) * 0.5).max(0.0);
+                    self.dl.texts.push(UiText {
+                        pos: [tx, text_y_centered(rect, badge_px)],
+                        text: fitted.into_owned(),
+                        color: text_color,
+                        font_px: badge_px,
+                        max_width: Some(avail),
+                        z: 0.23,
+                    });
+                }
+            }
+            self.dl.hit_boxes.push(UiHitBox {
+                id: join_prefix_u64(TITLEBAR_ZLAYER_HIT_PREFIX, window_id),
+                rect,
+            });
+        }
+
+        if let Some((label, cw)) = self.m.z_chips.chat_action {
+            let raw_rect = [x, self.m.inner_y, cw, self.m.inner_h];
+            x += cw + pill_gap;
+            if let Some(rect) = clip_to_bounds(raw_rect, self.bounds()) {
+                self.dl.rects.push(UiRect {
+                    rect,
+                    fill: theme.bg_panel.with_alpha(0.45).0,
+                    border: theme.border_subtle.with_alpha(0.42).0,
+                    border_width: safe_border(1.0, rect),
+                    radius: safe_radius(theme.radius_sm, rect),
+                    corners: 0,
+                    z: 0.13,
+                });
+                let avail = (rect[2] - 8.0).max(0.0);
+                if avail > 2.0 {
+                    let fitted = theme.fit(label, avail, badge_px);
+                    if !fitted.is_empty() {
+                        let fitted_w = theme.text_width(&fitted, badge_px).min(avail);
+                        let tx = rect[0] + 4.0 + ((avail - fitted_w) * 0.5).max(0.0);
+                        self.dl.texts.push(UiText {
+                            pos: [tx, text_y_centered(rect, badge_px)],
+                            text: fitted.into_owned(),
+                            color: theme.text_muted.with_alpha(0.88).0,
+                            font_px: badge_px,
+                            max_width: Some(avail),
+                            z: 0.23,
+                        });
+                    }
+                }
+                self.dl.hit_boxes.push(UiHitBox {
+                    id: join_prefix_u64(TITLEBAR_ZCHAT_HIT_PREFIX, model.window_id),
+                    rect,
+                });
+            }
+        }
+
+        match &self.m.z_chips.popout {
+            ZPopoutChip::None => {}
+            ZPopoutChip::CanPopOut { width } => {
+                if let Some(rect) =
+                    clip_to_bounds([x, self.m.inner_y, *width, self.m.inner_h], self.bounds())
+                {
+                    self.dl.rects.push(UiRect {
+                        rect,
+                        fill: theme.bg_panel.with_alpha(0.45).0,
+                        border: theme.border_subtle.with_alpha(0.42).0,
+                        border_width: safe_border(1.0, rect),
+                        radius: safe_radius(theme.radius_sm, rect),
+                        corners: 0,
+                        z: 0.13,
+                    });
+                    if rect[2] >= 6.0 && rect[3] >= 6.0 {
+                        let glyph_px = (rect[3] * 0.68).min(badge_px).max(7.0);
+                        let gw = theme.text_width("↗", glyph_px);
+                        let gx = rect[0] + ((rect[2] - gw).max(0.0) * 0.5);
+                        self.dl.texts.push(UiText {
+                            pos: [gx, text_y_centered(rect, glyph_px)],
+                            text: "↗".to_owned(),
+                            color: theme.text_muted.with_alpha(0.88).0,
+                            font_px: glyph_px,
+                            max_width: Some(rect[2]),
+                            z: 0.23,
+                        });
+                    }
+                    self.dl.hit_boxes.push(UiHitBox {
+                        id: join_prefix_u64(TITLEBAR_ZPOP_HIT_PREFIX, model.window_id),
+                        rect,
+                    });
+                }
+            }
+            ZPopoutChip::PoppedOut { label, width } => {
+                if let Some(rect) =
+                    clip_to_bounds([x, self.m.inner_y, *width, self.m.inner_h], self.bounds())
+                {
+                    self.dl.rects.push(UiRect {
+                        rect,
+                        fill: theme.accent.with_alpha(0.14).0,
+                        border: theme.accent.with_alpha(0.58).0,
+                        border_width: safe_border(1.0, rect),
+                        radius: safe_radius(theme.radius_sm, rect),
+                        corners: 0,
+                        z: 0.13,
+                    });
+                    let avail = (rect[2] - 8.0).max(0.0);
+                    if avail > 2.0 {
+                        let fitted = theme.fit(label, avail, badge_px);
+                        if !fitted.is_empty() {
+                            let fitted_w = theme.text_width(&fitted, badge_px).min(avail);
+                            let tx = rect[0] + 4.0 + ((avail - fitted_w) * 0.5).max(0.0);
+                            self.dl.texts.push(UiText {
+                                pos: [tx, text_y_centered(rect, badge_px)],
+                                text: fitted.into_owned(),
+                                color: theme.accent.with_alpha(0.96).0,
+                                font_px: badge_px,
+                                max_width: Some(avail),
+                                z: 0.23,
+                            });
+                        }
+                    }
+                    self.dl.hit_boxes.push(UiHitBox {
+                        id: join_prefix_u64(TITLEBAR_ZRESTACK_HIT_PREFIX, model.window_id),
+                        rect,
+                    });
+                }
+            }
+        }
+    }
+
     fn draw_status_badge(&mut self, x: f32, badge_label: &str, badge_color: [f32; 4]) {
         let raw_rect = [x, self.m.inner_y, self.m.status_badge_w, self.m.inner_h];
         if let Some(rect) = clip_to_bounds(raw_rect, self.bounds()) {
@@ -555,18 +1073,21 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
 
     let (m, status_badge) = TitleBarMetrics::compute(model, w, h, theme);
     let extra_tabs = if m.has_tabs { model.tabs.len() } else { 0 };
+    let extra_z = m.z_chips.chip_count();
     let dl = UiDrawList::with_capacity(
         w,
         h,
         4 + extra_tabs
+            + extra_z * 2
             + usize::from(m.show_app_badge)
             + usize::from(status_badge.is_some())
             + usize::from(m.show_pin),
         2 + extra_tabs
+            + extra_z
             + usize::from(m.show_app_badge)
             + usize::from(status_badge.is_some())
             + usize::from(m.show_pin),
-        1 + extra_tabs + usize::from(m.show_pin) + usize::from(m.has_close),
+        1 + extra_tabs + extra_z + usize::from(m.show_pin) + usize::from(m.has_close),
     );
 
     let mut painter = TitleBarPainter { dl, theme, m };
@@ -587,6 +1108,12 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
         painter.draw_tabs(center_x, model);
     } else if !model.title.is_empty() {
         painter.draw_title(center_x, model);
+    }
+
+    // Compact Z-stack layer pills, lazy CHAT action chip, and pop-out / linked-companion badge.
+    if !painter.m.z_chips.is_empty() {
+        painter.draw_z_chips(cursor_x, model);
+        cursor_x += painter.m.z_chips.total_w + painter.m.gap;
     }
 
     // Optional borderless low-contrast status pill badge right before pin/close controls.

@@ -298,6 +298,17 @@ pub enum WindowBindingKind {
         path: PathBuf,
         title: String,
     },
+    AgentChat {
+        agent_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        harness: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        session_id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        title: String,
+    },
     Ephemeral {
         app_id: String,
         title: String,
@@ -509,11 +520,25 @@ pub fn load_stage_state_detailed(path: &Path) -> Result<Option<StageStateFile>, 
 ///
 /// Returns a remap table `saved_window_id -> live_window_id` suitable for
 /// [`glyph_wm::WmState::restore_snapshot`].
+#[cfg(test)]
 #[must_use]
 pub fn match_restored_windows(
     saved: &StageStateFile,
     live_terminals: &[(WindowId, String, String)],
     live_repos: &[(WindowId, PathBuf)],
+) -> BTreeMap<WindowId, WindowId> {
+    match_restored_windows_with_chats(saved, live_terminals, live_repos, &[])
+}
+
+/// Like [`match_restored_windows`], also matching restored `AgentChat` windows by
+/// `(agent_name, host, session_id)` so Z-stacked or popped-out chat layers restore into their
+/// exact saved `Pane::back` / `z_stack_home` slots.
+#[must_use]
+pub fn match_restored_windows_with_chats(
+    saved: &StageStateFile,
+    live_terminals: &[(WindowId, String, String)],
+    live_repos: &[(WindowId, PathBuf)],
+    live_chats: &[(WindowId, String, Option<String>, String)],
 ) -> BTreeMap<WindowId, WindowId> {
     let mut remap: BTreeMap<WindowId, WindowId> = BTreeMap::new();
     let mut claimed_live: BTreeSet<WindowId> = BTreeSet::new();
@@ -549,6 +574,29 @@ pub fn match_restored_windows(
                     remap.insert(binding.window_id, live_id);
                 } else {
                     unmatched_repos.push((binding.window_id, path));
+                }
+            }
+            WindowBindingKind::AgentChat {
+                agent_name,
+                host,
+                session_id,
+                ..
+            } => {
+                let host_eq = |a: &Option<String>, b: &Option<String>| match (a, b) {
+                    (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if let Some(&(live_id, _, _, _)) =
+                    live_chats.iter().find(|(lid, lname, lhost, lsess)| {
+                        !claimed_live.contains(lid)
+                            && host_eq(lhost, host)
+                            && ((!agent_name.is_empty() && lname == agent_name)
+                                || (!session_id.is_empty() && lsess == session_id))
+                    })
+                {
+                    claimed_live.insert(live_id);
+                    remap.insert(binding.window_id, live_id);
                 }
             }
             WindowBindingKind::Ephemeral { .. } => {}

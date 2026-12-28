@@ -133,6 +133,10 @@ pub struct LayoutInput {
     pub pad: f32,
     /// Centering policy for strip scrolling.
     pub centering: Centering,
+    /// When `Some(step)` (3D Perspective mode), back layers of a pane's Z-stack are emitted
+    /// back-to-front at `origin.z - depth * step` with `shown = true`; when `None` (Flat Ortho),
+    /// back layers compress behind the front pane with `shown = false`.
+    pub z_stack_step: Option<f32>,
 }
 
 impl Default for LayoutInput {
@@ -142,6 +146,7 @@ impl Default for LayoutInput {
             gap: 8.0,
             pad: 8.0,
             centering: Centering::OnOverflow,
+            z_stack_step: None,
         }
     }
 }
@@ -158,10 +163,12 @@ pub struct PlacedWindow {
     pub bounds: Bounds3D,
     /// Oriented 3D clip box matching `(pose, bounds)`.
     pub clip: ClipBox,
-    /// False for hidden inactive tabs in a tabbed column.
+    /// False for hidden inactive tabs in a tabbed column or compressed Flat Z-stack back layers.
     pub shown: bool,
     /// If part of a tabbed column, `(active_tab_idx, total_tabs)`.
     pub tab_info: Option<(usize, usize)>,
+    /// 0-based depth inside its pane's Z-stack (`0` = front layer, `1..` = stacked behind front).
+    pub z_stack_depth: u16,
 }
 
 /// Visual drop target hint emitted during pointer drag.
@@ -367,6 +374,53 @@ pub trait LayoutEngine: std::fmt::Debug + Send + Sync {
     /// If `id` belongs to a tabbed group with 2+ panes, return all sibling window IDs in tab order.
     fn tab_siblings(&self, _id: WindowId) -> Vec<WindowId> {
         Vec::new()
+    }
+    /// Ordered Z-stack layers `[front, ..back]` for the pane containing `id`, or `[id]` if unstacked.
+    fn z_stack_siblings(&self, id: WindowId) -> Vec<WindowId> {
+        vec![id]
+    }
+    /// Front window of the pane containing `id` (`None` if `id` is not in this layout).
+    fn z_stack_front_of(&self, _id: WindowId) -> Option<WindowId> {
+        None
+    }
+    /// Insert a new window `layer` into `target`'s pane Z-stack (behind `target`, or promoted to
+    /// front when `promote` is true).
+    fn insert_z_stack_layer(
+        &mut self,
+        _target: WindowId,
+        _layer: WindowId,
+        _promote: bool,
+    ) -> bool {
+        false
+    }
+    /// Cycle the active pane's Z-stack forward (`true`) or backward (`false`), returning the new
+    /// front window when the pane has `>= 2` layers.
+    fn cycle_z_stack(&mut self, _forward: bool) -> Option<WindowId> {
+        None
+    }
+    /// Promote `id` from its pane's back stack to front (and focus its column/pane).
+    fn promote_z_stack_layer(&mut self, _id: WindowId) -> bool {
+        false
+    }
+    /// Reorder the active pane's front layer one step deeper (`forward: true`) or shallower
+    /// (`forward: false`) within its Z-stack.
+    fn swap_z_stack_layer(&mut self, _forward: bool) -> bool {
+        false
+    }
+    /// Pop `layer` out of its pane's Z-stack into a new column immediately right of that pane's
+    /// column, keeping the remaining layer(s) anchored in place.
+    fn pop_out_z_stack(
+        &mut self,
+        _layer: WindowId,
+        _input: LayoutInput,
+        _view_offset: f32,
+    ) -> bool {
+        false
+    }
+    /// Move an existing tiled window `layer` from elsewhere in this layout into `target`'s pane
+    /// Z-stack (appending behind `target`, or promoting when `promote` is true).
+    fn attach_to_z_stack(&mut self, _target: WindowId, _layer: WindowId, _promote: bool) -> bool {
+        false
     }
     fn windows(&self) -> Vec<WindowId>;
     /// Visit every tiled window in layout order without heap-allocating a `Vec<WindowId>`.

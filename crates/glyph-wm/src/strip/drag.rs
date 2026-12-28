@@ -128,6 +128,8 @@ impl<'a> DragPreview<'a> {
     fn evaluate(&self, dragged: Option<WindowId>, point: Vec2) -> (InsertPosition, Rect2D) {
         let dragged_pos = dragged.and_then(|id| self.strip.find(id));
         let (remove_col, skip_pane) = match dragged_pos {
+            // Removing one layer from a multi-layer Z-stack pane keeps the pane and column intact.
+            Some((c, p)) if !self.strip.columns[c].panes[p].back.is_empty() => (None, None),
             Some((c, _)) if self.strip.columns[c].panes.len() <= 1 => (Some(c), None),
             Some((c, p)) => (None, Some((c, p))),
             None => (None, None),

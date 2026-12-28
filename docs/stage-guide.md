@@ -304,6 +304,10 @@ Default chords below use `Super` (`Cmd` on macOS, or `Ctrl+Alt` when `--stage-mo
 | Window | Toggle Full Width | `Super+F` | — | `toggle_full_width` | Toggle full viewport width on the focused column |
 | Window | Toggle Floating | `Shift+Super+F` | — | `toggle_floating` | Switch focused window between tiled and floating |
 | Window | Toggle Tabbed Column | `Super+E` | — | `toggle_tabbed` | Switch focused column between stacked and tabbed mode |
+| Window | Cycle Pane Z-Stack (Next) | `Super+Z` | — | `cycle_z_stack_next` | Cycle to the next layer in the focused pane's Z-stack (opens Agent Chat on fleet terminals) |
+| Window | Cycle Pane Z-Stack (Prev) | `Shift+Super+Z` | — | `cycle_z_stack_prev` | Cycle to the previous layer in the focused pane's Z-stack |
+| Window | Pop Out / Re-Stack Pane Layer | `Alt+Super+Z` | — | `toggle_z_stack_pop_out` | Pop a Z-stack companion layer out side-by-side or tuck a popped-out pane back into its stack |
+| Window | Reorder Pane Z-Stack Layer | `Ctrl+Super+Z` | — | `swap_z_stack_layer` | Swap the active layer one step deeper inside the focused pane's Z-stack |
 | Window | Toggle Fullscreen | `Super+Enter` | — | `toggle_fullscreen` | Toggle fullscreen presentation for focused window |
 | Window | Close Focused Window | `Super+W` | — | `close_focused` | Hide focused terminal (keeps PTY running) or close window |
 | Window | Kill Focused (Permanent) | `Super+X` | — | `kill_focused` | Press twice within 3s to permanently kill focused terminal or app |
@@ -397,6 +401,7 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 | Layout & 3D | `wm.fullscreen_z_lift` | Fullscreen Z Lift | `4u` | `0..=100000u` (UI `0..=500u`) | Forward Z lift applied to presented fullscreen slabs |
 | Layout & 3D | `wm.floating_z_lift` | Floating Base Z Lift | `8u` | `0..=100000u` (UI `0..=500u`) | Base forward Z lift for floating windows over the strip |
 | Layout & 3D | `wm.floating_z_step` | Floating Stack Z Step | `1u` | `0..=100000u` (UI `0..=100u`) | Z separation between each stacked floating window |
+| Layout & 3D | `wm.z_stack_step` | Pane Z-Stack Depth Step | `72u` | `16..=400u` (UI `24..=200u`) | Z separation between companion layers behind a pane in 3D mode |
 | Layout & 3D | `compose.floor_grid` | 3D Floor Grid | `true` | `true` / `false` | Render the procedural reference floor grid in 3D mode |
 | Layout & 3D | `compose.perspective_yaw_deg` | 3D Landing Yaw | `16deg` | `-75..=75deg` | Horizontal angle (deg) on 3D jump; positive shifts eye right, looking left |
 | Layout & 3D | `compose.perspective_pitch_deg` | 3D Landing Pitch | `-19.5deg` | `-75..=75deg` | Vertical tilt (deg) on 3D jump; negative lifts eye above, looking down |
@@ -410,6 +415,7 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 | Behavior & Dock | `dock.show_hidden_terminals` | Show Hidden Terminals | `false` | `true` / `false` | Reveal unmounted background terminals in the dock Groups list |
 | Behavior & Dock | `dock.group_sort` | Dock Group Sort | `Host` | `Host` / `Active` / `Name` | Order of machines, groups, and terminals in the dock Groups list |
 | Behavior & Dock | `dock.row_style` | Dock Row Style | `Cards` | `Cards` / `2-line` / `Adapt` / `Compact` / `Classic` | Visual layout and density of rows in the dock sidebar lists |
+| Behavior & Dock | `fleet.auto_attach_chat` | Auto-Attach Agent Chat Layer | `false` | `true` / `false` | Automatically mount a live Agent Chat Z-stack layer behind fleet agent terminals (off = lazy on Mod+Z or CHAT chip) |
 | Behavior & Dock | `keybinds.wm_mod` | Primary Modifier | `Super` | `Super` (`Cmd` on macOS) / `Ctrl+Alt` | Primary modifier key for Stage shortcuts and drag |
 | Behavior & Dock | `terminal.macos_option_as_alt` | macOS Option as Alt | `Both` | `Both` / `Left` / `Right` / `None` | Which macOS Option key sends Alt/Meta (ESC) in focused terminals |
 | Behavior & Dock | `terminal.selection_clear_on_typing` | Clear Selection on Typing | `true` | `true` / `false` | Automatically clear active terminal text selection when typing |

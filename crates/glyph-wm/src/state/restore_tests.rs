@@ -388,3 +388,56 @@ fn leaving_a_restored_fullscreen_shows_the_strip() {
         "the window is at {left} in the view"
     );
 }
+
+#[test]
+fn snapshot_round_trip_preserves_z_stack_back_layers_and_remapped_z_stack_home() {
+    let mut src = WmState::new();
+    let _ = src.add_output("main", SIZE, 1.0);
+    let term = src
+        .open_window(WindowSpec::new(SurfaceId(1), "term", "term"))
+        .unwrap();
+    let chat = src
+        .open_window_in_z_stack(term, WindowSpec::new(SurfaceId(2), "chat", "chat"), false)
+        .unwrap();
+    let popped = src
+        .open_window_in_z_stack(term, WindowSpec::new(SurfaceId(3), "pop", "chat"), false)
+        .unwrap();
+    // Pop out `popped` so we test both stacked `chat` AND popped-out `popped` with z_stack_home!
+    src.dispatch(WmAction::PromoteZStackLayer(popped));
+    src.dispatch(WmAction::ToggleZStackPopOut);
+    assert_eq!(src.z_stack_siblings(term), vec![term, chat]);
+    assert_eq!(src.z_stack_siblings(popped), vec![popped]);
+    assert_eq!(src.windows[&chat].z_stack_home, Some(term));
+    assert_eq!(src.windows[&popped].z_stack_home, Some(term));
+    src.dispatch(WmAction::SetProjection(CameraProjection::Perspective));
+
+    let json = src.save_json().expect("save_json");
+    let snap: WmSnapshot = serde_json::from_str(&json).expect("valid v1 json");
+
+    // 1. Full remap preserves Pane::back AND remaps z_stack_home onto live IDs.
+    let (mut dst, remap) = live(&["main"], &[term, chat, popped]);
+    assert!(dst.restore_snapshot(&snap, &remap));
+    let l_term = remap[&term];
+    let l_chat = remap[&chat];
+    let l_popped = remap[&popped];
+    assert_eq!(dst.z_stack_siblings(l_term), vec![l_term, l_chat]);
+    assert_eq!(dst.z_stack_siblings(l_popped), vec![l_popped]);
+    assert_eq!(dst.windows[&l_chat].z_stack_home, Some(l_term));
+    assert_eq!(dst.windows[&l_popped].z_stack_home, Some(l_term));
+    assert_eq!(dst.windows[&l_chat].z_stack_depth, 1);
+    assert!(dst.windows[&l_chat].visible);
+    assert_consistent(&dst, "full z-stack restore");
+
+    // 2. Partial remap where `term` (front + home) did NOT survive: `chat` promotes to front of
+    //    the pane and BOTH `chat` and `popped` have their stale `z_stack_home` cleared!
+    let (mut partial, mut partial_remap) = live(&["main"], &[chat, popped]);
+    partial_remap.remove(&term);
+    assert!(partial.restore_snapshot(&snap, &partial_remap));
+    let p_chat = partial_remap[&chat];
+    let p_popped = partial_remap[&popped];
+    assert_eq!(partial.z_stack_siblings(p_chat), vec![p_chat]);
+    assert_eq!(partial.windows[&p_chat].z_stack_depth, 0);
+    assert_eq!(partial.windows[&p_chat].z_stack_home, None);
+    assert_eq!(partial.windows[&p_popped].z_stack_home, None);
+    assert_consistent(&partial, "partial z-stack restore with missing home");
+}

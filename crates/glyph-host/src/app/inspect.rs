@@ -361,6 +361,7 @@ impl StageApp {
         let provider = self.providers.get(&w.surface);
         let provider_kind = match provider {
             Some(HostProvider::Terminal(_)) => "terminal",
+            Some(HostProvider::AgentChat(_)) => "agent_chat",
             Some(HostProvider::Scene3D(_)) => "scene3d",
             Some(HostProvider::Wayland(_)) => "wayland",
             Some(HostProvider::ExternalRing(_)) => "external_ring",

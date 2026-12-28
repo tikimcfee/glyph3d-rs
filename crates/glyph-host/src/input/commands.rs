@@ -118,6 +118,14 @@ pub enum HostKeyCommand {
     ToggleRemoteAudioMute,
     /// Toggle the native `glyph-ui` performance & telemetry HUD (`Mod+F1`).
     TogglePerfHud,
+    /// Cycle the focused pane's Z-stack forward/backward (lazily mounting Agent Chat on a fleet
+    /// terminal when it has no Z-stack yet).
+    CycleZStack {
+        forward: bool,
+    },
+    /// Toggle popping a companion layer out side-by-side or tucking a popped-out companion back
+    /// into its parent pane's Z-stack (`Mod+Alt+Z`).
+    ToggleZStackPopOut,
     /// Open or close the native floating Stage Settings window (`Mod+,`).
     ToggleSettings,
     /// Open or close the native floating Stage User Guide window.
@@ -191,6 +199,10 @@ pub fn parse_hud_hit_action(hit_id: &str) -> Option<WmAction> {
     if let Some(rest) = hit_id.strip_prefix("titlebar:pin:") {
         let id = rest.parse::<u64>().ok()?;
         return Some(WmAction::ToggleFloatPin(WindowId(id)));
+    }
+    if let Some(rest) = hit_id.strip_prefix(glyph_ui::TITLEBAR_ZLAYER_HIT_PREFIX) {
+        let id = rest.parse::<u64>().ok()?;
+        return Some(WmAction::PromoteZStackLayer(WindowId(id)));
     }
     if let Some(rest) = hit_id.strip_prefix("tab:") {
         let id = rest.parse::<u64>().ok()?;

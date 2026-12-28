@@ -93,6 +93,18 @@ pub struct FleetAgent {
     pub session: String,
     #[serde(default)]
     pub backend: String,
+    #[serde(default)]
+    pub namespace: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub parent: String,
+    #[serde(default)]
+    pub tool: String,
+    #[serde(default)]
+    pub tool_input: String,
+    #[serde(default)]
+    pub cwd: String,
 }
 
 /// Map an [`AgentStatus`] to a compact `(label, sRGB accent color)` titlebar status pill.
@@ -161,7 +173,7 @@ fn match_terminal_to_agent_scoped<'a>(
     title: &str,
 ) -> Option<&'a FleetAgent> {
     let scope_ok = |a: &FleetAgent| match local_host.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(local) => a.host.is_empty() || a.host == local,
+        Some(local) => a.host.is_empty() || a.host.eq_ignore_ascii_case(local),
         None => true,
     };
 
@@ -197,6 +209,62 @@ pub fn match_terminal_to_agent<'a>(
     title: &str,
 ) -> Option<&'a FleetAgent> {
     match_terminal_to_agent_scoped(agents, None, termd_id, title)
+}
+
+/// Match a local or remote terminal surface against known [`FleetAgent`] entries.
+///
+/// - When `terminal_host` is `None` (local terminal), scopes matching to `local_host` using the
+///   exact behavior of [`match_terminal_to_agent_scoped`].
+/// - When `terminal_host` is `Some(remote_host)`, restricts strictly to agents whose
+///   `agent.host == remote_host` (never matching agents with an empty host), matching by
+///   authoritative `termd_id` (`agent.session`, `agent-{name}`, `agent.name`), else exact title
+///   token fallback (`agent.session`, `agent-{name}`, `agent.name`, or `{agent.name}@{remote_host}`)
+///   only when `termd_id` is absent.
+#[must_use]
+pub fn match_terminal_to_agent_for_host<'a>(
+    agents: &'a [FleetAgent],
+    local_host: &str,
+    terminal_host: Option<&str>,
+    termd_id: Option<&str>,
+    title: &str,
+) -> Option<&'a FleetAgent> {
+    match terminal_host {
+        None => match_terminal_to_agent_scoped(agents, Some(local_host), termd_id, title),
+        Some(remote_host) => {
+            let remote = remote_host.trim();
+            if remote.is_empty() {
+                return None;
+            }
+            let scope_ok =
+                |a: &FleetAgent| !a.host.is_empty() && a.host.eq_ignore_ascii_case(remote);
+            let find =
+                |f: &dyn Fn(&FleetAgent) -> bool| agents.iter().find(|a| scope_ok(a) && f(a));
+            if let Some(id) = termd_id.map(str::trim).filter(|s| !s.is_empty()) {
+                return find(&|a| !a.session.is_empty() && a.session == id)
+                    .or_else(|| {
+                        let name = id.strip_prefix("agent-")?;
+                        find(&|a| !a.name.is_empty() && a.name == name)
+                    })
+                    .or_else(|| find(&|a| !a.name.is_empty() && a.name == id));
+            }
+            let title_key = title.trim();
+            if title_key.is_empty() {
+                return None;
+            }
+            find(&|a| !a.session.is_empty() && a.session == title_key)
+                .or_else(|| {
+                    let name = title_key.strip_prefix("agent-")?;
+                    find(&|a| !a.name.is_empty() && a.name == name)
+                })
+                .or_else(|| find(&|a| !a.name.is_empty() && a.name == title_key))
+                .or_else(|| {
+                    let (name, host_part) = title_key.rsplit_once('@')?;
+                    (host_part.eq_ignore_ascii_case(remote) && !name.is_empty())
+                        .then(|| find(&|a| !a.name.is_empty() && a.name == name))
+                        .flatten()
+                })
+        }
+    }
 }
 
 const MAX_BADGE_NAME_CHARS: usize = 24;
@@ -327,6 +395,12 @@ fn project_agents(view: &View, local_host: Option<&str>) -> Vec<FleetAgent> {
                     status: AgentStatus::parse(&a.status),
                     session: a.session.clone(),
                     backend: a.backend.clone(),
+                    namespace: a.namespace.clone(),
+                    session_id: a.session_id.clone(),
+                    parent: a.parent.clone(),
+                    tool: a.tool.clone(),
+                    tool_input: a.tool_input.clone(),
+                    cwd: a.cwd.clone(),
                 })
         })
         .collect()
@@ -415,6 +489,8 @@ pub fn host_group_changes(
 #[derive(Debug)]
 pub struct FleetBridge {
     fleet: Option<Arc<Fleet>>,
+    /// Control socket path used when [`Fleet::start`] succeeded.
+    control_socket: Option<PathBuf>,
     /// Fixed agents for tests: enabled and read as connected, with no thread.
     fixed: bool,
     seen: Arc<Mutex<Arc<Seen>>>,
@@ -570,6 +646,7 @@ impl FleetBridge {
                 w_wake();
             }
         });
+        let control_socket = socket_path.clone();
         match Fleet::start(
             socket_path,
             CLIENT_NAME,
@@ -585,6 +662,7 @@ impl FleetBridge {
                 }
                 Self {
                     fleet: Some(fleet),
+                    control_socket: Some(control_socket),
                     fixed: false,
                     seen,
                     generation,
@@ -602,6 +680,7 @@ impl FleetBridge {
     pub fn disabled() -> Self {
         Self {
             fleet: None,
+            control_socket: None,
             fixed: false,
             seen: Arc::default(),
             generation: Arc::new(AtomicU64::new(0)),
@@ -644,6 +723,12 @@ impl FleetBridge {
         self.fleet.as_deref().map(Fleet::stream_socket)
     }
 
+    /// The bus's `control.sock` path stored when this bridge started, while there is a fleet.
+    #[must_use]
+    pub fn control_socket(&self) -> Option<PathBuf> {
+        self.control_socket.clone()
+    }
+
     /// The bus's optional `data.sock` ([`Fleet::data_socket`]) when advertised in `hello`.
     #[must_use]
     pub fn data_socket(&self) -> Option<PathBuf> {
@@ -677,6 +762,7 @@ impl FleetBridge {
         static NEXT_FIXED_GEN: AtomicU64 = AtomicU64::new(1 << 48);
         Self {
             fleet: None,
+            control_socket: None,
             fixed: true,
             seen: Arc::new(Mutex::new(Arc::new(Seen {
                 agents,
@@ -774,6 +860,32 @@ impl FleetBridge {
             ));
         };
         fleet.spawn_agent(req)
+    }
+
+    /// Send a human-originated message to `agent` (local when `host` is `None`, else remote
+    /// `agent@host`) over `control.sock` (`OP_SEND`, non-blocking dispatch), returning the reply
+    /// ticket so callers can surface asynchronous bus errors inline.
+    pub fn send_agent_message(
+        &self,
+        agent: &str,
+        host: Option<&str>,
+        text: &str,
+    ) -> Result<u64, String> {
+        let agent = agent.trim();
+        if agent.is_empty() {
+            return Err("cannot send message: empty agent name".to_owned());
+        }
+        if text.trim().is_empty() {
+            return Err(format!("cannot send empty message to '{agent}'"));
+        }
+        if !self.is_enabled() {
+            return Err(format!("fleet disabled: skipped send to '{agent}'"));
+        }
+        let Some(fleet) = self.fleet.as_deref() else {
+            return Err(format!("fleet bus unavailable: skipped send to '{agent}'"));
+        };
+        let target_host = host.map(str::trim).unwrap_or("");
+        Ok(fleet.send_message(target_host, agent, text, false))
     }
 
     /// Request one bounded regular-file read from `host` over the fleet bus (`OP_READ_FILE`).
@@ -885,6 +997,7 @@ mod tests {
             static NEXT_STATIC_GEN: AtomicU64 = AtomicU64::new(1 << 49);
             Self {
                 fleet: None,
+                control_socket: None,
                 fixed: true,
                 seen: Arc::new(Mutex::new(Arc::new(Seen {
                     agents,
@@ -911,6 +1024,7 @@ mod tests {
             status,
             session: format!("agent-{name}"),
             backend: "agy".to_owned(),
+            ..FleetAgent::default()
         }
     }
 
@@ -987,6 +1101,7 @@ mod tests {
                 status: AgentStatus::Processing,
                 session: "custom-sess-99".to_owned(),
                 backend: "claude".to_owned(),
+                ..FleetAgent::default()
             },
         ];
 
@@ -1033,6 +1148,7 @@ mod tests {
                     status: AgentStatus::Waiting,
                     session: "agent-lead".to_owned(),
                     backend: "agy".to_owned(),
+                    ..FleetAgent::default()
                 },
                 FleetAgent {
                     name: "lead".to_owned(),
@@ -1040,6 +1156,7 @@ mod tests {
                     status: AgentStatus::Processing,
                     session: "agent-lead".to_owned(),
                     backend: "agy".to_owned(),
+                    ..FleetAgent::default()
                 },
                 FleetAgent {
                     name: "only-remote".to_owned(),
@@ -1047,6 +1164,7 @@ mod tests {
                     status: AgentStatus::Waiting,
                     session: "agent-only-remote".to_owned(),
                     backend: "agy".to_owned(),
+                    ..FleetAgent::default()
                 },
             ],
             Some("omega".to_owned()),
@@ -1069,6 +1187,7 @@ mod tests {
             status: AgentStatus::Idle,
             session: "s".to_owned(),
             backend: "agy".to_owned(),
+            ..FleetAgent::default()
         };
         let (clean_badge, _) = format_agent_badge(&noisy, "zsh");
         assert!(!clean_badge.chars().any(char::is_control));
@@ -1260,16 +1379,23 @@ mod tests {
         assert!(reproject(&seen, &gen, &snap), "the first view is news");
         assert_eq!(gen.load(Ordering::Acquire), 1);
         snap.version += 1;
-        snap.model.view.hosts[0].agents[0].session_id = "sess-other".to_owned();
+        snap.model.view.hosts[0].agents[0].detail = "unprojected-detail".to_owned();
         snap.touched = vec![("node-1".to_owned(), "builder".to_owned())];
         assert!(
             !reproject(&seen, &gen, &snap),
             "a change Stage doesn't show leaves fleet_dirty false"
         );
         assert_eq!(gen.load(Ordering::Acquire), 1);
+        snap.model.view.hosts[0].agents[0].session_id = "sess-other".to_owned();
+        assert!(
+            reproject(&seen, &gen, &snap),
+            "projected session_id change marks stage dirty"
+        );
+        assert_eq!(gen.load(Ordering::Acquire), 2);
+        assert_eq!(seen.lock().unwrap().agents[0].session_id, "sess-other");
         snap.model.view.hosts[0].agents[0].status = "waiting".to_owned();
         assert!(reproject(&seen, &gen, &snap));
-        assert_eq!(gen.load(Ordering::Acquire), 2);
+        assert_eq!(gen.load(Ordering::Acquire), 3);
         assert_eq!(seen.lock().unwrap().agents[0].status, AgentStatus::Waiting);
     }
 
@@ -1456,5 +1582,236 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].payload["name"], "rev-1");
         assert_eq!(sent[0].payload["trust_workspace"], true);
+    }
+
+    #[test]
+    fn match_terminal_to_agent_for_host_separates_local_and_remote_hosts() {
+        let agents = vec![
+            FleetAgent {
+                name: "lead".to_owned(),
+                host: "workstation-1".to_owned(),
+                status: AgentStatus::Processing,
+                session: "agent-lead".to_owned(),
+                backend: "agy".to_owned(),
+                ..FleetAgent::default()
+            },
+            FleetAgent {
+                name: "lead".to_owned(),
+                host: "peer-mac".to_owned(),
+                status: AgentStatus::Waiting,
+                session: "agent-lead".to_owned(),
+                backend: "claude".to_owned(),
+                ..FleetAgent::default()
+            },
+            FleetAgent {
+                name: "m2-helper".to_owned(),
+                host: "peer-mac".to_owned(),
+                status: AgentStatus::Idle,
+                session: "custom-m2-sess".to_owned(),
+                backend: "claude".to_owned(),
+                ..FleetAgent::default()
+            },
+            FleetAgent {
+                name: "hostless".to_owned(),
+                host: String::new(),
+                status: AgentStatus::Idle,
+                session: "agent-hostless".to_owned(),
+                backend: "agy".to_owned(),
+                ..FleetAgent::default()
+            },
+        ];
+
+        // Local terminal (`terminal_host = None`) matches local host + hostless agents only.
+        let local = match_terminal_to_agent_for_host(
+            &agents,
+            "workstation-1",
+            None,
+            Some("agent-lead"),
+            "zsh",
+        )
+        .expect("local match");
+        assert_eq!(local.host, "workstation-1");
+        assert_eq!(local.status, AgentStatus::Processing);
+        assert!(match_terminal_to_agent_for_host(
+            &agents,
+            "workstation-1",
+            None,
+            Some("custom-m2-sess"),
+            "zsh"
+        )
+        .is_none());
+        let hostless = match_terminal_to_agent_for_host(
+            &agents,
+            "workstation-1",
+            None,
+            Some("agent-hostless"),
+            "zsh",
+        )
+        .expect("hostless local fallback");
+        assert_eq!(hostless.name, "hostless");
+
+        // Remote terminal (`terminal_host = Some("peer-mac")`) matches peer-mac strictly.
+        let remote_prefix = match_terminal_to_agent_for_host(
+            &agents,
+            "workstation-1",
+            Some("peer-mac"),
+            Some("agent-lead"),
+            "zsh",
+        )
+        .expect("remote agent- prefix");
+        assert_eq!(remote_prefix.host, "peer-mac");
+        assert_eq!(remote_prefix.status, AgentStatus::Waiting);
+
+        let remote_sess = match_terminal_to_agent_for_host(
+            &agents,
+            "workstation-1",
+            Some("peer-mac"),
+            Some("custom-m2-sess"),
+            "zsh",
+        )
+        .expect("remote session");
+        assert_eq!(remote_sess.name, "m2-helper");
+
+        let remote_name = match_terminal_to_agent_for_host(
+            &agents,
+            "workstation-1",
+            Some("peer-mac"),
+            Some("m2-helper"),
+            "zsh",
+        )
+        .expect("remote name");
+        assert_eq!(remote_name.name, "m2-helper");
+
+        // Authoritative non-matching remote termd_id must NOT fall back to title.
+        assert!(match_terminal_to_agent_for_host(
+            &agents,
+            "workstation-1",
+            Some("peer-mac"),
+            Some("stage-999"),
+            "lead",
+        )
+        .is_none());
+
+        // Remote title fallback when termd_id is absent (exact name, agent-name, or name@host).
+        assert_eq!(
+            match_terminal_to_agent_for_host(
+                &agents,
+                "workstation-1",
+                Some("peer-mac"),
+                None,
+                "lead"
+            )
+            .map(|a| (a.host.as_str(), a.name.as_str())),
+            Some(("peer-mac", "lead"))
+        );
+        assert_eq!(
+            match_terminal_to_agent_for_host(
+                &agents,
+                "workstation-1",
+                Some("peer-mac"),
+                None,
+                "lead@peer-mac"
+            )
+            .map(|a| (a.host.as_str(), a.name.as_str())),
+            Some(("peer-mac", "lead"))
+        );
+        assert!(match_terminal_to_agent_for_host(
+            &agents,
+            "workstation-1",
+            Some("peer-mac"),
+            None,
+            "ssh lead"
+        )
+        .is_none());
+
+        // Hostless agents must NEVER match an explicit remote host; blank remote host matches none.
+        assert!(match_terminal_to_agent_for_host(
+            &agents,
+            "workstation-1",
+            Some("peer-mac"),
+            Some("agent-hostless"),
+            "hostless"
+        )
+        .is_none());
+        assert!(match_terminal_to_agent_for_host(
+            &agents,
+            "workstation-1",
+            Some("  "),
+            Some("agent-lead"),
+            "lead"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn project_agents_carries_extended_metadata_and_bridge_exposes_sockets_and_send() {
+        use fleet_client::OP_SEND;
+
+        let bus = FakeBus::start("node-1");
+        let mut r = row("worker", "waiting");
+        r.namespace = "agents".to_owned();
+        r.session_id = "sess-42".to_owned();
+        r.parent = "lead@node-1".to_owned();
+        r.tool = "Bash".to_owned();
+        r.tool_input = r#"{"command":"cargo test"}"#.to_owned();
+        r.cwd = "/workspace/glyph3d-rs".to_owned();
+        bus.set_view(fake_view(vec![r]));
+        bus.set_reply(
+            OP_SEND,
+            Ok(serde_json::json!({
+                "status": "held",
+                "held": true,
+                "held_count": 1,
+                "held_until": "idle",
+            })),
+        );
+
+        let wakes = Arc::new(Wakes::default());
+        let bridge = FleetBridge::start_with_socket(bus.control_path(), wakes.callback());
+        assert_eq!(bridge.control_socket(), Some(bus.control_path()));
+        wakes.wait_for("projected extended metadata", || bridge.agents().len() == 1);
+        assert_eq!(bridge.stream_socket(), Some(bus.stream_path()));
+
+        let projected = &bridge.agents()[0];
+        assert_eq!(projected.name, "worker");
+        assert_eq!(projected.host, "node-1");
+        assert_eq!(projected.status, AgentStatus::Waiting);
+        assert_eq!(projected.namespace, "agents");
+        assert_eq!(projected.session_id, "sess-42");
+        assert_eq!(projected.parent, "lead@node-1");
+        assert_eq!(projected.tool, "Bash");
+        assert_eq!(projected.tool_input, r#"{"command":"cargo test"}"#);
+        assert_eq!(projected.cwd, "/workspace/glyph3d-rs");
+
+        // Legacy JSON without extended fields still deserializes cleanly via #[serde(default)].
+        let legacy: FleetAgent = serde_json::from_str(
+            r#"{"name":"legacy","host":"h1","status":"idle","session":"s1","backend":"agy"}"#,
+        )
+        .expect("legacy json deserializes");
+        assert_eq!(legacy.name, "legacy");
+        assert_eq!(legacy.namespace, "");
+        assert_eq!(legacy.session_id, "");
+        assert_eq!(legacy.cwd, "");
+
+        // Non-blocking OP_SEND dispatch works for local and remote targets; empty/disabled error.
+        assert!(bridge.send_agent_message("", None, "hi").is_err());
+        assert!(bridge.send_agent_message("worker", None, "   ").is_err());
+        assert!(FleetBridge::disabled()
+            .send_agent_message("worker", None, "hi")
+            .is_err());
+
+        bridge
+            .send_agent_message("worker", Some("peer-2"), "ship it")
+            .expect("send_agent_message");
+        bus.wait_requests("OP_SEND request", |reqs| {
+            reqs.iter().any(|r| r.rpc == OP_SEND)
+        });
+        let sends = bus.requests_of(OP_SEND);
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].target, "peer-2");
+        assert_eq!(sends[0].payload["agent"], "worker");
+        assert_eq!(sends[0].payload["message"], "ship it");
+        assert_eq!(sends[0].payload["from"], "user");
+        assert_eq!(sends[0].payload["now"], false);
     }
 }

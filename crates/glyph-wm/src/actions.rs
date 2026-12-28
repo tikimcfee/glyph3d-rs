@@ -92,6 +92,27 @@ pub enum WmAction {
     },
     ToggleFullWidth,
     ToggleTabbed,
+    /// Cycle the focused pane's Z-stack forward (`true`) or backward (`false`), promoting the
+    /// next stacked companion layer to the front and focusing it.
+    CycleZStack {
+        forward: bool,
+    },
+    /// Promote `WindowId` from behind its pane's Z-stack to the front layer and focus it.
+    PromoteZStackLayer(WindowId),
+    /// Reorder the active front layer one step deeper (`forward: true`) or shallower
+    /// (`forward: false`) inside its pane's Z-stack without leaving the slot.
+    SwapZStackLayer {
+        forward: bool,
+    },
+    /// Toggle popping a companion layer out side-by-side into its own column (remembering its
+    /// `z_stack_home`) or tucking a popped-out companion pane cleanly back into its home Z-stack.
+    ToggleZStackPopOut,
+    /// Attach existing window `layer` into `target`'s pane Z-stack (general primitive supporting
+    /// both re-stacking popped-out companions and stacking arbitrary panes).
+    AttachToZStack {
+        target: WindowId,
+        layer: WindowId,
+    },
     ToggleFullscreen,
     ToggleFloating,
     /// Toggle whether a floating window is parked on its current workspace (`float_pinned = true`)

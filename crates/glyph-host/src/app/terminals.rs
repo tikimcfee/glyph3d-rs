@@ -3,6 +3,7 @@
 //! Machine -> Group -> Terminal tree (`dock_tree`), two-step kill/stop (`kill`), async 3D repo
 //! loading (`repo`), and pure badge / palette-jump / CWD helpers.
 
+pub(super) mod agent_chat;
 mod dock_tree;
 mod fleet_modal;
 mod kill;

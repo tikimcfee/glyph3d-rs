@@ -126,6 +126,11 @@ pub struct Window {
     pub local_rect: Rect2D,
     /// The last configure sent, so a relayout only configures what changed.
     pub configured: Option<WindowConfigure>,
+    /// 0-based depth inside its pane's Z-stack (`0` = front layer or unstacked, `1..` = back layer).
+    pub z_stack_depth: u16,
+    /// Original anchor window when this window is a companion layer or was popped out side-by-side
+    /// via `ToggleZStackPopOut`, allowing one-key re-stacking back behind its parent pane.
+    pub z_stack_home: Option<WindowId>,
 }
 
 impl Window {
@@ -158,6 +163,8 @@ impl Window {
             visible: true,
             local_rect: Rect2D::ZERO,
             configured: None,
+            z_stack_depth: 0,
+            z_stack_home: None,
         }
     }
 }

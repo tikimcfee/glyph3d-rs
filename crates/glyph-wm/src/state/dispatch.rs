@@ -127,6 +127,11 @@ impl WmState {
             WmAction::ToggleTabbed => {
                 self.with_focused_layout(|ws, _| ws.layout.toggle_tabbed());
             }
+            WmAction::CycleZStack { forward } => self.cycle_z_stack(forward),
+            WmAction::PromoteZStackLayer(id) => self.promote_z_stack_layer(id),
+            WmAction::SwapZStackLayer { forward } => self.swap_z_stack_layer(forward),
+            WmAction::ToggleZStackPopOut => self.toggle_z_stack_pop_out(),
+            WmAction::AttachToZStack { target, layer } => self.attach_to_z_stack(target, layer),
             WmAction::ToggleFullscreen => self.toggle_fullscreen(),
             WmAction::ToggleFloating => {
                 let Some(id) = self.seat.keyboard_focus else {
@@ -289,6 +294,7 @@ impl WmState {
     }
 
     fn set_projection(&mut self, p: CameraProjection) {
+        let changed = self.projection != p;
         self.projection = p;
         let out_ids: Vec<OutputId> = self.outputs.keys().copied().collect();
         let mut reconciled = Vec::new();
@@ -302,13 +308,270 @@ impl WmState {
                 output,
                 projection: p,
             });
-            if !reconciled.contains(&output) {
-                self.effects.push(WmEffect::Damage { output });
+        }
+        if !reconciled.is_empty() {
+            for out_id in reconciled {
+                self.after_output_change(out_id);
             }
+        } else if changed {
+            self.relayout_all();
+        } else if let Some(output) = self.seat.active_output {
+            self.effects.push(WmEffect::Damage { output });
         }
-        for out_id in reconciled {
-            self.after_output_change(out_id);
+    }
+
+    fn cycle_z_stack(&mut self, forward: bool) {
+        let Some(focused) = self
+            .seat
+            .keyboard_focus
+            .filter(|&f| !self.is_floating_window(f))
+        else {
+            return;
+        };
+        let Some(ws_id) = self.workspace_of(focused) else {
+            return;
+        };
+        let new_front = self.workspaces.get_mut(&ws_id).and_then(|ws| {
+            ws.layout.focus_window(focused);
+            let next = ws.layout.cycle_z_stack(forward)?;
+            if let Some(restore) = ws.full_width_restore.as_mut() {
+                if ws.layout.is_window_full_width(next) {
+                    restore.window = next;
+                } else {
+                    ws.full_width_restore = None;
+                }
+            }
+            Some(next)
+        });
+        let Some(new_front) = new_front else {
+            return;
+        };
+        let focus_fx = self.update_focus_state(Some(new_front));
+        self.after_change(ws_id, true);
+        self.push_effect_opt(focus_fx);
+    }
+
+    fn promote_z_stack_layer(&mut self, id: WindowId) {
+        if self.is_floating_window(id) {
+            return;
         }
+        let Some(ws_id) = self.workspace_of(id) else {
+            return;
+        };
+        let promoted = self.workspaces.get_mut(&ws_id).is_some_and(|ws| {
+            let ok = ws.layout.promote_z_stack_layer(id);
+            if ok && ws.full_width_restore.is_some_and(|r| r.window != id) {
+                if ws.layout.is_window_full_width(id) {
+                    if let Some(r) = ws.full_width_restore.as_mut() {
+                        r.window = id;
+                    }
+                } else {
+                    ws.full_width_restore = None;
+                }
+            }
+            ok
+        });
+        if !promoted {
+            return;
+        }
+        let is_active = self.is_active_workspace(ws_id);
+        if is_active {
+            self.snapshot_outgoing_output_focus();
+        }
+        let focus_fx = if is_active {
+            self.update_focus_state(Some(id))
+        } else {
+            None
+        };
+        self.after_change(ws_id, true);
+        self.push_effect_opt(focus_fx);
+        if is_active {
+            self.snapshot_outgoing_output_focus();
+        }
+    }
+
+    fn swap_z_stack_layer(&mut self, forward: bool) {
+        let Some(focused) = self
+            .seat
+            .keyboard_focus
+            .filter(|&f| !self.is_floating_window(f))
+        else {
+            return;
+        };
+        let Some(ws_id) = self.workspace_of(focused) else {
+            return;
+        };
+        let new_front = self.workspaces.get_mut(&ws_id).and_then(|ws| {
+            ws.layout.focus_window(focused);
+            if !ws.layout.swap_z_stack_layer(forward) {
+                return None;
+            }
+            let next = ws.layout.active_window()?;
+            if let Some(restore) = ws.full_width_restore.as_mut() {
+                if ws.layout.is_window_full_width(next) {
+                    restore.window = next;
+                } else {
+                    ws.full_width_restore = None;
+                }
+            }
+            Some(next)
+        });
+        let Some(new_front) = new_front else {
+            return;
+        };
+        let focus_fx = self.update_focus_state(Some(new_front));
+        self.after_change(ws_id, true);
+        self.push_effect_opt(focus_fx);
+    }
+
+    fn toggle_z_stack_pop_out(&mut self) {
+        let Some(focused) = self
+            .seat
+            .keyboard_focus
+            .filter(|&f| !self.is_floating_window(f))
+        else {
+            return;
+        };
+        let Some(ws_id) = self.workspace_of(focused) else {
+            return;
+        };
+        let Some(output) = self.output_of(ws_id) else {
+            return;
+        };
+        let input = self.layout_input(output);
+        let siblings = self.z_stack_siblings(focused);
+
+        // Case 1: Re-stack a popped-out companion back into its home pane's Z-stack.
+        let home_target = self
+            .windows
+            .get(&focused)
+            .and_then(|w| w.z_stack_home)
+            .filter(|&home| {
+                home != focused
+                    && siblings.len() == 1
+                    && self.windows.contains_key(&home)
+                    && !self.is_floating_window(home)
+                    && self.workspace_of(home) == Some(ws_id)
+                    && !self.z_stack_siblings(home).contains(&focused)
+            });
+        if let Some(home) = home_target {
+            if self
+                .workspaces
+                .get(&ws_id)
+                .is_some_and(|ws| ws.fullscreen_window == Some(focused))
+            {
+                self.exit_fullscreen(ws_id);
+            }
+            let attached = self.workspaces.get_mut(&ws_id).is_some_and(|ws| {
+                if !ws.layout.attach_to_z_stack(home, focused, false) {
+                    return false;
+                }
+                ws.layout.reflow_to_fill(input);
+                ws.layout.focus_window(home);
+                ws.full_width_restore = None;
+                true
+            });
+            if attached {
+                let focus_fx = self.update_focus_state(Some(home));
+                self.after_change(ws_id, true);
+                self.push_effect_opt(focus_fx);
+            }
+            return;
+        }
+
+        // Case 2: Pop a layer out of a multi-layer Z-stack into its own column on the right.
+        if siblings.len() < 2 {
+            return;
+        }
+        let front = siblings[0];
+        let back = &siblings[1..];
+        let front_home = self.windows.get(&front).and_then(|w| w.z_stack_home);
+        let (pop_layer, anchor) = if let Some(home) = front_home.filter(|h| back.contains(h)) {
+            (front, home)
+        } else {
+            (back[0], front)
+        };
+        if self
+            .workspaces
+            .get(&ws_id)
+            .is_some_and(|ws| ws.fullscreen_window == Some(front))
+        {
+            self.exit_fullscreen(ws_id);
+        }
+        let popped = self.workspaces.get_mut(&ws_id).is_some_and(|ws| {
+            let vo = ws.target_view_offset;
+            if !ws.layout.pop_out_z_stack(pop_layer, input, vo) {
+                return false;
+            }
+            ws.full_width_restore = None;
+            true
+        });
+        if !popped {
+            return;
+        }
+        if let Some(win) = self.windows.get_mut(&pop_layer) {
+            win.z_stack_home = Some(anchor);
+        }
+        let focus_fx = self.update_focus_state(Some(pop_layer));
+        self.after_change(ws_id, true);
+        self.push_effect_opt(focus_fx);
+    }
+
+    fn attach_to_z_stack(&mut self, target: WindowId, layer: WindowId) {
+        if target == layer || self.is_floating_window(target) || self.is_floating_window(layer) {
+            return;
+        }
+        let Some(ws_id) = self.workspace_of(target) else {
+            return;
+        };
+        if self.workspace_of(layer) != Some(ws_id) {
+            return;
+        }
+        let Some(output) = self.output_of(ws_id) else {
+            return;
+        };
+        let input = self.layout_input(output);
+        let attached = self.workspaces.get_mut(&ws_id).is_some_and(|ws| {
+            if !ws.layout.attach_to_z_stack(target, layer, false) {
+                return false;
+            }
+            ws.layout.reflow_to_fill(input);
+            ws.full_width_restore = None;
+            true
+        });
+        if !attached {
+            return;
+        }
+        if self
+            .workspaces
+            .get(&ws_id)
+            .is_some_and(|ws| ws.fullscreen_window == Some(layer))
+        {
+            self.exit_fullscreen_inner(ws_id, false);
+        }
+        if let Some(win) = self.windows.get_mut(&layer) {
+            win.z_stack_home = Some(target);
+        }
+        let focus_fx = if self.seat.keyboard_focus == Some(layer) {
+            let next = self
+                .workspaces
+                .get_mut(&ws_id)
+                .and_then(|ws| {
+                    let front = ws.layout.z_stack_front_of(target)?;
+                    ws.layout.focus_window(front);
+                    Some(front)
+                })
+                .or_else(|| {
+                    self.workspaces
+                        .get(&ws_id)
+                        .and_then(Workspace::focus_target)
+                });
+            self.update_focus_state(next)
+        } else {
+            None
+        };
+        self.after_change(ws_id, true);
+        self.push_effect_opt(focus_fx);
     }
 
     /// Run `edit` on the focused workspace's layout; when it changed anything, focus follows the
@@ -603,7 +866,11 @@ impl WmState {
 
         let mut panes: Vec<Candidate> = Vec::new();
         for wid in ws.layout.windows() {
-            let Some(win) = self.windows.get(&wid).filter(|w| w.visible) else {
+            let Some(win) = self
+                .windows
+                .get(&wid)
+                .filter(|w| w.visible && w.z_stack_depth == 0)
+            else {
                 continue;
             };
             let rect = if presented == Some(wid) {

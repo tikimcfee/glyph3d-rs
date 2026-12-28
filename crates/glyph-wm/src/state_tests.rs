@@ -4712,3 +4712,264 @@ fn unfloating_settles_into_column_slot_by_horizontal_center_and_resets_pin() {
     assert_eq!(s.workspaces[&w0].layout.windows(), vec![a, b, flt]);
     assert_eq!(save_strip_columns(&s, w0).len(), 3);
 }
+
+#[test]
+fn z_stack_open_cycle_promote_swap_pop_out_round_trip_and_attach() {
+    let (mut s, o, w0) = wm();
+    let term = open(&mut s, 10);
+    assert_eq!(s.focused_window(), Some(term));
+
+    // open_window_in_z_stack(promote = false) keeps focus on root and records z_stack_home.
+    let chat = s
+        .open_window_in_z_stack(term, WindowSpec::new(SurfaceId(11), "chat", "chat"), false)
+        .expect("open chat behind term");
+    assert_eq!(s.focused_window(), Some(term));
+    assert_eq!(s.windows[&chat].z_stack_home, Some(term));
+    assert_eq!(s.z_stack_siblings(term), vec![term, chat]);
+    assert_eq!(s.z_stack_depth_of(term), 0);
+    assert_eq!(s.z_stack_depth_of(chat), 1);
+    assert!(s.is_z_stack_front(term));
+    assert!(!s.is_z_stack_front(chat));
+
+    // open_window_in_z_stack(promote = true) promotes & focuses the new layer.
+    let notes = s
+        .open_window_in_z_stack(term, WindowSpec::new(SurfaceId(12), "notes", "notes"), true)
+        .expect("open notes promoted");
+    assert_eq!(s.focused_window(), Some(notes));
+    assert_eq!(s.windows[&notes].z_stack_home, Some(term));
+    assert_eq!(s.z_stack_siblings(term), vec![notes, term, chat]);
+    assert_eq!(s.z_stack_depth_of(notes), 0);
+    assert_eq!(s.z_stack_depth_of(term), 1);
+    assert_eq!(s.z_stack_depth_of(chat), 2);
+
+    // CycleZStack forward / backward rotate layers and update focus.
+    s.dispatch(WmAction::CycleZStack { forward: true });
+    assert_eq!(s.focused_window(), Some(term));
+    assert_eq!(s.z_stack_siblings(term), vec![term, chat, notes]);
+    s.dispatch(WmAction::CycleZStack { forward: false });
+    assert_eq!(s.focused_window(), Some(notes));
+    assert_eq!(s.z_stack_siblings(term), vec![notes, term, chat]);
+
+    // PromoteZStackLayer brings chat directly to front and focuses it.
+    s.dispatch(WmAction::PromoteZStackLayer(chat));
+    assert_eq!(s.focused_window(), Some(chat));
+    assert_eq!(s.z_stack_siblings(term), vec![chat, notes, term]);
+
+    // SwapZStackLayer reorders [chat, notes, term] -> [notes, chat, term] and focuses notes.
+    s.dispatch(WmAction::SwapZStackLayer { forward: true });
+    assert_eq!(s.focused_window(), Some(notes));
+    assert_eq!(s.z_stack_siblings(term), vec![notes, chat, term]);
+
+    // Close notes so we test clean 2-layer ToggleZStackPopOut round-trips [term, chat].
+    s.dispatch(WmAction::CloseWindow(notes));
+    assert_eq!(s.focused_window(), Some(chat));
+    assert_eq!(s.z_stack_siblings(term), vec![chat, term]);
+
+    // Case A: companion (chat, z_stack_home = Some(term)) is IN FRONT -> pops chat out to the
+    // right keeping term anchored on the left, focused on chat!
+    s.dispatch(WmAction::ToggleZStackPopOut);
+    assert_eq!(s.focused_window(), Some(chat));
+    assert_eq!(save_strip_columns(&s, w0).len(), 2);
+    assert_eq!(s.workspaces[&w0].layout.windows(), vec![term, chat]);
+    assert!(s.windows[&term].local_rect.x < s.windows[&chat].local_rect.x);
+    assert_eq!(s.windows[&chat].z_stack_home, Some(term));
+    assert_eq!(s.z_stack_depth_of(chat), 0);
+
+    // Second ToggleZStackPopOut while focused on popped-out chat tucks chat back behind term
+    // and focuses term (restoring 100% column width)!
+    s.dispatch(WmAction::ToggleZStackPopOut);
+    assert_eq!(s.focused_window(), Some(term));
+    assert_eq!(save_strip_columns(&s, w0).len(), 1);
+    assert_eq!(s.z_stack_siblings(term), vec![term, chat]);
+    close(
+        s.windows[&term].bounds.width,
+        s.working_area(o).width - 2.0 * s.pad,
+    );
+
+    // Case B: root (term) is IN FRONT -> pops back[0] (chat) out to the right, sets z_stack_home,
+    // focuses chat; pressing ToggleZStackPopOut again tucks it right back in!
+    s.dispatch(WmAction::ToggleZStackPopOut);
+    assert_eq!(s.focused_window(), Some(chat));
+    assert_eq!(save_strip_columns(&s, w0).len(), 2);
+    assert_eq!(s.workspaces[&w0].layout.windows(), vec![term, chat]);
+    assert_eq!(s.windows[&chat].z_stack_home, Some(term));
+    s.dispatch(WmAction::ToggleZStackPopOut);
+    assert_eq!(s.focused_window(), Some(term));
+    assert_eq!(save_strip_columns(&s, w0).len(), 1);
+    assert_eq!(s.z_stack_siblings(term), vec![term, chat]);
+
+    // AttachToZStack: attach an independent column pane into term's stack.
+    let extra = open(&mut s, 13);
+    assert_eq!(s.focused_window(), Some(extra));
+    assert_eq!(save_strip_columns(&s, w0).len(), 2);
+    s.dispatch(WmAction::AttachToZStack {
+        target: term,
+        layer: extra,
+    });
+    assert_eq!(save_strip_columns(&s, w0).len(), 1);
+    assert_eq!(s.z_stack_siblings(term), vec![term, chat, extra]);
+    assert_eq!(s.windows[&extra].z_stack_home, Some(term));
+    // Focus moved off hidden back layer `extra` onto front layer `term`.
+    assert_eq!(s.focused_window(), Some(term));
+
+    // PromoteZStackLayer on an inactive workspace promotes without stealing focus from active ws.
+    let w1 = s.create_workspace(o, "two").unwrap();
+    assert!(s.switch_workspace(w1));
+    let other = open(&mut s, 14);
+    assert_eq!(s.focused_window(), Some(other));
+    s.dispatch(WmAction::PromoteZStackLayer(chat));
+    assert_eq!(s.z_stack_front_of(term), Some(chat));
+    assert_eq!(s.focused_window(), Some(other));
+}
+
+#[test]
+fn z_stack_projection_switch_fans_out_compresses_and_3d_raycast_promotes_back_layer() {
+    let (mut s, o, _w0) = wm();
+    let term = open(&mut s, 10);
+    let chat = s
+        .open_window_in_z_stack(term, WindowSpec::new(SurfaceId(11), "chat", "chat"), false)
+        .unwrap();
+    let logs = s
+        .open_window_in_z_stack(term, WindowSpec::new(SurfaceId(12), "logs", "logs"), false)
+        .unwrap();
+
+    // Flat (Ortho): back layers hidden at origin.z with non-zero z_stack_depth.
+    assert_eq!(s.projection, CameraProjection::Ortho);
+    assert!(s.windows[&term].visible);
+    assert!(!s.windows[&chat].visible);
+    assert!(!s.windows[&logs].visible);
+    assert_eq!(s.windows[&term].z_stack_depth, 0);
+    assert_eq!(s.windows[&chat].z_stack_depth, 1);
+    assert_eq!(s.windows[&logs].z_stack_depth, 2);
+    close(s.windows[&chat].pose.translation.z, 0.0);
+    close(s.windows[&logs].pose.translation.z, 0.0);
+
+    // Switching to Perspective immediately relayouts & fans back layers out at -k * z_stack_step!
+    s.dispatch(WmAction::SetProjection(CameraProjection::Perspective));
+    let step = s.z_stack_step;
+    assert!(s.windows[&term].visible);
+    assert!(s.windows[&chat].visible);
+    assert!(s.windows[&logs].visible);
+    close(s.windows[&term].pose.translation.z, 0.0);
+    close(s.windows[&chat].pose.translation.z, -step);
+    close(s.windows[&logs].pose.translation.z, -2.0 * step);
+
+    // Straight-on ray through pane center hits front layer `term`.
+    let w_pose = s.windows[&term].pose.translation;
+    let w_bounds = s.windows[&term].bounds;
+    let center_ray = Ray3D::new(
+        w_pose + Vec3::new(w_bounds.width * 0.5, -w_bounds.height * 0.5, 200.0),
+        Vec3::NEG_Z,
+    );
+    assert_eq!(
+        s.hit_test_ray(o, center_ray).target,
+        HitTarget::Window(term)
+    );
+
+    // Oblique 3D ray that passes outside `term`'s right edge at z=0 but intersects `chat` at z=-step!
+    let target_on_chat =
+        s.windows[&chat].pose.translation + Vec3::new(w_bounds.width - 10.0, -100.0, 0.0);
+    let ray_origin = Vec3::new(w_pose.x + w_bounds.width + 40.0, target_on_chat.y, 100.0);
+    let oblique_ray = Ray3D::new(ray_origin, (target_on_chat - ray_origin).normalize());
+    let hit = s.hit_test_ray(o, oblique_ray);
+    assert_eq!(hit.target, HitTarget::Window(chat));
+
+    // Clicking the raycast-hit back layer via FocusWindow promotes it to front!
+    s.dispatch(WmAction::FocusWindow(chat));
+    assert_eq!(s.focused_window(), Some(chat));
+    assert_eq!(s.z_stack_siblings(chat), vec![chat, term, logs]);
+    assert_eq!(s.windows[&chat].z_stack_depth, 0);
+    assert_eq!(s.windows[&term].z_stack_depth, 1);
+    assert_eq!(s.windows[&logs].z_stack_depth, 2);
+    close(s.windows[&chat].pose.translation.z, 0.0);
+    close(s.windows[&term].pose.translation.z, -step);
+    close(s.windows[&logs].pose.translation.z, -2.0 * step);
+
+    // Switching back to Ortho immediately re-compresses back layers to hidden at z = 0.
+    s.dispatch(WmAction::SetProjection(CameraProjection::Ortho));
+    assert!(s.windows[&chat].visible);
+    assert!(!s.windows[&term].visible);
+    assert!(!s.windows[&logs].visible);
+    close(s.windows[&term].pose.translation.z, 0.0);
+    close(s.windows[&logs].pose.translation.z, 0.0);
+}
+
+#[test]
+fn z_stack_move_dir_close_float_and_focus_dir_geometric_invariants() {
+    let (mut s, o, w0) = wm();
+    let a = open(&mut s, 10);
+    let a_chat = s
+        .open_window_in_z_stack(a, WindowSpec::new(SurfaceId(11), "a_chat", "chat"), false)
+        .unwrap();
+    let b = open(&mut s, 12);
+
+    // MoveDir within workspace moves the ENTIRE Z-stack slot [a, a_chat] together!
+    s.dispatch(WmAction::FocusWindow(a));
+    s.dispatch(WmAction::MoveDir(Direction::Right));
+    assert_eq!(s.workspaces[&w0].layout.windows(), vec![b, a, a_chat]);
+    assert_eq!(s.z_stack_siblings(a), vec![a, a_chat]);
+
+    // MoveDir across workspaces moves [a, a_chat] together as one slot!
+    let w1 = s.create_workspace(o, "ws2").unwrap();
+    s.dispatch(WmAction::MoveDir(Direction::Down));
+    assert_eq!(s.active_workspace(), Some(w1));
+    assert_eq!(s.window_workspace.get(&a), Some(&w1));
+    assert_eq!(s.window_workspace.get(&a_chat), Some(&w1));
+    assert_eq!(s.z_stack_siblings(a), vec![a, a_chat]);
+
+    // Switch back to w1, add a sibling column c, then verify CloseWindow on front promotes back[0]
+    // without destroying the column and clears z_stack_home!
+    let c = open(&mut s, 13);
+    s.dispatch(WmAction::FocusWindow(a));
+    let a_width_before = s.windows[&a].bounds.width;
+    let c_width_before = s.windows[&c].bounds.width;
+    // Also pop out a second companion d whose z_stack_home == Some(a) to verify dangling cleanup.
+    let d = s
+        .open_window_in_z_stack(a, WindowSpec::new(SurfaceId(14), "d", "chat"), false)
+        .unwrap();
+    assert_eq!(s.windows[&d].z_stack_home, Some(a));
+    assert_eq!(s.windows[&a_chat].z_stack_home, Some(a));
+
+    s.dispatch(WmAction::CloseWindow(a));
+    assert_eq!(s.focused_window(), Some(a_chat));
+    assert_eq!(save_strip_columns(&s, w1).len(), 2);
+    assert_eq!(s.z_stack_siblings(a_chat), vec![a_chat, d]);
+    close(s.windows[&a_chat].bounds.width, a_width_before);
+    close(s.windows[&c].bounds.width, c_width_before);
+    assert_eq!(s.windows[&a_chat].z_stack_home, None);
+    assert_eq!(s.windows[&d].z_stack_home, None);
+
+    // ToggleFloating pops ONLY the focused layer out (leaving `d` in the tiled slot!) and clears depth.
+    s.dispatch(WmAction::ToggleFloating);
+    assert!(s.is_floating_window(a_chat));
+    assert_eq!(s.windows[&a_chat].z_stack_depth, 0);
+    assert_eq!(s.workspaces[&w1].layout.windows(), vec![d, c]);
+    assert_eq!(s.z_stack_depth_of(d), 0);
+
+    // focus_dir_geometric in 3D mode with a visible float skips back layers (z_stack_depth > 0)!
+    let d_back = s
+        .open_window_in_z_stack(d, WindowSpec::new(SurfaceId(15), "d_back", "chat"), false)
+        .unwrap();
+    s.dispatch(WmAction::SetProjection(CameraProjection::Perspective));
+    assert!(s.windows[&d_back].visible);
+    assert_eq!(s.windows[&d_back].z_stack_depth, 1);
+
+    // Center the float over `d` and verify concentric & directional FocusDir never dip into `d_back`!
+    let d_rect = s.windows[&d].local_rect;
+    s.dispatch(WmAction::ResizeFloating {
+        window: a_chat,
+        x: d_rect.x + 20.0,
+        y: d_rect.y + 20.0,
+        width: (d_rect.width - 40.0).max(200.0),
+        height: (d_rect.height - 40.0).max(200.0),
+    });
+    s.dispatch(WmAction::FocusWindow(d));
+    s.dispatch(WmAction::FocusDir(Direction::Right));
+    assert_ne!(s.focused_window(), Some(d_back));
+    s.dispatch(WmAction::FocusDir(Direction::Left));
+    assert_ne!(s.focused_window(), Some(d_back));
+    s.dispatch(WmAction::FocusWindow(a_chat));
+    s.dispatch(WmAction::FocusDir(Direction::Left));
+    assert_eq!(s.focused_window(), Some(d));
+    assert_ne!(s.focused_window(), Some(d_back));
+}

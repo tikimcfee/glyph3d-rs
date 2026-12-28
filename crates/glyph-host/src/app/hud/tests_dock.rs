@@ -731,6 +731,7 @@ fn dock_tree_populates_structured_agent_metadata_for_cards_and_quiet_rows() {
             backend: "claude".to_owned(),
             status: AgentStatus::Processing,
             session: "agent-atlas".to_owned(),
+            ..FleetAgent::default()
         }],
     );
 

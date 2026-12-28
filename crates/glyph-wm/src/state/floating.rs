@@ -113,6 +113,7 @@ impl WmState {
             let titlebar_height = self.titlebar_height;
             if let Some(win) = self.windows.get_mut(&id) {
                 win.flags.floating = true;
+                win.z_stack_depth = 0;
                 if win.floating_rect.is_none() {
                     let (w, h) = Self::fit_floating_size(
                         win.constraints,

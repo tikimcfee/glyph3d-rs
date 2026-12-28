@@ -290,6 +290,8 @@ impl WmState {
             gap: self.gap,
             pad: self.pad,
             centering: self.centering,
+            z_stack_step: (self.projection == CameraProjection::Perspective)
+                .then_some(self.z_stack_step.max(1.0)),
         }
     }
 

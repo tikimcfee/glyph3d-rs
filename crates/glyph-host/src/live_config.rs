@@ -433,6 +433,16 @@ impl Default for ViewerConfig {
     }
 }
 
+/// Live-patchable fleet & companion-layer preferences (`fleet.*`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FleetConfig {
+    /// Automatically mount a live Agent Chat Z-stack layer behind fleet-matched agent terminals
+    /// (`false` = lazy on-demand via `CHAT` chip or `Mod+Z`).
+    #[serde(default)]
+    pub auto_attach_chat: bool,
+}
+
 /// Complete authoritative live-patchable Stage configuration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -445,6 +455,7 @@ pub struct StageLiveConfig {
     pub anim: AnimConfig,
     pub compose: ComposeConfig,
     pub dock: DockConfig,
+    pub fleet: FleetConfig,
     pub palette: PaletteConfig,
     pub links: LinksConfig,
     pub terminal: TerminalConfig,
@@ -462,6 +473,7 @@ impl Default for StageLiveConfig {
             anim: AnimConfig::default(),
             compose: ComposeConfig::default(),
             dock: DockConfig::default(),
+            fleet: FleetConfig::default(),
             palette: PaletteConfig::default(),
             links: LinksConfig::default(),
             terminal: TerminalConfig::default(),

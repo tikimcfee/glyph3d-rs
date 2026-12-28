@@ -31,6 +31,9 @@ pub struct PointerMotionResult {
 pub struct PointerButtonResult {
     pub focus_window: Option<WindowId>,
     pub wm_action: Option<WmAction>,
+    /// Host-handled titlebar hit box (e.g. `zchat:<id>`, `zpop:<id>`, `zrestack:<id>`) that did
+    /// not map directly to a single [`WmAction`].
+    pub titlebar_hit_id: Option<(WindowId, String)>,
     pub surface_events: Vec<(SurfaceId, SurfaceInput)>,
 }
 
@@ -229,6 +232,7 @@ impl PointerRouter {
                     return PointerButtonResult {
                         focus_window: None,
                         wm_action: None,
+                        titlebar_hit_id: None,
                         surface_events,
                     };
                 }
@@ -254,11 +258,13 @@ impl PointerRouter {
                 PointerButtonResult {
                     focus_window: None,
                     wm_action,
+                    titlebar_hit_id: None,
                     surface_events,
                 }
             }
             Some(HoverOwner::WindowTitleBar(win_id)) => {
                 let mut wm_action = None;
+                let mut titlebar_hit_id = None;
                 let mut focus_window = None;
                 if pressed && button == MouseButton::Left {
                     if let Some(local) = local_opt {
@@ -267,15 +273,23 @@ impl PointerRouter {
                             .and_then(|dl| dl.borrow().hit_test(local.x, local.y))
                         {
                             wm_action = parse_hud_hit_action(hit_id);
+                            if wm_action.is_none()
+                                && (hit_id.starts_with(glyph_ui::TITLEBAR_ZCHAT_HIT_PREFIX)
+                                    || hit_id.starts_with(glyph_ui::TITLEBAR_ZPOP_HIT_PREFIX)
+                                    || hit_id.starts_with(glyph_ui::TITLEBAR_ZRESTACK_HIT_PREFIX))
+                            {
+                                titlebar_hit_id = Some((win_id, hit_id.to_owned()));
+                            }
                         }
                     }
-                    if wm_action.is_none() {
+                    if wm_action.is_none() && titlebar_hit_id.is_none() {
                         focus_window = Some(win_id);
                     }
                 }
                 PointerButtonResult {
                     focus_window,
                     wm_action,
+                    titlebar_hit_id,
                     surface_events,
                 }
             }
@@ -298,12 +312,14 @@ impl PointerRouter {
                 PointerButtonResult {
                     focus_window: pressed.then_some(win_id),
                     wm_action: None,
+                    titlebar_hit_id: None,
                     surface_events,
                 }
             }
             None => PointerButtonResult {
                 focus_window: None,
                 wm_action: None,
+                titlebar_hit_id: None,
                 surface_events,
             },
         }

@@ -61,13 +61,7 @@ impl StripLayout {
         }
         let col = &mut self.columns[column];
         let at = at.unwrap_or(col.panes.len()).min(col.panes.len());
-        col.panes.insert(
-            at,
-            Pane {
-                id,
-                height: PaneHeight::Auto(1.0),
-            },
-        );
+        col.panes.insert(at, Pane::new(id, PaneHeight::Auto(1.0)));
         if activate {
             col.active = at;
             self.set_active(column);
@@ -78,14 +72,27 @@ impl StripLayout {
 
     /// Take `id` out; a column left empty goes. Whether it was here.
     ///
-    /// The column's next pane becomes active (the previous one when it was the last). An active
-    /// column that goes gives way to the column it was opened from, else to the one now at its
-    /// index (its right neighbour), else to its left neighbour.
+    /// When `id` belongs to a multi-layer pane Z-stack, removing a back layer leaves the pane and
+    /// column intact, and removing the front layer promotes `back[0]` to `pane.id` in place. Only
+    /// when `pane.back` is empty is the pane (and an emptied column) removed.
+    ///
+    /// When a pane is removed, the column's next pane becomes active (the previous one when it was
+    /// the last). An active column that goes gives way to the column it was opened from, else to
+    /// the one now at its index (its right neighbour), else to its left neighbour.
     pub fn remove(&mut self, id: WindowId) -> bool {
-        let Some((c, p)) = self.find(id) else {
+        let Some((c, p, depth)) = self.find_depth(id) else {
             return false;
         };
         let col = &mut self.columns[c];
+        let pane = &mut col.panes[p];
+        if depth > 0 {
+            pane.back.remove(depth - 1);
+            return true;
+        }
+        if !pane.back.is_empty() {
+            pane.id = pane.back.remove(0);
+            return true;
+        }
         col.panes.remove(p);
         if !col.panes.is_empty() {
             if p < col.active || col.active >= col.panes.len() {
@@ -223,7 +230,7 @@ impl StripLayout {
             Side::Left => c,
             Side::Right => c + 1,
         };
-        let mut added = Column::of(pane.id, new_width);
+        let mut added = Column::from_pane(pane, new_width);
         added.preset = new_preset;
         self.columns.insert(at, added);
         self.active = at;
@@ -326,7 +333,7 @@ impl StripLayout {
             rem.full_width = false;
             rem.preset = preset;
             rem.split_group = None;
-            let mut added = Column::of(pane.id, half_w);
+            let mut added = Column::from_pane(pane, half_w);
             added.preset = preset;
             self.columns.insert(at, added);
         } else {
@@ -335,7 +342,7 @@ impl StripLayout {
             if share(work, input.gap, eq_prop) >= MIN_SPLIT_COL_PX {
                 let preset = self.match_width_preset(eq_prop);
                 let eq_w = ColumnWidth::Proportion(eq_prop);
-                let mut added = Column::of(pane.id, eq_w);
+                let mut added = Column::from_pane(pane, eq_w);
                 added.preset = preset;
                 self.columns.insert(at, added);
                 for col in &mut self.columns {
@@ -346,7 +353,7 @@ impl StripLayout {
                 }
             } else {
                 let floor_w = ColumnWidth::Fixed(MIN_SPLIT_COL_PX.min(work));
-                self.columns.insert(at, Column::of(pane.id, floor_w));
+                self.columns.insert(at, Column::from_pane(pane, floor_w));
             }
         }
         self.active = at;
@@ -404,7 +411,8 @@ impl StripLayout {
         }
         let width = col.width;
         let inserted = c + 1;
-        self.columns.insert(inserted, Column::of(pane.id, width));
+        self.columns
+            .insert(inserted, Column::from_pane(pane, width));
         self.came_from = None;
         if let Some(p) = &mut self.prev_on_removal {
             if inserted <= *p {
@@ -516,13 +524,168 @@ impl StripLayout {
         true
     }
 
-    /// `id` and its column active. Whether it is here.
+    /// `id` and its column active. If `id` is in its pane's Z-stack `back`, promotes `id` to
+    /// `pane.id` (pushing the previous front into `pane.back[0]`). Whether it is here.
     pub fn focus(&mut self, id: WindowId) -> bool {
-        let Some((c, p)) = self.find(id) else {
+        let Some((c, p, depth)) = self.find_depth(id) else {
             return false;
         };
+        if depth > 0 {
+            let pane = &mut self.columns[c].panes[p];
+            let promoted = pane.back.remove(depth - 1);
+            let old_front = std::mem::replace(&mut pane.id, promoted);
+            pane.back.insert(0, old_front);
+        }
         self.set_active(c);
         self.columns[c].active = p;
         true
+    }
+
+    // --- pane Z-stacks ---
+
+    /// Ordered Z-stack layers `[front, ..back]` for the pane containing `id`, or `[id]` if absent.
+    #[must_use]
+    pub fn z_stack_siblings(&self, id: WindowId) -> Vec<WindowId> {
+        let Some((c, p)) = self.find(id) else {
+            return vec![id];
+        };
+        self.columns[c].panes[p].iter_layers().collect()
+    }
+
+    /// Front window of the pane containing `id`, or `None` if `id` is not in this strip.
+    #[must_use]
+    pub fn z_stack_front_of(&self, id: WindowId) -> Option<WindowId> {
+        let (c, p) = self.find(id)?;
+        Some(self.columns[c].panes[p].id)
+    }
+
+    /// Insert a new window `layer` (not already in this strip) into `target`'s pane Z-stack.
+    ///
+    /// When `promote` is `true`, `layer` becomes `pane.id` (previous front pushed into
+    /// `pane.back[0]`) and its column/pane becomes active. Otherwise `layer` is appended to
+    /// `pane.back`, preserving insertion order `[front, layer1, layer2, ...]`.
+    pub fn insert_z_stack_layer(
+        &mut self,
+        target: WindowId,
+        layer: WindowId,
+        promote: bool,
+    ) -> bool {
+        if target == layer || self.find(layer).is_some() {
+            return false;
+        }
+        let Some((c, p)) = self.find(target) else {
+            return false;
+        };
+        let pane = &mut self.columns[c].panes[p];
+        if promote {
+            let old_front = std::mem::replace(&mut pane.id, layer);
+            pane.back.insert(0, old_front);
+            self.set_active(c);
+            self.columns[c].active = p;
+        } else {
+            pane.back.push(layer);
+        }
+        true
+    }
+
+    /// Rotate the active pane's Z-stack `[front, ..back]` forward (`true`: `back[0]` becomes
+    /// front, old front moves to end of `back`) or backward (`false`: `back.last` becomes front,
+    /// old front moves to `back[0]`), returning the new front window when the pane has `>= 2`
+    /// layers.
+    pub fn cycle_z_stack(&mut self, forward: bool) -> Option<WindowId> {
+        let col = self.columns.get_mut(self.active)?;
+        let pane = col.panes.get_mut(col.active)?;
+        if pane.back.is_empty() {
+            return None;
+        }
+        if forward {
+            let next = pane.back.remove(0);
+            let old_front = std::mem::replace(&mut pane.id, next);
+            pane.back.push(old_front);
+        } else {
+            let prev = pane.back.pop()?;
+            let old_front = std::mem::replace(&mut pane.id, prev);
+            pane.back.insert(0, old_front);
+        }
+        Some(pane.id)
+    }
+
+    /// Promote `id` from its pane's `back` stack to front (pushing previous `pane.id` into
+    /// `pane.back[0]`) and focus its column/pane. If `id` is already front, focuses its
+    /// column/pane and returns `true`.
+    pub fn promote_z_stack_layer(&mut self, id: WindowId) -> bool {
+        self.focus(id)
+    }
+
+    /// Reorder the active pane's front layer one step deeper (`forward: true`: swap with
+    /// `back[0]`) or wrap-swap with the deepest layer (`forward: false`: swap with `back.last`).
+    /// Returns `true` when the active pane has at least one back layer.
+    pub fn swap_z_stack_layer(&mut self, forward: bool) -> bool {
+        let Some(col) = self.columns.get_mut(self.active) else {
+            return false;
+        };
+        let Some(pane) = col.panes.get_mut(col.active) else {
+            return false;
+        };
+        let Some(partner) = (if forward {
+            pane.back.first_mut()
+        } else {
+            pane.back.last_mut()
+        }) else {
+            return false;
+        };
+        std::mem::swap(&mut pane.id, partner);
+        true
+    }
+
+    /// Pop `layer` out of its pane's Z-stack (requiring `>= 2` layers so at least one remains in
+    /// the slot) and insert it as a new column immediately right of that pane's column, fitting
+    /// both nicely in view and activating `layer`.
+    pub fn pop_out_z_stack(
+        &mut self,
+        layer: WindowId,
+        input: LayoutInput,
+        view_offset: f32,
+    ) -> bool {
+        let Some((c, p, depth)) = self.find_depth(layer) else {
+            return false;
+        };
+        if self.columns[c].panes[p].back.is_empty() {
+            return false;
+        }
+        let pane = &mut self.columns[c].panes[p];
+        if depth == 0 {
+            pane.id = pane.back.remove(0);
+        } else {
+            pane.back.remove(depth - 1);
+        }
+        self.insert_column_into_viewport(layer, Some(c), Some(c + 1), input, view_offset, true);
+        true
+    }
+
+    /// Move an existing window `layer` from another pane into `target`'s pane Z-stack.
+    ///
+    /// Returns `false` if `target == layer`, either window is missing, both are already in the
+    /// same pane, or `layer` is the front of a pane with its own non-empty `back` stack.
+    pub fn attach_to_z_stack(&mut self, target: WindowId, layer: WindowId, promote: bool) -> bool {
+        if target == layer {
+            return false;
+        }
+        let Some((tc, tp)) = self.find(target) else {
+            return false;
+        };
+        let Some((lc, lp, l_depth)) = self.find_depth(layer) else {
+            return false;
+        };
+        if (tc, tp) == (lc, lp) {
+            return false;
+        }
+        if l_depth == 0 && !self.columns[lc].panes[lp].back.is_empty() {
+            return false;
+        }
+        if !self.remove(layer) {
+            return false;
+        }
+        self.insert_z_stack_layer(target, layer, promote)
     }
 }

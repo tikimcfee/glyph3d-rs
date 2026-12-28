@@ -62,6 +62,7 @@ pub(crate) struct ClosingGhostSnapshot {
     pub opacity: f32,
     pub title_bar: Arc<UiDrawList>,
     pub screen: Option<(Arc<Screen>, (f32, f32))>,
+    pub ui_draw_list: Option<Arc<UiDrawList>>,
     pub label: String,
 }
 
@@ -81,6 +82,7 @@ pub(crate) struct ClosingGhostDraw {
     pub opacity: f32,
     pub title_bar: Arc<UiDrawList>,
     pub screen: Option<(Arc<Screen>, (f32, f32))>,
+    pub ui_draw_list: Option<Arc<UiDrawList>>,
     pub label: String,
 }
 
@@ -101,6 +103,7 @@ struct ClosingPaneGhost {
     duration: f32,
     title_bar: Arc<UiDrawList>,
     screen: Option<(Arc<Screen>, (f32, f32))>,
+    ui_draw_list: Option<Arc<UiDrawList>>,
     label: String,
 }
 
@@ -199,6 +202,7 @@ impl ClosingPaneGhost {
                 .screen
                 .as_ref()
                 .map(|(scr, cell)| (Arc::clone(scr), *cell)),
+            ui_draw_list: self.ui_draw_list.as_ref().map(Arc::clone),
             label: self.label.clone(),
         }
     }
@@ -290,6 +294,7 @@ impl ClosingGhostSet {
             duration: exit_duration(duration_secs),
             title_bar: snap.title_bar,
             screen: snap.screen,
+            ui_draw_list: snap.ui_draw_list,
             label: snap.label,
         };
 
@@ -459,6 +464,7 @@ mod tests {
             opacity: 1.0,
             title_bar: Arc::new(UiDrawList::default()),
             screen: Some((Arc::new(Screen::new(80, 24)), (8.0, 16.0))),
+            ui_draw_list: None,
             label: format!("pane-{}", window_id.0),
         }
     }

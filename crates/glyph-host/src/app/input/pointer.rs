@@ -26,7 +26,7 @@ use crate::providers::HostProvider;
 use crate::settings::SettingsOutcome;
 
 impl StageApp {
-    pub(super) fn on_cursor_moved(
+    pub(in crate::app) fn on_cursor_moved(
         &mut self,
         event_loop: Option<&ActiveEventLoop>,
         output_id: OutputId,
@@ -359,6 +359,22 @@ impl StageApp {
         let over_empty_cue_btn = !over_popup
             && dock_cursor.is_none()
             && self.empty_viewport_cue_hit(output_id, pt).is_some();
+        let over_titlebar_chip = !over_popup
+            && matches!(res.owner, Some(HoverOwner::WindowTitleBar(_)))
+            && res.window_ray_hit.is_some_and(|(wid, local)| {
+                self.window_titlebars
+                    .get(&wid)
+                    .and_then(|dl| dl.hit_test(local.x, local.y))
+                    .is_some_and(|id| {
+                        id.starts_with("close:")
+                            || id.starts_with("tab:")
+                            || id.starts_with("titlebar:pin:")
+                            || id.starts_with(glyph_ui::TITLEBAR_ZLAYER_HIT_PREFIX)
+                            || id.starts_with(glyph_ui::TITLEBAR_ZCHAT_HIT_PREFIX)
+                            || id.starts_with(glyph_ui::TITLEBAR_ZPOP_HIT_PREFIX)
+                            || id.starts_with(glyph_ui::TITLEBAR_ZRESTACK_HIT_PREFIX)
+                    })
+            });
         let mut remote_cursor: Option<(String, crate::media::RemoteCursorShape)> = None;
         let mut remote_cursor_unchanged = false;
         let icon = if let Some(icon) = dock_cursor {
@@ -367,11 +383,12 @@ impl StageApp {
             || empty_slot_hovered.is_some()
             || over_empty_cue_btn
             || over_terminal_link
+            || over_titlebar_chip
         {
             CursorIcon::Pointer
         } else if drag_cursor != DragCursorHint::Default {
             drag_cursor.to_winit_cursor()
-        } else if let Some(HoverOwner::WindowSurface(_, sid)) = res.owner {
+        } else if let Some(HoverOwner::WindowSurface(win_id, sid)) = res.owner {
             match self.providers.get(&sid) {
                 Some(HostProvider::Wayland(w)) => self
                     .wayland_cursors
@@ -383,6 +400,30 @@ impl StageApp {
                         CursorIcon::Text
                     } else {
                         CursorIcon::Default
+                    }
+                }
+                Some(HostProvider::AgentChat(chat)) => {
+                    let hit_id =
+                        res.window_ray_hit
+                            .filter(|(w, _)| *w == win_id)
+                            .and_then(|(_, local)| {
+                                let th = self
+                                    .wm
+                                    .windows
+                                    .get(&win_id)
+                                    .filter(|w| !w.flags.fullscreen)
+                                    .map_or(0.0, |_| titlebar_height);
+                                chat.ui_draw_list().and_then(|dl| {
+                                    dl.hit_test(local.x, (local.y - th).max(0.0))
+                                        .map(str::to_owned)
+                                })
+                            });
+                    match hit_id.as_deref() {
+                        Some(glyph_ui::CHAT_COMPOSER_HIT_ID | glyph_ui::CHAT_SEARCH_HIT_ID) => {
+                            CursorIcon::Text
+                        }
+                        Some(_) => CursorIcon::Pointer,
+                        None => CursorIcon::Default,
                     }
                 }
                 Some(HostProvider::RemoteMedia(m)) => {
@@ -488,7 +529,7 @@ impl StageApp {
         self.set_output_remote_cursor(event_loop, output_id, &host, &shape)
     }
 
-    pub(super) fn on_mouse_button(
+    pub(in crate::app) fn on_mouse_button(
         &mut self,
         event_loop: Option<&ActiveEventLoop>,
         output_id: OutputId,
@@ -1072,7 +1113,12 @@ impl StageApp {
     }
 
     /// Offer a press to window move/resize; `true` when it started one.
-    fn drag_press(&mut self, output_id: OutputId, pt: Vec2, btn: MouseButton) -> bool {
+    pub(in crate::app) fn drag_press(
+        &mut self,
+        output_id: OutputId,
+        pt: Vec2,
+        btn: MouseButton,
+    ) -> bool {
         let Some((viewport, camera)) = self
             .screens
             .get(output_id)
@@ -1134,7 +1180,13 @@ impl StageApp {
     }
 
     /// Popups, windows, title bars and the canvas: focus, WM actions and surface input.
-    fn router_button(&mut self, output_id: OutputId, pt: Vec2, pressed: bool, btn: MouseButton) {
+    pub(in crate::app) fn router_button(
+        &mut self,
+        output_id: OutputId,
+        pt: Vec2,
+        pressed: bool,
+        btn: MouseButton,
+    ) {
         let Some((viewport, camera)) = self.output_view(output_id) else {
             return;
         };
@@ -1226,6 +1278,29 @@ impl StageApp {
         {
             self.world_field.begin_look_drag(output_id, pt);
             self.set_output_cursor(output_id, CursorIcon::Grabbing);
+        }
+        if let Some((hit_win, hit_id)) = res.titlebar_hit_id {
+            self.world_field.set_focused(false);
+            if let Some(rest) = hit_id.strip_prefix(glyph_ui::TITLEBAR_ZCHAT_HIT_PREFIX) {
+                let target_win = rest
+                    .parse::<u64>()
+                    .map(glyph_wm::WindowId)
+                    .unwrap_or(hit_win);
+                let _ = self.open_or_flip_agent_chat_for_window(target_win, true);
+            } else if let Some(rest) = hit_id
+                .strip_prefix(glyph_ui::TITLEBAR_ZPOP_HIT_PREFIX)
+                .or_else(|| hit_id.strip_prefix(glyph_ui::TITLEBAR_ZRESTACK_HIT_PREFIX))
+            {
+                let target_win = rest
+                    .parse::<u64>()
+                    .map(glyph_wm::WindowId)
+                    .unwrap_or(hit_win);
+                if self.wm.seat.keyboard_focus != Some(target_win) {
+                    self.focus_and_raise(target_win);
+                    self.drain_wm_effects();
+                }
+                self.dispatch_wm_action(WmAction::ToggleZStackPopOut);
+            }
         }
         if let Some(action) = res.wm_action {
             self.world_field.set_focused(false);

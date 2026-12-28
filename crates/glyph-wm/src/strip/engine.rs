@@ -310,7 +310,7 @@ impl LayoutEngine for StripLayout {
     fn is_window_full_width(&self, id: WindowId) -> bool {
         self.columns
             .iter()
-            .find(|c| c.panes.iter().any(|w| w.id == id))
+            .find(|c| c.panes.iter().any(|w| w.contains(id)))
             .is_some_and(|c| c.full_width)
     }
 
@@ -318,7 +318,7 @@ impl LayoutEngine for StripLayout {
         let Some(idx) = self
             .columns
             .iter()
-            .position(|c| c.panes.iter().any(|w| w.id == id))
+            .position(|c| c.panes.iter().any(|w| w.contains(id)))
         else {
             return false;
         };
@@ -349,8 +349,13 @@ impl LayoutEngine for StripLayout {
         workspace_origin: Vec3,
         depth_of: &dyn Fn(WindowId) -> f32,
     ) -> Vec<PlacedWindow> {
-        let pane_count: usize = self.columns.iter().map(|c| c.panes.len()).sum();
-        let mut out = Vec::with_capacity(pane_count);
+        let win_count: usize = self
+            .columns
+            .iter()
+            .flat_map(|c| c.panes.iter())
+            .map(|p| 1 + p.back.len())
+            .sum();
+        let mut out = Vec::with_capacity(win_count);
         self.layout_into(input, workspace_origin, depth_of, &mut out);
         out
     }
@@ -431,6 +436,38 @@ impl LayoutEngine for StripLayout {
         }
     }
 
+    fn z_stack_siblings(&self, id: WindowId) -> Vec<WindowId> {
+        Self::z_stack_siblings(self, id)
+    }
+
+    fn z_stack_front_of(&self, id: WindowId) -> Option<WindowId> {
+        Self::z_stack_front_of(self, id)
+    }
+
+    fn insert_z_stack_layer(&mut self, target: WindowId, layer: WindowId, promote: bool) -> bool {
+        Self::insert_z_stack_layer(self, target, layer, promote)
+    }
+
+    fn cycle_z_stack(&mut self, forward: bool) -> Option<WindowId> {
+        Self::cycle_z_stack(self, forward)
+    }
+
+    fn promote_z_stack_layer(&mut self, id: WindowId) -> bool {
+        Self::promote_z_stack_layer(self, id)
+    }
+
+    fn swap_z_stack_layer(&mut self, forward: bool) -> bool {
+        Self::swap_z_stack_layer(self, forward)
+    }
+
+    fn pop_out_z_stack(&mut self, layer: WindowId, input: LayoutInput, view_offset: f32) -> bool {
+        Self::pop_out_z_stack(self, layer, input, view_offset)
+    }
+
+    fn attach_to_z_stack(&mut self, target: WindowId, layer: WindowId, promote: bool) -> bool {
+        Self::attach_to_z_stack(self, target, layer, promote)
+    }
+
     fn drop_window(&mut self, id: WindowId, local_pt: Vec2, input: LayoutInput) -> bool {
         self.remove(id);
         let view = (input.working_area.width, input.working_area.height);
@@ -473,11 +510,16 @@ impl LayoutEngine for StripLayout {
     }
 
     fn windows(&self) -> Vec<WindowId> {
-        let pane_count: usize = self.columns.iter().map(|c| c.panes.len()).sum();
-        let mut out = Vec::with_capacity(pane_count);
+        let win_count: usize = self
+            .columns
+            .iter()
+            .flat_map(|c| c.panes.iter())
+            .map(|p| 1 + p.back.len())
+            .sum();
+        let mut out = Vec::with_capacity(win_count);
         for c in &self.columns {
             for p in &c.panes {
-                out.push(p.id);
+                out.extend(p.iter_layers());
             }
         }
         out
@@ -486,7 +528,9 @@ impl LayoutEngine for StripLayout {
     fn for_each_window(&self, f: &mut dyn FnMut(WindowId)) {
         for c in &self.columns {
             for p in &c.panes {
-                f(p.id);
+                for id in p.iter_layers() {
+                    f(id);
+                }
             }
         }
     }
@@ -510,6 +554,40 @@ impl LayoutEngine for StripLayout {
         match serde_json::from_value::<Self>(state.clone()) {
             Ok(mut loaded) => {
                 sanitize_strip_settings(&mut loaded);
+                let mut seen = BTreeSet::new();
+                for col in &mut loaded.columns {
+                    let mut new_panes = Vec::with_capacity(col.panes.len());
+                    let mut new_active: Option<usize> = None;
+                    for (orig_p, mut pane) in std::mem::take(&mut col.panes).into_iter().enumerate()
+                    {
+                        let mut layers = Vec::with_capacity(1 + pane.back.len());
+                        for wid in std::iter::once(pane.id).chain(pane.back) {
+                            if seen.insert(wid) {
+                                layers.push(wid);
+                            }
+                        }
+                        if layers.is_empty() {
+                            continue;
+                        }
+                        if orig_p >= col.active && new_active.is_none() {
+                            new_active = Some(new_panes.len());
+                        }
+                        pane.id = layers.remove(0);
+                        pane.back = layers;
+                        pane.height =
+                            sanitize_pane_height(pane.height, loaded.height_presets.len());
+                        new_panes.push(pane);
+                    }
+                    if !new_panes.is_empty() {
+                        col.active = new_active.unwrap_or_else(|| new_panes.len() - 1);
+                    }
+                    col.panes = new_panes;
+                    col.preset = col.preset.filter(|&p| p < loaded.width_presets.len());
+                    col.width = sanitize_column_width(col.width);
+                    col.split_group = col
+                        .split_group
+                        .map(|g| sanitize_split_group(g, loaded.width_presets.len()));
+                }
                 loaded.columns.retain(|c| !c.panes.is_empty());
                 if loaded.active >= loaded.columns.len() {
                     loaded.active = loaded.columns.len().saturating_sub(1);
@@ -517,20 +595,6 @@ impl LayoutEngine for StripLayout {
                 loaded.prev_on_removal =
                     loaded.prev_on_removal.filter(|&p| p < loaded.columns.len());
                 loaded.came_from = loaded.came_from.filter(|&p| p < loaded.columns.len());
-                for col in &mut loaded.columns {
-                    if col.active >= col.panes.len() {
-                        col.active = col.panes.len().saturating_sub(1);
-                    }
-                    col.preset = col.preset.filter(|&p| p < loaded.width_presets.len());
-                    col.width = sanitize_column_width(col.width);
-                    col.split_group = col
-                        .split_group
-                        .map(|g| sanitize_split_group(g, loaded.width_presets.len()));
-                    for pane in &mut col.panes {
-                        pane.height =
-                            sanitize_pane_height(pane.height, loaded.height_presets.len());
-                    }
-                }
                 let max_gid = loaded
                     .columns
                     .iter()
@@ -576,16 +640,22 @@ impl LayoutEngine for StripLayout {
             let mut new_panes = Vec::with_capacity(col.panes.len());
             let mut new_active: Option<usize> = None;
             for (orig_p, mut pane) in col.panes.into_iter().enumerate() {
-                let Some(&live_id) = remap.get(&pane.id) else {
-                    continue;
-                };
-                if !claimed.insert(live_id) {
+                let mut live_layers = Vec::with_capacity(1 + pane.back.len());
+                for saved_id in std::iter::once(pane.id).chain(pane.back) {
+                    if let Some(&live_id) = remap.get(&saved_id) {
+                        if claimed.insert(live_id) {
+                            live_layers.push(live_id);
+                        }
+                    }
+                }
+                if live_layers.is_empty() {
                     continue;
                 }
                 if orig_p >= col.active && new_active.is_none() {
                     new_active = Some(new_panes.len());
                 }
-                pane.id = live_id;
+                pane.id = live_layers.remove(0);
+                pane.back = live_layers;
                 pane.height = sanitize_pane_height(pane.height, loaded.height_presets.len());
                 new_panes.push(pane);
             }

@@ -123,6 +123,22 @@ impl<'a> Restore<'a> {
             win.flags.floating = false;
             win.flags.float_pinned = false;
             win.flags.fullscreen = false;
+            win.z_stack_depth = 0;
+            win.z_stack_home = None;
+        }
+        for saved_win in &self.snap.windows {
+            let Some(&live_id) = self.windows.get(&saved_win.id) else {
+                continue;
+            };
+            let remapped_home = saved_win
+                .z_stack_home
+                .and_then(|saved_home| self.windows.get(&saved_home).copied())
+                .filter(|&live_home| {
+                    live_home != live_id && self.wm.windows.contains_key(&live_home)
+                });
+            if let Some(win) = self.wm.windows.get_mut(&live_id) {
+                win.z_stack_home = remapped_home;
+            }
         }
         for saved in self.saved_workspaces() {
             self.rebuild_workspace(saved);

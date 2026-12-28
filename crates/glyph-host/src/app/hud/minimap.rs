@@ -26,7 +26,7 @@ impl StageApp {
                 let mut windows = Vec::new();
                 let mut push_win = |wid: WindowId| {
                     if let Some(w) = self.wm.windows.get(&wid) {
-                        if !w.visible {
+                        if !w.visible || (!w.flags.floating && w.z_stack_depth > 0) {
                             return;
                         }
                         let (x, y) = if w.flags.floating {

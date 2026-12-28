@@ -185,7 +185,9 @@ pub fn command_glyph(command: &HostKeyCommand, label: &str) -> &'static str {
         HostKeyCommand::Wm(WmAction::ToggleProjection) => "◐",
         HostKeyCommand::Wm(WmAction::ToggleOverview | WmAction::SwitchWorkspace(_)) => "▦",
         HostKeyCommand::Wm(WmAction::ToggleFitAllOverview) => "⊞",
-        HostKeyCommand::Wm(WmAction::ToggleTabbed) => "▤",
+        HostKeyCommand::Wm(WmAction::ToggleTabbed)
+        | HostKeyCommand::CycleZStack { .. }
+        | HostKeyCommand::ToggleZStackPopOut => "▤",
         HostKeyCommand::Wm(WmAction::ToggleFullscreen) => "▢",
         HostKeyCommand::Wm(WmAction::ToggleFloating) => "❐",
         HostKeyCommand::Wm(WmAction::CloseFocused) => "×",
@@ -242,7 +244,10 @@ pub fn categorize_command(command: &HostKeyCommand, label: &str) -> PaletteCateg
         | HostKeyCommand::AddOutputWindow
         | HostKeyCommand::ToggleDock
         | HostKeyCommand::ToggleMinimap => PaletteCategory::ViewAndWorkspaces,
-        HostKeyCommand::Wm(_) | HostKeyCommand::KillFocused => PaletteCategory::WindowsAndLayout,
+        HostKeyCommand::Wm(_)
+        | HostKeyCommand::KillFocused
+        | HostKeyCommand::CycleZStack { .. }
+        | HostKeyCommand::ToggleZStackPopOut => PaletteCategory::WindowsAndLayout,
         HostKeyCommand::SpawnRepoScene
         | HostKeyCommand::SpawnRepoAt(_)
         | HostKeyCommand::ToggleGuide => PaletteCategory::ReposAndDocs,

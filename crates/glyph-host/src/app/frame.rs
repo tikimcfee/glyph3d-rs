@@ -263,6 +263,8 @@ impl StageApp {
             }
             self.remote_hosts = next.into_iter().map(|(h, _)| h).collect();
             self.drain_fleet_replies();
+            let _ = self.sync_agent_chat_statuses();
+            let _ = self.sync_auto_attach_agent_chats();
         }
         if fleet_dirty && self.palette.is_open() {
             self.hydrate_palette_dynamic();
@@ -357,6 +359,7 @@ impl StageApp {
             // cleared (no missed wake) and the first drawn frame shows its live screen.
             providers_damaged |= self.poll_providers(0.0);
             self.drain_wm_effects();
+            let _ = self.sync_auto_attach_agent_chats();
         }
         // Idempotent safety reconciliation for visibility, per-output `pace_hz`, and per-output
         // display DPI `scale_factor`: zero RPCs when unchanged.

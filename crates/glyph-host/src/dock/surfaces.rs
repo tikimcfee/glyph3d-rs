@@ -19,6 +19,7 @@ pub fn provider_kind_badge(provider: Option<&HostProvider>, app_id: &str) -> Str
             }
         }
         Some(HostProvider::Scene3D(_)) => "REPO".to_owned(),
+        Some(HostProvider::AgentChat(_)) => "CHAT".to_owned(),
         Some(HostProvider::Wayland(_)) => "APP".to_owned(),
         Some(HostProvider::ExternalRing(_)) => "RING".to_owned(),
         Some(HostProvider::RemoteStream(_)) => "STRM".to_owned(),

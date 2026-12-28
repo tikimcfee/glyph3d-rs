@@ -375,7 +375,8 @@ impl StageApp {
             HostProvider::Scene3D(scene) => {
                 resolve_split_cwd_from_candidates(None, None, Some(scene.repo_dir()))
             }
-            HostProvider::Wayland(_)
+            HostProvider::AgentChat(_)
+            | HostProvider::Wayland(_)
             | HostProvider::ExternalRing(_)
             | HostProvider::RemoteStream(_)
             | HostProvider::RemoteMedia(_) => None,

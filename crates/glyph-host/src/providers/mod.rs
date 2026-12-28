@@ -1,5 +1,6 @@
 //! Surface providers bridging external content sources into `glyph-port`.
 
+pub mod agent_chat;
 pub mod frame_ring;
 pub mod pixels;
 pub mod remote;
@@ -7,6 +8,7 @@ pub mod repo_scene;
 pub mod terminal;
 pub mod wayland;
 
+pub use agent_chat::AgentChatProvider;
 pub use frame_ring::{ExternalRingProvider, FrameRingManager};
 pub use pixels::PixelSurface;
 pub use remote::RemoteStreamProvider;
@@ -24,6 +26,7 @@ use crate::media::{GpuFenceToken, RemoteMediaProvider};
 /// Concrete host provider slot managed by [`crate::app::StageApp`].
 pub enum HostProvider {
     Terminal(Box<TerminalProvider>),
+    AgentChat(Box<AgentChatProvider>),
     Scene3D(Box<Scene3DProvider>),
     Wayland(Box<WaylandSurfaceProvider>),
     ExternalRing(Box<ExternalRingProvider>),
@@ -35,6 +38,8 @@ pub enum HostProvider {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProviderCounts {
     pub terminal: usize,
+    #[serde(default)]
+    pub agent_chat: usize,
     pub scene3d: usize,
     pub wayland: usize,
     pub external_ring: usize,
@@ -49,6 +54,7 @@ impl ProviderCounts {
         for p in providers {
             match p {
                 HostProvider::Terminal(_) => c.terminal += 1,
+                HostProvider::AgentChat(_) => c.agent_chat += 1,
                 HostProvider::Scene3D(_) => c.scene3d += 1,
                 HostProvider::Wayland(_) => c.wayland += 1,
                 HostProvider::ExternalRing(_) => c.external_ring += 1,
@@ -169,6 +175,7 @@ impl HostProvider {
     pub fn as_provider(&self) -> &dyn SurfaceProvider {
         match self {
             Self::Terminal(t) => t.as_ref(),
+            Self::AgentChat(c) => c.as_ref(),
             Self::Scene3D(s) => s.as_ref(),
             Self::Wayland(w) => w.as_ref(),
             Self::ExternalRing(r) => r.as_ref(),
@@ -180,6 +187,7 @@ impl HostProvider {
     pub fn as_provider_mut(&mut self) -> &mut dyn SurfaceProvider {
         match self {
             Self::Terminal(t) => t.as_mut(),
+            Self::AgentChat(c) => c.as_mut(),
             Self::Scene3D(s) => s.as_mut(),
             Self::Wayland(w) => w.as_mut(),
             Self::ExternalRing(r) => r.as_mut(),
@@ -194,7 +202,7 @@ impl HostProvider {
             Self::ExternalRing(r) => Some(r.as_mut()),
             Self::RemoteStream(r) => Some(r.as_mut()),
             Self::RemoteMedia(m) => Some(m.as_mut()),
-            Self::Terminal(_) | Self::Scene3D(_) => None,
+            Self::Terminal(_) | Self::AgentChat(_) | Self::Scene3D(_) => None,
         }
     }
 
@@ -205,7 +213,7 @@ impl HostProvider {
             Self::ExternalRing(r) => Some(r.pixels_mut()),
             Self::RemoteStream(r) => Some(r.pixels_mut()),
             Self::RemoteMedia(m) => Some(m.pixels_mut()),
-            Self::Terminal(_) | Self::Scene3D(_) => None,
+            Self::Terminal(_) | Self::AgentChat(_) | Self::Scene3D(_) => None,
         }
     }
 
@@ -437,8 +445,11 @@ impl HostProvider {
                     }
                 }
             }
-            Self::Terminal(_) | Self::Scene3D(_) | Self::RemoteStream(_) | Self::RemoteMedia(_) => {
-            }
+            Self::Terminal(_)
+            | Self::AgentChat(_)
+            | Self::Scene3D(_)
+            | Self::RemoteStream(_)
+            | Self::RemoteMedia(_) => {}
         }
     }
 
@@ -532,26 +543,32 @@ impl HostProvider {
         }
     }
 
+    /// Native `glyph-ui` draw list for UI-backed window slabs (`WindowContent::Ui`).
+    #[must_use]
+    pub fn ui_draw_list(&self) -> Option<std::sync::Arc<glyph_ui::UiDrawList>> {
+        match self {
+            Self::AgentChat(c) => c.ui_draw_list(),
+            _ => None,
+        }
+    }
+
     /// Whether this provider is actively animating and requires another frame tick.
     #[must_use]
     pub fn is_animating(&self) -> bool {
         match self {
             Self::Scene3D(s) => s.is_animating(),
+            Self::AgentChat(c) => c.is_animating(),
             _ => false,
         }
     }
 
     /// Whether Stage's host `Paste` keybind should read the host clipboard and forward
-    /// `SurfaceInput::Paste` to this provider (`Terminal`, `ExternalRing`, `RemoteStream`).
-    /// Nested Wayland apps manage clipboard via `wl_data_device`, `RemoteMedia` (`glyph-desk`)
-    /// currently drops wire `SurfaceInput::Paste` in EIS so paste chords must pass through as
-    /// key events until the desk endpoint handles paste, and `Scene3D` does not accept pasted
-    /// text.
+    /// `SurfaceInput::Paste` to this provider (`Terminal`, `AgentChat`, `ExternalRing`, `RemoteStream`).
     #[must_use]
     pub const fn accepts_host_paste(&self) -> bool {
         matches!(
             self,
-            Self::Terminal(_) | Self::ExternalRing(_) | Self::RemoteStream(_)
+            Self::Terminal(_) | Self::AgentChat(_) | Self::ExternalRing(_) | Self::RemoteStream(_)
         )
     }
 }

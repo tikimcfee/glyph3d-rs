@@ -7,7 +7,7 @@ use glam::{Mat4, Vec2, Vec3, Vec4};
 use glyph_field::{GlesDrawUniform, GroupRow};
 use glyph_gpu::gpu::GpuContext;
 use glyph_ui::ThemeTokens;
-use glyph_wm::{ClipBox, Rect2D};
+use glyph_wm::{Bounds3D, ClipBox, Rect2D, Transform3D};
 
 use super::terminal::{TermCache, TermView};
 use super::{lock_or_recover, AtlasPass, Cmd, Plan, StageCompositor, TextureEncoding, UiTextRun};
@@ -215,12 +215,14 @@ fn outset_frame_style(theme: &ThemeTokens, w: &WindowDraw<'_>) -> Option<OutsetF
 }
 
 /// Whether `w` can participate in pipeline-grouped batching with other non-overlapping opaque slabs.
-/// Translucent slabs (`opacity < 1.0`), `MODE_HAZARD` kill-armed windows, and windows with clipped
-/// `Below`/`Above` subsurface overlays always stay in strict back-to-front painter's order.
+/// Translucent slabs (`opacity < 1.0`), `MODE_HAZARD` kill-armed windows, windows with clipped
+/// `Below`/`Above` subsurface overlays, and `WindowContent::Ui` slabs carrying `UiClipRegion`
+/// sub-clips always stay in strict back-to-front painter's order.
 fn window_batch_eligible(w: &WindowDraw<'_>) -> bool {
     w.opacity >= 1.0
         && !(w.kill_arm_progress.is_finite() && w.kill_arm_progress > 0.0)
         && !w.overlays.iter().any(|ov| ov.clipped_to_parent)
+        && !matches!(w.content, WindowContent::Ui(list) if !list.clips.is_empty())
 }
 
 /// Conservative projected NDC 2D bounding box `[min_x, max_x, min_y, max_y]` of `w` including its
@@ -567,6 +569,7 @@ impl StageCompositor {
             self.plan_overlays(plan, &slab, OverlayBand::Above, &slab.base);
         }
         self.plan_slab_text(plan, &slab);
+        self.plan_ui_clips(plan, pass, &slab);
         self.plan_unfocused_dim(plan, pass, &slab);
         self.plan_frame(plan, pass, &slab);
         self.plan_kill_warning(plan, &slab);
@@ -1094,6 +1097,95 @@ impl StageCompositor {
         }
     }
 
+    /// Clipped UI sub-regions (`list.clips`) inside a `WindowContent::Ui` slab, each bounded by
+    /// an oriented 3D [`ClipBox`] in the slab's plane (intersected against both `slab.content`
+    /// and any narrower slab-plane `slab.w.clip`).
+    fn plan_ui_clips(&mut self, plan: &mut Plan, pass: &PlanPass, slab: &Slab<'_>) {
+        let WindowContent::Ui(list) = &slab.w.content else {
+            return;
+        };
+        if list.clips.is_empty() {
+            return;
+        }
+        let metrics = self.atlas.font_metrics.as_ref().map(|m| m.layout_copy());
+        let content = slab.content;
+        for region in &list.clips {
+            if region.rects.is_empty() && region.texts.is_empty() {
+                continue;
+            }
+            let Some(clip_rect) =
+                slab_ui_clip_rect(slab.w.transform, content, slab.w.clip.as_ref(), region.rect)
+            else {
+                continue;
+            };
+            let sub_clip = slab_sub_clip_box(slab.w.transform, slab.w.bounds.depth, clip_rect);
+            let draw = plan.push_draw(AtlasPass::sampled_by(
+                slab.atlas,
+                pass.uniform(slab.w, Some(&sub_clip)),
+            ));
+            if !region.rects.is_empty() {
+                let shapes = plan.shapes(draw, |out| {
+                    out.extend(
+                        region
+                            .rects
+                            .iter()
+                            .map(|r| ShapeInstance::from_ui(r, content.x, content.y, z::CONTENT)),
+                    );
+                });
+                plan.world.extend(shapes);
+            }
+            if let Some(metrics) = metrics.as_ref() {
+                if !region.texts.is_empty() {
+                    let clip_id = plan.push_clip_box(&sub_clip);
+                    let mut group_row = GroupRow::from_trs(
+                        slab.w.transform.translation.to_array(),
+                        slab.w.transform.rotation.to_array(),
+                        [slab.w.transform.scale; 3],
+                        [1.0, 1.0, 1.0, slab.w.opacity.clamp(0.0, 1.0)],
+                    );
+                    group_row.set_clip_box_id(clip_id);
+                    let group_id = plan.push_field_group(group_row);
+                    let cached_start = plan.cached_cells.len() as u32;
+                    let field_start = plan.ui_slots.len() as u32;
+                    let mut gles_spans = Vec::new();
+                    self.append_ui_text_runs(
+                        plan,
+                        metrics,
+                        group_id,
+                        group_row,
+                        Some(sub_clip.world_to_unit.to_cols_array()),
+                        slab.atlas,
+                        region.texts.iter().map(|t| UiTextRun {
+                            text: &t.text,
+                            x: t.pos[0] + content.x,
+                            y: t.pos[1] + content.y,
+                            font_px: t.font_px,
+                            color: t.color,
+                            max_width: t.max_width,
+                            z: z::CONTENT + t.z * z::UI_SCALE + z::UI_TEXT_BIAS,
+                        }),
+                        &mut gles_spans,
+                    );
+                    let cached_end = plan.cached_cells.len() as u32;
+                    let field_end = plan.ui_slots.len() as u32;
+                    if cached_end > cached_start {
+                        plan.world.push(Cmd::CellsCached {
+                            draw,
+                            range: cached_start..cached_end,
+                        });
+                    }
+                    if field_end > field_start {
+                        plan.world.push(Cmd::FieldText {
+                            draw,
+                            range: field_start..field_end,
+                            gles_spans,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     /// The outset window frame: focus and urgency as four non-overlapping thin strips outside
     /// `slab.rect()` (leaving the slab interior completely unshaded) plus a subtle outer halo.
     /// Falls back to a single quad on tiny slabs where strips would overlap. An invisible frame
@@ -1204,6 +1296,91 @@ impl StageCompositor {
         let hazard = plan.shapes(draw, |out| out.push(stripes));
         plan.world.extend(hazard);
     }
+}
+
+/// Intersect a `UiClipRegion::rect` (content-local `[x, y, w, h]`) with `content` and any
+/// narrower slab-aligned `slab_clip`, returning the resulting slab-local `[ix, iy, iw, ih]`.
+fn slab_ui_clip_rect(
+    transform: Transform3D,
+    content: Rect2D,
+    slab_clip: Option<&ClipBox>,
+    region_rect: [f32; 4],
+) -> Option<[f32; 4]> {
+    let [rx, ry, rw, rh] = region_rect;
+    if !rx.is_finite()
+        || !ry.is_finite()
+        || !rw.is_finite()
+        || !rh.is_finite()
+        || rw <= 0.0
+        || rh <= 0.0
+        || !content.x.is_finite()
+        || !content.y.is_finite()
+        || !content.width.is_finite()
+        || !content.height.is_finite()
+        || content.width <= 0.0
+        || content.height <= 0.0
+    {
+        return None;
+    }
+    let mut x0 = (content.x + rx).max(content.x);
+    let mut y0 = (content.y + ry).max(content.y);
+    let mut x1 = (content.x + rx + rw).min(content.right());
+    let mut y1 = (content.y + ry + rh).min(content.bottom());
+    if !(x1 > x0 && y1 > y0) {
+        return None;
+    }
+    if let Some(clip) = slab_clip {
+        // Express `clip` in slab-local surface coordinates (`+X` right, `+Y` down, `z = 0`).
+        // Any slab-aligned `ClipBox::from_slab` (including narrower slot-clamped or `Unfurl`
+        // clips at arbitrary 3D orientation/scale) reduces to independent 1D intervals on `x`
+        // and `y`.
+        let m = clip.world_to_unit * slab_model(transform);
+        if !m.is_finite() {
+            return None;
+        }
+        if m.x_axis.x.abs() > 1e-7 {
+            if m.y_axis.x.abs() <= 1e-4 * m.x_axis.x.abs() {
+                let a = (-1.0 - m.w_axis.x) / m.x_axis.x;
+                let b = (1.0 - m.w_axis.x) / m.x_axis.x;
+                x0 = x0.max(a.min(b));
+                x1 = x1.min(a.max(b));
+            }
+        } else if m.y_axis.x.abs() <= 1e-7 && m.w_axis.x.abs() > 1.0001 {
+            return None;
+        }
+        if m.y_axis.y.abs() > 1e-7 {
+            if m.x_axis.y.abs() <= 1e-4 * m.y_axis.y.abs() {
+                let a = (-1.0 - m.w_axis.y) / m.y_axis.y;
+                let b = (1.0 - m.w_axis.y) / m.y_axis.y;
+                y0 = y0.max(a.min(b));
+                y1 = y1.min(a.max(b));
+            }
+        } else if m.x_axis.y.abs() <= 1e-7 && m.w_axis.y.abs() > 1.0001 {
+            return None;
+        }
+        if m.x_axis.z.abs() <= 1e-7
+            && m.y_axis.z.abs() <= 1e-7
+            && m.z_axis.z.abs() <= 1e-7
+            && m.w_axis.z.abs() > 1.0001
+        {
+            return None;
+        }
+    }
+    let iw = x1 - x0;
+    let ih = y1 - y0;
+    (iw > 0.0 && ih > 0.0 && x0.is_finite() && y0.is_finite() && iw.is_finite() && ih.is_finite())
+        .then_some([x0, y0, iw, ih])
+}
+
+/// Build an oriented 3D [`ClipBox`] in the slab's exact plane for slab-local `[ix, iy, iw, ih]`.
+fn slab_sub_clip_box(transform: Transform3D, depth: f32, rect: [f32; 4]) -> ClipBox {
+    let [ix, iy, iw, ih] = rect;
+    let sub_transform = Transform3D {
+        translation: transform.transform_point(Vec3::new(ix, -iy, 0.0)),
+        rotation: transform.rotation,
+        scale: transform.scale,
+    };
+    ClipBox::from_slab(sub_transform, Bounds3D::volume(iw, ih, depth))
 }
 
 /// Expand a `ClipBox` outward along its local X and Y axes by `pad_world` world units so an outset
@@ -1694,5 +1871,107 @@ mod frame_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn slab_ui_clip_rect_intersects_content_and_narrow_tilted_slab_clip() {
+        let tilted = Transform3D {
+            translation: Vec3::new(120.0, -60.0, -30.0),
+            rotation: glam::Quat::from_rotation_y(0.35) * glam::Quat::from_rotation_x(-0.2),
+            scale: 0.75,
+        };
+        let content = Rect2D::new(0.0, 28.0, 300.0, 200.0);
+        // Narrower slab clip (e.g. Unfurl / slot-clamped 160x140 on a 300x228 slab).
+        let narrow_clip = ClipBox::from_slab(tilted, Bounds3D::flat(160.0, 140.0));
+
+        // Region extending past both content and narrow slab clip clamps cleanly to `[20..160, 48..140]`.
+        let r = slab_ui_clip_rect(
+            tilted,
+            content,
+            Some(&narrow_clip),
+            [20.0, 20.0, 260.0, 170.0],
+        )
+        .expect("valid intersection");
+        assert!((r[0] - 20.0).abs() < 1e-3);
+        assert!((r[1] - 48.0).abs() < 1e-3);
+        assert!((r[2] - 140.0).abs() < 1e-3);
+        assert!((r[3] - 92.0).abs() < 1e-3);
+
+        // Resulting 3D ClipBox admits interior slab points and rejects points outside all 4 edges.
+        let sub_clip = slab_sub_clip_box(tilted, 0.0, r);
+        let model = slab_model(tilted);
+        assert!(sub_clip.contains_world(model.transform_point3(Vec3::new(80.0, 90.0, z::CONTENT))));
+        assert!(!sub_clip.contains_world(model.transform_point3(Vec3::new(
+            18.0,
+            90.0,
+            z::CONTENT
+        ))));
+        assert!(!sub_clip.contains_world(model.transform_point3(Vec3::new(
+            162.0,
+            90.0,
+            z::CONTENT
+        ))));
+        assert!(!sub_clip.contains_world(model.transform_point3(Vec3::new(
+            80.0,
+            46.0,
+            z::CONTENT
+        ))));
+        assert!(!sub_clip.contains_world(model.transform_point3(Vec3::new(
+            80.0,
+            142.0,
+            z::CONTENT
+        ))));
+
+        // Region lying wholly outside the narrow slab clip returns None.
+        assert!(slab_ui_clip_rect(
+            tilted,
+            content,
+            Some(&narrow_clip),
+            [170.0, 10.0, 80.0, 60.0]
+        )
+        .is_none());
+
+        // Degenerate zero-scale clip returns None without NaN.
+        let zero_clip = ClipBox::from_slab(
+            Transform3D {
+                scale: 0.0,
+                ..Transform3D::IDENTITY
+            },
+            Bounds3D::flat(200.0, 200.0),
+        );
+        assert!(
+            slab_ui_clip_rect(tilted, content, Some(&zero_clip), [10.0, 10.0, 50.0, 50.0])
+                .is_none()
+        );
+        assert!(slab_ui_clip_rect(tilted, content, None, [f32::NAN, 0.0, 50.0, 50.0]).is_none());
+    }
+
+    #[test]
+    fn window_batch_eligible_excludes_clipped_ui_slabs() {
+        fn make(list: &UiDrawList) -> WindowDraw<'_> {
+            WindowDraw {
+                id: WindowId(1),
+                transform: Transform3D::IDENTITY,
+                bounds: Bounds3D::flat(200.0, 150.0),
+                clip: None,
+                focused: true,
+                urgent: false,
+                floating: false,
+                kill_arm_progress: 0.0,
+                opacity: 1.0,
+                title_bar: None,
+                content: WindowContent::Ui(list),
+                overlays: &[],
+                glyph_mode: None,
+            }
+        }
+        let mut ui = UiDrawList::new(200.0, 150.0);
+        assert!(window_batch_eligible(&make(&ui)));
+        ui.clips.push(glyph_ui::UiClipRegion {
+            rect: [0.0, 0.0, 100.0, 100.0],
+            rects: Vec::new(),
+            texts: Vec::new(),
+        });
+        assert!(!window_batch_eligible(&make(&ui)));
     }
 }

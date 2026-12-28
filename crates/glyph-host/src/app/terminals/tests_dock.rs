@@ -34,6 +34,7 @@ fn remote_terminal_with_matching_title_receives_no_local_agent_badge_or_palette_
         status: AgentStatus::Processing,
         session: "agent-lead".to_owned(),
         backend: "claude".to_owned(),
+        ..FleetAgent::default()
     };
     let fleet = FleetBridge::from_static(vec![local_agent.clone()]);
 

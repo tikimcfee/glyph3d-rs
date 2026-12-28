@@ -4,6 +4,7 @@
 //! used by both screen-space HUD layer surfaces and in-world window chrome/panels.
 
 pub mod audit;
+pub mod chat;
 pub mod chrome;
 pub mod color_space;
 pub mod context_menu;
@@ -29,10 +30,19 @@ pub mod text_input;
 pub mod theme;
 
 pub use audit::{audit_draw_list, AuditConfig, AuditKind, AuditWarning};
+pub use chat::{
+    build_agent_chat_view, AgentChatModel, AgentChatOutput, ChatBlock, ChatBlockKind,
+    ChatFilterChip, ChatToolCategory, ChatToolItem, ChatToolStatus, CHAT_COMPOSER_HIT_ID,
+    CHAT_FILTER_HIT_PREFIX, CHAT_JUMP_TERMINAL_HIT_ID, CHAT_LINK_HIT_PREFIX,
+    CHAT_LOAD_OLDER_HIT_ID, CHAT_SCROLLBAR_HIT_ID, CHAT_SEARCH_CLEAR_HIT_ID, CHAT_SEARCH_HIT_ID,
+    CHAT_SEND_HIT_ID, CHAT_TOGGLE_BLOCK_HIT_PREFIX, CHAT_TOGGLE_CALL_HIT_PREFIX,
+};
 pub use chrome::{
     build_empty_viewport_cue, build_minimap, build_perf_hud, build_title_bar,
     EmptyViewportCueModel, MinimapModel, MinimapWindow, MinimapWorkspace, PerfHudModel,
-    TitleBarModel, EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID, EMPTY_VIEWPORT_SPAWN_HIT_ID,
+    TitleBarModel, TitleBarZLayer, TitleBarZPopout, EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID,
+    EMPTY_VIEWPORT_SPAWN_HIT_ID, TITLEBAR_ZCHAT_HIT_PREFIX, TITLEBAR_ZLAYER_HIT_PREFIX,
+    TITLEBAR_ZPOP_HIT_PREFIX, TITLEBAR_ZRESTACK_HIT_PREFIX,
 };
 pub use color_space::{
     convert_space, from_srgb_u8, to_srgb_u8, white_balance, ColorMatrix, ColorSpace, LinearRgb,

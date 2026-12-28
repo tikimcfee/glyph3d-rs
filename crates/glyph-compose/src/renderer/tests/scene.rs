@@ -1907,3 +1907,257 @@ fn gpu_unfocused_fx_blurs_desaturates_dims_tiled_only_keeps_focused_and_floating
     comp.set_unfocused_blur(0.0);
     comp.set_unfocused_desaturate(0.0);
 }
+
+#[test]
+fn gpu_window_ui_clip_region_clips_shapes_and_text_flat_and_tilted_3d() {
+    use glyph_ui::{UiClipRegion, UiDrawList, UiRect, UiText};
+
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+    let mut theme = ThemeTokens::dark();
+    theme.radius_md = 0.0;
+    theme.bg_panel = glyph_ui::Color::rgba(0.06, 0.07, 0.10, 1.0);
+    theme.border_width = 0.0;
+    theme.focus_border_width = 0.0;
+    theme.focus_glow_width = 0.0;
+    comp.set_theme(theme);
+
+    // 320x260 slab with a 28px dark title bar -> content rect is `[0, 28, 320, 232]`.
+    let bounds = Bounds3D::flat(320.0, 260.0);
+    let title_h = 28.0_f32;
+    let mut tb = UiDrawList::new(bounds.width, title_h);
+    tb.rects.push(UiRect {
+        rect: [0.0, 0.0, bounds.width, title_h],
+        fill: [0.08, 0.09, 0.12, 1.0],
+        border: [0.0; 4],
+        border_width: 0.0,
+        radius: 0.0,
+        corners: 0,
+        z: 0.0,
+    });
+
+    // Content-local clip region `[60, 40, 160, 110]` -> slab-local `[60..220, 68..178]`.
+    let clip_rect = [60.0_f32, 40.0, 160.0, 110.0];
+    let mut ui = UiDrawList::new(bounds.width, bounds.height - title_h);
+    let mut region = UiClipRegion {
+        rect: clip_rect,
+        rects: Vec::new(),
+        texts: Vec::new(),
+    };
+    // Oversized bright cyan/teal shape overflowing all 4 clip edges (and upward into title bar).
+    region.rects.push(UiRect {
+        rect: [10.0, -20.0, 290.0, 230.0],
+        fill: [0.05, 0.62, 0.78, 1.0],
+        border: [0.0; 4],
+        border_width: 0.0,
+        radius: 0.0,
+        corners: 0,
+        z: 0.2,
+    });
+    // Oversized bright white text runs straddling left, right, top, and bottom clip edges.
+    for (y, font_px, line) in [
+        (30.0, 22.0, "MMMMMMMMMMMMMMMMMMMMMMMMMM"),
+        (72.0, 24.0, "MMMMMMMMMMMMMMMMMMMMMMMMMM"),
+        (114.0, 22.0, "MMMMMMMMMMMMMMMMMMMMMMMMMM"),
+        (140.0, 22.0, "MMMMMMMMMMMMMMMMMMMMMMMMMM"),
+    ] {
+        region.texts.push(UiText {
+            pos: [12.0, y],
+            text: line.to_owned(),
+            color: [1.0, 1.0, 1.0, 1.0],
+            font_px,
+            max_width: None,
+            z: 0.4,
+        });
+    }
+    ui.clips.push(region);
+
+    let flat_slab = Transform3D::from_translation(Vec3::new(160.0, -70.0, 0.0));
+    let tilted_slab = Transform3D {
+        translation: Vec3::new(160.0, -70.0, 0.0),
+        rotation: Quat::from_rotation_y(0.32) * Quat::from_rotation_x(-0.18),
+        scale: 1.0,
+    };
+
+    let sx0 = clip_rect[0];
+    let sy0 = title_h + clip_rect[1];
+    let sx1 = clip_rect[0] + clip_rect[2];
+    let sy1 = title_h + clip_rect[1] + clip_rect[3];
+
+    let configs = [
+        (
+            "flat-ortho-slug",
+            ortho_camera(),
+            flat_slab,
+            GlyphRenderMode::AnalyticSlug,
+            false,
+        ),
+        (
+            "flat-ortho-cached",
+            ortho_camera(),
+            flat_slab,
+            GlyphRenderMode::CachedAtlas,
+            false,
+        ),
+        (
+            "flat-ortho-gles",
+            ortho_camera(),
+            flat_slab,
+            GlyphRenderMode::AnalyticSlug,
+            true,
+        ),
+        (
+            "tilted-persp-slug",
+            perspective_camera(),
+            tilted_slab,
+            GlyphRenderMode::AnalyticSlug,
+            false,
+        ),
+        (
+            "tilted-persp-cached",
+            perspective_camera(),
+            tilted_slab,
+            GlyphRenderMode::CachedAtlas,
+            false,
+        ),
+        (
+            "tilted-persp-gles",
+            perspective_camera(),
+            tilted_slab,
+            GlyphRenderMode::AnalyticSlug,
+            true,
+        ),
+    ];
+
+    for (label, cam, slab, mode, gles) in configs {
+        comp.set_gles_downlevel(gles);
+        let windows = [WindowDraw {
+            id: WindowId(910),
+            transform: slab,
+            bounds,
+            clip: Some(ClipBox::from_slab(slab, bounds)),
+            focused: true,
+            urgent: false,
+            floating: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: Some(&tb),
+            content: WindowContent::Ui(&ui),
+            overlays: &[],
+            glyph_mode: Some(mode),
+        }];
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: cam,
+            clear_color: CLEAR,
+            windows: &windows,
+            hud_layers: &[],
+            drag_hint: None,
+            glyph_mode: Some(mode),
+        };
+        let buf = comp.render_to_rgba(&gpu, W, H, &frame);
+        dump(&format!("ui-clip-{label}"), &buf);
+
+        // 1. Inside the UiClipRegion: both bright teal shape pixels and bright white text pixels render.
+        let mut inside_teal = 0usize;
+        let mut inside_white = 0usize;
+        for gy in 0..24 {
+            let ly = sy0 + 6.0 + (gy as f32 / 23.0) * (clip_rect[3] - 12.0);
+            for gx in 0..32 {
+                let lx = sx0 + 6.0 + (gx as f32 / 31.0) * (clip_rect[2] - 12.0);
+                let (px, py) = slab_px(&cam, slab, Vec2::new(lx, ly));
+                let c = pixel(&buf, px, py);
+                if c[1] > 120 && c[2] > 160 && c[0] < 80 {
+                    inside_teal += 1;
+                }
+                if c[0] > 200 && c[1] > 200 && c[2] > 200 {
+                    inside_white += 1;
+                }
+            }
+        }
+        assert!(
+            inside_teal > 200,
+            "{label}: expected clipped teal shape pixels inside region, got {inside_teal}"
+        );
+        assert!(
+            inside_white > 40,
+            "{label}: expected clipped white text pixels inside region, got {inside_white}"
+        );
+
+        // 2. Outside ALL 4 edges of the UiClipRegion (margins on slab + title bar): zero teal or white leaks!
+        let outside_bands = [
+            // Left margin inside slab
+            (18.0_f32, 52.0_f32, title_h + 10.0, bounds.height - 10.0),
+            // Right margin inside slab
+            (
+                sx1 + 8.0,
+                bounds.width - 18.0,
+                title_h + 10.0,
+                bounds.height - 10.0,
+            ),
+            // Top margin below title bar and inside title bar
+            (18.0, bounds.width - 18.0, 6.0, sy0 - 8.0),
+            // Bottom margin inside slab
+            (18.0, bounds.width - 18.0, sy1 + 8.0, bounds.height - 10.0),
+        ];
+        for (bx0, bx1, by0, by1) in outside_bands {
+            for gy in 0..8 {
+                let ly = by0 + (gy as f32 / 7.0) * (by1 - by0);
+                for gx in 0..12 {
+                    let lx = bx0 + (gx as f32 / 11.0) * (bx1 - bx0);
+                    let (px, py) = slab_px(&cam, slab, Vec2::new(lx, ly));
+                    let c = pixel(&buf, px, py);
+                    assert!(
+                        c[0] < 60 && c[1] < 60 && c[2] < 70,
+                        "{label}: leaked clipped pixel at slab ({lx:.1},{ly:.1}) -> screen ({px},{py}) = {c:?}"
+                    );
+                }
+            }
+        }
+    }
+    comp.set_gles_downlevel(false);
+
+    // 3. Narrower slab ClipBox (e.g. slot-clamped / Unfurl 150px wide on a 320px slab) further
+    //    clamps the UiClipRegion right edge cleanly.
+    let narrow_bounds = Bounds3D::flat(150.0, bounds.height);
+    let windows = [WindowDraw {
+        id: WindowId(911),
+        transform: tilted_slab,
+        bounds,
+        clip: Some(ClipBox::from_slab(tilted_slab, narrow_bounds)),
+        focused: true,
+        urgent: false,
+        floating: false,
+        kill_arm_progress: 0.0,
+        opacity: 1.0,
+        title_bar: Some(&tb),
+        content: WindowContent::Ui(&ui),
+        overlays: &[],
+        glyph_mode: Some(GlyphRenderMode::AnalyticSlug),
+    }];
+    let cam = perspective_camera();
+    let frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: cam,
+        clear_color: CLEAR,
+        windows: &windows,
+        hud_layers: &[],
+        drag_hint: None,
+        glyph_mode: Some(GlyphRenderMode::AnalyticSlug),
+    };
+    let narrow_buf = comp.render_to_rgba(&gpu, W, H, &frame);
+    // Point at slab x=100 (inside both clip region and 150px narrow slab clip) draws teal/white.
+    let (in_px, in_py) = slab_px(&cam, tilted_slab, Vec2::new(100.0, sy0 + 50.0));
+    let in_c = pixel(&narrow_buf, in_px, in_py);
+    assert!(
+        in_c[1] > 120 || in_c[2] > 160,
+        "narrow slab clip must keep left interior visible, got {in_c:?}"
+    );
+    // Point at slab x=180 (inside UiClipRegion [60..220], outside 150px narrow slab clip) is clear!
+    let (out_px, out_py) = slab_px(&cam, tilted_slab, Vec2::new(180.0, sy0 + 50.0));
+    let out_c = pixel(&narrow_buf, out_px, out_py);
+    assert!(
+        is_clear(out_c),
+        "narrow slab clip must clamp UiClipRegion right edge to clear color, got {out_c:?}"
+    );
+}

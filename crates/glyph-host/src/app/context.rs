@@ -155,6 +155,62 @@ impl StageApp {
     /// What the menu shows for `target` on `menu_output`; `None` once it is gone.
     fn context_facts(&self, menu_output: OutputId, target: &MenuTarget) -> Option<TargetFacts> {
         let now = Instant::now();
+        let z_stack_facts = |win: WindowId, from_dock: bool| {
+            let siblings = self.wm.z_stack_siblings(win);
+            let in_z_stack = siblings.len() >= 2;
+            let z_stack_restack_label = (!in_z_stack)
+                .then(|| {
+                    self.wm
+                        .windows
+                        .get(&win)
+                        .and_then(|w| w.z_stack_home)
+                        .filter(|h| self.wm.windows.contains_key(h))
+                        .map(|h| self.z_stack_short_label(h))
+                })
+                .flatten();
+            let fleet = self.fleet.view();
+            let can_open_chat = !in_z_stack
+                && self.find_agent_chat_for_window(win).is_none()
+                && self.match_fleet_agent_for_window(&fleet, win).is_some();
+            let z_stack_attach_target = if !from_dock
+                && !in_z_stack
+                && z_stack_restack_label.is_none()
+                && self.wm.windows.get(&win).is_some_and(|w| !w.flags.floating)
+            {
+                self.wm
+                    .window_workspace
+                    .get(&win)
+                    .and_then(|ws_id| self.wm.workspaces.get(ws_id))
+                    .and_then(|ws| {
+                        let mut front_tiled = Vec::new();
+                        ws.layout.for_each_window(&mut |wid| {
+                            if self
+                                .wm
+                                .windows
+                                .get(&wid)
+                                .is_some_and(|w| w.z_stack_depth == 0)
+                            {
+                                front_tiled.push(wid);
+                            }
+                        });
+                        let idx = front_tiled.iter().position(|&wid| wid == win)?;
+                        let neighbor = if idx > 0 {
+                            Some(front_tiled[idx - 1])
+                        } else {
+                            front_tiled.get(idx + 1).copied()
+                        }?;
+                        Some((neighbor, self.z_stack_short_label(neighbor)))
+                    })
+            } else {
+                None
+            };
+            (
+                can_open_chat,
+                in_z_stack,
+                z_stack_restack_label,
+                z_stack_attach_target,
+            )
+        };
         match target {
             MenuTarget::Window(win) | MenuTarget::DockWindow(win) => {
                 let surface = self.wm.windows.get(win)?.surface;
@@ -163,6 +219,9 @@ impl StageApp {
                     _ => None,
                 };
                 let title = self.wm.windows.get(win).map(|w| w.title.clone());
+                let from_dock = matches!(target, MenuTarget::DockWindow(_));
+                let (can_open_chat, in_z_stack, z_stack_restack_label, z_stack_attach_target) =
+                    z_stack_facts(*win, from_dock);
                 Some(TargetFacts {
                     title: match term {
                         Some(t) => terminal_heading(title.as_deref(), t.target(), t.id()),
@@ -175,8 +234,12 @@ impl StageApp {
                     terminal: term.is_some(),
                     kill_armed: self.kill_arm.armed_target(now)
                         == Some(&self.window_kill_target(*win)),
-                    from_dock: matches!(target, MenuTarget::DockWindow(_)),
+                    from_dock,
                     move_targets: self.move_targets_for_window(menu_output, Some(*win)),
+                    can_open_chat,
+                    in_z_stack,
+                    z_stack_restack_label,
+                    z_stack_attach_target,
                 })
             }
             MenuTarget::DockTerminal(key) => {
@@ -198,6 +261,8 @@ impl StageApp {
                         i.label.clone()
                     }
                 });
+                let (can_open_chat, in_z_stack, z_stack_restack_label, z_stack_attach_target) =
+                    window.map_or((false, false, None, None), |w| z_stack_facts(w, true));
                 Some(TargetFacts {
                     title: terminal_heading(shown.as_deref(), &group, &id),
                     window,
@@ -209,6 +274,10 @@ impl StageApp {
                         == Some(&ArmedKillTarget::Terminal(group, id)),
                     from_dock: true,
                     move_targets: self.move_targets_for_window(menu_output, window),
+                    can_open_chat,
+                    in_z_stack,
+                    z_stack_restack_label,
+                    z_stack_attach_target,
                 })
             }
         }
@@ -400,6 +469,33 @@ impl StageApp {
                         SplitPlacement::Horizontal
                     };
                     self.split_terminal(placement);
+                }
+            }
+            MenuAction::OpenAgentChat => {
+                if let Some(win) = window {
+                    let _ = self.open_or_flip_agent_chat_for_window(win, true);
+                }
+            }
+            MenuAction::CycleZStack => {
+                if let Some(win) = window {
+                    self.focus_and_raise(win);
+                    self.drain_wm_effects();
+                    self.dispatch_wm_action(WmAction::CycleZStack { forward: true });
+                }
+            }
+            MenuAction::PopOutZStack | MenuAction::RestackZStack => {
+                if let Some(win) = window {
+                    self.focus_and_raise(win);
+                    self.drain_wm_effects();
+                    self.dispatch_wm_action(WmAction::ToggleZStackPopOut);
+                }
+            }
+            MenuAction::AttachToZStack(target_win) => {
+                if let Some(win) = window {
+                    self.dispatch_wm_action(WmAction::AttachToZStack {
+                        layer: win,
+                        target: target_win,
+                    });
                 }
             }
             MenuAction::Open | MenuAction::Focus => {

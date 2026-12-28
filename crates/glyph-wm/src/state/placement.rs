@@ -361,6 +361,7 @@ impl WmState {
                 p.bounds = Bounds3D::volume(out_size.0, out_size.1, depth_of(fs));
                 p.clip = ClipBox::from_slab(p.pose, p.bounds);
                 p.shown = true;
+                p.z_stack_depth = 0;
             }
         }
         for (i, &id) in ws.floating.iter().enumerate() {
@@ -384,6 +385,7 @@ impl WmState {
                 clip: ClipBox::from_slab(pose, bounds),
                 shown: true,
                 tab_info: None,
+                z_stack_depth: 0,
             });
         }
         Some((presented, tiled_count, out_size))
@@ -502,6 +504,11 @@ impl WmState {
                 win.local_rect = p.local_rect;
             }
             win.visible = p.shown;
+            win.z_stack_depth = if is_floating || is_fullscreen {
+                0
+            } else {
+                p.z_stack_depth
+            };
             win.flags.focused = focus == Some(p.id);
             win.flags.fullscreen = is_fullscreen;
             win.flags.maximized = is_maximized;

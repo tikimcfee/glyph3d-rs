@@ -830,8 +830,55 @@ impl StageApp {
             }
         }
 
+        let mut opened_chats: HashSet<(String, Option<String>, String)> = self
+            .providers
+            .values()
+            .filter_map(|p| match p {
+                HostProvider::AgentChat(c) => {
+                    let b = c.binding();
+                    Some((b.agent_name.clone(), b.host.clone(), b.session_id.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut restored_chat_count = 0usize;
+        for binding in &saved.bindings {
+            if restored_chat_count >= crate::app::terminals::agent_chat::MAX_RESTORED_AGENT_CHATS {
+                break;
+            }
+            if let WindowBindingKind::AgentChat {
+                agent_name,
+                host,
+                harness,
+                session_id,
+                ..
+            } = &binding.kind
+            {
+                if agent_name.trim().is_empty() && session_id.trim().is_empty() {
+                    continue;
+                }
+                let key = (agent_name.clone(), host.clone(), session_id.clone());
+                if !opened_chats.insert(key) {
+                    continue;
+                }
+                let chat_binding = crate::providers::agent_chat::AgentChatBinding {
+                    agent_name: agent_name.clone(),
+                    host: host.clone(),
+                    harness: harness.clone(),
+                    session_id: session_id.clone(),
+                };
+                let (sid, spec) = self.spawn_agent_chat_provider(chat_binding);
+                if self.wm.open_window(spec).is_some() {
+                    restored_chat_count += 1;
+                } else {
+                    self.providers.remove(&sid);
+                }
+            }
+        }
+
         let mut live_terminals = Vec::new();
         let mut live_repos = Vec::new();
+        let mut live_chats = Vec::new();
         for (&win_id, win) in &self.wm.windows {
             match self.providers.get(&win.surface) {
                 Some(HostProvider::Terminal(t)) => {
@@ -842,11 +889,21 @@ impl StageApp {
                 Some(HostProvider::Scene3D(s)) => {
                     live_repos.push((win_id, s.repo_dir().to_path_buf()));
                 }
+                Some(HostProvider::AgentChat(c)) => {
+                    let b = c.binding();
+                    live_chats.push((
+                        win_id,
+                        b.agent_name.clone(),
+                        b.host.clone(),
+                        b.session_id.clone(),
+                    ));
+                }
                 _ => {}
             }
         }
 
-        let remap = match_restored_windows(&saved, &live_terminals, &live_repos);
+        let remap =
+            match_restored_windows_with_chats(&saved, &live_terminals, &live_repos, &live_chats);
         let restored = self.wm.restore_snapshot(&saved.wm, &remap);
         self.apply_saved_outputs_dock_overrides(primary_out, &saved);
         self.sync_dock_layers_all();
@@ -902,6 +959,16 @@ impl StageApp {
                         win.title.clone()
                     },
                 },
+                Some(HostProvider::AgentChat(c)) => {
+                    let b = c.binding();
+                    WindowBindingKind::AgentChat {
+                        agent_name: b.agent_name.clone(),
+                        host: b.host.clone(),
+                        harness: b.harness.clone(),
+                        session_id: b.session_id.clone(),
+                        title: win.title.clone(),
+                    }
+                }
                 _ => WindowBindingKind::Ephemeral {
                     app_id: win.app_id.clone(),
                     title: win.title.clone(),

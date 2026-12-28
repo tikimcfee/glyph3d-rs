@@ -102,8 +102,10 @@ use crate::providers::{
 use crate::screens::{default_camera_for_viewport, ScreenSet};
 use crate::settings::{SettingsOutcome, SettingsWindow};
 use crate::spawn_modal::SpawnModalWindow;
+#[cfg(test)]
+use crate::state_store::match_restored_windows;
 use crate::state_store::{
-    load_stage_state_detailed, match_restored_windows, quarantine_corrupt_state,
+    load_stage_state_detailed, match_restored_windows_with_chats, quarantine_corrupt_state,
     resolve_state_path, save_stage_state, LoadStateError, StageStateFile, StateAutosave,
     WindowBinding, WindowBindingKind,
 };
@@ -313,6 +315,8 @@ pub struct StageApp {
     /// focused or before the first `Focused(true)` event).
     app_os_focused_output: Option<OutputId>,
     pending_agent_spawns: HashMap<u64, PendingAgentSpawn>,
+    /// In-flight `OP_SEND` fleet requests dispatched from an `AgentChatProvider` composer.
+    pending_chat_sends: HashMap<u64, SurfaceId>,
     hovered_link: Option<links::HoveredTerminalLink>,
     hovered_link_gen: u64,
     /// Cached link-underlined `Arc<Screen>` keyed by `(screen_id, screen.generation, hovered_link_gen, config_gen)`.
@@ -508,6 +512,7 @@ impl StageApp {
             modal_outputs: ModalOutputs::default(),
             app_os_focused_output: None,
             pending_agent_spawns: HashMap::new(),
+            pending_chat_sends: HashMap::new(),
             hovered_link: None,
             hovered_link_gen: 0,
             hovered_link_screen: None,

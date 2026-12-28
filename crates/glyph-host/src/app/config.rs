@@ -306,6 +306,9 @@ impl StageApp {
             }
         }
         self.sync_cameras_all();
+        if self.live_config.fleet.auto_attach_chat {
+            let _ = self.sync_auto_attach_agent_chats();
+        }
         if let Some(srv) = self.control_server.as_ref() {
             srv.broadcast_event(&WmEvent::ConfigReloaded {
                 gen: self.config_gen,

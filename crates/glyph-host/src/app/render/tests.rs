@@ -33,6 +33,7 @@ fn live_pose_override_updates_transform_opacity_and_oriented_clip_box() {
         title_bar: Arc::new(UiDrawList::default()),
         screen: None,
         selection: None,
+        ui_draw_list: None,
         texture: None,
         src_rect: None,
         overlays: Vec::new(),
@@ -883,6 +884,7 @@ fn test_terminal_prepared(
         title_bar: Arc::new(UiDrawList::new(720.0, 24.0)),
         screen: Some((Arc::new(screen), (8.0, 16.0))),
         selection: None,
+        ui_draw_list: None,
         texture: None,
         src_rect: None,
         overlays: Vec::new(),
@@ -907,6 +909,7 @@ fn build_window_draws_wires_unfocused_hollow_cursor_and_ghost_layering() {
         opacity: 0.6,
         title_bar: Arc::new(UiDrawList::new(720.0, 24.0)),
         screen: live[1].screen.clone(),
+        ui_draw_list: None,
         label: "tiled-ghost".to_owned(),
     };
     let float_ghost = crate::closing_ghost::ClosingGhostDraw {
@@ -920,6 +923,7 @@ fn build_window_draws_wires_unfocused_hollow_cursor_and_ghost_layering() {
         opacity: 0.5,
         title_bar: Arc::new(UiDrawList::new(400.0, 24.0)),
         screen: None,
+        ui_draw_list: None,
         label: "float-ghost".to_owned(),
     };
     let ghosts = [float_ghost, tiled_ghost];

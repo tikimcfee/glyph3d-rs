@@ -13,6 +13,7 @@ fn input(centering: Centering) -> LayoutInput {
         gap: GAP,
         pad: PAD,
         centering,
+        z_stack_step: None,
     }
 }
 
@@ -1103,6 +1104,7 @@ fn resize_focused_coupled_and_split_gutters_geometry() {
         gap: 8.0,
         pad: 8.0,
         centering: Centering::OnOverflow,
+        z_stack_step: None,
     };
     let mut s = StripLayout::new();
     s.insert_split_window(w(1), None, SplitPlacement::Default, sidebar_inp, 0.0, true);
@@ -1361,4 +1363,183 @@ fn non_cloning_drag_hint_for_matches_clone_and_remove_across_topologies() {
             }
         }
     }
+}
+
+#[test]
+fn z_stack_find_windows_remove_focus_expel_and_seam_lockstep() {
+    let inp = input(Centering::OnOverflow);
+    let mut s = StripLayout::new();
+    s.insert_split_window(w(1), None, SplitPlacement::Default, inp, 0.0, true);
+    s.insert_split_window(w(2), Some(w(1)), SplitPlacement::Default, inp, 0.0, true);
+    s.insert_split_window(w(3), Some(w(2)), SplitPlacement::Horizontal, inp, 0.0, true);
+
+    assert!(s.insert_z_stack_layer(w(1), w(10), false));
+    assert!(s.insert_z_stack_layer(w(1), w(11), false));
+    assert!(s.insert_z_stack_layer(w(2), w(20), false));
+    // Rejects duplicate layer or self-target.
+    assert!(!s.insert_z_stack_layer(w(1), w(10), false));
+    assert!(!s.insert_z_stack_layer(w(1), w(1), false));
+    assert!(!s.insert_z_stack_layer(w(99), w(30), false));
+
+    // find / find_depth / windows / for_each_window cover front + all back layers.
+    assert_eq!(s.find(w(1)), Some((0, 0)));
+    assert_eq!(s.find(w(10)), Some((0, 0)));
+    assert_eq!(s.find(w(11)), Some((0, 0)));
+    assert_eq!(s.find_depth(w(1)), Some((0, 0, 0)));
+    assert_eq!(s.find_depth(w(10)), Some((0, 0, 1)));
+    assert_eq!(s.find_depth(w(11)), Some((0, 0, 2)));
+    assert_eq!(s.z_stack_siblings(w(10)), vec![w(1), w(10), w(11)]);
+    assert_eq!(s.z_stack_front_of(w(11)), Some(w(1)));
+    assert_eq!(s.windows(), vec![w(1), w(10), w(11), w(2), w(20), w(3)]);
+    let mut visited = Vec::new();
+    s.for_each_window(&mut |id| visited.push(id));
+    assert_eq!(visited, s.windows());
+
+    // Seam windows include ALL layers in coupled panes so back layers resize in lockstep.
+    assert_eq!(
+        s.column_seam_windows(0),
+        vec![w(1), w(10), w(11), w(2), w(20), w(3)]
+    );
+    assert_eq!(s.stack_seam_windows(1, 0), vec![w(2), w(20), w(3)]);
+
+    // focus(back_layer) promotes it to front and pushes old front into back[0].
+    assert!(s.focus(w(11)));
+    assert_eq!(s.active_pane(), Some(w(11)));
+    assert_eq!(s.z_stack_siblings(w(11)), vec![w(11), w(1), w(10)]);
+
+    // remove(back_layer) removes ONLY that layer; pane & column stay intact.
+    let col0_w_before = s.column_spans(VIEW.0, GAP, PAD)[0].1;
+    assert!(s.remove(w(10)));
+    assert_eq!(s.columns.len(), 2);
+    assert_eq!(s.z_stack_siblings(w(11)), vec![w(11), w(1)]);
+    close(s.column_spans(VIEW.0, GAP, PAD)[0].1, col0_w_before);
+
+    // remove(front) promotes back[0] in place without destroying column or split sizing!
+    assert!(s.remove(w(11)));
+    assert_eq!(s.columns.len(), 2);
+    assert_eq!(s.active_pane(), Some(w(1)));
+    assert_eq!(s.z_stack_siblings(w(1)), vec![w(1)]);
+    close(s.column_spans(VIEW.0, GAP, PAD)[0].1, col0_w_before);
+
+    // Expelling a multi-layer pane (consume_or_expel / pivot_window) preserves pane.back!
+    assert!(s.focus(w(2)));
+    assert!(s.consume_or_expel(Side::Right));
+    assert_eq!(s.columns.len(), 3);
+    assert_eq!(s.z_stack_siblings(w(2)), vec![w(2), w(20)]);
+    assert_eq!(s.find_depth(w(20)), Some((2, 0, 1)));
+
+    // Drag preview for removing one layer from a multi-layer pane matches clone + remove.
+    let mut reference = s.clone();
+    reference.remove(w(2));
+    let pt = Vec2::new(500.0, 200.0);
+    assert_eq!(
+        s.drag_hint_rect_for(w(2), pt, inp),
+        reference.drag_hint(pt, inp).map(|h| h.local_rect)
+    );
+}
+
+#[test]
+fn z_stack_cycle_swap_pop_out_attach_3d_placement_and_remapped_restore() {
+    let flat_inp = input(Centering::OnOverflow);
+    let persp_inp = LayoutInput {
+        z_stack_step: Some(72.0),
+        ..flat_inp
+    };
+    let mut s = StripLayout::new();
+    s.insert_split_window(w(1), None, SplitPlacement::Default, flat_inp, 0.0, true);
+    assert!(s.insert_z_stack_layer(w(1), w(2), false));
+    assert!(s.insert_z_stack_layer(w(1), w(3), false));
+    assert_eq!(s.z_stack_siblings(w(1)), vec![w(1), w(2), w(3)]);
+
+    // Cycle forward & backward are exact inverses.
+    assert_eq!(s.cycle_z_stack(true), Some(w(2)));
+    assert_eq!(s.z_stack_siblings(w(1)), vec![w(2), w(3), w(1)]);
+    assert_eq!(s.cycle_z_stack(true), Some(w(3)));
+    assert_eq!(s.z_stack_siblings(w(1)), vec![w(3), w(1), w(2)]);
+    assert_eq!(s.cycle_z_stack(false), Some(w(2)));
+    assert_eq!(s.cycle_z_stack(false), Some(w(1)));
+    assert_eq!(s.z_stack_siblings(w(1)), vec![w(1), w(2), w(3)]);
+
+    // SwapZStackLayer: [1, 2, 3] -> forward [2, 1, 3]; backward from [1, 2, 3] -> [3, 2, 1].
+    assert!(s.swap_z_stack_layer(true));
+    assert_eq!(s.z_stack_siblings(w(1)), vec![w(2), w(1), w(3)]);
+    assert!(s.swap_z_stack_layer(true));
+    assert_eq!(s.z_stack_siblings(w(1)), vec![w(1), w(2), w(3)]);
+    assert!(s.swap_z_stack_layer(false));
+    assert_eq!(s.z_stack_siblings(w(1)), vec![w(3), w(2), w(1)]);
+    assert!(s.swap_z_stack_layer(false));
+    assert_eq!(s.z_stack_siblings(w(1)), vec![w(1), w(2), w(3)]);
+
+    // Flat vs 3D placement ordering & visibility.
+    let flat = s.layout(flat_inp, Vec3::ZERO, &|_| 0.0);
+    assert_eq!(flat.len(), 3);
+    assert_eq!(
+        flat.iter()
+            .map(|p| (p.id, p.shown, p.z_stack_depth, p.pose.translation.z))
+            .collect::<Vec<_>>(),
+        vec![
+            (w(1), true, 0, 0.0),
+            (w(2), false, 1, 0.0),
+            (w(3), false, 2, 0.0),
+        ]
+    );
+
+    let persp = s.layout(persp_inp, Vec3::ZERO, &|_| 0.0);
+    assert_eq!(
+        persp
+            .iter()
+            .map(|p| (p.id, p.shown, p.z_stack_depth, p.pose.translation.z))
+            .collect::<Vec<_>>(),
+        vec![
+            (w(3), true, 2, -144.0),
+            (w(2), true, 1, -72.0),
+            (w(1), true, 0, 0.0),
+        ]
+    );
+
+    // Tabbed inactive pane keeps both front and back hidden even in 3D mode.
+    s.insert_split_window(
+        w(4),
+        Some(w(1)),
+        SplitPlacement::Horizontal,
+        flat_inp,
+        0.0,
+        true,
+    );
+    assert!(s.toggle_tabbed()); // active tab is w(4); pane 0 [w(1), w(2), w(3)] is inactive!
+    let tabbed_3d = s.layout(persp_inp, Vec3::ZERO, &|_| 0.0);
+    for id in [w(1), w(2), w(3)] {
+        assert!(!tabbed_3d.iter().find(|p| p.id == id).unwrap().shown);
+    }
+    assert!(tabbed_3d.iter().find(|p| p.id == w(4)).unwrap().shown);
+    assert!(s.toggle_tabbed());
+    assert!(s.remove(w(4)));
+
+    // Pop out & attach_to_z_stack round-trip (plus nested-stack guard).
+    assert!(s.pop_out_z_stack(w(2), flat_inp, 0.0));
+    assert_eq!(s.columns.len(), 2);
+    assert_eq!(s.active_pane(), Some(w(2)));
+    assert_eq!(s.z_stack_siblings(w(1)), vec![w(1), w(3)]);
+    assert_eq!(s.z_stack_siblings(w(2)), vec![w(2)]);
+    // Cannot pop out from a single-layer pane.
+    assert!(!s.pop_out_z_stack(w(2), flat_inp, 0.0));
+    // Cannot attach w(1) (has non-empty back [w(3)]) into w(2)'s stack.
+    assert!(!s.attach_to_z_stack(w(2), w(1), false));
+    // Re-attaching single-layer w(2) back into w(1)'s stack succeeds and restores 100% width.
+    assert!(s.attach_to_z_stack(w(1), w(2), false));
+    assert_eq!(s.columns.len(), 1);
+    assert_eq!(s.z_stack_siblings(w(1)), vec![w(1), w(3), w(2)]);
+
+    // load_state_remapped: remaps back layers and promotes first valid back layer if front missing.
+    let saved = s.save_state().expect("save_state");
+    let mut remap = BTreeMap::new();
+    // Omit w(1) (front), keep w(3) -> w(30) and w(2) -> w(20).
+    remap.insert(w(3), w(30));
+    remap.insert(w(2), w(20));
+    let mut claimed = BTreeSet::new();
+    let mut restored = StripLayout::new();
+    assert!(restored.load_state_remapped(&saved, &remap, &mut claimed));
+    assert_eq!(restored.columns.len(), 1);
+    assert_eq!(restored.z_stack_siblings(w(30)), vec![w(30), w(20)]);
+    assert_eq!(restored.active_pane(), Some(w(30)));
 }

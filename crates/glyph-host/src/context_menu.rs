@@ -43,6 +43,14 @@ pub struct TargetFacts {
     pub from_dock: bool,
     /// Cross-output move targets (`(target_output_id, label)`), empty when single-output.
     pub move_targets: Vec<(OutputId, String)>,
+    /// Fleet-matched terminal that does not yet have a mounted Agent Chat companion.
+    pub can_open_chat: bool,
+    /// Window currently shares a Pane Z-Stack with at least one companion layer.
+    pub in_z_stack: bool,
+    /// Popped-out companion whose home pane is still live (`"TERM"`, etc.).
+    pub z_stack_restack_label: Option<String>,
+    /// Adjacent tiled pane in the same workspace this pane can stack behind (`AttachToZStack`).
+    pub z_stack_attach_target: Option<(WindowId, String)>,
 }
 
 /// One thing the menu can do; the app runs it against the menu's target.
@@ -58,6 +66,16 @@ pub enum MenuAction {
     SplitRight,
     /// A new terminal below the window.
     SplitDown,
+    /// Lazily mount & flip to the fleet-matched terminal's live Agent Chat layer.
+    OpenAgentChat,
+    /// Cycle the pane's Z-stack to the next layer.
+    CycleZStack,
+    /// Pop the companion layer out side-by-side into its own column.
+    PopOutZStack,
+    /// Tuck a popped-out companion back behind its home pane.
+    RestackZStack,
+    /// Stack this pane behind an adjacent tiled pane (`AttachToZStack`).
+    AttachToZStack(WindowId),
     /// Move the window onto another Stage output window.
     MoveToOutput(OutputId),
     /// Open a window for a terminal that has none.
@@ -104,6 +122,46 @@ pub fn menu_items(facts: &TargetFacts) -> Vec<(MenuAction, ContextMenuItem)> {
             ),
             (MenuAction::SplitDown, "Split Down".to_owned(), true, false),
         ]);
+        let mut z_group = Vec::new();
+        if facts.can_open_chat {
+            z_group.push((
+                MenuAction::OpenAgentChat,
+                "Open Agent Chat".to_owned(),
+                true,
+                false,
+            ));
+        }
+        if facts.in_z_stack {
+            z_group.push((
+                MenuAction::CycleZStack,
+                "Cycle Z-Stack Layer".to_owned(),
+                true,
+                false,
+            ));
+            z_group.push((
+                MenuAction::PopOutZStack,
+                "Pop Out Side-by-Side".to_owned(),
+                true,
+                false,
+            ));
+        } else if let Some(home_label) = &facts.z_stack_restack_label {
+            z_group.push((
+                MenuAction::RestackZStack,
+                format!("Re-Stack Behind {home_label}"),
+                true,
+                false,
+            ));
+        } else if let Some((target_win, target_label)) = &facts.z_stack_attach_target {
+            z_group.push((
+                MenuAction::AttachToZStack(*target_win),
+                format!("Stack Behind {target_label}"),
+                true,
+                false,
+            ));
+        }
+        if !z_group.is_empty() {
+            groups.push(z_group);
+        }
     }
     if window && !facts.move_targets.is_empty() {
         groups.push(
@@ -410,6 +468,7 @@ mod tests {
             kill_armed: false,
             from_dock: false,
             move_targets: Vec::new(),
+            ..TargetFacts::default()
         }
     }
 

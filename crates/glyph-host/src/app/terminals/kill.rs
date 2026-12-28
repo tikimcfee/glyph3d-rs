@@ -185,6 +185,7 @@ impl StageApp {
             }
             Some(HostProvider::Wayland(w)) => KillTarget::WaylandClient(w.client_id()),
             Some(HostProvider::Scene3D(_)) => KillTarget::SurfaceOnly("3D repo scene"),
+            Some(HostProvider::AgentChat(_)) => KillTarget::SurfaceOnly("agent chat"),
             Some(HostProvider::ExternalRing(_)) => KillTarget::SurfaceOnly("external frame ring"),
             Some(HostProvider::RemoteStream(_)) => KillTarget::SurfaceOnly("remote stream"),
             Some(HostProvider::RemoteMedia(_)) => KillTarget::SurfaceOnly("remote media"),

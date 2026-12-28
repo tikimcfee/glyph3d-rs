@@ -825,7 +825,7 @@ impl WmState {
             .floating
             .iter()
             .all(|fid| self.windows.get(fid).is_some_and(|w| !w.flags.float_pinned));
-        no_pinned_floats && ws.layout.windows().as_slice() == [id]
+        no_pinned_floats && ws.layout.windows() == ws.layout.z_stack_siblings(id)
     }
 
     /// True when moving `id` from `from` into `to` along `dir` would merely vacate the sole

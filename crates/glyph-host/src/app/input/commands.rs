@@ -299,6 +299,12 @@ impl StageApp {
                 next.toggle_perf_hud();
                 self.set_debug_overlay(next);
             }
+            HostKeyCommand::CycleZStack { forward } => {
+                self.handle_cycle_z_stack_command(forward);
+            }
+            HostKeyCommand::ToggleZStackPopOut => {
+                self.dispatch_wm_action(WmAction::ToggleZStackPopOut);
+            }
             HostKeyCommand::ToggleDock => {
                 if let Some(dock) = self.dock_for_mut(output_id) {
                     dock.toggle_collapsed();

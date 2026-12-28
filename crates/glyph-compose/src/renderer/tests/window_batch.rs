@@ -754,3 +754,99 @@ fn gpu_batched_cached_before_field_blend_order_parity() {
         }
     }
 }
+
+#[test]
+fn gpu_clipped_ui_slab_excluded_from_batch_matches_sequential_parity() {
+    use glyph_ui::UiClipRegion;
+
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+
+    let mut plain_ui = UiDrawList::new(220.0, 140.0);
+    plain_ui.rects.push(UiRect {
+        rect: [8.0, 8.0, 204.0, 124.0],
+        fill: [0.16, 0.22, 0.30, 1.0],
+        border: [0.4, 0.6, 0.85, 1.0],
+        border_width: 1.0,
+        radius: 4.0,
+        corners: 0,
+        z: 0.1,
+    });
+    plain_ui.texts.push(UiText {
+        pos: [16.0, 24.0],
+        text: "Plain batchable slab".to_owned(),
+        color: [0.95, 0.96, 1.0, 1.0],
+        font_px: 14.0,
+        max_width: Some(180.0),
+        z: 0.2,
+    });
+
+    let mut clipped_ui = UiDrawList::new(220.0, 140.0);
+    clipped_ui.clips.push(UiClipRegion {
+        rect: [20.0, 20.0, 160.0, 80.0],
+        rects: vec![UiRect {
+            rect: [0.0, 0.0, 210.0, 130.0],
+            fill: [0.10, 0.65, 0.72, 1.0],
+            border: [0.0; 4],
+            border_width: 0.0,
+            radius: 0.0,
+            corners: 0,
+            z: 0.2,
+        }],
+        texts: vec![UiText {
+            pos: [4.0, 44.0],
+            text: "CLIPPED SLAB TEXT OVERFLOW".to_owned(),
+            color: [1.0, 1.0, 1.0, 1.0],
+            font_px: 18.0,
+            max_width: None,
+            z: 0.3,
+        }],
+    });
+
+    let make_win = |id: u64, x: f32, y: f32, content| {
+        let transform = Transform3D::from_translation(Vec3::new(x, -y, 0.0));
+        let bounds = Bounds3D::flat(220.0, 140.0);
+        WindowDraw {
+            id: WindowId(id),
+            transform,
+            bounds,
+            clip: Some(ClipBox::from_slab(transform, bounds)),
+            focused: id == 781,
+            urgent: false,
+            floating: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: None,
+            content,
+            overlays: &[],
+            glyph_mode: None,
+        }
+    };
+
+    let wins = [
+        make_win(781, 30.0, 40.0, WindowContent::Ui(&plain_ui)),
+        make_win(782, 310.0, 40.0, WindowContent::Ui(&clipped_ui)),
+        make_win(783, 30.0, 210.0, WindowContent::Ui(&plain_ui)),
+    ];
+    let frame = ComposeFrame {
+        output_id: OutputId(1),
+        camera: ortho_camera(),
+        clear_color: CLEAR,
+        windows: &wins,
+        hud_layers: &[],
+        drag_hint: None,
+        glyph_mode: Some(GlyphRenderMode::AnalyticSlug),
+    };
+
+    comp.disable_window_batching = false;
+    let px_batched = comp.render_to_rgba(&gpu, W, H, &frame);
+    comp.disable_window_batching = true;
+    let px_seq = comp.render_to_rgba(&gpu, W, H, &frame);
+    comp.disable_window_batching = false;
+
+    assert_eq!(
+        differing_pixels(&px_batched, &px_seq),
+        0,
+        "scene mixing clipped UI slab and batchable slabs must match sequential bit-exact"
+    );
+}

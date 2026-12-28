@@ -671,7 +671,7 @@ impl StageApp {
         }
     }
 
-    /// Drain pending fleet bus RPC replies (`OP_READ_FILE` and `OP_SPAWN`).
+    /// Drain pending fleet bus RPC replies (`OP_READ_FILE`, `OP_SPAWN`, and `OP_SEND`).
     pub(super) fn drain_fleet_replies(&mut self) {
         let replies = self.fleet.take_replies();
         if replies.is_empty() {
@@ -680,6 +680,16 @@ impl StageApp {
         for reply in replies {
             if let Some(pending_spawn) = self.pending_agent_spawns.remove(&reply.ticket) {
                 self.handle_agent_spawn_reply(pending_spawn, &reply);
+                continue;
+            }
+            if let Some(chat_sid) = self.pending_chat_sends.remove(&reply.ticket) {
+                if let Some(HostProvider::AgentChat(chat)) = self.providers.get_mut(&chat_sid) {
+                    match &reply.result {
+                        Ok(_) => chat.set_send_error(None),
+                        Err(err) => chat.set_send_error(Some(err.clone())),
+                    }
+                    let _ = self.mark_surface_output_if_shown(chat_sid);
+                }
                 continue;
             }
             let Some(pending) = self.pending_remote_files.remove(&reply.ticket) else {

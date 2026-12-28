@@ -10,6 +10,8 @@ pub mod fake_bus;
 mod fleet;
 pub mod spawn;
 pub mod transcript;
+pub mod transcript_fold;
+pub mod transcript_stream;
 
 #[cfg(test)]
 mod tests;
@@ -37,3 +39,7 @@ pub use transcript::{
     project_agents_with, short_time, sort_agents, sort_agents_with, visible_entries, AgentInfo,
     ChatEntry, EntryKind, RespondKind,
 };
+pub use transcript_fold::{
+    FoldEntry, FoldEntryKind, FoldToolCall, FoldToolCategory, FoldToolStatus, TranscriptFold,
+};
+pub use transcript_stream::{TranscriptFollowState, TranscriptFollower, TranscriptTarget};
