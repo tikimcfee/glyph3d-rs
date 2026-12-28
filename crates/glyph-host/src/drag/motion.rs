@@ -3,7 +3,7 @@
 use glam::Vec2;
 use glyph_compose::StageCamera;
 use glyph_port::MouseButton;
-use glyph_wm::{GutterOrientation, OutputId, WmAction, WmState};
+use glyph_wm::{CameraProjection, GutterOrientation, OutputId, WmAction, WmState};
 
 use super::geometry::{compute_resized_rect, PointerContext};
 use super::types::{DragCursorHint, DragEvent, DragState, DRAG_DEADZONE_PX};
@@ -92,6 +92,7 @@ impl DragController {
                 plane_z,
                 start_screen_px,
                 start_rect,
+                grab_offset,
                 ..
             } => {
                 if !wm.is_floating_window(window) {
@@ -105,8 +106,32 @@ impl DragController {
                         cursor: DragCursorHint::Grabbing,
                     };
                 }
-                // Use the live post-raise z-plane and project BOTH start & current screen points
-                // through the current camera so camera pans or grazing rays never jump/teleport.
+                let zoomed_out = wm.outputs.get(&output).is_some_and(|o| o.overview)
+                    || wm.projection == CameraProjection::Perspective;
+                if zoomed_out {
+                    let Some((workspace, pt)) =
+                        ctx.floating_target_in_workspace(window, grab_offset, plane_z)
+                    else {
+                        return DragEvent {
+                            actions: Vec::new(),
+                            consumed: true,
+                            cursor: DragCursorHint::Grabbing,
+                        };
+                    };
+                    return DragEvent {
+                        actions: vec![WmAction::MoveFloatingToWorkspace {
+                            window,
+                            workspace,
+                            x: pt.x,
+                            y: pt.y,
+                        }],
+                        consumed: true,
+                        cursor: DragCursorHint::Grabbing,
+                    };
+                }
+                // Flat 1:1 mode: use the live post-raise z-plane and project BOTH start & current
+                // screen points through the current camera so camera pans or grazing rays never
+                // jump/teleport.
                 let z = wm
                     .windows
                     .get(&window)
@@ -368,7 +393,10 @@ impl DragController {
                 }
             }
             DragState::MoveFloating {
-                button: drag_btn, ..
+                window,
+                output,
+                button: drag_btn,
+                ..
             } => {
                 if button != drag_btn {
                     return DragEvent {
@@ -378,8 +406,19 @@ impl DragController {
                     };
                 }
                 self.state = DragState::Idle;
+                let moved_off_active = wm.is_floating_window(window)
+                    && wm.window_workspace.get(&window).is_some_and(|&ws| {
+                        wm.outputs
+                            .get(&output)
+                            .is_some_and(|o| o.active_workspace != ws)
+                    });
+                let actions = if moved_off_active {
+                    vec![WmAction::RaiseFloating(window)]
+                } else {
+                    Vec::new()
+                };
                 DragEvent {
-                    actions: Vec::new(),
+                    actions,
                     consumed: true,
                     cursor: DragCursorHint::Default,
                 }

@@ -691,10 +691,26 @@ impl Model<WmKernelState, WmKernelAct> for WmKernelModel {
                 Some(next)
             }
             WmKernelAct::SwitchWs => {
-                next.active_ws = 1 - next.active_ws;
-                let remembered = next.ws_active[next.active_ws as usize];
-                next.focused = Self::fallback_focus(&next.slots, next.active_ws, remembered);
-                next.ws_active[next.active_ws as usize] = next.focused;
+                let prev_ws = next.active_ws;
+                let dest_ws = 1 - prev_ws;
+                let prev_active = next.ws_active[prev_ws as usize];
+                next.active_ws = dest_ws;
+                // Unpinned floating visitors migrate from the outgoing workspace onto the newly
+                // active workspace while preserving their relative stacking order.
+                for sl in &mut next.slots {
+                    if sl.present && sl.ws == prev_ws && sl.floating {
+                        sl.ws = dest_ws;
+                    }
+                }
+                next.ws_active[prev_ws as usize] =
+                    Self::fallback_focus(&next.slots, prev_ws, prev_active);
+                let migrated_top = prev_active.filter(|&r| {
+                    let sl = next.slots[r as usize];
+                    sl.present && sl.ws == dest_ws && sl.floating
+                });
+                let remembered = next.ws_active[dest_ws as usize].or(migrated_top);
+                next.focused = Self::fallback_focus(&next.slots, dest_ws, remembered);
+                next.ws_active[dest_ws as usize] = next.focused;
                 Some(next)
             }
             WmKernelAct::BeginResizeSeam => {
@@ -1424,15 +1440,25 @@ fn verify_snapshot_roundtrip_fidelity(wm: &WmState, rt: &mut ReachTracker, tape:
         }
     }
     let ok = fresh.restore_snapshot(&snap, &remap);
-    let orig_wins: BTreeMap<String, (bool, bool)> = wm
+    let orig_wins: BTreeMap<String, (bool, bool, bool)> = wm
         .windows
         .values()
-        .map(|w| (w.title.clone(), (w.flags.floating, w.flags.fullscreen)))
+        .map(|w| {
+            (
+                w.title.clone(),
+                (w.flags.floating, w.flags.float_pinned, w.flags.fullscreen),
+            )
+        })
         .collect();
-    let fresh_wins: BTreeMap<String, (bool, bool)> = fresh
+    let fresh_wins: BTreeMap<String, (bool, bool, bool)> = fresh
         .windows
         .values()
-        .map(|w| (w.title.clone(), (w.flags.floating, w.flags.fullscreen)))
+        .map(|w| {
+            (
+                w.title.clone(),
+                (w.flags.floating, w.flags.float_pinned, w.flags.fullscreen),
+            )
+        })
         .collect();
     let orig_focus_title = wm.focused_window().map(|id| wm.windows[&id].title.as_str());
     let fresh_focus_title = fresh
@@ -1482,11 +1508,11 @@ fn verify_snapshot_roundtrip_fidelity(wm: &WmState, rt: &mut ReachTracker, tape:
     rt.sometimes("reached_snapshot_restore", ok);
     rt.sometimes(
         "snapshot_restored_floating",
-        ok && orig_wins.values().any(|&(fl, _)| fl),
+        ok && orig_wins.values().any(|&(fl, _, _)| fl),
     );
     rt.sometimes(
         "snapshot_restored_fullscreen",
-        ok && orig_wins.values().any(|&(_, fs)| fs),
+        ok && orig_wins.values().any(|&(_, _, fs)| fs),
     );
 }
 
@@ -1661,8 +1687,8 @@ fn wm_actions_and_snapshot_round_trips_preserve_layout_focus_clamping_and_fideli
                         }
                     }
                     5 => {
-                        // Floating lifecycle: toggle, move, resize, raise, begin floating drag.
-                        match tape.pick(5) {
+                        // Floating lifecycle: toggle, pin, move, move-to-ws, resize, raise, drag.
+                        match tape.pick(7) {
                             0 => {
                                 wm.dispatch(WmAction::ToggleFloating);
                                 if tape.bool() {
@@ -1745,6 +1771,20 @@ fn wm_actions_and_snapshot_round_trips_preserve_layout_focus_clamping_and_fideli
                             3 if !win_ids.is_empty() => {
                                 let w = win_ids[tape.pick(win_ids.len() as u64) as usize];
                                 wm.dispatch(WmAction::RaiseFloating(w));
+                            }
+                            4 if !win_ids.is_empty() => {
+                                let w = win_ids[tape.pick(win_ids.len() as u64) as usize];
+                                wm.dispatch(WmAction::ToggleFloatPin(w));
+                            }
+                            5 if !win_ids.is_empty() && !ws_ids.is_empty() => {
+                                let w = win_ids[tape.pick(win_ids.len() as u64) as usize];
+                                let ws = ws_ids[tape.pick(ws_ids.len() as u64) as usize];
+                                wm.dispatch(WmAction::MoveFloatingToWorkspace {
+                                    window: w,
+                                    workspace: ws,
+                                    x: tape.int_span(-600, 2000) as f32,
+                                    y: tape.int_span(-400, 1400) as f32,
+                                });
                             }
                             _ if !win_ids.is_empty() => {
                                 let w = win_ids[tape.pick(win_ids.len() as u64) as usize];

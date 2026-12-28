@@ -116,8 +116,8 @@ impl WmState {
                 if win.floating_rect.is_none() {
                     let (w, h) = Self::fit_floating_size(
                         win.constraints,
-                        win.bounds.width.min(wa.width * FLOAT_MAX_SHARE),
-                        win.bounds.height.min(wa.height * FLOAT_MAX_SHARE),
+                        wa.width * FLOAT_DEFAULT_WIDTH_SHARE,
+                        wa.height * FLOAT_DEFAULT_HEIGHT_SHARE,
                         out_size,
                         titlebar_height,
                     );
@@ -128,6 +128,7 @@ impl WmState {
                 }
             }
         } else {
+            let float_rect = self.windows.get(&id).and_then(|w| w.floating_rect);
             let Some(ws) = self.workspaces.get_mut(&ws_id) else {
                 return;
             };
@@ -135,12 +136,15 @@ impl WmState {
                 return;
             }
             ws.floating.retain(|&w| w != id);
-            let near = ws.layout.active_window();
-            let vo = ws.target_view_offset;
-            ws.layout
-                .insert_split_window(id, near, SplitPlacement::Default, input, vo, true);
+            ws.full_width_restore = None;
+            let vo = ws.view_offset;
+            let strip_cx = float_rect.map_or(input.working_area.width * 0.5 + vo, |r| {
+                r.x + r.width * 0.5 - input.working_area.x + vo
+            });
+            ws.layout.insert_column_at_x(id, strip_cx, input, vo, true);
             if let Some(win) = self.windows.get_mut(&id) {
                 win.flags.floating = false;
+                win.flags.float_pinned = false;
             }
         }
     }
@@ -265,6 +269,101 @@ impl WmState {
         self.place_again(ws_id, output, true);
     }
 
+    /// Flip `flags.float_pinned` on floating window `id` (parked vs visitor), emitting
+    /// `ConfigureWindow` and `Damage`. No-op on non-floating or unknown windows.
+    pub(super) fn toggle_float_pin(&mut self, id: WindowId) {
+        if !self.is_floating_window(id) {
+            return;
+        }
+        let Some(ws_id) = self.workspace_of(id) else {
+            return;
+        };
+        let Some(output) = self.output_of(ws_id) else {
+            return;
+        };
+        if let Some(win) = self.windows.get_mut(&id) {
+            if !win.flags.floating {
+                return;
+            }
+            win.flags.float_pinned = !win.flags.float_pinned;
+        } else {
+            return;
+        }
+        self.place_again(ws_id, output, true);
+    }
+
+    /// Migrate floating window `id` to `to_ws` (raising it to the front of `to_ws.floating`),
+    /// clamping/setting its output-local `floating_rect` at `(x, y)` inside `to_ws`'s output
+    /// working area, and relayouting cleanly.
+    pub(super) fn move_floating_to_workspace(
+        &mut self,
+        id: WindowId,
+        to_ws: WorkspaceId,
+        x: f32,
+        y: f32,
+    ) {
+        if !x.is_finite() || !y.is_finite() || !self.is_floating_window(id) {
+            return;
+        }
+        let Some(from_ws) = self.workspace_of(id) else {
+            return;
+        };
+        let Some(from_out) = self.output_of(from_ws) else {
+            return;
+        };
+        let Some(to_out) = self.output_of(to_ws) else {
+            return;
+        };
+        let to_wa = self.working_area(to_out);
+        let to_out_size = self
+            .outputs
+            .get(&to_out)
+            .map_or((to_wa.width, to_wa.height), |o| o.logical_size);
+        let titlebar_height = self.titlebar_height;
+
+        if from_ws != to_ws {
+            if let Some(ws) = self.workspaces.get_mut(&from_ws) {
+                ws.floating.retain(|&w| w != id);
+            }
+            self.window_workspace.insert(id, to_ws);
+        }
+        if let Some(ws) = self.workspaces.get_mut(&to_ws) {
+            ws.floating.retain(|&w| w != id);
+            ws.floating.push(id);
+        }
+        let Some(win) = self.windows.get_mut(&id) else {
+            return;
+        };
+        let Some(mut rect) = win.floating_rect else {
+            return;
+        };
+        if from_out != to_out {
+            let (w, h) = Self::fit_floating_size(
+                win.constraints,
+                rect.width,
+                rect.height,
+                to_out_size,
+                titlebar_height,
+            );
+            rect.width = w;
+            rect.height = h;
+        }
+        let (cx, cy) = Self::clamp_floating_origin(x, y, rect.width, rect.height, to_wa);
+        rect.x = cx;
+        rect.y = cy;
+        win.floating_rect = Some(rect);
+
+        if from_ws == to_ws {
+            self.place_again(to_ws, to_out, false);
+        } else {
+            self.normalize_workspaces(to_out);
+            if from_out != to_out {
+                self.normalize_workspaces(from_out);
+            }
+            self.relayout_all();
+        }
+    }
+
     pub(super) fn raise_floating(&mut self, id: WindowId) {
         if !self.is_floating_window(id) {
             return;
@@ -275,11 +374,11 @@ impl WmState {
         let Some(output) = self.output_of(ws_id) else {
             return;
         };
+        let switched = self.show_workspace(ws_id);
         if let Some(ws) = self.workspaces.get_mut(&ws_id) {
             ws.floating.retain(|&w| w != id);
             ws.floating.push(id);
         }
-        let switched = self.show_workspace(ws_id);
         let focus_fx = self.update_focus_state(Some(id));
         if switched {
             self.normalize_workspaces(output);

@@ -48,12 +48,15 @@ struct TitleBarMetrics {
     inner_h: f32,
     close_sz: f32,
     show_app_badge: bool,
+    show_pin: bool,
     has_tabs: bool,
     has_close: bool,
     app_est_w: f32,
     app_badge_w: f32,
     status_est_w: f32,
     status_badge_w: f32,
+    pin_est_w: f32,
+    pin_w: f32,
     center_w: f32,
 }
 
@@ -111,17 +114,42 @@ impl TitleBarMetrics {
             (0.0, 0.0)
         };
 
-        let child_count = 1
+        let base_child_count = 1
             + usize::from(show_app_badge)
             + usize::from(status_badge.is_some())
             + usize::from(has_close);
+        let base_gaps = if base_child_count > 1 {
+            gap * (base_child_count - 1) as f32
+        } else {
+            0.0
+        };
+        let base_used_w =
+            base_gaps + app_badge_w + status_badge_w + if has_close { close_sz } else { 0.0 };
+
+        let pin_label = if model.float_pinned { "PIN" } else { "FLT" };
+        let raw_pin_est_w = theme.text_width(pin_label, badge_font_px);
+        let raw_pin_w = (raw_pin_est_w + 10.0).max(26.0);
+        let show_pin = model.floating
+            && inner_h >= 6.0
+            && inner_w >= 88.0
+            && (inner_w - base_used_w) >= raw_pin_w + gap + 12.0;
+        let (pin_est_w, pin_w) = if show_pin {
+            (raw_pin_est_w, raw_pin_w)
+        } else {
+            (0.0, 0.0)
+        };
+
+        let child_count = base_child_count + usize::from(show_pin);
         let total_gaps = if child_count > 1 {
             gap * (child_count - 1) as f32
         } else {
             0.0
         };
-        let used_w =
-            total_gaps + app_badge_w + status_badge_w + if has_close { close_sz } else { 0.0 };
+        let used_w = total_gaps
+            + app_badge_w
+            + status_badge_w
+            + pin_w
+            + if has_close { close_sz } else { 0.0 };
         let center_w = (inner_w - used_w).max(0.0);
 
         let metrics = Self {
@@ -137,12 +165,15 @@ impl TitleBarMetrics {
             inner_h,
             close_sz,
             show_app_badge,
+            show_pin,
             has_tabs,
             has_close,
             app_est_w,
             app_badge_w,
             status_est_w,
             status_badge_w,
+            pin_est_w,
+            pin_w,
             center_w,
         };
         (metrics, status_badge)
@@ -406,6 +437,56 @@ impl TitleBarPainter<'_> {
         }
     }
 
+    fn draw_pin_chip(&mut self, x: f32, model: &TitleBarModel) {
+        let theme = self.theme;
+        let raw_rect = [x, self.m.inner_y, self.m.pin_w, self.m.inner_h];
+        if let Some(rect) = clip_to_bounds(raw_rect, self.bounds()) {
+            let (fill, border, border_width, text_color, label) = if model.float_pinned {
+                (
+                    theme.accent.with_alpha(0.22).0,
+                    theme.accent.with_alpha(0.72).0,
+                    safe_border(1.0, rect),
+                    theme.accent.with_alpha(0.98).0,
+                    "PIN",
+                )
+            } else {
+                (
+                    theme.bg_panel.with_alpha(0.45).0,
+                    theme.border_subtle.with_alpha(0.45).0,
+                    safe_border(1.0, rect),
+                    theme.text_muted.with_alpha(0.82).0,
+                    "FLT",
+                )
+            };
+            self.dl.rects.push(UiRect {
+                rect,
+                fill,
+                border,
+                border_width,
+                radius: safe_radius(theme.radius_sm, rect),
+                corners: 0,
+                z: 0.14,
+            });
+            if rect[2] > 6.0 {
+                let pad = ((rect[2] - self.m.pin_est_w) * 0.5)
+                    .max(3.0)
+                    .min(rect[2] * 0.5);
+                self.dl.texts.push(UiText {
+                    pos: [rect[0] + pad, text_y_centered(rect, self.m.badge_font_px)],
+                    text: label.to_owned(),
+                    color: text_color,
+                    font_px: self.m.badge_font_px,
+                    max_width: Some((rect[2] - 6.0).max(0.0)),
+                    z: 0.24,
+                });
+            }
+            self.dl.hit_boxes.push(UiHitBox {
+                id: join_prefix_u64("titlebar:pin:", model.window_id),
+                rect,
+            });
+        }
+    }
+
     fn draw_close_button(&mut self, x: f32, model: &TitleBarModel) {
         let theme = self.theme;
         let close_y = self.m.inner_y + (self.m.inner_h - self.m.close_sz).max(0.0) * 0.5;
@@ -477,9 +558,15 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
     let dl = UiDrawList::with_capacity(
         w,
         h,
-        4 + extra_tabs + usize::from(m.show_app_badge) + usize::from(status_badge.is_some()),
-        2 + extra_tabs + usize::from(m.show_app_badge) + usize::from(status_badge.is_some()),
-        1 + extra_tabs + usize::from(m.has_close),
+        4 + extra_tabs
+            + usize::from(m.show_app_badge)
+            + usize::from(status_badge.is_some())
+            + usize::from(m.show_pin),
+        2 + extra_tabs
+            + usize::from(m.show_app_badge)
+            + usize::from(status_badge.is_some())
+            + usize::from(m.show_pin),
+        1 + extra_tabs + usize::from(m.show_pin) + usize::from(m.has_close),
     );
 
     let mut painter = TitleBarPainter { dl, theme, m };
@@ -502,10 +589,16 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
         painter.draw_title(center_x, model);
     }
 
-    // Optional borderless low-contrast status pill badge right before the close button.
+    // Optional borderless low-contrast status pill badge right before pin/close controls.
     if let Some((badge_label, badge_color)) = status_badge {
         painter.draw_status_badge(cursor_x, badge_label, badge_color);
         cursor_x += painter.m.status_badge_w + painter.m.gap;
+    }
+
+    // Compact visitor/pin toggle chip on floating windows.
+    if painter.m.show_pin {
+        painter.draw_pin_chip(cursor_x, model);
+        cursor_x += painter.m.pin_w + painter.m.gap;
     }
 
     // Quiet borderless close button (urgent retains a warm coral outline).
@@ -514,4 +607,153 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
     }
 
     painter.dl
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn center_of(rect: [f32; 4]) -> (f32, f32) {
+        (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5)
+    }
+
+    fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+        let eps = 1e-3;
+        a[0] + eps < b[0] + b[2]
+            && b[0] + eps < a[0] + a[2]
+            && a[1] + eps < b[1] + b[3]
+            && b[1] + eps < a[1] + a[3]
+    }
+
+    fn assert_all_in_bounds(dl: &UiDrawList) {
+        let eps = 1e-3;
+        for r in &dl.rects {
+            assert!(r.rect.iter().all(|v| v.is_finite() && *v >= 0.0));
+            assert!(r.rect[0] + r.rect[2] <= dl.size.0 + eps);
+            assert!(r.rect[1] + r.rect[3] <= dl.size.1 + eps);
+        }
+        for hb in &dl.hit_boxes {
+            assert!(hb.rect.iter().all(|v| v.is_finite() && *v >= 0.0));
+            assert!(hb.rect[0] + hb.rect[2] <= dl.size.0 + eps);
+            assert!(hb.rect[1] + hb.rect[3] <= dl.size.1 + eps);
+        }
+    }
+
+    #[test]
+    fn non_floating_windows_are_unchanged_and_emit_no_pin_hitbox() {
+        let theme = ThemeTokens::dark();
+        let tiled = TitleBarModel {
+            window_id: 77,
+            title: "Shell".into(),
+            app_id: "term".into(),
+            focused: true,
+            floating: false,
+            float_pinned: false,
+            ..TitleBarModel::default()
+        };
+        let tiled_with_stale_pin = TitleBarModel {
+            float_pinned: true,
+            ..tiled.clone()
+        };
+        let dl = build_title_bar(&tiled, 480.0, &theme);
+        let dl_stale = build_title_bar(&tiled_with_stale_pin, 480.0, &theme);
+        assert_all_in_bounds(&dl);
+        assert_eq!(dl, dl_stale);
+        assert!(!dl
+            .hit_boxes
+            .iter()
+            .any(|h| h.id.starts_with("titlebar:pin:")));
+        assert!(!dl.texts.iter().any(|t| t.text == "PIN" || t.text == "FLT"));
+    }
+
+    #[test]
+    fn floating_pin_chip_emits_hitbox_distinguishes_states_and_never_overlaps() {
+        let theme = ThemeTokens::dark();
+        let visitor = TitleBarModel {
+            window_id: 42,
+            title: "Floating Shell".into(),
+            app_id: "term".into(),
+            focused: true,
+            floating: true,
+            float_pinned: false,
+            status_badge: Some(("RUN".into(), [0.2, 0.8, 0.5, 1.0])),
+            tabs: vec![(42, "shell-1".into(), true), (43, "shell-2".into(), false)],
+            ..TitleBarModel::default()
+        };
+        let parked = TitleBarModel {
+            float_pinned: true,
+            ..visitor.clone()
+        };
+
+        let dl_vis = build_title_bar(&visitor, 520.0, &theme);
+        let dl_pin = build_title_bar(&parked, 520.0, &theme);
+        assert_all_in_bounds(&dl_vis);
+        assert_all_in_bounds(&dl_pin);
+
+        // Pin hit box wins reverse-order hit_test over base drag handle `titlebar:42`.
+        let vis_hb = dl_vis
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "titlebar:pin:42")
+            .expect("visitor pin hitbox");
+        let (px, py) = center_of(vis_hb.rect);
+        assert_eq!(dl_vis.hit_test(px, py), Some("titlebar:pin:42"));
+
+        let pin_hb = dl_pin
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "titlebar:pin:42")
+            .expect("parked pin hitbox");
+        let (ppx, ppy) = center_of(pin_hb.rect);
+        assert_eq!(dl_pin.hit_test(ppx, ppy), Some("titlebar:pin:42"));
+
+        // Distinct muted visitor (`FLT`) vs accent parked (`PIN`) styling.
+        let vis_text = dl_vis.texts.iter().find(|t| t.text == "FLT").unwrap();
+        let pin_text = dl_pin.texts.iter().find(|t| t.text == "PIN").unwrap();
+        assert_ne!(vis_text.color, pin_text.color);
+        assert_eq!(pin_text.color, theme.accent.with_alpha(0.98).0);
+
+        // No overlap with close button, status badge, or tabs.
+        let close_hb = dl_vis
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == "close:42")
+            .unwrap();
+        assert!(!rects_overlap(vis_hb.rect, close_hb.rect));
+        assert!(vis_hb.rect[0] + vis_hb.rect[2] <= close_hb.rect[0] + 1e-3);
+        for tab_hb in dl_vis.hit_boxes.iter().filter(|h| h.id.starts_with("tab:")) {
+            assert!(!rects_overlap(vis_hb.rect, tab_hb.rect));
+        }
+        let status_rect = dl_vis
+            .rects
+            .iter()
+            .find(|r| r.fill == [0.2, 0.8, 0.5, 0.18])
+            .expect("status badge");
+        assert!(!rects_overlap(vis_hb.rect, status_rect.rect));
+        assert!(status_rect.rect[0] + status_rect.rect[2] <= vis_hb.rect[0] + 1e-3);
+    }
+
+    #[test]
+    fn floating_pin_chip_omits_gracefully_on_ultra_narrow_titlebars() {
+        let theme = ThemeTokens::dark();
+        let narrow_float = TitleBarModel {
+            window_id: 9,
+            title: "Tiny".into(),
+            app_id: "term".into(),
+            focused: true,
+            floating: true,
+            float_pinned: true,
+            ..TitleBarModel::default()
+        };
+        for width in [0.0, 20.0, 60.0, 80.0] {
+            let dl = build_title_bar(&narrow_float, width, &theme);
+            assert_all_in_bounds(&dl);
+            assert!(
+                !dl.hit_boxes
+                    .iter()
+                    .any(|h| h.id.starts_with("titlebar:pin:")),
+                "width {width} should omit pin chip cleanly"
+            );
+        }
+    }
 }

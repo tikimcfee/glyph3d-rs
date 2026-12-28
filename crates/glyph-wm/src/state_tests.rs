@@ -1930,10 +1930,33 @@ fn pivot_window_action_full_cycle_cross_viewport_and_no_churn() {
     close(s.windows[&a].bounds.width, 485.0);
     assert!(s.windows[&b].local_rect.x < s.windows[&a].local_rect.x);
 
-    // Mod+[: alone in col 0 with no viewport left -> clean no-op!
+    // Mod+[: alone in col 0 of [B | A] at (0, 0) prepends a new left viewport at (0, 0) for B
+    // (pushing A to (0, 1)) and emits WorldOriginShift; repeating Mod+[ on sole window B in
+    // unnamed (0, 0) is a clean anti-churn no-op; Mod+] brings B right back into [B | A] on w0!
+    s.drain_effects();
     s.dispatch(WmAction::PivotWindow { dir: Side::Left });
+    let w_left = s.active_workspace().unwrap();
+    assert_ne!(w_left, w0);
+    assert_eq!(s.active_grid_pos(o), Some((0, 0)));
+    assert_eq!(s.grid_pos(w0), Some((0, 1)));
+    assert_eq!(ws_of(&s, b), w_left);
+    assert_eq!(ws_of(&s, a), w0);
+    close(s.windows[&b].bounds.width, 980.0);
+    close(s.windows[&a].bounds.width, 980.0);
+    let fx_left = s.drain_effects();
+    assert!(fx_left
+        .iter()
+        .any(|e| matches!(e, WmEffect::WorldOriginShift { output, delta } if *output == o && delta[0] > 0.0)));
+    // Second Mod+[ while B is the lone window in unnamed (0, 0) -> anti-churn no-op!
+    s.dispatch(WmAction::PivotWindow { dir: Side::Left });
+    assert_eq!(s.active_workspace(), Some(w_left));
+    assert_eq!(s.workspace_grid(o)[0].len(), 3);
+    // Mod+] moves B back right into w0 at its left edge ([B | A], 50/50) and collapses w_left!
+    s.dispatch(WmAction::PivotWindow { dir: Side::Right });
     assert_eq!(s.active_workspace(), Some(w0));
     assert_eq!(s.workspaces[&w0].layout.windows(), vec![b, a]);
+    close(s.windows[&b].bounds.width, 485.0);
+    close(s.windows[&a].bounds.width, 485.0);
 
     // Mod+]: [B | A] -> [B / A] (100% width, B on top!)
     s.dispatch(WmAction::PivotWindow { dir: Side::Right });
@@ -4071,4 +4094,488 @@ fn focus_window_anywhere_and_resize_focused_coupled_clear_full_width_restore() {
         dy_px: 0.0,
     });
     assert_eq!(s.workspaces[&w1].full_width_restore, None);
+}
+
+// --- Omnidirectional Move (Left / Up Prepend) & Floating Visitor Model (t700 Lane D) ---
+
+#[test]
+fn move_dir_left_at_grid_col_zero_prepends_cell_emits_world_origin_shift_and_guards_churn() {
+    let (mut s, o, w0) = wm();
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    s.dispatch(WmAction::FocusWindow(a));
+    let w0_origin_before = s.workspaces[&w0].world_origin;
+    s.drain_effects();
+
+    // MoveDir(Left) from strip col 0 at grid_col == 0 prepends a new workspace at (0, 0),
+    // shifts `w0` to (0, 1), and emits WorldOriginShift with exact X delta.
+    s.dispatch(WmAction::MoveDir(Direction::Left));
+    let w_new = s.active_workspace().expect("active ws");
+    assert_ne!(w_new, w0);
+    assert_eq!(s.active_grid_pos(o), Some((0, 0)));
+    assert_eq!(s.grid_pos(w0), Some((0, 1)));
+    assert_eq!(ws_of(&s, a), w_new);
+    assert_eq!(ws_of(&s, b), w0);
+    assert_eq!(s.focused_window(), Some(a));
+    close(s.windows[&a].bounds.width, 980.0);
+    close(s.windows[&b].bounds.width, 980.0);
+
+    let expected_dx = s.workspaces[&w0].world_origin.x - w0_origin_before.x;
+    assert!(expected_dx >= OUT.0 + s.workspace_x_spacing - 1e-3);
+    let fx = s.drain_effects();
+    let shift = fx
+        .iter()
+        .find_map(|e| match e {
+            WmEffect::WorldOriginShift { output, delta } if *output == o => Some(*delta),
+            _ => None,
+        })
+        .expect("WorldOriginShift emitted on left prepend");
+    close(shift[0], expected_dx);
+    close(shift[1], 0.0);
+    close(shift[2], 0.0);
+    assert_no_visible_window_overlaps(&s, o, "after left prepend");
+
+    // Grid invariants: row 0 = [w_new, w0, +1], row 1 = [+1], flattened == out.workspaces.
+    assert_eq!(s.workspace_grid(o).len(), 2);
+    assert_eq!(s.workspace_grid(o)[0].len(), 3);
+    assert_eq!(s.workspace_grid(o)[0][0], w_new);
+    assert_eq!(s.workspace_grid(o)[0][1], w0);
+    let flat: Vec<WorkspaceId> = s.workspace_grid(o).iter().flatten().copied().collect();
+    assert_eq!(flat, s.outputs[&o].workspaces);
+
+    // Anti-churn guard: repeating MoveDir(Left) on sole window `a` in unnamed (0, 0) is a no-op!
+    s.dispatch(WmAction::MoveDir(Direction::Left));
+    assert_eq!(s.active_workspace(), Some(w_new));
+    assert_eq!(s.workspace_grid(o)[0].len(), 3);
+    assert!(s
+        .drain_effects()
+        .iter()
+        .all(|e| !matches!(e, WmEffect::WorldOriginShift { .. })));
+
+    // Named cell at (0, 0) with sole window STILL allows left prepend (named cell survives empty).
+    s.workspaces.get_mut(&w_new).unwrap().named = true;
+    s.workspaces.get_mut(&w_new).unwrap().name = "inbox".to_owned();
+    s.dispatch(WmAction::MoveDir(Direction::Left));
+    let w_named_left = s.active_workspace().unwrap();
+    assert_ne!(w_named_left, w_new);
+    assert_eq!(s.grid_pos(w_named_left), Some((0, 0)));
+    assert_eq!(s.grid_pos(w_new), Some((0, 1)));
+    assert_eq!(s.grid_pos(w0), Some((0, 2)));
+
+    // Snapshot round-trip after left prepend preserves 2D grid coordinates cleanly.
+    let snap = s.snapshot();
+    let mut fresh = WmState::new();
+    fresh.gap = 10.0;
+    fresh.pad = 10.0;
+    let _ = fresh.add_output("main", OUT, 1.0);
+    let la = open(&mut fresh, 100);
+    let lb = open(&mut fresh, 101);
+    let remap = BTreeMap::from([(a, la), (b, lb)]);
+    assert!(fresh.restore_snapshot(&snap, &remap));
+    assert_eq!(fresh.grid_pos(ws_of(&fresh, la)), Some((0, 0)));
+    assert_eq!(fresh.grid_pos(ws_of(&fresh, lb)), Some((0, 2)));
+}
+
+#[test]
+fn move_dir_up_at_grid_row_zero_prepends_row_emits_world_origin_shift_and_guards_churn() {
+    let (mut s, o, w0) = wm();
+    s.workspace_z_spacing = 45.0;
+    let a = open(&mut s, 10);
+    let b = s
+        .open_window_split(
+            WindowSpec::new(SurfaceId(11), "b", "test"),
+            SplitPlacement::Horizontal,
+        )
+        .unwrap();
+    // Stacked column [a / b], b is at p == 1 -> first MoveDir(Up) swaps b above a within column!
+    s.dispatch(WmAction::MoveDir(Direction::Up));
+    assert_eq!(ws_of(&s, b), w0);
+    assert_eq!(s.workspaces[&w0].layout.windows(), vec![b, a]);
+
+    // Now b is at p == 0 AND grid_row == 0 -> MoveDir(Up) prepends a new top row [w_top]
+    // pushing `w0` (with `a`) to row 1 and emitting WorldOriginShift [0.0, dy, dz]!
+    let w0_origin_before = s.workspaces[&w0].world_origin;
+    s.drain_effects();
+    s.dispatch(WmAction::MoveDir(Direction::Up));
+    let w_top = s.active_workspace().unwrap();
+    assert_ne!(w_top, w0);
+    assert_eq!(s.active_grid_pos(o), Some((0, 0)));
+    assert_eq!(s.grid_pos(w0), Some((1, 0)));
+    assert_eq!(ws_of(&s, b), w_top);
+    assert_eq!(ws_of(&s, a), w0);
+    assert_eq!(s.focused_window(), Some(b));
+
+    let expected_dy = s.workspaces[&w0].world_origin.y - w0_origin_before.y;
+    let expected_dz = s.workspaces[&w0].world_origin.z - w0_origin_before.z;
+    assert!(expected_dy <= -(OUT.1 + s.workspace_y_spacing) + 1e-3);
+    close(expected_dz, -45.0);
+    let fx = s.drain_effects();
+    let shift = fx
+        .iter()
+        .find_map(|e| match e {
+            WmEffect::WorldOriginShift { output, delta } if *output == o => Some(*delta),
+            _ => None,
+        })
+        .expect("WorldOriginShift emitted on up prepend");
+    close(shift[0], 0.0);
+    close(shift[1], expected_dy);
+    close(shift[2], expected_dz);
+    assert_no_visible_window_overlaps(&s, o, "after up prepend");
+
+    // Grid invariants: 3 rows ([w_top, +1], [w0, +1], [+1]).
+    assert_eq!(s.workspace_grid(o).len(), 3);
+    assert_eq!(s.workspace_grid(o)[0].len(), 2);
+    assert_eq!(s.workspace_grid(o)[1].len(), 2);
+    assert_eq!(s.workspace_grid(o)[2].len(), 1);
+
+    // Anti-churn guard: repeating MoveDir(Up) while row 0 only has lone `b` in unnamed cell is no-op!
+    s.dispatch(WmAction::MoveDir(Direction::Up));
+    assert_eq!(s.active_workspace(), Some(w_top));
+    assert_eq!(s.workspace_grid(o).len(), 3);
+    assert!(s
+        .drain_effects()
+        .iter()
+        .all(|e| !matches!(e, WmEffect::WorldOriginShift { .. })));
+
+    // Adding a sibling cell at (0, 1) means row 0 has another populated cell, so MoveDir(Up)
+    // from (0, 1) prepends cleanly even though (0, 1) holds a single window!
+    s.dispatch(WmAction::FocusDir(Direction::Right));
+    let c = open(&mut s, 12);
+    assert_eq!(s.active_grid_pos(o), Some((0, 1)));
+    let w_top_before = s.workspaces[&w_top].world_origin;
+    s.drain_effects();
+    s.dispatch(WmAction::MoveDir(Direction::Up));
+    assert_eq!(s.active_grid_pos(o), Some((0, 0)));
+    assert_eq!(s.grid_pos(w_top), Some((1, 0)));
+    assert_eq!(s.grid_pos(w0), Some((2, 0)));
+    assert_eq!(ws_of(&s, c), s.active_workspace().unwrap());
+    let shift2 = s
+        .drain_effects()
+        .iter()
+        .find_map(|e| match e {
+            WmEffect::WorldOriginShift { output, delta } if *output == o => Some(*delta),
+            _ => None,
+        })
+        .expect("WorldOriginShift when moving from (0, 1) up");
+    close(shift2[0], 0.0);
+    close(
+        shift2[1],
+        s.workspaces[&w_top].world_origin.y - w_top_before.y,
+    );
+    close(shift2[2], -45.0);
+}
+
+#[test]
+fn floating_visitor_follows_active_workspace_while_pinned_stays_parked_and_toggle_pin_configures() {
+    let (mut s, o, w0) = wm();
+    let a = open(&mut s, 10);
+    let v1 = open(&mut s, 11);
+    let v2 = open(&mut s, 12);
+    let p = open(&mut s, 13);
+
+    // Float v1, v2 (visitors by default) and p (pinned).
+    for (win, pos) in [
+        (v1, (100.0, 80.0)),
+        (v2, (220.0, 120.0)),
+        (p, (340.0, 160.0)),
+    ] {
+        s.dispatch(WmAction::FocusWindow(win));
+        s.dispatch(WmAction::ToggleFloating);
+        s.dispatch(WmAction::MoveFloating {
+            window: win,
+            x: pos.0,
+            y: pos.1,
+        });
+    }
+    assert!(!s.windows[&v1].flags.float_pinned);
+    assert!(!s.windows[&v2].flags.float_pinned);
+    assert!(!s.windows[&p].flags.float_pinned);
+    assert_eq!(s.workspaces[&w0].floating, vec![v1, v2, p]);
+
+    // ToggleFloatPin on tiled `a` is a no-op; on floating `p` flips flag + emits Configure + Damage.
+    s.drain_effects();
+    s.dispatch(WmAction::ToggleFloatPin(a));
+    assert!(!s.windows[&a].flags.float_pinned);
+    assert!(s.drain_effects().is_empty());
+
+    s.dispatch(WmAction::ToggleFloatPin(p));
+    assert!(s.windows[&p].flags.float_pinned);
+    let fx = s.drain_effects();
+    assert!(fx.contains(&WmEffect::Damage { output: o }));
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        WmEffect::ConfigureWindow { window, configure, .. }
+            if *window == p && configure.flags.float_pinned
+    )));
+
+    let v1_rect = s.floating_rect(v1).unwrap();
+    let v2_rect = s.floating_rect(v2).unwrap();
+
+    // Switch to a second workspace: visitors v1, v2 migrate preserving rect & stacking order;
+    // pinned `p` stays parked on `w0`!
+    let w1 = s.create_workspace(o, "work").unwrap();
+    let mut spec_b = WindowSpec::new(SurfaceId(14), "b", "test");
+    spec_b.workspace = Some(w1);
+    let b = s.open_window(spec_b).unwrap();
+
+    s.dispatch(WmAction::SwitchWorkspace(w1));
+    assert_eq!(ws_of(&s, v1), w1);
+    assert_eq!(ws_of(&s, v2), w1);
+    assert_eq!(ws_of(&s, p), w0);
+    assert_eq!(s.workspaces[&w1].floating, vec![v1, v2]);
+    assert_eq!(s.workspaces[&w0].floating, vec![p]);
+    assert_eq!(s.floating_rect(v1), Some(v1_rect));
+    assert_eq!(s.floating_rect(v2), Some(v2_rect));
+    assert_eq!(s.focused_window(), Some(b));
+
+    // MoveDir(Right) across grid carries visitors along too!
+    let c = open(&mut s, 15);
+    s.dispatch(WmAction::MoveDir(Direction::Right));
+    let w1_right = s.active_workspace().unwrap();
+    assert_ne!(w1_right, w1);
+    assert_eq!(ws_of(&s, c), w1_right);
+    assert_eq!(ws_of(&s, v1), w1_right);
+    assert_eq!(ws_of(&s, v2), w1_right);
+    assert_eq!(ws_of(&s, p), w0);
+
+    // Snapshot & restore preserves `float_pinned` faithfully!
+    let snap = s.snapshot();
+    let mut dst = WmState::new();
+    dst.gap = 10.0;
+    dst.pad = 10.0;
+    let _ = dst.add_output("main", OUT, 1.0);
+    let mut remap = BTreeMap::new();
+    for (idx, w) in snap.windows.iter().enumerate() {
+        remap.insert(w.id, open(&mut dst, 200 + idx as u64));
+    }
+    assert!(dst.restore_snapshot(&snap, &remap));
+    assert!(dst.windows[&remap[&p]].flags.float_pinned);
+    assert!(!dst.windows[&remap[&v1]].flags.float_pinned);
+    assert!(!dst.windows[&remap[&v2]].flags.float_pinned);
+}
+
+#[test]
+fn initial_float_uses_balanced_65x70_proportion_and_move_floating_to_workspace_migrates_and_raises()
+{
+    let (mut s, o, w0) = wm();
+    let mut spec = WindowSpec::new(SurfaceId(10), "w", "test");
+    spec.constraints = SizeConstraints {
+        min_width: 180.0,
+        min_height: 120.0,
+        max_width: Some(600.0),
+        max_height: None,
+        step_x: None,
+        step_y: None,
+        aspect_ratio: None,
+    };
+    let a = s.open_window(spec).unwrap();
+    let b = open(&mut s, 11);
+
+    // Unconstrained window `b` floats centered at 65% x 70% of 1000 x 600 = 650 x 420.
+    s.dispatch(WmAction::FocusWindow(b));
+    s.dispatch(WmAction::ToggleFloating);
+    let rb = s.floating_rect(b).unwrap();
+    close(rb.width, OUT.0 * FLOAT_DEFAULT_WIDTH_SHARE);
+    close(rb.height, OUT.1 * FLOAT_DEFAULT_HEIGHT_SHARE);
+    close(rb.center().x, OUT.0 * 0.5);
+    close(rb.center().y, OUT.1 * 0.5);
+
+    // Constrained window `a` (max_width = 600) clamps width to 600 while height gets 70% (420).
+    s.dispatch(WmAction::FocusWindow(a));
+    s.dispatch(WmAction::ToggleFloating);
+    let ra = s.floating_rect(a).unwrap();
+    close(ra.width, 600.0);
+    close(ra.height, OUT.1 * FLOAT_DEFAULT_HEIGHT_SHARE);
+
+    // MoveFloatingToWorkspace migrates `b` to `w1`, clamps origin, raises it to front, and relayouts.
+    let w1 = s.create_workspace(o, "dest").unwrap();
+    s.dispatch(WmAction::MoveFloatingToWorkspace {
+        window: b,
+        workspace: w1,
+        x: 150.0,
+        y: -50.0,
+    });
+    assert_eq!(ws_of(&s, b), w1);
+    assert_eq!(s.workspaces[&w1].floating, vec![b]);
+    assert_eq!(s.workspaces[&w0].floating, vec![a]);
+    let moved_b = s.floating_rect(b).unwrap();
+    close(moved_b.x, 150.0);
+    close(moved_b.y, 0.0); // clamped to working_area.y
+    close(
+        s.windows[&b].pose.translation.y,
+        s.workspaces[&w1].world_origin.y,
+    );
+
+    // Migrating `a` onto `w1` raises `a` above `b`.
+    s.dispatch(WmAction::MoveFloatingToWorkspace {
+        window: a,
+        workspace: w1,
+        x: 200.0,
+        y: 80.0,
+    });
+    assert_eq!(s.workspaces[&w1].floating, vec![b, a]);
+    assert!(s.windows[&a].pose.translation.z > s.windows[&b].pose.translation.z);
+}
+
+#[test]
+fn dynamic_geometric_focus_dir_navigates_through_floating_panes_raises_them_and_crosses_edges() {
+    let (mut s, o, w0) = wm();
+    // Two side-by-side tiled panes [a | b] + centered floating visitor `f`.
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    let f = open(&mut s, 12);
+    s.dispatch(WmAction::FocusWindow(f));
+    s.dispatch(WmAction::ToggleFloating);
+    s.dispatch(WmAction::ResizeFloating {
+        window: f,
+        x: 350.0,
+        y: 150.0,
+        width: 300.0,
+        height: 300.0,
+    });
+    // Also add a second buried floating window `f_back` on the left so we verify raising.
+    let f_back = open(&mut s, 13);
+    s.dispatch(WmAction::FocusWindow(f_back));
+    s.dispatch(WmAction::ToggleFloating);
+    s.dispatch(WmAction::ResizeFloating {
+        window: f_back,
+        x: 350.0,
+        y: 150.0,
+        width: 300.0,
+        height: 300.0,
+    });
+    // Focus `f` via FocusWindow -> raises `f` above `f_back`!
+    s.dispatch(WmAction::FocusWindow(f));
+    assert_eq!(s.workspaces[&w0].floating, vec![f_back, f]);
+    // Remove `f_back` for clean [a | f | b] horizontal traversal check.
+    s.dispatch(WmAction::CloseWindow(f_back));
+
+    // From left pane `a`: Right -> `f` FIRST -> Right -> `b` -> Right -> (0, 1) empty viewport!
+    s.dispatch(WmAction::FocusWindow(a));
+    s.dispatch(WmAction::FocusDir(Direction::Right));
+    assert_eq!(
+        s.focused_window(),
+        Some(f),
+        "a -> Right selects centered f first"
+    );
+    s.dispatch(WmAction::FocusDir(Direction::Right));
+    assert_eq!(
+        s.focused_window(),
+        Some(b),
+        "f -> Right selects right pane b"
+    );
+    s.dispatch(WmAction::FocusDir(Direction::Right));
+    assert_eq!(
+        s.active_grid_pos(o),
+        Some((0, 1)),
+        "b -> Right crosses to (0, 1)"
+    );
+    // Visitor `f` rode along onto (0, 1) and is focused; pressing Right again does NOT churn!
+    assert_eq!(ws_of(&s, f), s.active_workspace().unwrap());
+    assert_eq!(s.focused_window(), Some(f));
+    let w01 = s.active_workspace().unwrap();
+    s.dispatch(WmAction::FocusDir(Direction::Right));
+    assert_eq!(
+        s.active_workspace(),
+        Some(w01),
+        "visitor-only anti-treadmill prevents churning empty viewports"
+    );
+
+    // Step Left back to w0 -> lands on `b` (visitor `f` rides back), then Left -> `f` -> Left -> `a`!
+    s.dispatch(WmAction::FocusDir(Direction::Left));
+    assert_eq!(s.active_workspace(), Some(w0));
+    assert_eq!(s.focused_window(), Some(b));
+    s.dispatch(WmAction::FocusDir(Direction::Left));
+    assert_eq!(s.focused_window(), Some(f));
+    s.dispatch(WmAction::FocusDir(Direction::Left));
+    assert_eq!(s.focused_window(), Some(a));
+
+    // Vertical traversal: split `a` horizontally into [a / a_bot] and move `f` over col 0 center.
+    let a_bot = s
+        .open_window_split(
+            WindowSpec::new(SurfaceId(14), "a_bot", "test"),
+            SplitPlacement::Horizontal,
+        )
+        .unwrap();
+    s.dispatch(WmAction::MoveFloating {
+        window: f,
+        x: 100.0,
+        y: 150.0,
+    });
+    s.dispatch(WmAction::FocusWindow(a));
+    s.dispatch(WmAction::FocusDir(Direction::Down));
+    assert_eq!(s.focused_window(), Some(f), "a -> Down selects f first");
+    s.dispatch(WmAction::FocusDir(Direction::Down));
+    assert_eq!(s.focused_window(), Some(a_bot), "f -> Down selects a_bot");
+    s.dispatch(WmAction::FocusDir(Direction::Up));
+    assert_eq!(s.focused_window(), Some(f), "a_bot -> Up selects f first");
+    s.dispatch(WmAction::FocusDir(Direction::Up));
+    assert_eq!(s.focused_window(), Some(a), "f -> Up selects a");
+
+    // Focusing a buried floating window via FocusDir raises it to the front of ws.floating!
+    let f2 = open(&mut s, 15);
+    s.dispatch(WmAction::FocusWindow(f2));
+    s.dispatch(WmAction::ToggleFloating);
+    s.dispatch(WmAction::ResizeFloating {
+        window: f2,
+        x: 600.0,
+        y: 150.0,
+        width: 260.0,
+        height: 260.0,
+    });
+    // Stack is [f, f2] (`f` is buried behind `f2`). FocusDir(Left) from `f2` picks `f` and raises it!
+    assert_eq!(s.workspaces[&w0].floating, vec![f, f2]);
+    s.dispatch(WmAction::FocusDir(Direction::Left));
+    assert_eq!(s.focused_window(), Some(f));
+    assert_eq!(s.workspaces[&w0].floating, vec![f2, f]);
+}
+
+#[test]
+fn unfloating_settles_into_column_slot_by_horizontal_center_and_resets_pin() {
+    let (mut s, _o, w0) = wm();
+    // Two columns [a | b]: col 0 center ~252.5, col 1 center ~747.5.
+    let a = open(&mut s, 10);
+    let b = open(&mut s, 11);
+    let flt = open(&mut s, 12);
+    s.dispatch(WmAction::FocusWindow(flt));
+    s.dispatch(WmAction::ToggleFloating);
+    s.dispatch(WmAction::ToggleFloatPin(flt));
+    assert!(s.windows[&flt].flags.float_pinned);
+
+    // 1. Center between a and b (cx = 500) -> inserts at column slot 1: [a | flt | b]!
+    s.dispatch(WmAction::ResizeFloating {
+        window: flt,
+        x: 350.0,
+        y: 120.0,
+        width: 300.0,
+        height: 300.0,
+    });
+    s.dispatch(WmAction::ToggleFloating);
+    assert!(!s.is_floating_window(flt));
+    assert!(!s.windows[&flt].flags.float_pinned);
+    assert_eq!(s.focused_window(), Some(flt));
+    assert_eq!(s.workspaces[&w0].layout.windows(), vec![a, flt, b]);
+    assert_eq!(save_strip_columns(&s, w0).len(), 3);
+
+    // 2. Float again, move to left of col 0 (cx = 160 < 252.5) -> settles at slot 0: [flt | a | b]!
+    s.dispatch(WmAction::ToggleFloating);
+    s.dispatch(WmAction::MoveFloating {
+        window: flt,
+        x: 10.0,
+        y: 120.0,
+    });
+    s.dispatch(WmAction::ToggleFloating);
+    assert_eq!(s.workspaces[&w0].layout.windows(), vec![flt, a, b]);
+    assert_eq!(save_strip_columns(&s, w0).len(), 3);
+
+    // 3. Float again, move to right of col 1 (cx = 840 > 747.5) -> settles at slot 2: [a | b | flt]!
+    s.dispatch(WmAction::ToggleFloating);
+    s.dispatch(WmAction::MoveFloating {
+        window: flt,
+        x: 690.0,
+        y: 120.0,
+    });
+    s.dispatch(WmAction::ToggleFloating);
+    assert_eq!(s.workspaces[&w0].layout.windows(), vec![a, b, flt]);
+    assert_eq!(save_strip_columns(&s, w0).len(), 3);
 }

@@ -14,7 +14,7 @@ use glyph_wm::{
     WorkspaceId,
 };
 
-use super::types::{ResizeEdge, RESIZE_BORDER_PX};
+use super::types::{ResizeEdge, RESIZE_BORDER_PX, TOP_RESIZE_BORDER_PX};
 use crate::input::HudHitRegion;
 
 /// Result of ray-hitting the front-most visible floating window on an output.
@@ -64,6 +64,54 @@ impl<'a> PointerContext<'a> {
         )?;
         let cur_w = ray_on_z_plane(self.screen_ray(), plane_z)?;
         Some(cur_w - start_w)
+    }
+
+    /// Compute the pointer's offset from `win_pose`'s top-left world XY (`+Y` down) on `plane_z`.
+    pub(super) fn floating_grab_offset(
+        &self,
+        win_pose: glam::Vec3,
+        plane_z: f32,
+        fallback: Vec2,
+    ) -> Vec2 {
+        let Some(hit_ydown) = ray_on_z_plane(self.screen_ray(), plane_z) else {
+            return fallback;
+        };
+        hit_ydown - Vec2::new(win_pose.x, -win_pose.y)
+    }
+
+    /// Resolve the destination workspace and output-local `(x, y)` for dragging floating `window`
+    /// across viewports in zoomed-out Overview or 3D Perspective mode.
+    pub(super) fn floating_target_in_workspace(
+        &self,
+        window: WindowId,
+        grab_offset: Vec2,
+        fallback_plane_z: f32,
+    ) -> Option<(WorkspaceId, Vec2)> {
+        let (target_ws, _) = self.screen_to_workspace_strip()?;
+        let ws = self.wm.workspaces.get(&target_ws)?;
+        let la = self.wm.layout_area(self.output);
+        let on_target = self.wm.window_workspace.get(&window) == Some(&target_ws);
+        let target_z = if on_target {
+            self.wm
+                .windows
+                .get(&window)
+                .map_or(fallback_plane_z, |w| w.pose.translation.z)
+        } else {
+            ws.world_origin.z
+                + self.wm.floating_z_lift
+                + ws.floating.len() as f32 * self.wm.floating_z_step
+        };
+        let cur_world_ydown = ray_on_z_plane(self.screen_ray(), target_z)?;
+        let desired_win_ydown = cur_world_ydown - grab_offset;
+        let anchor_x = ws.world_origin.x - la.x;
+        let anchor_y = ws.world_origin.y + la.y;
+        let vp_x_off = match self.wm.navigation_mode {
+            NavigationMode::CameraPan => ws.view_offset,
+            NavigationMode::RowSlide => 0.0,
+        };
+        let x = desired_win_ydown.x - anchor_x - vp_x_off;
+        let y = desired_win_ydown.y + anchor_y;
+        Some((target_ws, Vec2::new(x, y)))
     }
 
     pub(super) fn hit_topmost_floating(&self) -> Option<FloatingHit> {
@@ -211,10 +259,20 @@ impl<'a> PointerContext<'a> {
     }
 }
 
-pub(super) fn edge_at_local(local: Vec2, width: f32, height: f32) -> Option<ResizeEdge> {
+pub(super) fn edge_at_local(
+    local: Vec2,
+    width: f32,
+    height: f32,
+    has_titlebar: bool,
+) -> Option<ResizeEdge> {
     if width <= 0.0 || height <= 0.0 {
         return None;
     }
+    let top_border = if has_titlebar {
+        TOP_RESIZE_BORDER_PX
+    } else {
+        RESIZE_BORDER_PX
+    };
     let mut near_w = local.x <= RESIZE_BORDER_PX;
     let mut near_e = local.x >= width - RESIZE_BORDER_PX;
     if near_w && near_e {
@@ -224,7 +282,7 @@ pub(super) fn edge_at_local(local: Vec2, width: f32, height: f32) -> Option<Resi
             near_w = false;
         }
     }
-    let mut near_n = local.y <= RESIZE_BORDER_PX;
+    let mut near_n = local.y <= top_border;
     let mut near_s = local.y >= height - RESIZE_BORDER_PX;
     if near_n && near_s {
         if local.y <= height - local.y {
@@ -290,11 +348,13 @@ pub(super) fn is_titlebar_button<D: Borrow<UiDrawList>>(
     title_bars
         .get(&win_id)
         .and_then(|dl| dl.borrow().hit_test(local_pos.x, local_pos.y))
-        .is_some_and(|id| id.starts_with("close:") || id.starts_with("tab:"))
+        .is_some_and(|id| {
+            id.starts_with("close:") || id.starts_with("tab:") || id.starts_with("titlebar:pin:")
+        })
 }
 
 /// Returns `true` when `local_pos` lies on the window's draggable `titlebar:` handle (excluding
-/// close/tab buttons and any leading cutout reserved for native macOS window traffic lights).
+/// close/tab/pin buttons and any leading cutout reserved for native macOS window traffic lights).
 /// Falls back to `true` when no built `UiDrawList` was supplied (headless tests).
 pub(super) fn is_titlebar_drag_handle<D: Borrow<UiDrawList>>(
     title_bars: &HashMap<WindowId, D>,
@@ -305,7 +365,7 @@ pub(super) fn is_titlebar_drag_handle<D: Borrow<UiDrawList>>(
         Some(dl) => dl
             .borrow()
             .hit_test(local_pos.x, local_pos.y)
-            .is_some_and(|id| id.starts_with("titlebar:")),
+            .is_some_and(|id| id.starts_with("titlebar:") && !id.starts_with("titlebar:pin:")),
         None => true,
     }
 }

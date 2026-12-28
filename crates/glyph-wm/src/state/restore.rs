@@ -121,6 +121,7 @@ impl<'a> Restore<'a> {
         }
         for win in self.wm.windows.values_mut() {
             win.flags.floating = false;
+            win.flags.float_pinned = false;
             win.flags.fullscreen = false;
         }
         for saved in self.saved_workspaces() {
@@ -234,6 +235,7 @@ impl<'a> Restore<'a> {
         ws.fullscreen_restore = fullscreen.map(|_| FullscreenRestore {
             saved_view_offset: view_offset,
             was_floating: false,
+            was_float_pinned: false,
             keep_active_visible: true,
         });
         ws.floating = floating.iter().map(|&(_, live)| live).collect();
@@ -268,27 +270,26 @@ impl<'a> Restore<'a> {
             .outputs
             .get(&output)
             .map_or((1280.0, 800.0), |o| o.logical_size);
-        let saved_rect = self
-            .snap
-            .windows
-            .iter()
-            .rfind(|w| w.id == saved)
-            .map(|w| w.local_rect)
-            .filter(|r| {
-                [r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite())
-                    && r.width > 0.0
-                    && r.height > 0.0
-            });
+        let saved_win = self.snap.windows.iter().rfind(|w| w.id == saved);
+        let saved_rect = saved_win.map(|w| w.local_rect).filter(|r| {
+            [r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite())
+                && r.width > 0.0
+                && r.height > 0.0
+        });
+        let saved_pinned = saved_win.is_some_and(|w| w.float_pinned);
         let titlebar_height = self.wm.titlebar_height;
         let Some(win) = self.wm.windows.get_mut(&live) else {
             return;
         };
         win.flags.floating = true;
+        win.flags.float_pinned = saved_pinned;
         let wanted = saved_rect.or(win.floating_rect);
         let (w, h) = wanted.map_or_else(
             || {
-                let most = (area.width * FLOAT_MAX_SHARE, area.height * FLOAT_MAX_SHARE);
-                (win.bounds.width.min(most.0), win.bounds.height.min(most.1))
+                (
+                    area.width * FLOAT_DEFAULT_WIDTH_SHARE,
+                    area.height * FLOAT_DEFAULT_HEIGHT_SHARE,
+                )
             },
             |r| (r.width, r.height),
         );

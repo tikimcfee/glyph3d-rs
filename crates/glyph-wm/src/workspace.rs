@@ -16,6 +16,8 @@ pub struct FullscreenRestore {
     /// Whether the window was floating before entering fullscreen so leaving fullscreen restores
     /// it to the floating layer at its preserved rectangle instead of permanently tiling it.
     pub was_floating: bool,
+    /// Whether the floating window was parked (`float_pinned == true`) before entering fullscreen.
+    pub was_float_pinned: bool,
     /// Whether exiting presented fullscreen must ensure the active column still fits on screen
     /// (true whenever the window started in view, floated, or replaced another presented
     /// fullscreen window; false only when an off-screen client requested fullscreen while the

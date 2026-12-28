@@ -62,8 +62,10 @@ pub const FLOAT_MIN_WIDTH: f32 = 160.0;
 pub const FLOAT_MIN_HEIGHT: f32 = 100.0;
 /// Minimum portion of a floating window kept visible inside the working area (logical units).
 pub const FLOAT_MIN_VISIBLE_PX: f32 = 64.0;
-/// A floating window's default size, as a share of the working area at most.
-const FLOAT_MAX_SHARE: f32 = 0.8;
+/// Initial floating width proportion of the working area when floating a window for the first time.
+pub const FLOAT_DEFAULT_WIDTH_SHARE: f32 = 0.65;
+/// Initial floating height proportion of the working area when floating a window for the first time.
+pub const FLOAT_DEFAULT_HEIGHT_SHARE: f32 = 0.70;
 
 /// Live-patchable layout & motion configuration for [`WmState`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -482,6 +484,7 @@ impl WmState {
                 focused: w.flags.focused,
                 fullscreen: w.flags.fullscreen,
                 floating: w.flags.floating,
+                float_pinned: w.flags.float_pinned,
                 urgent: w.flags.urgent,
             })
             .collect();

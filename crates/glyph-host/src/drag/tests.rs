@@ -1128,3 +1128,239 @@ fn titlebar_leading_inset_zone_suppresses_grab_cursor_and_drag_capture() {
     assert!(press_drag.consumed);
     assert!(drag.is_active());
 }
+
+#[test]
+fn floating_titlebar_thin_top_lip_avoids_resize_steal_and_pin_chip_passes_through() {
+    let (mut wm, out_id, _, cam, _, w2) = setup_wm();
+    wm.dispatch(WmAction::ToggleFloating);
+    wm.dispatch(WmAction::ResizeFloating {
+        window: w2,
+        x: 300.0,
+        y: 200.0,
+        width: 440.0,
+        height: 300.0,
+    });
+    let theme = ThemeTokens::default();
+    let tb = build_title_bar(
+        &TitleBarModel {
+            window_id: w2.0,
+            title: "Floating".into(),
+            app_id: "term".into(),
+            focused: true,
+            floating: true,
+            float_pinned: false,
+            ..TitleBarModel::default()
+        },
+        440.0,
+        &theme,
+    );
+    let pin_hb = tb
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == format!("titlebar:pin:{}", w2.0))
+        .expect("floating pin hitbox");
+    let pin_screen = Vec2::new(
+        300.0 + pin_hb.rect[0] + pin_hb.rect[2] * 0.5,
+        200.0 + pin_hb.rect[1] + pin_hb.rect[3] * 0.5,
+    );
+    let mut tbs = HashMap::new();
+    tbs.insert(w2, tb);
+
+    let mut drag = DragController::new();
+
+    // 1. Top lip (y = 2.5 <= TOP_RESIZE_BORDER_PX) still offers North resize.
+    let top_lip = Vec2::new(460.0, 202.5);
+    assert_eq!(
+        drag.hover_cursor(
+            out_id,
+            top_lip,
+            VP,
+            &cam,
+            &wm,
+            &[],
+            &tbs,
+            theme.titlebar_height,
+        ),
+        DragCursorHint::ResizeNS
+    );
+
+    // 2. Upper-middle titlebar (y = 6.0, previously stolen by 8px RESIZE_BORDER_PX!) now hovers
+    //    `Grab` and cleanly starts `MoveFloating` (NOT ResizeFloating)!
+    let upper_titlebar = Vec2::new(460.0, 206.0);
+    assert_eq!(
+        drag.hover_cursor(
+            out_id,
+            upper_titlebar,
+            VP,
+            &cam,
+            &wm,
+            &[],
+            &tbs,
+            theme.titlebar_height,
+        ),
+        DragCursorHint::Grab
+    );
+    let ev_move_press = drag.on_mouse_press(
+        out_id,
+        upper_titlebar,
+        VP,
+        &cam,
+        &wm,
+        &[],
+        &tbs,
+        theme.titlebar_height,
+        MouseButton::Left,
+        Modifiers::default(),
+        StageModKey::Super,
+    );
+    assert!(ev_move_press.consumed);
+    assert_eq!(ev_move_press.cursor, DragCursorHint::Grabbing);
+    assert_eq!(ev_move_press.actions, vec![WmAction::RaiseFloating(w2)]);
+    assert!(!drag.is_resizing());
+    drag.cancel();
+
+    // 3. Pin toggle chip (`titlebar:pin:<id>`) shows Default hover cursor and is NOT consumed by
+    //    DragController so PointerRouter handles the ToggleFloatPin click cleanly.
+    assert_eq!(
+        drag.hover_cursor(
+            out_id,
+            pin_screen,
+            VP,
+            &cam,
+            &wm,
+            &[],
+            &tbs,
+            theme.titlebar_height,
+        ),
+        DragCursorHint::Default
+    );
+    let ev_pin = drag.on_mouse_press(
+        out_id,
+        pin_screen,
+        VP,
+        &cam,
+        &wm,
+        &[],
+        &tbs,
+        theme.titlebar_height,
+        MouseButton::Left,
+        Modifiers::default(),
+        StageModKey::Super,
+    );
+    assert!(!ev_pin.consumed);
+    assert!(!drag.is_active());
+}
+
+#[test]
+fn floating_drag_crosses_workspaces_in_overview_and_3d_perspective() {
+    for use_3d in [false, true] {
+        let (mut wm, out_id, w0, mut cam, _, w2) = setup_wm();
+        let w1 = wm.create_workspace(out_id, "second").unwrap();
+        wm.dispatch(WmAction::FocusWindow(w2));
+        wm.dispatch(WmAction::ToggleFloating);
+        wm.dispatch(WmAction::ResizeFloating {
+            window: w2,
+            x: 300.0,
+            y: 200.0,
+            width: 400.0,
+            height: 300.0,
+        });
+
+        let wa = wm.working_area(out_id);
+        if use_3d {
+            wm.dispatch(WmAction::SetProjection(CameraProjection::Perspective));
+            let (target, distance) = crate::camera_framing::compute_fit_all_perspective(
+                &wm, out_id, VP, wa, 0.0, 0.0, cam.fov_y, 0.15,
+            );
+            cam.projection = CameraProjection::Perspective;
+            cam.target = target;
+            cam.distance = distance;
+            cam.yaw = 0.0;
+            cam.pitch = 0.0;
+        } else {
+            wm.dispatch(WmAction::ToggleFitAllOverview);
+            let (target, zoom) =
+                crate::camera_framing::compute_fit_all_ortho(&wm, out_id, VP, wa, 0.15);
+            cam.target = target;
+            cam.zoom = zoom;
+        }
+        // Frame camera so both w0 and w1 are comfortably inside the viewport.
+        let w0_origin = wm.workspaces[&w0].world_origin;
+        let w1_origin = wm.workspaces[&w1].world_origin;
+        if !use_3d {
+            cam.target = glam::Vec3::new(
+                w0_origin.x + VP.0 * 0.5,
+                0.5 * (w0_origin.y + w1_origin.y - VP.1),
+                0.0,
+            );
+            cam.zoom = 0.35;
+        } else {
+            cam.target = glam::Vec3::new(
+                w0_origin.x + VP.0 * 0.5,
+                0.5 * (w0_origin.y + w1_origin.y - VP.1),
+                0.0,
+            );
+            cam.distance = 3600.0;
+        }
+
+        let vp_mat = cam.view_proj(VP);
+        let project = |world: glam::Vec3| -> Vec2 {
+            let ndc = vp_mat.project_point3(world);
+            Vec2::new((ndc.x + 1.0) * 0.5 * VP.0, (1.0 - ndc.y) * 0.5 * VP.1)
+        };
+
+        let f_tl = wm.windows[&w2].pose.translation;
+        let press_px = project(f_tl + glam::Vec3::new(150.0, -12.0, 0.0));
+        let empty_tbs: HashMap<WindowId, UiDrawList> = HashMap::new();
+        let mut drag = DragController::new();
+        let ev_p = drag.on_mouse_press(
+            out_id,
+            press_px,
+            VP,
+            &cam,
+            &wm,
+            &[],
+            &empty_tbs,
+            TB_H,
+            MouseButton::Left,
+            Modifiers::default(),
+            StageModKey::Super,
+        );
+        assert!(ev_p.consumed, "zoomed-out floating press (3d={use_3d})");
+        apply(&mut wm, &ev_p);
+
+        // Drag pointer onto workspace `w1` at desired window top-left (260, 180) + grab offset (150, 12).
+        let target_world = glam::Vec3::new(
+            w1_origin.x + 260.0 + 150.0,
+            w1_origin.y - (180.0 + 12.0),
+            w1_origin.z + wm.floating_z_lift,
+        );
+        let drag_px = project(target_world);
+        let ev_m = drag.on_mouse_move(out_id, drag_px, VP, &cam, &wm);
+        assert!(ev_m.consumed);
+        assert!(
+            matches!(
+                ev_m.actions.as_slice(),
+                [WmAction::MoveFloatingToWorkspace { window, workspace, .. }]
+                    if *window == w2 && *workspace == w1
+            ),
+            "expected MoveFloatingToWorkspace onto w1 (3d={use_3d}), got {:?}",
+            ev_m.actions
+        );
+        apply(&mut wm, &ev_m);
+        assert_eq!(wm.window_workspace.get(&w2), Some(&w1));
+        let moved = wm.floating_rect(w2).expect("moved rect on w1");
+        assert!(
+            (moved.x - 260.0).abs() < 4.0 && (moved.y - 180.0).abs() < 4.0,
+            "floating window should land near (260, 180) on w1 (3d={use_3d}), got {moved:?}"
+        );
+
+        // Releasing after moving to `w1` emits RaiseFloating(w2) so `w1` becomes active cleanly.
+        let ev_r = drag.on_mouse_release(out_id, drag_px, VP, &cam, &wm, MouseButton::Left);
+        assert!(ev_r.consumed);
+        assert_eq!(ev_r.actions, vec![WmAction::RaiseFloating(w2)]);
+        apply(&mut wm, &ev_r);
+        assert_eq!(wm.active_workspace(), Some(w1));
+        assert_eq!(wm.focused_window(), Some(w2));
+    }
+}

@@ -188,7 +188,7 @@ impl WmState {
 
     /// Stamp `(grid_row, grid_col)` on every workspace of `output`, rebuild its flattened
     /// row-major `workspaces` list, and label unnamed viewports (`"1"`, `"1.2"`, `"2"`, ...).
-    fn sync_output_grid_metadata(&mut self, output: OutputId) {
+    pub(super) fn sync_output_grid_metadata(&mut self, output: OutputId) {
         let Some(grid) = self.outputs.get(&output).map(|o| o.workspace_grid.clone()) else {
             return;
         };
@@ -339,8 +339,55 @@ impl WmState {
         self.sync_output_grid_metadata(output);
     }
 
-    /// Make `ws` its output's active workspace and the seat's output, focusing what it last
-    /// focused.
+    /// Migrate every unpinned floating visitor (`flags.floating && !flags.float_pinned`) from
+    /// `from_ws` onto `to_ws` on the same output, preserving each window's output-local
+    /// `floating_rect` and relative stacking order. Pinned floating windows stay parked on
+    /// `from_ws`.
+    pub(super) fn migrate_floating_visitors(&mut self, from_ws: WorkspaceId, to_ws: WorkspaceId) {
+        if from_ws == to_ws {
+            return;
+        }
+        let Some(from_out) = self.output_of(from_ws) else {
+            return;
+        };
+        if self.output_of(to_ws) != Some(from_out) {
+            return;
+        }
+        let visitors: Vec<WindowId> = self
+            .workspaces
+            .get(&from_ws)
+            .map(|ws| {
+                ws.floating
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        self.windows
+                            .get(id)
+                            .is_some_and(|w| w.flags.floating && !w.flags.float_pinned)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if visitors.is_empty() {
+            return;
+        }
+        if let Some(ws) = self.workspaces.get_mut(&from_ws) {
+            ws.floating.retain(|id| !visitors.contains(id));
+        }
+        if let Some(ws) = self.workspaces.get_mut(&to_ws) {
+            for &id in &visitors {
+                if !ws.floating.contains(&id) {
+                    ws.floating.push(id);
+                }
+            }
+        }
+        for &id in &visitors {
+            self.window_workspace.insert(id, to_ws);
+        }
+    }
+
+    /// Make `ws` its output's active workspace and the seat's output, migrating any unpinned
+    /// floating visitors from the outgoing workspace and focusing what `ws` last focused.
     pub fn switch_workspace(&mut self, ws: WorkspaceId) -> bool {
         let Some(output) = self.output_of(ws) else {
             return false;
@@ -351,9 +398,13 @@ impl WmState {
         let Some(out) = self.outputs.get_mut(&output) else {
             return false;
         };
-        let changed = out.active_workspace != ws;
+        let prev_ws = out.active_workspace;
+        let changed = prev_ws != ws;
         out.active_workspace = ws;
         self.seat.active_output = Some(output);
+        if changed {
+            self.migrate_floating_visitors(prev_ws, ws);
+        }
         let focus = self.workspaces.get(&ws).and_then(Workspace::focus_target);
         match focus {
             Some(win) => {
@@ -539,6 +590,14 @@ impl WmState {
                     .as_ref()
                     .is_some_and(|r| r.was_floating)
         });
+        let was_float_pinned = self.windows.get(&id).is_some_and(|w| w.flags.float_pinned)
+            || self.workspaces.get(&from_ws).is_some_and(|ws| {
+                ws.fullscreen_window == Some(id)
+                    && ws
+                        .fullscreen_restore
+                        .as_ref()
+                        .is_some_and(|r| r.was_float_pinned)
+            });
         let was_floating = self.is_floating_window(id) || was_fullscreen_floating;
         let saved_float_rect = if was_floating {
             self.windows.get(&id).and_then(|w| w.floating_rect)
@@ -570,12 +629,13 @@ impl WmState {
             }
             if let Some(win) = self.windows.get_mut(&id) {
                 win.flags.floating = true;
+                win.flags.float_pinned = was_float_pinned;
                 let wanted = saved_float_rect.or(win.floating_rect);
                 let (raw_w, raw_h) = wanted.map_or_else(
                     || {
                         (
-                            win.bounds.width.min(target_wa.width * FLOAT_MAX_SHARE),
-                            win.bounds.height.min(target_wa.height * FLOAT_MAX_SHARE),
+                            target_wa.width * FLOAT_DEFAULT_WIDTH_SHARE,
+                            target_wa.height * FLOAT_DEFAULT_HEIGHT_SHARE,
                         )
                     },
                     |r| (r.width, r.height),
@@ -703,7 +763,8 @@ impl WmState {
         self.move_window_to_output_with_follow(win_id, next, follow_focus)
     }
 
-    /// Make `ws` its output's active workspace, leaving the focus alone. Whether it was not.
+    /// Make `ws` its output's active workspace, migrating any unpinned floating visitors from the
+    /// outgoing workspace while leaving keyboard focus alone. Returns whether it changed.
     pub(super) fn show_workspace(&mut self, ws: WorkspaceId) -> bool {
         if self.is_active_workspace(ws) {
             return false;
@@ -711,8 +772,12 @@ impl WmState {
         let Some(output) = self.output_of(ws) else {
             return false;
         };
+        let prev_ws = self.outputs.get(&output).map(|o| o.active_workspace);
         if let Some(out) = self.outputs.get_mut(&output) {
             out.active_workspace = ws;
+        }
+        if let Some(prev) = prev_ws.filter(|&p| p != ws) {
+            self.migrate_floating_visitors(prev, ws);
         }
         self.effects.push(WmEffect::WorkspaceChanged {
             output,
@@ -751,6 +816,23 @@ impl WmState {
         }
     }
 
+    /// True when removing tiled window `id` (and migrating any unpinned floating visitors along
+    /// with the active workspace switch) would leave `ws_id` completely empty.
+    pub(super) fn workspace_would_be_empty_after_moving(
+        &self,
+        id: WindowId,
+        ws_id: WorkspaceId,
+    ) -> bool {
+        let Some(ws) = self.workspaces.get(&ws_id) else {
+            return false;
+        };
+        let no_pinned_floats = ws
+            .floating
+            .iter()
+            .all(|fid| self.windows.get(fid).is_some_and(|w| !w.flags.float_pinned));
+        no_pinned_floats && ws.layout.windows().as_slice() == [id]
+    }
+
     /// True when moving `id` from `from` into `to` along `dir` would merely vacate the sole
     /// window of an unnamed viewport into the trailing unnamed empty viewport, causing `from` to
     /// collapse right back into the same position (preventing no-op workspace ID churn).
@@ -770,15 +852,94 @@ impl WmState {
         if !to_ws.is_empty() || to_ws.named || from_ws.named {
             return false;
         }
-        let from_only_has_id =
-            from_ws.floating.is_empty() && from_ws.layout.windows().as_slice() == [id];
-        if !from_only_has_id {
+        if !self.workspace_would_be_empty_after_moving(id, from) {
             return false;
         }
         match dir {
             Direction::Right => true,
             Direction::Down => {
                 // Only a churn no-op if `from` is the sole populated/named cell in its entire row.
+                let Some(out) = self.outputs.get(&from_ws.output) else {
+                    return false;
+                };
+                out.workspace_grid.get(from_ws.grid_row).is_some_and(|row| {
+                    row.iter().all(|&cell| {
+                        cell == from
+                            || self
+                                .workspaces
+                                .get(&cell)
+                                .is_some_and(|w| w.is_empty() && !w.named)
+                    })
+                })
+            }
+            Direction::Left | Direction::Up => false,
+        }
+    }
+
+    /// True when prepending a new cell at col 0 (`Left`) or a new row at row 0 (`Up`) and moving
+    /// `id` into it would vacate `from` so `normalize_workspaces` collapses it right back into the
+    /// same slot (preventing infinite empty prepends).
+    pub(super) fn is_sole_window_prepend_churn(
+        &self,
+        id: WindowId,
+        from: WorkspaceId,
+        dir: Direction,
+    ) -> bool {
+        let Some(from_ws) = self.workspaces.get(&from) else {
+            return false;
+        };
+        if from_ws.named || !self.workspace_would_be_empty_after_moving(id, from) {
+            return false;
+        }
+        match dir {
+            Direction::Left => true,
+            Direction::Up => {
+                let Some(out) = self.outputs.get(&from_ws.output) else {
+                    return false;
+                };
+                out.workspace_grid.get(from_ws.grid_row).is_some_and(|row| {
+                    row.iter().all(|&cell| {
+                        cell == from
+                            || self
+                                .workspaces
+                                .get(&cell)
+                                .is_some_and(|w| w.is_empty() && !w.named)
+                    })
+                })
+            }
+            Direction::Right | Direction::Down => false,
+        }
+    }
+
+    /// True when stepping focus from an unnamed viewport that holds ONLY unpinned floating
+    /// visitors onto a trailing unnamed empty viewport would merely carry those visitors forward
+    /// while collapsing `from` right back into the same slot.
+    pub(super) fn is_visitor_only_step_to_trailing_empty(
+        &self,
+        from: WorkspaceId,
+        to: WorkspaceId,
+        dir: Direction,
+    ) -> bool {
+        let Some(from_ws) = self.workspaces.get(&from) else {
+            return false;
+        };
+        let Some(to_ws) = self.workspaces.get(&to) else {
+            return false;
+        };
+        if from_ws.named || to_ws.named || !to_ws.is_empty() || !from_ws.layout.is_empty() {
+            return false;
+        }
+        let only_unpinned_visitors = !from_ws.floating.is_empty()
+            && from_ws
+                .floating
+                .iter()
+                .all(|fid| self.windows.get(fid).is_some_and(|w| !w.flags.float_pinned));
+        if !only_unpinned_visitors {
+            return false;
+        }
+        match dir {
+            Direction::Right => true,
+            Direction::Down => {
                 let Some(out) = self.outputs.get(&from_ws.output) else {
                     return false;
                 };

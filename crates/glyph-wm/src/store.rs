@@ -24,6 +24,10 @@ pub struct WindowSnapshot {
     pub focused: bool,
     pub fullscreen: bool,
     pub floating: bool,
+    /// Whether a floating window is parked on its owning workspace (`true`) or rides along as a
+    /// visitor (`false`, default for legacy snapshots).
+    #[serde(default)]
+    pub float_pinned: bool,
     pub urgent: bool,
 }
 
@@ -190,6 +194,7 @@ mod tests {
                 focused: true,
                 fullscreen: false,
                 floating: false,
+                float_pinned: false,
                 urgent: false,
             }],
         }
@@ -228,10 +233,15 @@ mod tests {
         ws.remove("grid_row");
         ws.remove("grid_col");
         ws.remove("layout_state");
+        v["windows"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("float_pinned");
         let back = WmSnapshot::from_json(&v.to_string()).unwrap();
         assert!(!back.workspaces[0].named);
         assert!(back.workspaces[0].grid_row.is_none());
         assert!(back.workspaces[0].grid_col.is_none());
         assert!(back.workspaces[0].layout_state.is_none());
+        assert!(!back.windows[0].float_pinned);
     }
 }

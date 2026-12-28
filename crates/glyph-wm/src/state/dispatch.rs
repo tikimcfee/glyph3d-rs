@@ -120,17 +120,19 @@ impl WmState {
                 let floating = !self.is_floating_window(id);
                 self.set_floating(id, floating);
                 if let Some(ws) = self.workspace_of(id) {
+                    let focus_fx = self.update_focus_state(Some(id));
                     self.after_change(ws, true);
+                    self.push_effect_opt(focus_fx);
                 }
             }
-            WmAction::ToggleFloatPin(_) => {}
+            WmAction::ToggleFloatPin(window) => self.toggle_float_pin(window),
             WmAction::MoveFloating { window, x, y } => self.move_floating(window, x, y),
             WmAction::MoveFloatingToWorkspace {
                 window,
-                workspace: _,
+                workspace,
                 x,
                 y,
-            } => self.move_floating(window, x, y),
+            } => self.move_floating_to_workspace(window, workspace, x, y),
             WmAction::ResizeFloating {
                 window,
                 x,
@@ -435,23 +437,14 @@ impl WmState {
         let Some(ws_id) = self.focus_workspace() else {
             return;
         };
-        // From a floating window, any direction returns to the strip's active window when one
-        // exists on this workspace; otherwise fall through to 2D grid navigation.
-        if let Some(f) = self
-            .seat
-            .keyboard_focus
-            .filter(|&f| self.is_floating_window(f))
-        {
-            let active = self
-                .workspaces
-                .get(&ws_id)
-                .and_then(|w| w.layout.active_window());
-            if let Some(active) = active.filter(|&a| a != f) {
-                let focus_fx = self.update_focus_state(Some(active));
-                self.after_change(ws_id, false);
-                self.push_effect_opt(focus_fx);
-                return;
-            }
+        let has_visible_floating = self.workspaces.get(&ws_id).is_some_and(|ws| {
+            ws.floating
+                .iter()
+                .any(|id| self.windows.get(id).is_some_and(|w| w.visible))
+        });
+        if has_visible_floating {
+            self.focus_dir_geometric(ws_id, dir);
+            return;
         }
         let focused_tiled = self
             .seat
@@ -484,22 +477,286 @@ impl WmState {
                 self.push_effect_opt(focus_fx);
             }
             FocusResult::AtEdge(_) | FocusResult::Empty => {
-                if let Some(to) = self.neighbour_workspace_dir(ws_id, dir) {
-                    if let Some(to_ws) = self.workspaces.get_mut(&to) {
-                        match dir {
-                            Direction::Right => {
-                                to_ws.layout.focus_first();
-                            }
-                            Direction::Left => {
-                                to_ws.layout.focus_last();
-                            }
-                            Direction::Up | Direction::Down => {}
-                        }
-                    }
-                    self.switch_workspace(to);
-                }
+                self.cross_focus_to_neighbour_workspace(ws_id, dir);
             }
         }
+    }
+
+    fn cross_focus_to_neighbour_workspace(&mut self, ws_id: WorkspaceId, dir: Direction) {
+        let Some(to) = self.neighbour_workspace_dir(ws_id, dir) else {
+            return;
+        };
+        if self.is_visitor_only_step_to_trailing_empty(ws_id, to, dir) {
+            return;
+        }
+        if let Some(to_ws) = self.workspaces.get_mut(&to) {
+            match dir {
+                Direction::Right => {
+                    to_ws.layout.focus_first();
+                }
+                Direction::Left => {
+                    to_ws.layout.focus_last();
+                }
+                Direction::Up | Direction::Down => {}
+            }
+        }
+        self.switch_workspace(to);
+    }
+
+    /// Dynamic geometric `FocusDir` used when `ws_id` hosts at least one visible floating window:
+    /// considers all visible panes (tiled + floating) in viewport space, raises any newly focused
+    /// floating window to the front of `ws.floating`, and falls through to cross-workspace grid
+    /// navigation only when no geometric candidate exists in `dir`.
+    fn focus_dir_geometric(&mut self, ws_id: WorkspaceId, dir: Direction) {
+        let Some(cur_id) = self
+            .seat
+            .keyboard_focus
+            .filter(|&f| self.workspace_of(f) == Some(ws_id))
+            .or_else(|| {
+                self.workspaces
+                    .get(&ws_id)
+                    .and_then(Workspace::focus_target)
+            })
+        else {
+            self.cross_focus_to_neighbour_workspace(ws_id, dir);
+            return;
+        };
+
+        let Some(next_id) = self.pick_geometric_focus_candidate(ws_id, cur_id, dir) else {
+            self.cross_focus_to_neighbour_workspace(ws_id, dir);
+            return;
+        };
+
+        let next_is_floating = self
+            .workspaces
+            .get(&ws_id)
+            .is_some_and(|ws| ws.floating.contains(&next_id));
+        if next_is_floating {
+            if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+                ws.floating.retain(|&w| w != next_id);
+                ws.floating.push(next_id);
+            }
+            let focus_fx = self.update_focus_state(Some(next_id));
+            self.after_change(ws_id, false);
+            self.push_effect_opt(focus_fx);
+        } else {
+            if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+                ws.layout.focus_window(next_id);
+                match dir {
+                    Direction::Left | Direction::Right => {
+                        ws.full_width_restore = None;
+                    }
+                    Direction::Up | Direction::Down => {
+                        if let Some(restore) = ws.full_width_restore.as_mut() {
+                            if ws.layout.is_window_full_width(next_id) {
+                                restore.window = next_id;
+                            } else {
+                                ws.full_width_restore = None;
+                            }
+                        }
+                    }
+                }
+            }
+            let focus_fx = self.update_focus_state(Some(next_id));
+            self.after_change(ws_id, true);
+            self.push_effect_opt(focus_fx);
+        }
+    }
+
+    fn pick_geometric_focus_candidate(
+        &self,
+        ws_id: WorkspaceId,
+        cur_id: WindowId,
+        dir: Direction,
+    ) -> Option<WindowId> {
+        const AXIS_EPS: f32 = 1.0;
+
+        #[derive(Clone, Copy)]
+        struct Candidate {
+            id: WindowId,
+            rect: Rect2D,
+            floating_rank: Option<usize>,
+        }
+
+        let ws = self.workspaces.get(&ws_id)?;
+        let la = self.layout_area(ws.output);
+        let presented = ws.presented();
+        let active_tiled = ws.layout.active_window();
+
+        let mut panes: Vec<Candidate> = Vec::new();
+        for wid in ws.layout.windows() {
+            let Some(win) = self.windows.get(&wid).filter(|w| w.visible) else {
+                continue;
+            };
+            let rect = if presented == Some(wid) {
+                win.local_rect
+            } else {
+                Rect2D::new(
+                    la.x + win.local_rect.x - ws.view_offset,
+                    la.y + win.local_rect.y,
+                    win.local_rect.width,
+                    win.local_rect.height,
+                )
+            };
+            panes.push(Candidate {
+                id: wid,
+                rect,
+                floating_rank: None,
+            });
+        }
+        for (z_idx, &wid) in ws.floating.iter().enumerate() {
+            let Some(win) = self.windows.get(&wid).filter(|w| w.visible) else {
+                continue;
+            };
+            let rect = win.floating_rect.unwrap_or(win.local_rect);
+            panes.push(Candidate {
+                id: wid,
+                rect,
+                floating_rank: Some(z_idx),
+            });
+        }
+
+        let cur = panes.iter().copied().find(|p| p.id == cur_id)?;
+        let cur_c = cur.rect.center();
+
+        // Tier 1: strictly ahead along the primary axis of `dir`, weighted by orthogonal overlap
+        // and center-to-center distance.
+        let mut best_tier1: Option<(bool, f32, bool, usize, WindowId)> = None;
+        for cand in &panes {
+            if cand.id == cur.id {
+                continue;
+            }
+            let cand_c = cand.rect.center();
+            let (primary, center_ortho, overlap, gap, min_ext) = match dir {
+                Direction::Right => {
+                    let lo = cur.rect.y.max(cand.rect.y);
+                    let hi = cur.rect.bottom().min(cand.rect.bottom());
+                    (
+                        cand_c.x - cur_c.x,
+                        (cand_c.y - cur_c.y).abs(),
+                        (hi - lo).max(0.0),
+                        (lo - hi).max(0.0),
+                        cur.rect.height.min(cand.rect.height).max(1.0),
+                    )
+                }
+                Direction::Left => {
+                    let lo = cur.rect.y.max(cand.rect.y);
+                    let hi = cur.rect.bottom().min(cand.rect.bottom());
+                    (
+                        cur_c.x - cand_c.x,
+                        (cand_c.y - cur_c.y).abs(),
+                        (hi - lo).max(0.0),
+                        (lo - hi).max(0.0),
+                        cur.rect.height.min(cand.rect.height).max(1.0),
+                    )
+                }
+                Direction::Down => {
+                    let lo = cur.rect.x.max(cand.rect.x);
+                    let hi = cur.rect.right().min(cand.rect.right());
+                    (
+                        cand_c.y - cur_c.y,
+                        (cand_c.x - cur_c.x).abs(),
+                        (hi - lo).max(0.0),
+                        (lo - hi).max(0.0),
+                        cur.rect.width.min(cand.rect.width).max(1.0),
+                    )
+                }
+                Direction::Up => {
+                    let lo = cur.rect.x.max(cand.rect.x);
+                    let hi = cur.rect.right().min(cand.rect.right());
+                    (
+                        cur_c.y - cand_c.y,
+                        (cand_c.x - cur_c.x).abs(),
+                        (hi - lo).max(0.0),
+                        (lo - hi).max(0.0),
+                        cur.rect.width.min(cand.rect.width).max(1.0),
+                    )
+                }
+            };
+            if primary <= AXIS_EPS {
+                continue;
+            }
+            let has_overlap = overlap > 0.0;
+            if !has_overlap && center_ortho > primary * 1.5 {
+                continue;
+            }
+            let overlap_frac = (overlap / min_ext).clamp(0.0, 1.0);
+            let score = (primary + 0.5 * center_ortho + 2.0 * gap) * (1.0 - 0.20 * overlap_frac);
+            let is_active_tiled = active_tiled == Some(cand.id);
+            let float_z = cand.floating_rank.unwrap_or(0);
+            let better = match best_tier1 {
+                None => true,
+                Some((b_ov, b_score, b_act, b_z, b_id)) => {
+                    if has_overlap != b_ov {
+                        has_overlap
+                    } else if (score - b_score).abs() > 1e-3 {
+                        score < b_score
+                    } else if is_active_tiled != b_act {
+                        is_active_tiled
+                    } else if float_z != b_z {
+                        float_z > b_z
+                    } else {
+                        cand.id.0 < b_id.0
+                    }
+                }
+            };
+            if better {
+                best_tier1 = Some((has_overlap, score, is_active_tiled, float_z, cand.id));
+            }
+        }
+        if let Some((_, _, _, _, id)) = best_tier1 {
+            return Some(id);
+        }
+
+        // Tier 2: when leaving a floating window that sits concentrically over an enclosing tiled
+        // pane (e.g. centered visitor over a single full-width pane), step onto the underlying
+        // tiled pane that overlaps `cur` and extends strictly further in `dir`.
+        if cur.floating_rank.is_some() {
+            let mut best_enclosing: Option<(f32, bool, WindowId)> = None;
+            for cand in &panes {
+                if cand.floating_rank.is_some() {
+                    continue;
+                }
+                let extends_in_dir = match dir {
+                    Direction::Left => cand.rect.x < cur.rect.x - AXIS_EPS,
+                    Direction::Right => cand.rect.right() > cur.rect.right() + AXIS_EPS,
+                    Direction::Up => cand.rect.y < cur.rect.y - AXIS_EPS,
+                    Direction::Down => cand.rect.bottom() > cur.rect.bottom() + AXIS_EPS,
+                };
+                if !extends_in_dir {
+                    continue;
+                }
+                let ox = (cur.rect.right().min(cand.rect.right()) - cur.rect.x.max(cand.rect.x))
+                    .max(0.0);
+                let oy = (cur.rect.bottom().min(cand.rect.bottom()) - cur.rect.y.max(cand.rect.y))
+                    .max(0.0);
+                let area = ox * oy;
+                if area <= 0.0 {
+                    continue;
+                }
+                let is_active_tiled = active_tiled == Some(cand.id);
+                let better = match best_enclosing {
+                    None => true,
+                    Some((b_area, b_act, b_id)) => {
+                        if (area - b_area).abs() > 1e-2 {
+                            area > b_area
+                        } else if is_active_tiled != b_act {
+                            is_active_tiled
+                        } else {
+                            cand.id.0 < b_id.0
+                        }
+                    }
+                };
+                if better {
+                    best_enclosing = Some((area, is_active_tiled, cand.id));
+                }
+            }
+            if let Some((_, _, id)) = best_enclosing {
+                return Some(id);
+            }
+        }
+
+        None
     }
 
     fn move_dir(&mut self, dir: Direction) {

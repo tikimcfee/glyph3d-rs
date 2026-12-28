@@ -119,6 +119,66 @@ impl LayoutEngine for StripLayout {
         );
     }
 
+    fn insert_column_at_x(
+        &mut self,
+        id: WindowId,
+        strip_center_x: f32,
+        input: LayoutInput,
+        current_view_offset: f32,
+        activate: bool,
+    ) {
+        if self.find(id).is_some() {
+            if activate {
+                self.focus(id);
+            }
+            return;
+        }
+        if self.columns.is_empty() {
+            self.insert_column_into_viewport(
+                id,
+                None,
+                Some(0),
+                input,
+                current_view_offset,
+                activate,
+            );
+            return;
+        }
+        let view_w = input.working_area.width;
+        let spans = self.column_spans(view_w, input.gap, input.pad);
+        let slot = if strip_center_x.is_finite() {
+            spans
+                .iter()
+                .position(|&(x, w)| strip_center_x < x + w * 0.5)
+                .unwrap_or(self.columns.len())
+        } else {
+            self.columns.len()
+        };
+        let view_left = current_view_offset - VIEW_FIT_EPS;
+        let view_right = current_view_offset + view_w + VIEW_FIT_EPS;
+        let is_visible = |idx: usize| {
+            spans.get(idx).is_some_and(|&(x, w)| {
+                let cx = x + w * 0.5;
+                cx >= view_left && cx <= view_right
+            })
+        };
+        let anchor = if slot < spans.len() && is_visible(slot) {
+            slot
+        } else if slot > 0 && is_visible(slot - 1) {
+            slot - 1
+        } else {
+            slot.min(self.columns.len() - 1)
+        };
+        self.insert_column_into_viewport(
+            id,
+            Some(anchor),
+            Some(slot),
+            input,
+            current_view_offset,
+            activate,
+        );
+    }
+
     fn remove_window(&mut self, id: WindowId) -> bool {
         self.remove(id)
     }

@@ -100,14 +100,6 @@ impl DragController {
             return DragCursorHint::Default;
         }
         if let Some(hit) = ctx.hit_topmost_floating() {
-            if let Some(edge) = edge_at_local(hit.local, hit.width, hit.height) {
-                let on_button = hit.local.y > 2.0
-                    && hit.local.x < hit.width - 2.0
-                    && is_titlebar_button(deco.title_bars, hit.window, hit.local);
-                if !on_button {
-                    return edge.cursor_hint();
-                }
-            }
             let th = if ctx
                 .wm
                 .windows
@@ -118,6 +110,14 @@ impl DragController {
             } else {
                 deco.titlebar_height
             };
+            if let Some(edge) = edge_at_local(hit.local, hit.width, hit.height, th > 0.0) {
+                let on_button = hit.local.y > 2.0
+                    && hit.local.x < hit.width - 2.0
+                    && is_titlebar_button(deco.title_bars, hit.window, hit.local);
+                if !on_button {
+                    return edge.cursor_hint();
+                }
+            }
             if th > 0.0
                 && hit.local.y < th
                 && is_titlebar_drag_handle(deco.title_bars, hit.window, hit.local)
@@ -283,6 +283,8 @@ impl DragController {
         }
         match button {
             MouseButton::Left => {
+                let grab_offset =
+                    ctx.floating_grab_offset(win.pose.translation, plane_z, hit.local);
                 self.state = DragState::MoveFloating {
                     window: hit.window,
                     output: ctx.output,
@@ -290,6 +292,7 @@ impl DragController {
                     plane_z,
                     start_screen_px: ctx.screen_px,
                     start_rect,
+                    grab_offset,
                 };
                 DragEvent {
                     actions: vec![WmAction::RaiseFloating(hit.window)],
@@ -328,7 +331,13 @@ impl DragController {
         hit: FloatingHit,
         button: MouseButton,
     ) -> Option<DragEvent> {
-        let edge = edge_at_local(hit.local, hit.width, hit.height)?;
+        let has_titlebar = deco.titlebar_height > 0.0
+            && !ctx
+                .wm
+                .windows
+                .get(&hit.window)
+                .is_some_and(|w| w.flags.fullscreen);
+        let edge = edge_at_local(hit.local, hit.width, hit.height, has_titlebar)?;
         let on_button = hit.local.y > 2.0
             && hit.local.x < hit.width - 2.0
             && is_titlebar_button(deco.title_bars, hit.window, hit.local);
@@ -467,6 +476,8 @@ impl DragController {
             if ray_on_z_plane(ray, plane_z).is_none() {
                 return DragEvent::default();
             }
+            let grab_offset =
+                ctx.floating_grab_offset(win.pose.translation, plane_z, hit.local_pos);
             self.state = DragState::MoveFloating {
                 window: win_id,
                 output: ctx.output,
@@ -474,6 +485,7 @@ impl DragController {
                 plane_z,
                 start_screen_px: ctx.screen_px,
                 start_rect,
+                grab_offset,
             };
             DragEvent {
                 actions: vec![WmAction::RaiseFloating(win_id)],
@@ -519,13 +531,21 @@ impl DragController {
             let Some(start_rect) = win.floating_rect else {
                 return DragEvent::default();
             };
+            let ctx = PointerContext::new(output_id, screen_px, viewport, camera, wm);
+            let plane_z = win.pose.translation.z;
+            let grab_offset = ctx.floating_grab_offset(
+                win.pose.translation,
+                plane_z,
+                Vec2::new(start_rect.width * 0.5, 12.0),
+            );
             self.state = DragState::MoveFloating {
                 window: win_id,
                 output: output_id,
                 button: MouseButton::Left,
-                plane_z: win.pose.translation.z,
+                plane_z,
                 start_screen_px: screen_px,
                 start_rect,
+                grab_offset,
             };
             DragEvent {
                 actions: vec![WmAction::RaiseFloating(win_id)],

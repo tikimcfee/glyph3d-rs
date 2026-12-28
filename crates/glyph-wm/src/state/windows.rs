@@ -264,6 +264,7 @@ impl WmState {
         }
         if let Some(win) = self.windows.get_mut(&id) {
             win.flags.floating = false;
+            win.flags.float_pinned = false;
         }
     }
 
@@ -312,8 +313,10 @@ impl WmState {
         true
     }
 
-    /// Move `id` from `from` into the adjacent 2D grid viewport in `dir`, guarding against
-    /// sole-window trailing-empty churn, switching focus/active viewport to the destination, and
+    /// Move `id` from `from` into the adjacent 2D grid viewport in `dir`, prepending a new column
+    /// at index 0 (`Left` at `grid_col == 0`) or a new row at index 0 (`Up` at `grid_row == 0`)
+    /// with a matching [`WmEffect::WorldOriginShift`] when at an outer edge, guarding against
+    /// sole-window churn, switching focus/active viewport to the destination, and
     /// normalizing/relayouting cleanly in a single pass.
     pub(super) fn move_window_across_grid(
         &mut self,
@@ -322,7 +325,7 @@ impl WmState {
         dir: Direction,
     ) -> bool {
         let Some(to) = self.neighbour_workspace_dir(from, dir) else {
-            return false;
+            return self.prepend_workspace_and_move(id, from, dir);
         };
         if self.is_sole_window_move_to_trailing_empty(id, from, to, dir) {
             return false;
@@ -341,6 +344,111 @@ impl WmState {
         }
         let focus_fx = self.update_focus_state(Some(id));
         self.after_change(to, true);
+        self.push_effect_opt(focus_fx);
+        true
+    }
+
+    /// Prepend a new column at `workspace_grid[r][0]` (`Direction::Left` at `grid_col == 0`) or a
+    /// new top row at `workspace_grid[0]` (`Direction::Up` at `grid_row == 0`), move `id` into it,
+    /// switch the active workspace to it, and emit [`WmEffect::WorldOriginShift`] matching the
+    /// exact world-origin shift of the existing workspace(s) so stationary panes never teleport.
+    fn prepend_workspace_and_move(
+        &mut self,
+        id: WindowId,
+        from: WorkspaceId,
+        dir: Direction,
+    ) -> bool {
+        if !matches!(dir, Direction::Left | Direction::Up) {
+            return false;
+        }
+        let Some(from_ws) = self.workspaces.get(&from) else {
+            return false;
+        };
+        let output = from_ws.output;
+        let (grid_row, grid_col) = (from_ws.grid_row, from_ws.grid_col);
+        let at_outer_edge = match dir {
+            Direction::Left => grid_col == 0,
+            Direction::Up => grid_row == 0,
+            _ => false,
+        };
+        if !at_outer_edge || self.is_sole_window_prepend_churn(id, from, dir) {
+            return false;
+        }
+        let from_survives = from_ws.named || !self.workspace_would_be_empty_after_moving(id, from);
+        let anchor_ws = if from_survives {
+            from
+        } else {
+            let Some(other) = self
+                .outputs
+                .get(&output)
+                .and_then(|o| o.workspace_grid.get(grid_row))
+                .and_then(|row| {
+                    row.iter().copied().find(|&cell| {
+                        cell != from
+                            && self
+                                .workspaces
+                                .get(&cell)
+                                .is_some_and(|w| !w.is_empty() || w.named)
+                    })
+                })
+            else {
+                return false;
+            };
+            other
+        };
+        let Some(anchor_before) = self.workspaces.get(&anchor_ws).map(|w| w.world_origin) else {
+            return false;
+        };
+
+        let new_ws = self.new_workspace(output, String::new(), false);
+        if let Some(out) = self.outputs.get_mut(&output) {
+            match dir {
+                Direction::Left => {
+                    if let Some(row) = out.workspace_grid.get_mut(grid_row) {
+                        row.insert(0, new_ws);
+                    } else {
+                        self.workspaces.remove(&new_ws);
+                        return false;
+                    }
+                }
+                Direction::Up => {
+                    out.workspace_grid.insert(0, vec![new_ws]);
+                }
+                _ => unreachable!(),
+            }
+        } else {
+            self.workspaces.remove(&new_ws);
+            return false;
+        }
+        self.sync_output_grid_metadata(output);
+
+        let entry_edge = match dir {
+            Direction::Left => Some(Side::Right),
+            Direction::Up => None,
+            _ => None,
+        };
+        if !self.move_window_to_workspace_edge(id, new_ws, entry_edge) {
+            return false;
+        }
+        self.show_workspace(new_ws);
+        self.seat.active_output = Some(output);
+        let focus_fx = self.update_focus_state(Some(id));
+        self.after_change(new_ws, true);
+        if let Some(anchor_after) = self.workspaces.get(&anchor_ws).map(|w| w.world_origin) {
+            let delta = match dir {
+                Direction::Left => [anchor_after.x - anchor_before.x, 0.0, 0.0],
+                Direction::Up => [
+                    0.0,
+                    anchor_after.y - anchor_before.y,
+                    anchor_after.z - anchor_before.z,
+                ],
+                _ => [0.0; 3],
+            };
+            if delta.iter().any(|v| v.abs() > 1e-4) {
+                self.effects
+                    .push(WmEffect::WorldOriginShift { output, delta });
+            }
+        }
         self.push_effect_opt(focus_fx);
         true
     }
@@ -390,20 +498,24 @@ impl WmState {
             .and_then(|active| self.update_focus_state(Some(active)))
     }
 
-    /// Focus window `id` wherever it is, switching to its workspace.
+    /// Focus window `id` wherever it is, switching to its workspace and raising floating windows
+    /// to the front of their workspace's floating stack.
     pub(super) fn focus_window_anywhere(&mut self, id: WindowId) -> bool {
         let Some(ws_id) = self.workspace_of(id) else {
             return false;
         };
+        self.show_workspace(ws_id);
         if let Some(ws) = self.workspaces.get_mut(&ws_id) {
             if ws.full_width_restore.is_some_and(|r| r.window != id) {
                 ws.full_width_restore = None;
             }
-            if !ws.floating.contains(&id) {
+            if ws.floating.contains(&id) {
+                ws.floating.retain(|&w| w != id);
+                ws.floating.push(id);
+            } else {
                 ws.layout.focus_window(id);
             }
         }
-        self.show_workspace(ws_id);
         let focus_fx = self.update_focus_state(Some(id));
         self.after_change(ws_id, true);
         self.push_effect_opt(focus_fx);
@@ -493,6 +605,9 @@ impl WmState {
             && self.windows.contains_key(&id)
         {
             self.set_floating(id, true);
+            if let Some(win) = self.windows.get_mut(&id) {
+                win.flags.float_pinned = restore.is_some_and(|r| r.was_float_pinned);
+            }
         }
         let Some(restore) = restore else {
             return false;
@@ -522,6 +637,9 @@ impl WmState {
         }
         if prev_restore.is_some_and(|r| r.was_floating) && self.windows.contains_key(&prev_id) {
             self.set_floating(prev_id, true);
+            if let Some(win) = self.windows.get_mut(&prev_id) {
+                win.flags.float_pinned = prev_restore.is_some_and(|r| r.was_float_pinned);
+            }
         }
         (
             prev_was_presented,
@@ -573,6 +691,8 @@ impl WmState {
         self.resize_drag
             .clear_if_any(|w| self.window_workspace.get(w).copied() == Some(ws_id));
         let was_floating = self.is_floating_window(id);
+        let was_float_pinned =
+            was_floating && self.windows.get(&id).is_some_and(|w| w.flags.float_pinned);
         if was_floating {
             self.set_floating(id, false);
         }
@@ -598,6 +718,7 @@ impl WmState {
         ws.fullscreen_restore = Some(FullscreenRestore {
             saved_view_offset,
             was_floating,
+            was_float_pinned,
             keep_active_visible,
         });
         ws.fullscreen_window = Some(id);

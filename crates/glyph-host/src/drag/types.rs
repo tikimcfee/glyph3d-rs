@@ -9,6 +9,9 @@ use winit::window::CursorIcon;
 
 /// Hit thickness (in logical pixels) along each edge and corner of a floating window.
 pub const RESIZE_BORDER_PX: f32 = 8.0;
+/// Thin top (North) resize lip over a floating window's titlebar so clicking anywhere inside the
+/// titlebar body cleanly starts a move drag instead of stealing clicks as a North resize.
+pub const TOP_RESIZE_BORDER_PX: f32 = 4.0;
 /// Pointer movement distance (in logical pixels) before a tiled titlebar press becomes a drag.
 pub const DRAG_DEADZONE_PX: f32 = 6.0;
 /// Maximum elapsed interval between two left clicks on a split gutter to trigger `EqualizeSplits`.
@@ -161,6 +164,7 @@ pub(super) enum DragState {
         plane_z: f32,
         start_screen_px: Vec2,
         start_rect: Rect2D,
+        grab_offset: Vec2,
     },
     ResizeFloating {
         window: WindowId,

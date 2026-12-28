@@ -227,6 +227,27 @@ pub trait LayoutEngine: std::fmt::Debug + Send + Sync {
             activate,
         );
     }
+    /// Insert `id` as a new tiled column at the horizontal slot corresponding to `strip_center_x`
+    /// (`0..=columns.len()` comparing `strip_center_x` against existing column centers in strip
+    /// coordinates), used when settling a floating window back into the tiled strip.
+    fn insert_column_at_x(
+        &mut self,
+        id: WindowId,
+        _strip_center_x: f32,
+        input: LayoutInput,
+        current_view_offset: f32,
+        activate: bool,
+    ) {
+        let near = self.active_window();
+        self.insert_split_window(
+            id,
+            near,
+            SplitPlacement::Default,
+            input,
+            current_view_offset,
+            activate,
+        );
+    }
     /// Coupled horizontal drag of the seam between columns `left_col` and `left_col + 1`.
     fn resize_column_seam(
         &mut self,
