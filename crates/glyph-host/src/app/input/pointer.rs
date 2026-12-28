@@ -403,27 +403,23 @@ impl StageApp {
                     }
                 }
                 Some(HostProvider::AgentChat(chat)) => {
-                    let hit_id =
-                        res.window_ray_hit
-                            .filter(|(w, _)| *w == win_id)
-                            .and_then(|(_, local)| {
-                                let th = self
-                                    .wm
-                                    .windows
-                                    .get(&win_id)
-                                    .filter(|w| !w.flags.fullscreen)
-                                    .map_or(0.0, |_| titlebar_height);
-                                chat.ui_draw_list().and_then(|dl| {
-                                    dl.hit_test(local.x, (local.y - th).max(0.0))
-                                        .map(str::to_owned)
-                                })
-                            });
-                    match hit_id.as_deref() {
-                        Some(glyph_ui::CHAT_COMPOSER_HIT_ID | glyph_ui::CHAT_SEARCH_HIT_ID) => {
-                            CursorIcon::Text
-                        }
-                        Some(_) => CursorIcon::Pointer,
-                        None => CursorIcon::Default,
+                    let hint = res.window_ray_hit.filter(|(w, _)| *w == win_id).map_or(
+                        crate::providers::ChatCursorHint::Default,
+                        |(_, local)| {
+                            let th = self
+                                .wm
+                                .windows
+                                .get(&win_id)
+                                .filter(|w| !w.flags.fullscreen)
+                                .map_or(0.0, |_| titlebar_height);
+                            chat.cursor_hint_at(local.x, (local.y - th).max(0.0))
+                        },
+                    );
+                    match hint {
+                        crate::providers::ChatCursorHint::Default => CursorIcon::Default,
+                        crate::providers::ChatCursorHint::Pointer => CursorIcon::Pointer,
+                        crate::providers::ChatCursorHint::Text => CursorIcon::Text,
+                        crate::providers::ChatCursorHint::NsResize => CursorIcon::NsResize,
                     }
                 }
                 Some(HostProvider::RemoteMedia(m)) => {

@@ -20,6 +20,7 @@ pub mod inspect;
 pub mod layout;
 pub mod links;
 pub mod markdown;
+pub mod multiline_input;
 pub mod palette;
 pub mod plugin_wire;
 pub mod scroll;
@@ -32,8 +33,11 @@ pub mod theme;
 pub use audit::{audit_draw_list, AuditConfig, AuditKind, AuditWarning};
 pub use chat::{
     build_agent_chat_view, parse_chat_link_hit, AgentChatModel, AgentChatOutput, ChatBlock,
-    ChatBlockKind, ChatFilterChip, ChatToolCategory, ChatToolItem, ChatToolStatus,
-    CHAT_COMPOSER_HIT_ID, CHAT_FILTER_HIT_PREFIX, CHAT_JUMP_TERMINAL_HIT_ID, CHAT_LINK_HIT_PREFIX,
+    ChatBlockKind, ChatComposerGeom, ChatCopySnippet, ChatFilterChip, ChatPromptRole,
+    ChatSelectableLine, ChatTextPos, ChatTextSelection, ChatToolCategory, ChatToolItem,
+    ChatToolStatus, CHAT_COMPOSER_HIT_ID, CHAT_COMPOSER_RESIZE_HIT_ID, CHAT_COPY_BLOCK_HIT_PREFIX,
+    CHAT_COPY_CALL_HIT_PREFIX, CHAT_COPY_CODE_HIT_PREFIX, CHAT_FILTER_HIT_PREFIX,
+    CHAT_JUMP_LATEST_HIT_ID, CHAT_JUMP_TERMINAL_HIT_ID, CHAT_LINK_HIT_PREFIX,
     CHAT_LOAD_OLDER_HIT_ID, CHAT_SCROLLBAR_HIT_ID, CHAT_SEARCH_CLEAR_HIT_ID, CHAT_SEARCH_HIT_ID,
     CHAT_SEND_HIT_ID, CHAT_TOGGLE_BLOCK_HIT_PREFIX, CHAT_TOGGLE_CALL_HIT_PREFIX,
 };
@@ -89,6 +93,7 @@ pub use markdown::{
     MarkdownBlock, MarkdownBlockEvent, MarkdownBlockScanner, MarkdownListMarker, StyledLine,
     StyledRunKind, TableAlign, WrappedStyleSpan,
 };
+pub use multiline_input::{MultilineTextInput, WrappedEditorLine};
 pub use palette::{
     build_palette, palette_height_for_rows, palette_list_metrics, shortcut_keys, PaletteEntry,
     PaletteListMetrics, PaletteModel, PaletteScopeChip, PALETTE_DEFAULT_HEIGHT,

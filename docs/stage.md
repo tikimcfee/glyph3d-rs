@@ -591,9 +591,11 @@ interactive scope chips `All / Recent / @ Fleet / Layout / # View / / Repos / > 
   directly over `<bus_dir>/stream.sock` (`transcript/<agent>` / `transcript-session/<id>`,
   event-driven blocking socket reads woken on shutdown + `SocketWatcher` + gapless
   `(from, from_seq, session_token)` resume + `OP_TRANSCRIPT` backward paging) with native Markdown
-  blocks, collapsible categorized tool groups clipped by 3D oriented `ClipBox`
-  (`WindowContent::Ui`), filter chips, search, quiet `Waiting` terminal cue, and inline composer
-  (`OP_SEND`).
+  blocks, block-anchored smoothly animated collapsible tool groups & `Task`/`Sys` cards clipped by
+  3D oriented `ClipBox` (`WindowContent::Ui`), `All` / `Talk` / `Fleet` / `Sys` + tool category
+  filter chips, search, chat text selection + one-click `Copy` chips, floating `↓ Jump to latest`
+  unread pill, quiet `Waiting` terminal cue, and a resizable multiline inline composer (`OP_SEND`,
+  editor-style `Cmd/Ctrl+Enter` send by default or toggleable via `fleet.chat_enter_to_send`).
 
 **On a hidden display.** Run Stage inside a virtual KWin session so nothing shows on screen,
 with every path private, then read pixels with `stagectl shot`:

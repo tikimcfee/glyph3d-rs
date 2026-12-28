@@ -1156,6 +1156,17 @@ pub static SETTINGS: &[Setting] = &[
             set: |c, v| c.fleet.auto_attach_chat = v,
         },
     },
+    Setting {
+        key: "fleet.chat_enter_to_send",
+        label: "Chat Enter to Send",
+        description: "Send Agent Chat messages on Enter (off = editor-style: Enter inserts newline, Cmd/Ctrl+Enter sends)",
+        tab: Behavior,
+        section: "Fleet & Agents",
+        kind: Kind::Bool {
+            get: |c| c.fleet.chat_enter_to_send,
+            set: |c, v| c.fleet.chat_enter_to_send = v,
+        },
+    },
     // Behavior & Dock — Input & Terminal
     Setting {
         key: WM_MOD_KEY,

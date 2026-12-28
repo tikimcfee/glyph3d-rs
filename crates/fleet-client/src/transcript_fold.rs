@@ -142,6 +142,356 @@ impl FoldToolCategory {
     }
 }
 
+/// High-level semantic classification of a transcript prompt's sender/origin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptOriginClass {
+    #[default]
+    Human,
+    Peer,
+    TaskNotification,
+    System,
+}
+
+const MAX_PROMPT_SUMMARY_CHARS: usize = 110;
+
+/// Classify a prompt entry into [`PromptOriginClass`] from its wire `origin` tag and raw `text`.
+#[must_use]
+pub fn classify_prompt_origin(origin: Option<&str>, text: &str) -> PromptOriginClass {
+    let norm_origin = origin
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let origin_ref = norm_origin.as_deref();
+
+    let trimmed = text.trim_start();
+    let inner = strip_user_request_prefix(trimmed);
+
+    // 1. `<task-notification>` wrapper or explicit `task-notification` origin.
+    if origin_ref == Some("task-notification")
+        || starts_with_ascii_ignore_case(trimmed, "<task-notification>")
+        || starts_with_ascii_ignore_case(inner, "<task-notification>")
+    {
+        return PromptOriginClass::TaskNotification;
+    }
+
+    // 2. `<SYSTEM_MESSAGE>` / `"The following is a <SYSTEM_MESSAGE>"` wrapper.
+    if is_system_message_wrapper(trimmed) || is_system_message_wrapper(inner) {
+        if is_task_finish_payload(text) {
+            return PromptOriginClass::TaskNotification;
+        }
+        return PromptOriginClass::System;
+    }
+
+    // 3. Explicit `system` origin.
+    if origin_ref == Some("system") {
+        return PromptOriginClass::System;
+    }
+
+    // 4. Explicit `peer` origin.
+    if origin_ref == Some("peer") {
+        return PromptOriginClass::Peer;
+    }
+
+    // 5. Held-message `delivered` origin (distinguish human/local sessions from fleet peers).
+    if origin_ref == Some("delivered") {
+        if parse_peer_sender(text).is_some() {
+            return PromptOriginClass::Peer;
+        }
+        if is_human_from_prefix(trimmed) || is_human_from_prefix(inner) {
+            return PromptOriginClass::Human;
+        }
+        return PromptOriginClass::Peer;
+    }
+
+    // 6. `None`, `human`, `queued`, `command`, `user`, or other: still detect `[from agent@host]`.
+    if parse_peer_sender(text).is_some() {
+        return PromptOriginClass::Peer;
+    }
+
+    PromptOriginClass::Human
+}
+
+/// Extract the peer sender name from a leading `[from <sender>]` tag (skipping an optional
+/// `<USER_REQUEST>` wrapper line), rejecting person, local-session, and unverified prefixes.
+#[must_use]
+pub fn parse_peer_sender(text: &str) -> Option<String> {
+    let inner = strip_user_request_prefix(text.trim_start());
+    let rest = strip_ascii_prefix_ignore_case(inner, "[from ")?;
+    let close = rest.find(']')?;
+    let raw_sender = &rest[..close];
+    if raw_sender.contains('\n') || raw_sender.contains('\r') {
+        return None;
+    }
+    let sender = raw_sender.trim();
+    if sender.is_empty() {
+        return None;
+    }
+    let lower = sender.to_ascii_lowercase();
+    if lower.starts_with("a person on ")
+        || lower.starts_with("a claude session on ")
+        || lower.starts_with("an agy session on ")
+        || lower.starts_with("an unverified caller on ")
+    {
+        return None;
+    }
+    Some(sender.to_owned())
+}
+
+/// Produce a concise single-line summary (at most 110 characters, char-boundary truncated with
+/// `'…'`) for a classified prompt block.
+#[must_use]
+pub fn summarize_system_prompt(class: PromptOriginClass, text: &str) -> String {
+    match class {
+        PromptOriginClass::TaskNotification => summarize_task_notification(text),
+        PromptOriginClass::System => summarize_system_notice(text),
+        PromptOriginClass::Peer => {
+            if let Some(sender) = parse_peer_sender(text) {
+                return truncate_single_line(&sender, MAX_PROMPT_SUMMARY_CHARS);
+            }
+            let inner = strip_user_request_prefix(text.trim_start());
+            if let Some(line) = first_meaningful_line(inner) {
+                truncate_single_line(line, MAX_PROMPT_SUMMARY_CHARS)
+            } else {
+                "Peer message".to_owned()
+            }
+        }
+        PromptOriginClass::Human => {
+            let inner = strip_user_request_prefix(text.trim_start());
+            let inner = strip_ascii_tag_pair(inner, "user_request");
+            if let Some(line) = first_non_empty_line(&inner) {
+                truncate_single_line(line, MAX_PROMPT_SUMMARY_CHARS)
+            } else {
+                String::new()
+            }
+        }
+    }
+}
+
+fn starts_with_ascii_ignore_case(s: &str, ascii_prefix: &str) -> bool {
+    strip_ascii_prefix_ignore_case(s, ascii_prefix).is_some()
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, ascii_prefix: &str) -> Option<&'a str> {
+    let len = ascii_prefix.len();
+    let head = s.get(..len)?;
+    head.eq_ignore_ascii_case(ascii_prefix).then(|| &s[len..])
+}
+
+fn strip_user_request_prefix(trimmed: &str) -> &str {
+    match strip_ascii_prefix_ignore_case(trimmed, "<user_request>") {
+        Some(rest) => rest.trim_start(),
+        None => trimmed,
+    }
+}
+
+fn is_system_message_wrapper(trimmed: &str) -> bool {
+    starts_with_ascii_ignore_case(trimmed, "<system_message>")
+        || starts_with_ascii_ignore_case(trimmed, "the following is a <system_message>")
+}
+
+fn is_task_finish_payload(text: &str) -> bool {
+    text.contains("Task id \"")
+        && (text.contains("finished with result:") || text.contains("was canceled with result:"))
+}
+
+fn is_human_from_prefix(trimmed: &str) -> bool {
+    let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "[from ") else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    starts_with_ascii_ignore_case(rest, "a person on ")
+        || starts_with_ascii_ignore_case(rest, "a claude session on ")
+        || starts_with_ascii_ignore_case(rest, "an agy session on ")
+}
+
+fn summarize_task_notification(text: &str) -> String {
+    let status = extract_xml_tag(text, "status");
+    let summary = extract_xml_tag(text, "summary");
+    let task_id = extract_xml_tag(text, "task-id").or_else(|| extract_xml_tag(text, "tool-use-id"));
+    if status.is_some() || summary.is_some() || task_id.is_some() {
+        let body = summary.or(task_id);
+        let combined = match (status, body) {
+            (Some(st), Some(bd)) => format!("{st} · {bd}"),
+            (None, Some(bd)) => bd.to_owned(),
+            (Some(st), None) => st.to_owned(),
+            (None, None) => unreachable!(),
+        };
+        return truncate_single_line(&combined, MAX_PROMPT_SUMMARY_CHARS);
+    }
+
+    if let Some(idx) = text.find("Task id \"") {
+        let tail = &text[idx..];
+        let first_line = tail.lines().next().unwrap_or(tail);
+        let cleaned = strip_ascii_tag_pair(first_line, "system_message");
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() {
+            return truncate_single_line(trimmed, MAX_PROMPT_SUMMARY_CHARS);
+        }
+    }
+
+    if let Some(after_content) = extract_message_content(text) {
+        let cleaned = strip_system_boilerplate(after_content);
+        if let Some(line) = first_meaningful_line(&cleaned) {
+            return truncate_single_line(line, MAX_PROMPT_SUMMARY_CHARS);
+        }
+    }
+
+    let cleaned = strip_ascii_tag_pair(text, "task-notification");
+    let cleaned = strip_system_boilerplate(&cleaned);
+    if let Some(line) = first_meaningful_line(&cleaned) {
+        return truncate_single_line(line, MAX_PROMPT_SUMMARY_CHARS);
+    }
+
+    "Task notification".to_owned()
+}
+
+fn summarize_system_notice(text: &str) -> String {
+    let cleaned = strip_system_boilerplate(text);
+    for raw_line in cleaned.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || is_pure_xml_tag_line(line) {
+            continue;
+        }
+        if starts_with_ascii_ignore_case(line, "[message]") {
+            if let Some(after) = extract_message_content(line) {
+                let after = after.trim();
+                if !after.is_empty() && !is_pure_xml_tag_line(after) {
+                    return truncate_single_line(after, MAX_PROMPT_SUMMARY_CHARS);
+                }
+                continue;
+            }
+        }
+        return truncate_single_line(line, MAX_PROMPT_SUMMARY_CHARS);
+    }
+    "System notification".to_owned()
+}
+
+fn extract_xml_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let lower = text.to_ascii_lowercase();
+    let open = format!("<{}>", tag.to_ascii_lowercase());
+    let close = format!("</{}>", tag.to_ascii_lowercase());
+    let start = lower.find(&open)? + open.len();
+    let rel_end = lower[start..].find(&close)?;
+    let inner = text[start..start + rel_end].trim();
+    (!inner.is_empty()).then_some(inner)
+}
+
+fn extract_message_content(text: &str) -> Option<&str> {
+    let lower = text.to_ascii_lowercase();
+    let idx = lower.find("content=")?;
+    Some(&text[idx + "content=".len()..])
+}
+
+fn remove_xml_block_ignore_case(text: &str, tag: &str) -> String {
+    let open = format!("<{}>", tag.to_ascii_lowercase());
+    let close = format!("</{}>", tag.to_ascii_lowercase());
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let Some(start) = lower.find(&open) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        let after_open = start + open.len();
+        if let Some(rel_end) = lower[after_open..].find(&close) {
+            rest = &rest[after_open + rel_end + close.len()..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn remove_literal_ignore_case(text: &str, needle: &str) -> String {
+    if needle.is_empty() {
+        return text.to_owned();
+    }
+    let needle_lower = needle.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        let Some(idx) = lower.find(&needle_lower) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..idx]);
+        rest = &rest[idx + needle_lower.len()..];
+    }
+    out
+}
+
+fn strip_ascii_tag_pair(text: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let s = remove_literal_ignore_case(text, &open);
+    remove_literal_ignore_case(&s, &close)
+}
+
+fn strip_system_boilerplate(text: &str) -> String {
+    let s = remove_xml_block_ignore_case(text, "additional_metadata");
+    let s = remove_literal_ignore_case(
+        &s,
+        "The following is a <SYSTEM_MESSAGE> not actually sent by the user.",
+    );
+    let s = remove_literal_ignore_case(
+        &s,
+        "It is provided by the system as important information to pay attention to.",
+    );
+    let s = strip_ascii_tag_pair(&s, "system_message");
+    strip_ascii_tag_pair(&s, "user_request")
+}
+
+fn is_pure_xml_tag_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with('<')
+        && trimmed.ends_with('>')
+        && !trimmed[1..trimmed.len() - 1].contains('<')
+}
+
+fn first_meaningful_line(text: &str) -> Option<&str> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !is_pure_xml_tag_line(line))
+}
+
+fn first_non_empty_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|line| !line.is_empty())
+}
+
+fn truncate_single_line(s: &str, max_chars: usize) -> String {
+    let mut collapsed = String::with_capacity(s.len().min(max_chars.saturating_mul(4)));
+    let mut prev_ws = false;
+    for ch in s.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_ws && !collapsed.is_empty() {
+                collapsed.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_ws = false;
+        }
+    }
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let keep = max_chars - 1;
+    let cut_byte = collapsed
+        .char_indices()
+        .nth(keep)
+        .map_or(collapsed.len(), |(i, _)| i);
+    let mut out = collapsed[..cut_byte].trim_end().to_owned();
+    out.push('…');
+    out
+}
+
 /// Lifecycle state of one tool invocation inside a folded tool group.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2133,5 +2483,306 @@ mod tests {
             "say": { "text": "third at 1000" }
         }))));
         assert_eq!(fold.entries.len(), 3);
+    }
+
+    #[test]
+    fn classify_prompt_origin_covers_all_origins_and_wrappers() {
+        // Default / human / queued / command / user / blank origin
+        assert_eq!(
+            classify_prompt_origin(None, "Please fix the layout"),
+            PromptOriginClass::Human
+        );
+        assert_eq!(
+            classify_prompt_origin(Some(""), "Please fix the layout"),
+            PromptOriginClass::Human
+        );
+        assert_eq!(
+            classify_prompt_origin(Some("  HUMAN "), "Please fix the layout"),
+            PromptOriginClass::Human
+        );
+        assert_eq!(
+            classify_prompt_origin(Some("queued"), "Also run clippy"),
+            PromptOriginClass::Human
+        );
+        assert_eq!(
+            classify_prompt_origin(Some("command"), "/compact"),
+            PromptOriginClass::Human
+        );
+        assert_eq!(
+            classify_prompt_origin(Some("user"), "Hello"),
+            PromptOriginClass::Human
+        );
+
+        // Explicit peer and heuristic `[from agent@host]` even with human/None origin
+        assert_eq!(
+            classify_prompt_origin(Some("peer"), "Finished lane 1"),
+            PromptOriginClass::Peer
+        );
+        assert_eq!(
+            classify_prompt_origin(Some("human"), "[from helper@workstation-1] done"),
+            PromptOriginClass::Peer
+        );
+        assert_eq!(
+            classify_prompt_origin(
+                None,
+                "<USER_REQUEST>\n[FROM opus-t715@phone-1] sync ready\n</USER_REQUEST>"
+            ),
+            PromptOriginClass::Peer
+        );
+
+        // Human / local-session `[from ...]` tags are NOT misclassified as Peer
+        assert_eq!(
+            classify_prompt_origin(Some("human"), "[from a person on workstation-1] hi"),
+            PromptOriginClass::Human
+        );
+        assert_eq!(
+            classify_prompt_origin(
+                Some("delivered"),
+                "[from a person on workstation-1] please check"
+            ),
+            PromptOriginClass::Human
+        );
+        assert_eq!(
+            classify_prompt_origin(
+                Some("delivered"),
+                "[from a Claude session on workstation-1] ping"
+            ),
+            PromptOriginClass::Human
+        );
+        assert_eq!(
+            classify_prompt_origin(
+                Some("delivered"),
+                "<USER_REQUEST>\n[from an agy session on phone-1] ping\n</USER_REQUEST>"
+            ),
+            PromptOriginClass::Human
+        );
+
+        // Delivered peer and delivered fallback (including unverified caller) -> Peer
+        assert_eq!(
+            classify_prompt_origin(Some("delivered"), "[from lead@workstation-1] check tests"),
+            PromptOriginClass::Peer
+        );
+        assert_eq!(
+            classify_prompt_origin(
+                Some("delivered"),
+                "[from an unverified caller on workstation-1] check tests"
+            ),
+            PromptOriginClass::Peer
+        );
+        assert_eq!(
+            classify_prompt_origin(
+                Some("delivered"),
+                "2 messages arrived while you were working"
+            ),
+            PromptOriginClass::Peer
+        );
+
+        // Task notifications: explicit origin, XML wrapper, and agy SYSTEM_MESSAGE wrapper
+        assert_eq!(
+            classify_prompt_origin(Some("task-notification"), "Background command exited 0"),
+            PromptOriginClass::TaskNotification
+        );
+        assert_eq!(
+            classify_prompt_origin(
+                Some("human"),
+                "  <TASK-NOTIFICATION>\n<status>completed</status>\n<summary>Done</summary>\n</TASK-NOTIFICATION>"
+            ),
+            PromptOriginClass::TaskNotification
+        );
+        assert_eq!(
+            classify_prompt_origin(
+                None,
+                "<USER_REQUEST>\n<task-notification>finished</task-notification>\n</USER_REQUEST>"
+            ),
+            PromptOriginClass::TaskNotification
+        );
+        let agy_task = "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n\
+            <SYSTEM_MESSAGE>\n\
+            [Message] timestamp=2026-10-04T12:00:00Z sender=c-1/task-2 priority=MESSAGE_PRIORITY_HIGH \
+            content=Task id \"c-1/task-2\" finished with result:\nexit 0\n\
+            </SYSTEM_MESSAGE>";
+        assert_eq!(
+            classify_prompt_origin(Some("human"), agy_task),
+            PromptOriginClass::TaskNotification
+        );
+        assert_eq!(
+            classify_prompt_origin(Some("system"), agy_task),
+            PromptOriginClass::TaskNotification
+        );
+
+        // System messages: explicit origin and `<SYSTEM_MESSAGE>` boilerplate
+        assert_eq!(
+            classify_prompt_origin(Some("system"), "Compacted conversation"),
+            PromptOriginClass::System
+        );
+        assert_eq!(
+            classify_prompt_origin(
+                None,
+                "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>\nHook note\n</SYSTEM_MESSAGE>"
+            ),
+            PromptOriginClass::System
+        );
+        assert_eq!(
+            classify_prompt_origin(Some("human"), "<SYSTEM_MESSAGE>\nNotice\n</SYSTEM_MESSAGE>"),
+            PromptOriginClass::System
+        );
+    }
+
+    #[test]
+    fn parse_peer_sender_handles_wrappers_case_and_rejections() {
+        assert_eq!(
+            parse_peer_sender("[from opus-t715@workstation-1] hello").as_deref(),
+            Some("opus-t715@workstation-1")
+        );
+        assert_eq!(
+            parse_peer_sender("  \n[FROM  helper@phone-1  ] ping").as_deref(),
+            Some("helper@phone-1")
+        );
+        assert_eq!(
+            parse_peer_sender(
+                "<USER_REQUEST>\n[from reviewer@workstation-1] lgtm\n</USER_REQUEST>"
+            )
+            .as_deref(),
+            Some("reviewer@workstation-1")
+        );
+
+        // Reject person, local sessions, unverified callers, empty, and malformed tags
+        assert_eq!(
+            parse_peer_sender("[from a person on workstation-1] hi"),
+            None
+        );
+        assert_eq!(parse_peer_sender("[from A Person On phone-1] hi"), None);
+        assert_eq!(
+            parse_peer_sender("[from a Claude session on workstation-1] hi"),
+            None
+        );
+        assert_eq!(
+            parse_peer_sender("[from an agy session on workstation-1] hi"),
+            None
+        );
+        assert_eq!(
+            parse_peer_sender("[from an unverified caller on workstation-1] hi"),
+            None
+        );
+        assert_eq!(parse_peer_sender("[from   ] hi"), None);
+        assert_eq!(parse_peer_sender("[from multi\nline] hi"), None);
+        assert_eq!(parse_peer_sender("hello [from helper@workstation-1]"), None);
+        assert_eq!(parse_peer_sender(""), None);
+    }
+
+    #[test]
+    fn summarize_system_prompt_formats_xml_agy_system_peer_human_and_unicode_truncation() {
+        // XML task-notification with status + summary
+        let xml_full = "<task-notification>\n<task-id>t-9</task-id>\n<status>completed</status>\n\
+            <summary>Agent \"Survey router\" completed</summary>\n</task-notification>";
+        assert_eq!(
+            summarize_system_prompt(PromptOriginClass::TaskNotification, xml_full),
+            "completed · Agent \"Survey router\" completed"
+        );
+
+        // XML task-notification with summary only (no status)
+        let xml_summary_only =
+            "<task-notification><summary>Tests passed</summary></task-notification>";
+        assert_eq!(
+            summarize_system_prompt(PromptOriginClass::TaskNotification, xml_summary_only),
+            "Tests passed"
+        );
+
+        // XML task-notification with status + task-id fallback (no summary)
+        let xml_id_fallback = "<task-notification><task-id>bg-42</task-id><status>failed</status></task-notification>";
+        assert_eq!(
+            summarize_system_prompt(PromptOriginClass::TaskNotification, xml_id_fallback),
+            "failed · bg-42"
+        );
+
+        // Inline XML task-notification without child tags
+        assert_eq!(
+            summarize_system_prompt(
+                PromptOriginClass::TaskNotification,
+                "<task-notification>background task finished</task-notification>"
+            ),
+            "background task finished"
+        );
+
+        // Agy SYSTEM_MESSAGE task finish
+        let agy_task = "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\
+            <SYSTEM_MESSAGE>\n\
+            [Message] timestamp=2026-10-04T12:00:00Z sender=c-1/task-2 priority=MESSAGE_PRIORITY_HIGH \
+            content=Task id \"c-1/task-2\" finished with result:\nexit 0\n\
+            </SYSTEM_MESSAGE>";
+        assert_eq!(
+            summarize_system_prompt(PromptOriginClass::TaskNotification, agy_task),
+            "Task id \"c-1/task-2\" finished with result:"
+        );
+
+        // Agy SYSTEM_MESSAGE with content= (no Task id)
+        let agy_content = "<SYSTEM_MESSAGE>\n\
+            [Message] timestamp=2026-10-04T12:00:00Z sender=c-1/timer-1 priority=MESSAGE_PRIORITY_HIGH \
+            content=Check pending checks\n\
+            </SYSTEM_MESSAGE>";
+        assert_eq!(
+            summarize_system_prompt(PromptOriginClass::TaskNotification, agy_content),
+            "Check pending checks"
+        );
+
+        // System message strips boilerplate + ADDITIONAL_METADATA
+        let sys_msg = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. \
+            It is provided by the system as important information to pay attention to.\n\n\
+            <SYSTEM_MESSAGE>\n\
+            <ADDITIONAL_METADATA>\n{\"host\": \"workstation-1\"}\n</ADDITIONAL_METADATA>\n\
+            Workspace context refreshed.\n\
+            </SYSTEM_MESSAGE>";
+        assert_eq!(
+            summarize_system_prompt(PromptOriginClass::System, sys_msg),
+            "Workspace context refreshed."
+        );
+        assert_eq!(
+            summarize_system_prompt(
+                PromptOriginClass::System,
+                "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>\n</SYSTEM_MESSAGE>"
+            ),
+            "System notification"
+        );
+
+        // Peer summary
+        assert_eq!(
+            summarize_system_prompt(
+                PromptOriginClass::Peer,
+                "[from builder@workstation-1] ready for review"
+            ),
+            "builder@workstation-1"
+        );
+        assert_eq!(
+            summarize_system_prompt(PromptOriginClass::Peer, "   \n  "),
+            "Peer message"
+        );
+
+        // Human summary & empty input
+        assert_eq!(
+            summarize_system_prompt(PromptOriginClass::Human, "\n  First line\nSecond line"),
+            "First line"
+        );
+        assert_eq!(summarize_system_prompt(PromptOriginClass::Human, "   "), "");
+
+        // Unicode truncation on char boundary (never panics, ends with '…', <= 110 chars)
+        let long_unicode = "漢".repeat(130);
+        let summarized = summarize_system_prompt(PromptOriginClass::Human, &long_unicode);
+        assert!(summarized.ends_with('…'));
+        assert!(summarized.chars().count() <= MAX_PROMPT_SUMMARY_CHARS);
+        assert_eq!(summarized.chars().count(), MAX_PROMPT_SUMMARY_CHARS);
+
+        // Serde snake_case roundtrip for PromptOriginClass
+        for (variant, expected_json) in [
+            (PromptOriginClass::Human, "\"human\""),
+            (PromptOriginClass::Peer, "\"peer\""),
+            (PromptOriginClass::TaskNotification, "\"task_notification\""),
+            (PromptOriginClass::System, "\"system\""),
+        ] {
+            let encoded = serde_json::to_string(&variant).expect("serialize PromptOriginClass");
+            assert_eq!(encoded, expected_json);
+            let decoded: PromptOriginClass =
+                serde_json::from_str(&encoded).expect("deserialize PromptOriginClass");
+            assert_eq!(decoded, variant);
+        }
     }
 }

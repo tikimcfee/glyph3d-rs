@@ -306,6 +306,7 @@ impl StageApp {
             }
         }
         self.sync_cameras_all();
+        let _ = self.sync_agent_chat_preferences();
         if self.live_config.fleet.auto_attach_chat {
             let _ = self.sync_auto_attach_agent_chats();
         }

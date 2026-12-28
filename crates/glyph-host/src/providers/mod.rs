@@ -8,7 +8,7 @@ pub mod repo_scene;
 pub mod terminal;
 pub mod wayland;
 
-pub use agent_chat::AgentChatProvider;
+pub use agent_chat::{AgentChatProvider, ChatCursorHint};
 pub use frame_ring::{ExternalRingProvider, FrameRingManager};
 pub use pixels::PixelSurface;
 pub use remote::RemoteStreamProvider;

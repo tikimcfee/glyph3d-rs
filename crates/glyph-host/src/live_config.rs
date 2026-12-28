@@ -441,6 +441,11 @@ pub struct FleetConfig {
     /// (`false` = lazy on-demand via `CHAT` chip or `Mod+Z`).
     #[serde(default)]
     pub auto_attach_chat: bool,
+    /// When `false` (default, editor-style), `Enter` inserts a newline in the Agent Chat composer
+    /// and `Cmd+Enter` (macOS) / `Ctrl+Enter` sends. When `true`, `Enter` sends and `Shift+Enter`
+    /// inserts a newline.
+    #[serde(default)]
+    pub chat_enter_to_send: bool,
 }
 
 /// Complete authoritative live-patchable Stage configuration.

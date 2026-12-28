@@ -385,10 +385,38 @@ impl StageApp {
         match cmd {
             HostKeyCommand::Copy => {
                 ui_text_focused
-                    || focused_provider.is_some_and(|p| matches!(p, HostProvider::Terminal(_)))
+                    || focused_provider.is_some_and(|p| {
+                        matches!(p, HostProvider::Terminal(_) | HostProvider::AgentChat(_))
+                    })
             }
             HostKeyCommand::Paste => {
                 ui_text_focused || focused_provider.is_some_and(HostProvider::accepts_host_paste)
+            }
+            HostKeyCommand::Wm(WmAction::ToggleFullscreen) => {
+                // On macOS, Mod+Enter is Cmd+Enter (ToggleFullscreen); yield it to a focused
+                // AgentChat composer so Cmd+Enter sends the message instead of toggling fullscreen.
+                !(cfg!(target_os = "macos")
+                    && focused_provider.is_some_and(|p| {
+                        matches!(p, HostProvider::AgentChat(chat) if chat.is_composer_focused())
+                    }))
+            }
+            HostKeyCommand::CycleZStack { forward } => {
+                // On macOS, Mod+Z / Mod+Shift+Z are Cmd+Z / Cmd+Shift+Z (Undo / Redo); yield to a
+                // focused AgentChat composer while it has matching undo/redo history so typing
+                // edits can be undone naturally (Escape or empty undo stack still flips Z-stacks).
+                !(cfg!(target_os = "macos")
+                    && focused_provider.is_some_and(|p| {
+                        matches!(
+                            p,
+                            HostProvider::AgentChat(chat)
+                                if chat.is_composer_focused()
+                                    && if *forward {
+                                        chat.can_undo()
+                                    } else {
+                                        chat.can_redo()
+                                    }
+                        )
+                    }))
             }
             HostKeyCommand::ContentZoomIn
             | HostKeyCommand::ContentZoomOut

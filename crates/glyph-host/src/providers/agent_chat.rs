@@ -1,31 +1,39 @@
 //! Native `glyph-ui` Agent Chat / Transcript [`SurfaceProvider`] backed by `fleet-client`'s
 //! zero-poll `stream.sock` transcript follower.
 //!
-//! Renders structured human/assistant Markdown conversation blocks, collapsible categorized tool
-//! cards, filter chips, search bar, quiet `Waiting` terminal cue, and an inline reply composer
-//! into a cached `Arc<UiDrawList>` drawn natively via `WindowContent::Ui`.
+//! Renders structured human/peer/assistant Markdown conversation blocks, collapsible `Task`/`Sys`
+//! cards and categorized tool groups with block-anchored smooth expand/collapse animation,
+//! `All`/`Talk`/`Fleet`/`Sys` + tool category filter chips, search bar, drag text selection +
+//! one-click `Copy` chips, floating `↓ Jump to latest` pill, quiet `Waiting` terminal cue, and a
+//! resizable multiline reply composer into a cached `Arc<UiDrawList>` drawn natively via
+//! `WindowContent::Ui`.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use fleet_client::{
-    FoldEntry, FoldEntryKind, FoldToolCategory, FoldToolStatus, TranscriptFold,
-    TranscriptFollowState, TranscriptFollower, TranscriptTarget, Wake,
+    classify_prompt_origin, parse_peer_sender, summarize_system_prompt, FoldEntry, FoldEntryKind,
+    FoldToolCategory, FoldToolStatus, PromptOriginClass, TranscriptFold, TranscriptFollowState,
+    TranscriptFollower, TranscriptTarget, Wake,
 };
 use glyph_port::{
     CompositorMessage, ContentKind, Modifiers, MouseButton, SurfaceInput, SurfaceMessage,
     SurfaceMeta, SurfaceProvider,
 };
 use glyph_ui::{
-    build_agent_chat_view, parse_chat_link_hit, AgentChatModel, ChatBlock, ChatBlockKind,
-    ChatFilterChip, ChatToolCategory, ChatToolItem, ChatToolStatus, ScrollAnchor, ScrollState,
-    ScrollbarGeom, ScrollbarMetrics, TextInputState, ThemeTokens, UiDrawList, CHAT_COMPOSER_HIT_ID,
-    CHAT_FILTER_HIT_PREFIX, CHAT_JUMP_TERMINAL_HIT_ID, CHAT_LINK_HIT_PREFIX,
-    CHAT_LOAD_OLDER_HIT_ID, CHAT_SCROLLBAR_HIT_ID, CHAT_SEARCH_CLEAR_HIT_ID, CHAT_SEARCH_HIT_ID,
-    CHAT_SEND_HIT_ID, CHAT_TOGGLE_BLOCK_HIT_PREFIX, CHAT_TOGGLE_CALL_HIT_PREFIX,
+    build_agent_chat_view, display_width, parse_chat_link_hit, AgentChatModel, ChatBlock,
+    ChatBlockKind, ChatComposerGeom, ChatFilterChip, ChatPromptRole, ChatSelectableLine,
+    ChatTextPos, ChatTextSelection, ChatToolCategory, ChatToolItem, ChatToolStatus,
+    MultilineTextInput, ScrollAnchor, ScrollState, ScrollbarGeom, ScrollbarMetrics, TextInputState,
+    ThemeTokens, UiDrawList, CHAT_COMPOSER_HIT_ID, CHAT_COMPOSER_RESIZE_HIT_ID,
+    CHAT_COPY_BLOCK_HIT_PREFIX, CHAT_COPY_CALL_HIT_PREFIX, CHAT_COPY_CODE_HIT_PREFIX,
+    CHAT_FILTER_HIT_PREFIX, CHAT_JUMP_LATEST_HIT_ID, CHAT_JUMP_TERMINAL_HIT_ID,
+    CHAT_LINK_HIT_PREFIX, CHAT_LOAD_OLDER_HIT_ID, CHAT_SCROLLBAR_HIT_ID, CHAT_SEARCH_CLEAR_HIT_ID,
+    CHAT_SEARCH_HIT_ID, CHAT_SEND_HIT_ID, CHAT_TOGGLE_BLOCK_HIT_PREFIX,
+    CHAT_TOGGLE_CALL_HIT_PREFIX,
 };
 use glyph_wm::{ConfigureSerial, SurfaceId};
 
@@ -34,6 +42,32 @@ pub const WAITING_PROMPT_HINT: &str = "Waiting on prompt — press Mod+Z to answ
 
 const DEFAULT_CHAT_SIZE: (f32, f32) = (800.0, 600.0);
 const DEFAULT_STATUS_COLOR: [f32; 4] = [0.46, 0.64, 0.88, 1.0];
+/// Exponential ease-out rate (1/s) for collapsible block/call reveal animations (~150 ms settle).
+const EXPAND_EASE_RATE: f32 = 24.0;
+/// Reveal snap epsilon so animations settle cleanly to 0 Hz idle.
+const REVEAL_SNAP_EPS: f32 = 0.005;
+/// Duration (seconds) that a clicked `Copy` chip shows `Copied ✓` before reverting.
+const COPIED_FLASH_SECS: f32 = 1.2;
+/// Maximum elapsed milliseconds between clicks in a double/triple-click streak.
+const MULTI_CLICK_WINDOW_MS: u128 = 450;
+/// Maximum pointer travel (logical px) allowed between clicks in a multi-click streak.
+const MULTI_CLICK_RADIUS_PX: f32 = 6.0;
+/// Minimum user-dragged composer height (logical px).
+const COMPOSER_MIN_OVERRIDE_H: f32 = 46.0;
+/// Distance from live bottom (logical px) within which the user is treated as caught up.
+const LIVE_BOTTOM_EPS_PX: f32 = 24.0;
+/// Scroll distance above live bottom (logical px) at which the floating `↓ Latest` pill shows.
+const JUMP_LATEST_THRESHOLD_PX: f32 = 64.0;
+
+/// OS cursor shape requested by an [`AgentChatProvider`] at a surface-local pointer position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChatCursorHint {
+    #[default]
+    Default,
+    Pointer,
+    Text,
+    NsResize,
+}
 
 /// Identity binding an [`AgentChatProvider`] to a live local or remote fleet agent (or session).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -76,6 +110,10 @@ pub enum AgentChatCommand {
     JumpToTerminal,
     /// Open a clicked file path or URL via Stage's standard link router.
     OpenLink(String),
+    /// Copy explicit text to the host OS clipboard (and nested Wayland seat).
+    CopyText(String),
+    /// Copy completed pointer text selection to `PRIMARY` on Linux (clipboard on non-Linux).
+    CopyPrimary(String),
 }
 
 /// Active header chip filter controlling which transcript blocks appear in the chat timeline.
@@ -83,7 +121,12 @@ pub enum AgentChatCommand {
 enum ChatFilter {
     #[default]
     All,
+    /// Direct human prompts + assistant replies + notices (excludes fleet peer & sys events).
     Talk,
+    /// Agent-to-agent (`peer` / `delivered`) messages.
+    Fleet,
+    /// Harness / background task events (`task-notification` / `system`).
+    Sys,
     Category(ChatToolCategory),
 }
 
@@ -92,6 +135,8 @@ impl ChatFilter {
         match raw.trim().to_ascii_lowercase().as_str() {
             "all" => Some(Self::All),
             "talk" => Some(Self::Talk),
+            "fleet" => Some(Self::Fleet),
+            "sys" => Some(Self::Sys),
             "read" => Some(Self::Category(ChatToolCategory::Read)),
             "edit" => Some(Self::Category(ChatToolCategory::Edit)),
             "write" => Some(Self::Category(ChatToolCategory::Write)),
@@ -125,6 +170,7 @@ struct ChatLayoutGeom {
     content_height: f32,
     viewport_height: f32,
     list_rect: [f32; 4],
+    composer_rect: [f32; 4],
 }
 
 /// Backing transcript fold source: live background [`TranscriptFollower`], offline placeholder,
@@ -219,6 +265,7 @@ struct ProjectedChat {
     fold_gen: u64,
     follow_state: TranscriptFollowState,
     first_block_id: Option<u64>,
+    tail_block_id: Option<u64>,
 }
 
 const fn map_tool_category(cat: FoldToolCategory) -> ChatToolCategory {
@@ -273,11 +320,23 @@ fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
 
 fn block_matches_search(block: &ChatBlock, query_lower: &str) -> bool {
     match &block.kind {
-        ChatBlockKind::User { text, origin } => {
+        ChatBlockKind::User {
+            text, origin, role, ..
+        } => {
             contains_case_insensitive(text, query_lower)
                 || origin
                     .as_deref()
                     .is_some_and(|o| contains_case_insensitive(o, query_lower))
+                || match role {
+                    ChatPromptRole::Human => false,
+                    ChatPromptRole::Peer { sender } => sender
+                        .as_deref()
+                        .is_some_and(|s| contains_case_insensitive(s, query_lower)),
+                    ChatPromptRole::TaskNotification { summary }
+                    | ChatPromptRole::System { summary } => {
+                        contains_case_insensitive(summary, query_lower)
+                    }
+                }
         }
         ChatBlockKind::Assistant { text }
         | ChatBlockKind::Thinking { text, .. }
@@ -296,12 +355,26 @@ fn block_matches_search(block: &ChatBlock, query_lower: &str) -> bool {
 fn entry_matches_filter(entry: &FoldEntry, filter: ChatFilter) -> bool {
     match filter {
         ChatFilter::All => true,
-        ChatFilter::Talk => matches!(
-            entry.kind,
-            FoldEntryKind::UserPrompt { .. }
-                | FoldEntryKind::AssistantText { .. }
-                | FoldEntryKind::Notice { .. }
-        ),
+        ChatFilter::Talk => match &entry.kind {
+            FoldEntryKind::UserPrompt { text, origin } => {
+                classify_prompt_origin(origin.as_deref(), text) == PromptOriginClass::Human
+            }
+            FoldEntryKind::AssistantText { .. } | FoldEntryKind::Notice { .. } => true,
+            FoldEntryKind::Thinking { .. } | FoldEntryKind::ToolGroup { .. } => false,
+        },
+        ChatFilter::Fleet => match &entry.kind {
+            FoldEntryKind::UserPrompt { text, origin } => {
+                classify_prompt_origin(origin.as_deref(), text) == PromptOriginClass::Peer
+            }
+            _ => false,
+        },
+        ChatFilter::Sys => match &entry.kind {
+            FoldEntryKind::UserPrompt { text, origin } => matches!(
+                classify_prompt_origin(origin.as_deref(), text),
+                PromptOriginClass::TaskNotification | PromptOriginClass::System
+            ),
+            _ => false,
+        },
         ChatFilter::Category(cat) => match &entry.kind {
             FoldEntryKind::ToolGroup { category, calls } => {
                 map_tool_category(*category) == cat
@@ -314,13 +387,22 @@ fn entry_matches_filter(entry: &FoldEntry, filter: ChatFilter) -> bool {
 
 fn build_filter_chips(entries: &[FoldEntry], active: ChatFilter) -> Vec<ChatFilterChip> {
     let mut talk_count = 0usize;
+    let mut fleet_count = 0usize;
+    let mut sys_count = 0usize;
     let mut cat_counts = [0usize; ChatToolCategory::ALL.len()];
 
     for entry in entries {
         match &entry.kind {
-            FoldEntryKind::UserPrompt { .. }
-            | FoldEntryKind::AssistantText { .. }
-            | FoldEntryKind::Notice { .. } => {
+            FoldEntryKind::UserPrompt { text, origin } => {
+                match classify_prompt_origin(origin.as_deref(), text) {
+                    PromptOriginClass::Human => talk_count += 1,
+                    PromptOriginClass::Peer => fleet_count += 1,
+                    PromptOriginClass::TaskNotification | PromptOriginClass::System => {
+                        sys_count += 1;
+                    }
+                }
+            }
+            FoldEntryKind::AssistantText { .. } | FoldEntryKind::Notice { .. } => {
                 talk_count += 1;
             }
             FoldEntryKind::ToolGroup { category, calls } => {
@@ -342,7 +424,7 @@ fn build_filter_chips(entries: &[FoldEntry], active: ChatFilter) -> Vec<ChatFilt
         }
     }
 
-    let mut chips = Vec::with_capacity(2 + ChatToolCategory::ALL.len());
+    let mut chips = Vec::with_capacity(4 + ChatToolCategory::ALL.len());
     chips.push(ChatFilterChip {
         id: "all".to_owned(),
         label: "All".to_owned(),
@@ -355,6 +437,22 @@ fn build_filter_chips(entries: &[FoldEntry], active: ChatFilter) -> Vec<ChatFilt
         count: talk_count,
         active: active == ChatFilter::Talk,
     });
+    if fleet_count > 0 || active == ChatFilter::Fleet {
+        chips.push(ChatFilterChip {
+            id: "fleet".to_owned(),
+            label: "Fleet".to_owned(),
+            count: fleet_count,
+            active: active == ChatFilter::Fleet,
+        });
+    }
+    if sys_count > 0 || active == ChatFilter::Sys {
+        chips.push(ChatFilterChip {
+            id: "sys".to_owned(),
+            label: "Sys".to_owned(),
+            count: sys_count,
+            active: active == ChatFilter::Sys,
+        });
+    }
     for (cat, &count) in ChatToolCategory::ALL.iter().zip(&cat_counts) {
         let is_active = active == ChatFilter::Category(*cat);
         if count > 0 || is_active {
@@ -369,6 +467,105 @@ fn build_filter_chips(entries: &[FoldEntry], active: ChatFilter) -> Vec<ChatFilt
     chips
 }
 
+fn point_in_rect(x: f32, y: f32, rect: [f32; 4]) -> bool {
+    rect[2] > 0.0
+        && rect[3] > 0.0
+        && x >= rect[0]
+        && x <= rect[0] + rect[2]
+        && y >= rect[1]
+        && y <= rect[1] + rect[3]
+}
+
+fn sanitize_single_line_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn slice_chars_range(s: &str, start: usize, end: usize) -> &str {
+    let mut start_b = s.len();
+    let mut end_b = s.len();
+    for (i, (b, _)) in s.char_indices().enumerate() {
+        if i == start {
+            start_b = b;
+        }
+        if i == end {
+            end_b = b;
+            break;
+        }
+    }
+    if start >= end || start_b >= s.len() {
+        return "";
+    }
+    let lo = start_b.min(s.len());
+    let hi = end_b.clamp(lo, s.len());
+    &s[lo..hi]
+}
+
+fn char_col_at_x(text: &str, rel_x: f32, char_advance: f32) -> usize {
+    if rel_x <= 0.0 || text.is_empty() {
+        return 0;
+    }
+    let adv = char_advance.max(1.0);
+    let mut cur_x = 0.0_f32;
+    let mut chars_seen = 0usize;
+    for ch in text.chars() {
+        let mut buf = [0u8; 4];
+        let cw = (display_width(ch.encode_utf8(&mut buf)) as f32) * adv;
+        if rel_x < cur_x + cw * 0.5 {
+            return chars_seen;
+        }
+        cur_x += cw;
+        chars_seen += 1;
+    }
+    chars_seen
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '-' || ch == '/' || ch == '.'
+}
+
+fn word_bounds_at(text: &str, col: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let idx = col.min(chars.len() - 1);
+    let target_word = is_word_char(chars[idx]);
+    let target_ws = chars[idx].is_whitespace();
+    let matches_class = |c: char| {
+        if target_word {
+            is_word_char(c)
+        } else if target_ws {
+            c.is_whitespace()
+        } else {
+            !is_word_char(c) && !c.is_whitespace()
+        }
+    };
+    let mut lo = idx;
+    while lo > 0 && matches_class(chars[lo - 1]) {
+        lo -= 1;
+    }
+    let mut hi = idx + 1;
+    while hi < chars.len() && matches_class(chars[hi]) {
+        hi += 1;
+    }
+    (lo, hi)
+}
+
 /// Live scrollable Agent Chat surface provider rendering into a native `Arc<UiDrawList>`.
 pub struct AgentChatProvider {
     surface_id: SurfaceId,
@@ -379,6 +576,8 @@ pub struct AgentChatProvider {
     last_follow_state: TranscriptFollowState,
     last_loading_older: bool,
     last_first_block_id: Option<u64>,
+    last_tail_block_id: Option<u64>,
+    last_block_count: usize,
     size: (f32, f32),
     focused: bool,
     visible: bool,
@@ -388,12 +587,40 @@ pub struct AgentChatProvider {
     active_filter: ChatFilter,
     expanded_blocks: HashSet<u64>,
     expanded_calls: HashSet<(u64, usize)>,
+    /// Active reveal animations (`0.0..=1.0`) for blocks currently expanding/collapsing.
+    block_reveals: HashMap<u64, f32>,
+    /// Active reveal animations (`0.0..=1.0`) for individual tool calls expanding/collapsing.
+    call_reveals: HashMap<(u64, usize), f32>,
+    /// Anchors `(block_id, viewport_relative_y)` during expand/collapse so headers stay frozen.
+    scroll_anchor_pin: Option<(u64, f32)>,
+    /// Unread new blocks appended at the live tail while scrolled away from bottom.
+    unread_below: usize,
     search_open: bool,
     search_input: TextInputState,
     search_focused: bool,
-    composer: TextInputState,
+    composer: MultilineTextInput,
     composer_focused: bool,
     composer_error: Option<String>,
+    composer_enter_to_send: bool,
+    composer_height_override: Option<f32>,
+    composer_resizing: bool,
+    composer_resize_start_y: f32,
+    composer_resize_start_h: f32,
+    composer_dragging_sel: bool,
+    last_composer_geom: ChatComposerGeom,
+    timeline_selection: Option<ChatTextSelection>,
+    timeline_selecting: bool,
+    timeline_select_anchor: Option<ChatTextPos>,
+    last_block_tops: Vec<(u64, f32)>,
+    last_selectable_lines: Vec<ChatSelectableLine>,
+    last_copy_snippets: HashMap<String, String>,
+    copied_hit: Option<String>,
+    copied_flash_remaining_s: f32,
+    copy_on_select: bool,
+    animations_enabled: bool,
+    last_click_at: Option<Instant>,
+    last_click_pos: (f32, f32),
+    click_streak: u8,
     hovered_hit: Option<String>,
     scrollbar_dragging: bool,
     last_layout: ChatLayoutGeom,
@@ -415,9 +642,9 @@ pub struct AgentChatProvider {
 }
 
 impl AgentChatProvider {
-    /// Construct a live [`AgentChatProvider`] subscribed to `stream_sock` (when `Some`) or
-    /// offline/disconnected (when `None`, e.g. in unit tests or when `GLYPH_NO_FLEET=1`).
-    #[must_use]
+    /// Start a live Agent Chat provider following `binding` over `stream_sock` (with optional
+    /// `control_sock` for backward history paging). When `stream_sock` is `None`, constructs a
+    /// safe offline view without spawning background threads.
     pub fn new(
         surface_id: SurfaceId,
         binding: AgentChatBinding,
@@ -426,8 +653,8 @@ impl AgentChatProvider {
         wake: Wake,
     ) -> Self {
         let source = match stream_sock {
-            Some(sock) => FoldSource::Live(TranscriptFollower::start(
-                sock,
+            Some(stream) => FoldSource::Live(TranscriptFollower::start(
+                stream,
                 control_sock,
                 binding.transcript_target(),
                 wake,
@@ -438,9 +665,12 @@ impl AgentChatProvider {
     }
 
     fn with_source(surface_id: SurfaceId, binding: AgentChatBinding, source: FoldSource) -> Self {
-        let title = match &binding.host {
-            Some(h) if !h.is_empty() => format!("{}@{}: chat", binding.agent_name, h),
-            _ => format!("{}: chat", binding.agent_name),
+        let title = if binding.agent_name.is_empty() {
+            "Agent Chat".to_owned()
+        } else if let Some(host) = binding.host.as_deref().filter(|h| !h.is_empty()) {
+            format!("{}@{}: chat", binding.agent_name, host)
+        } else {
+            format!("{}: chat", binding.agent_name)
         };
         let meta = SurfaceMeta {
             title,
@@ -449,7 +679,6 @@ impl AgentChatProvider {
             ..SurfaceMeta::default()
         };
         let theme = ThemeTokens::default();
-        let font_px = theme.font_px;
         let harness = binding.harness.clone();
         Self {
             surface_id,
@@ -460,21 +689,47 @@ impl AgentChatProvider {
             last_follow_state: TranscriptFollowState::Connecting,
             last_loading_older: false,
             last_first_block_id: None,
+            last_tail_block_id: None,
+            last_block_count: 0,
             size: DEFAULT_CHAT_SIZE,
             focused: false,
             visible: true,
+            font_px: theme.font_px,
             theme,
-            font_px,
             scroll: ScrollState::new_anchored(ScrollAnchor::Bottom),
             active_filter: ChatFilter::All,
             expanded_blocks: HashSet::new(),
             expanded_calls: HashSet::new(),
+            block_reveals: HashMap::new(),
+            call_reveals: HashMap::new(),
+            scroll_anchor_pin: None,
+            unread_below: 0,
             search_open: false,
             search_input: TextInputState::new(),
             search_focused: false,
-            composer: TextInputState::new(),
+            composer: MultilineTextInput::new(),
             composer_focused: false,
             composer_error: None,
+            composer_enter_to_send: false,
+            composer_height_override: None,
+            composer_resizing: false,
+            composer_resize_start_y: 0.0,
+            composer_resize_start_h: 0.0,
+            composer_dragging_sel: false,
+            last_composer_geom: ChatComposerGeom::default(),
+            timeline_selection: None,
+            timeline_selecting: false,
+            timeline_select_anchor: None,
+            last_block_tops: Vec::new(),
+            last_selectable_lines: Vec::new(),
+            last_copy_snippets: HashMap::new(),
+            copied_hit: None,
+            copied_flash_remaining_s: 0.0,
+            copy_on_select: !cfg!(target_os = "macos"),
+            animations_enabled: true,
+            last_click_at: None,
+            last_click_pos: (0.0, 0.0),
+            click_streak: 0,
             hovered_hit: None,
             scrollbar_dragging: false,
             last_layout: ChatLayoutGeom::default(),
@@ -499,6 +754,50 @@ impl AgentChatProvider {
     #[must_use]
     pub fn binding(&self) -> &AgentChatBinding {
         &self.binding
+    }
+
+    /// Whether the inline reply composer currently holds text focus.
+    #[must_use]
+    pub const fn is_composer_focused(&self) -> bool {
+        self.composer_focused
+    }
+
+    /// Whether the composer has an undoable edit step.
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        self.composer.can_undo()
+    }
+
+    /// Whether the composer has a redoable edit step.
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        self.composer.can_redo()
+    }
+
+    /// Synchronize Stage live chat preferences (`fleet.chat_enter_to_send`,
+    /// `terminal.copy_on_select`, `anim.enabled`).
+    pub fn set_chat_preferences(
+        &mut self,
+        enter_to_send: bool,
+        copy_on_select: bool,
+        animations_enabled: bool,
+    ) {
+        if self.composer_enter_to_send != enter_to_send {
+            self.composer_enter_to_send = enter_to_send;
+            self.dirty = true;
+        }
+        self.copy_on_select = copy_on_select;
+        if self.animations_enabled != animations_enabled {
+            self.animations_enabled = animations_enabled;
+            if !animations_enabled {
+                let had_anim = !self.block_reveals.is_empty() || !self.call_reveals.is_empty();
+                self.block_reveals.clear();
+                self.call_reveals.clear();
+                if had_anim {
+                    self.dirty = true;
+                }
+            }
+        }
     }
 
     /// Update live agent status/harness badge projected from `FleetBridge`.
@@ -542,11 +841,54 @@ impl AgentChatProvider {
     /// Surface a failed `OP_SEND` inline in the composer bar and restore `draft` if the user has
     /// not already started typing a new message, so a failed reply is never silently lost.
     pub fn restore_failed_send(&mut self, error: String, draft: &str) {
-        if self.composer.as_str().is_empty() && !draft.trim().is_empty() {
+        if self.composer.is_empty() && !draft.trim().is_empty() {
             let _ = self.composer.insert_str(draft);
+            self.ensure_composer_caret_visible();
         }
         self.composer_error = Some(error);
         self.dirty = true;
+    }
+
+    /// Copy whichever text selection is currently active (composer selection, search query, or
+    /// chat timeline selection) for Stage's `HostKeyCommand::Copy` shortcut.
+    pub fn copy_active_selection(&mut self) -> Option<String> {
+        if self.composer_focused {
+            if let Some(sel) = self.composer.selected_text() {
+                if !sel.is_empty() {
+                    return Some(sel.to_owned());
+                }
+            }
+        }
+        if self.search_focused && !self.search_input.is_empty() {
+            return Some(self.search_input.as_str().to_owned());
+        }
+        self.extract_timeline_selection()
+    }
+
+    /// Determine the desired OS cursor icon at surface-local coordinate `(x, y)`.
+    #[must_use]
+    pub fn cursor_hint_at(&self, x: f32, y: f32) -> ChatCursorHint {
+        if self.composer_resizing {
+            return ChatCursorHint::NsResize;
+        }
+        if self.composer_dragging_sel || self.timeline_selecting {
+            return ChatCursorHint::Text;
+        }
+        let hit_id = self.cached_draw.as_deref().and_then(|dl| dl.hit_test(x, y));
+        match hit_id {
+            Some(CHAT_COMPOSER_RESIZE_HIT_ID) => ChatCursorHint::NsResize,
+            Some(CHAT_COMPOSER_HIT_ID | CHAT_SEARCH_HIT_ID) => ChatCursorHint::Text,
+            Some(_) => ChatCursorHint::Pointer,
+            None => {
+                if point_in_rect(x, y, self.last_layout.list_rect)
+                    && self.selectable_line_directly_at(x, y).is_some()
+                {
+                    ChatCursorHint::Text
+                } else {
+                    ChatCursorHint::Default
+                }
+            }
+        }
     }
 
     /// Sync current Stage [`ThemeTokens`] and rebuild the cached [`UiDrawList`] when dirty.
@@ -565,7 +907,8 @@ impl AgentChatProvider {
         self.cached_draw.as_ref().map(Arc::clone)
     }
 
-    /// Drain pending host-side actions (`SendMessage`, `JumpToTerminal`, `OpenLink`).
+    /// Drain pending host-side actions (`SendMessage`, `JumpToTerminal`, `OpenLink`, `CopyText`,
+    /// `CopyPrimary`).
     pub fn take_host_commands(&mut self) -> Vec<AgentChatCommand> {
         std::mem::take(&mut self.pending_commands)
     }
@@ -576,10 +919,139 @@ impl AgentChatProvider {
         self.dirty
     }
 
-    /// Whether smooth scrolling is currently settling and needs another display frame.
+    /// Whether smooth scrolling, reveal easing, or the `Copied ✓` flash needs another tick.
     #[must_use]
     pub fn is_animating(&self) -> bool {
         self.scroll.is_animating()
+            || !self.block_reveals.is_empty()
+            || !self.call_reveals.is_empty()
+            || self.copied_flash_remaining_s > 0.0
+    }
+
+    fn block_reveal_value(&self, block_id: u64, expanded: bool) -> f32 {
+        self.block_reveals
+            .get(&block_id)
+            .copied()
+            .unwrap_or(if expanded { 1.0 } else { 0.0 })
+    }
+
+    fn call_reveal_value(&self, block_id: u64, idx: usize, expanded: bool) -> f32 {
+        self.call_reveals
+            .get(&(block_id, idx))
+            .copied()
+            .unwrap_or(if expanded { 1.0 } else { 0.0 })
+    }
+
+    fn seed_reveal(cur: f32, target: f32) -> f32 {
+        // Immediate 1/120s opening advance so Frame-1 responds with zero dead-frame lag.
+        let alpha = 1.0 - (-EXPAND_EASE_RATE / 120.0).exp();
+        (cur + (target - cur) * alpha).clamp(0.0, 1.0)
+    }
+
+    fn step_reveal_animations(&mut self, dt_secs: f32) -> bool {
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return false;
+        }
+        if self.block_reveals.is_empty() && self.call_reveals.is_empty() {
+            return false;
+        }
+        let alpha = 1.0 - (-EXPAND_EASE_RATE * dt_secs.min(0.1)).exp();
+        let mut moved = false;
+
+        let mut done_blocks = Vec::new();
+        for (&bid, cur) in &mut self.block_reveals {
+            let target = if self.expanded_blocks.contains(&bid) {
+                1.0_f32
+            } else {
+                0.0_f32
+            };
+            let next = *cur + (target - *cur) * alpha;
+            if (next - target).abs() <= REVEAL_SNAP_EPS {
+                done_blocks.push(bid);
+            } else {
+                *cur = next.clamp(0.0, 1.0);
+            }
+            moved = true;
+        }
+        for bid in done_blocks {
+            self.block_reveals.remove(&bid);
+        }
+
+        let mut done_calls = Vec::new();
+        for (&key, cur) in &mut self.call_reveals {
+            let target = if self.expanded_calls.contains(&key) {
+                1.0_f32
+            } else {
+                0.0_f32
+            };
+            let next = *cur + (target - *cur) * alpha;
+            if (next - target).abs() <= REVEAL_SNAP_EPS {
+                done_calls.push(key);
+            } else {
+                *cur = next.clamp(0.0, 1.0);
+            }
+            moved = true;
+        }
+        for key in done_calls {
+            self.call_reveals.remove(&key);
+        }
+
+        moved
+    }
+
+    fn pin_scroll_anchor_for_block(&mut self, block_id: u64) {
+        if let Some(&(_, block_top)) = self.last_block_tops.iter().find(|&&(id, _)| id == block_id)
+        {
+            let desired_vp_y = block_top - self.scroll.view_top_px();
+            self.scroll_anchor_pin = Some((block_id, desired_vp_y));
+        }
+    }
+
+    fn toggle_block_expand(&mut self, block_id: u64) {
+        self.timeline_selection = None;
+        self.timeline_selecting = false;
+        self.pin_scroll_anchor_for_block(block_id);
+        let was_expanded = self.expanded_blocks.contains(&block_id);
+        let cur = self.block_reveal_value(block_id, was_expanded);
+        let now_expanded = if was_expanded {
+            self.expanded_blocks.remove(&block_id);
+            false
+        } else {
+            self.expanded_blocks.insert(block_id);
+            true
+        };
+        if self.animations_enabled {
+            let target = if now_expanded { 1.0 } else { 0.0 };
+            self.block_reveals
+                .insert(block_id, Self::seed_reveal(cur, target));
+        } else {
+            self.block_reveals.remove(&block_id);
+        }
+        self.dirty = true;
+    }
+
+    fn toggle_call_expand(&mut self, block_id: u64, idx: usize) {
+        self.timeline_selection = None;
+        self.timeline_selecting = false;
+        self.pin_scroll_anchor_for_block(block_id);
+        let key = (block_id, idx);
+        let was_expanded = self.expanded_calls.contains(&key);
+        let cur = self.call_reveal_value(block_id, idx, was_expanded);
+        let now_expanded = if was_expanded {
+            self.expanded_calls.remove(&key);
+            false
+        } else {
+            self.expanded_calls.insert(key);
+            true
+        };
+        if self.animations_enabled {
+            let target = if now_expanded { 1.0 } else { 0.0 };
+            self.call_reveals
+                .insert(key, Self::seed_reveal(cur, target));
+        } else {
+            self.call_reveals.remove(&key);
+        }
+        self.dirty = true;
     }
 
     fn project_fold(&self) -> ProjectedChat {
@@ -606,6 +1078,7 @@ impl AgentChatProvider {
             }
             let search_matches = if filtering_search { blocks.len() } else { 0 };
             let first_block_id = blocks.first().map(|b| b.id);
+            let tail_block_id = blocks.last().map(|b| b.id);
             ProjectedChat {
                 blocks,
                 filters,
@@ -617,41 +1090,95 @@ impl AgentChatProvider {
                 fold_gen: fold.generation,
                 follow_state: state.clone(),
                 first_block_id,
+                tail_block_id,
             }
         })
     }
 
     fn fold_entry_to_block(&self, entry: &FoldEntry) -> ChatBlock {
         let kind = match &entry.kind {
-            FoldEntryKind::UserPrompt { text, origin } => ChatBlockKind::User {
-                text: text.clone(),
-                origin: origin.clone(),
-            },
+            FoldEntryKind::UserPrompt { text, origin } => {
+                let class = classify_prompt_origin(origin.as_deref(), text);
+                let (role, expanded, reveal) = match class {
+                    PromptOriginClass::Human => (ChatPromptRole::Human, true, 1.0),
+                    PromptOriginClass::Peer => (
+                        ChatPromptRole::Peer {
+                            sender: parse_peer_sender(text),
+                        },
+                        true,
+                        1.0,
+                    ),
+                    PromptOriginClass::TaskNotification => {
+                        let exp = self.expanded_blocks.contains(&entry.id);
+                        let rev = self.block_reveal_value(entry.id, exp);
+                        (
+                            ChatPromptRole::TaskNotification {
+                                summary: summarize_system_prompt(class, text),
+                            },
+                            exp,
+                            rev,
+                        )
+                    }
+                    PromptOriginClass::System => {
+                        let exp = self.expanded_blocks.contains(&entry.id);
+                        let rev = self.block_reveal_value(entry.id, exp);
+                        (
+                            ChatPromptRole::System {
+                                summary: summarize_system_prompt(class, text),
+                            },
+                            exp,
+                            rev,
+                        )
+                    }
+                };
+                ChatBlockKind::User {
+                    text: text.clone(),
+                    origin: origin.clone(),
+                    role,
+                    expanded,
+                    reveal,
+                }
+            }
             FoldEntryKind::AssistantText { text } => {
                 ChatBlockKind::Assistant { text: text.clone() }
             }
-            FoldEntryKind::Thinking { text } => ChatBlockKind::Thinking {
-                text: text.clone(),
-                expanded: self.expanded_blocks.contains(&entry.id),
-            },
-            FoldEntryKind::ToolGroup { category, calls } => ChatBlockKind::ToolGroup {
-                category: map_tool_category(*category),
-                expanded: self.expanded_blocks.contains(&entry.id),
-                calls: calls
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, call)| ChatToolItem {
-                        call_id: call.call_id.clone(),
-                        name: call.name.clone(),
-                        category: map_tool_category(call.category),
-                        target: call.target.clone(),
-                        detail: call.detail.clone(),
-                        status: map_tool_status(call.status),
-                        output: call.output.clone(),
-                        expanded: self.expanded_calls.contains(&(entry.id, idx)),
-                    })
-                    .collect(),
-            },
+            FoldEntryKind::Thinking { text } => {
+                let expanded = self.expanded_blocks.contains(&entry.id);
+                let reveal = self.block_reveal_value(entry.id, expanded);
+                ChatBlockKind::Thinking {
+                    text: text.clone(),
+                    expanded,
+                    reveal,
+                }
+            }
+            FoldEntryKind::ToolGroup { category, calls } => {
+                let expanded = self.expanded_blocks.contains(&entry.id);
+                let reveal = self.block_reveal_value(entry.id, expanded);
+                ChatBlockKind::ToolGroup {
+                    category: map_tool_category(*category),
+                    expanded,
+                    reveal,
+                    calls: calls
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, call)| {
+                            let call_exp = self.expanded_calls.contains(&(entry.id, idx));
+                            let call_rev = self.call_reveal_value(entry.id, idx, call_exp);
+                            ChatToolItem {
+                                call_id: call.call_id.clone(),
+                                name: call.name.clone(),
+                                category: map_tool_category(call.category),
+                                target: call.target.clone(),
+                                detail: call.detail.clone(),
+                                status: map_tool_status(call.status),
+                                output: call.output.clone(),
+                                expanded: call_exp,
+                                reveal: call_rev,
+                            }
+                        })
+                        .collect(),
+                }
+            }
             FoldEntryKind::Notice { text, .. } => ChatBlockKind::Notice { text: text.clone() },
         };
         ChatBlock {
@@ -660,6 +1187,21 @@ impl AgentChatProvider {
             abandoned: entry.abandoned,
             kind,
         }
+    }
+
+    fn ensure_composer_caret_visible(&mut self) {
+        let max_cols = self.last_composer_geom.max_cols.max(1);
+        let line_h = if self.last_composer_geom.line_h > 0.0 {
+            self.last_composer_geom.line_h
+        } else {
+            (self.font_px * 1.42).round().max(14.0)
+        };
+        let vp_h = if self.last_composer_geom.viewport_height > 0.0 {
+            self.last_composer_geom.viewport_height
+        } else {
+            line_h
+        };
+        let _ = self.composer.ensure_caret_visible(max_cols, line_h, vp_h);
     }
 
     fn rebuild_if_dirty(&mut self) -> bool {
@@ -674,6 +1216,9 @@ impl AgentChatProvider {
             return false;
         }
 
+        let prev_fold_gen = self.last_fold_gen;
+        let prev_tail_block_id = self.last_tail_block_id;
+        let prev_block_count = self.last_block_count;
         let projected = self.project_fold();
         self.last_fold_gen = projected.fold_gen;
         self.last_follow_state = projected.follow_state;
@@ -698,33 +1243,69 @@ impl AgentChatProvider {
             Cow::Owned(format!("Message {}…", self.binding.agent_name))
         };
 
-        let mut model = AgentChatModel {
-            agent_name: &self.binding.agent_name,
-            host,
-            harness,
-            status_label: &self.status_label,
-            status_color: self.status_color,
-            waiting_hint,
-            connection_label: &projected.connection_label,
-            blocks: &projected.blocks,
-            filters: &projected.filters,
-            search_open: self.search_open,
-            search_query: self.search_input.as_str(),
-            search_cursor: self.search_input.cursor_chars(),
-            search_matches: projected.search_matches,
-            composer_text: self.composer.as_str(),
-            composer_cursor: self.composer.cursor_chars(),
-            composer_focused: self.composer_focused,
-            composer_placeholder: placeholder.as_ref(),
-            composer_error: self.composer_error.as_deref(),
-            has_older_history: projected.has_older_history,
-            loading_older: projected.loading_older,
-            scroll_offset_px: painted_view_top,
-            hovered_hit: self.hovered_hit.as_deref(),
-            font_px: self.font_px,
-        };
+        // Update unread count before building view when live tail grew while scrolled up.
+        let fold_gen_changed = projected.fold_gen != prev_fold_gen;
+        if fold_gen_changed
+            && self.scroll.offset_px() > LIVE_BOTTOM_EPS_PX
+            && prev_tail_block_id.is_some()
+            && projected.tail_block_id != prev_tail_block_id
+            && projected.first_block_id == self.last_first_block_id
+        {
+            let added = prev_tail_block_id
+                .and_then(|old_tail| {
+                    projected
+                        .blocks
+                        .iter()
+                        .rposition(|b| b.id == old_tail)
+                        .map(|idx| projected.blocks.len().saturating_sub(idx + 1))
+                })
+                .unwrap_or_else(|| projected.blocks.len().saturating_sub(prev_block_count));
+            self.unread_below = self.unread_below.saturating_add(added);
+        }
+        if self.scroll.offset_px() <= LIVE_BOTTOM_EPS_PX {
+            self.unread_below = 0;
+        }
 
-        let mut out = build_agent_chat_view(&model, w, h, &self.theme);
+        let initial_show_jump = self.scroll.max_scroll_px() > LIVE_BOTTOM_EPS_PX
+            && (self.scroll.offset_px() > JUMP_LATEST_THRESHOLD_PX || self.unread_below > 0);
+        let initial_unread = self.unread_below;
+
+        let mut out = {
+            let model = AgentChatModel {
+                agent_name: &self.binding.agent_name,
+                host,
+                harness,
+                status_label: &self.status_label,
+                status_color: self.status_color,
+                waiting_hint,
+                connection_label: &projected.connection_label,
+                blocks: &projected.blocks,
+                filters: &projected.filters,
+                search_open: self.search_open,
+                search_query: self.search_input.as_str(),
+                search_cursor: self.search_input.cursor_chars(),
+                search_matches: projected.search_matches,
+                composer_text: self.composer.as_str(),
+                composer_cursor: self.composer.cursor_chars(),
+                composer_focused: self.composer_focused,
+                composer_placeholder: placeholder.as_ref(),
+                composer_error: self.composer_error.as_deref(),
+                composer_selection: self.composer.selection_range(),
+                composer_scroll_px: self.composer.scroll_px(),
+                composer_height_override: self.composer_height_override,
+                composer_enter_to_send: self.composer_enter_to_send,
+                selection: self.timeline_selection,
+                copied_hit: self.copied_hit.as_deref(),
+                unread_below: initial_unread,
+                show_jump_latest: initial_show_jump,
+                has_older_history: projected.has_older_history,
+                loading_older: projected.loading_older,
+                scroll_offset_px: painted_view_top,
+                hovered_hit: self.hovered_hit.as_deref(),
+                font_px: self.font_px,
+            };
+            build_agent_chat_view(&model, w, h, &self.theme)
+        };
         #[cfg(test)]
         let effective_content_h = out.content_height.max(self.test_min_content_height);
         #[cfg(not(test))]
@@ -732,19 +1313,94 @@ impl AgentChatProvider {
 
         self.scroll
             .set_bounds(effective_content_h, out.viewport_height);
-        if prev_content_h > 0.0
+
+        let is_revealing = !self.block_reveals.is_empty() || !self.call_reveals.is_empty();
+        if let Some((pin_bid, desired_vp_y)) = self.scroll_anchor_pin {
+            if let Some(&(_, new_top)) = out.block_tops.iter().find(|&&(id, _)| id == pin_bid) {
+                let max_s = self.scroll.max_scroll_px();
+                let want_view_top = (new_top - desired_vp_y).clamp(0.0, max_s);
+                let want_offset = (max_s - want_view_top).clamp(0.0, max_s);
+                let _ = self.scroll.set_offset_px(want_offset);
+            }
+            if !is_revealing {
+                self.scroll_anchor_pin = None;
+            }
+        } else if prev_content_h > 0.0
             && effective_content_h > prev_content_h
+            && fold_gen_changed
+            && !self.composer_resizing
             && projected.first_block_id.is_some()
             && projected.first_block_id == self.last_first_block_id
         {
             self.scroll
                 .adjust_on_content_append(effective_content_h - prev_content_h);
         }
+
         self.last_first_block_id = projected.first_block_id;
+        self.last_tail_block_id = projected.tail_block_id;
+        self.last_block_count = projected.blocks.len();
+
+        if self.scroll.offset_px() <= LIVE_BOTTOM_EPS_PX {
+            self.unread_below = 0;
+        }
+
+        // Clamp composer internal scroll to its freshly measured viewport & content bounds.
+        let prev_comp_scroll = self.composer.scroll_px();
+        let _ = self.composer.set_scroll_px(
+            prev_comp_scroll,
+            out.composer_geom.content_height,
+            out.composer_geom.viewport_height,
+        );
+        if self.composer_focused {
+            let _ = self.composer.ensure_caret_visible(
+                out.composer_geom.max_cols.max(1),
+                out.composer_geom.line_h.max(1.0),
+                out.composer_geom.viewport_height.max(1.0),
+            );
+        }
+        let next_comp_scroll = self.composer.scroll_px();
 
         let adjusted_view_top = self.scroll.view_top_px();
-        if (adjusted_view_top - painted_view_top).abs() > 0.5 {
-            model.scroll_offset_px = adjusted_view_top;
+        let next_show_jump = self.scroll.max_scroll_px() > LIVE_BOTTOM_EPS_PX
+            && (self.scroll.offset_px() > JUMP_LATEST_THRESHOLD_PX || self.unread_below > 0);
+        if (adjusted_view_top - painted_view_top).abs() > 0.5
+            || (next_comp_scroll - prev_comp_scroll).abs() > 0.5
+            || next_show_jump != initial_show_jump
+            || self.unread_below != initial_unread
+        {
+            let model = AgentChatModel {
+                agent_name: &self.binding.agent_name,
+                host,
+                harness,
+                status_label: &self.status_label,
+                status_color: self.status_color,
+                waiting_hint,
+                connection_label: &projected.connection_label,
+                blocks: &projected.blocks,
+                filters: &projected.filters,
+                search_open: self.search_open,
+                search_query: self.search_input.as_str(),
+                search_cursor: self.search_input.cursor_chars(),
+                search_matches: projected.search_matches,
+                composer_text: self.composer.as_str(),
+                composer_cursor: self.composer.cursor_chars(),
+                composer_focused: self.composer_focused,
+                composer_placeholder: placeholder.as_ref(),
+                composer_error: self.composer_error.as_deref(),
+                composer_selection: self.composer.selection_range(),
+                composer_scroll_px: next_comp_scroll,
+                composer_height_override: self.composer_height_override,
+                composer_enter_to_send: self.composer_enter_to_send,
+                selection: self.timeline_selection,
+                copied_hit: self.copied_hit.as_deref(),
+                unread_below: self.unread_below,
+                show_jump_latest: next_show_jump,
+                has_older_history: projected.has_older_history,
+                loading_older: projected.loading_older,
+                scroll_offset_px: adjusted_view_top,
+                hovered_hit: self.hovered_hit.as_deref(),
+                font_px: self.font_px,
+            };
             out = build_agent_chat_view(&model, w, h, &self.theme);
         }
 
@@ -759,7 +1415,16 @@ impl AgentChatProvider {
             content_height: effective_content_h,
             viewport_height: out.viewport_height,
             list_rect: out.list_rect,
+            composer_rect: out.composer_rect,
         };
+        self.last_composer_geom = out.composer_geom;
+        self.last_block_tops = out.block_tops;
+        self.last_selectable_lines = out.selectable_lines;
+        self.last_copy_snippets = out
+            .copy_snippets
+            .into_iter()
+            .map(|s| (s.hit_id, s.text))
+            .collect();
         self.cached_draw = Some(Arc::new(out.draw_list));
         self.dirty = false;
         self.content_gen = self.content_gen.wrapping_add(1);
@@ -767,6 +1432,7 @@ impl AgentChatProvider {
     }
 
     fn scrub_scrollbar(&mut self, y: f32) {
+        self.scroll_anchor_pin = None;
         let vp_y = self.last_layout.list_rect[1];
         let vp_h = self.last_layout.list_rect[3].max(self.last_layout.viewport_height);
         let content_h = self
@@ -777,6 +1443,9 @@ impl AgentChatProvider {
             ScrollbarGeom::y_to_thumb_fraction(y, vp_y, vp_h, content_h, ScrollbarMetrics::STAGE)
         {
             if self.scroll.set_thumb_fraction(frac) {
+                if self.scroll.offset_px() <= LIVE_BOTTOM_EPS_PX {
+                    self.unread_below = 0;
+                }
                 self.dirty = true;
             }
         }
@@ -797,7 +1466,139 @@ impl AgentChatProvider {
         self.dirty = true;
     }
 
-    fn handle_left_click(&mut self, x: f32, y: f32) {
+    fn advance_click_streak(&mut self, x: f32, y: f32) -> u8 {
+        let now = Instant::now();
+        let is_chain = self.last_click_at.is_some_and(|prev| {
+            now.duration_since(prev).as_millis() <= MULTI_CLICK_WINDOW_MS
+                && (x - self.last_click_pos.0).hypot(y - self.last_click_pos.1)
+                    <= MULTI_CLICK_RADIUS_PX
+        });
+        self.click_streak = if is_chain {
+            (self.click_streak % 3) + 1
+        } else {
+            1
+        };
+        self.last_click_at = Some(now);
+        self.last_click_pos = (x, y);
+        self.click_streak
+    }
+
+    fn composer_visual_coords(&self, x: f32, y: f32) -> (usize, usize, f32) {
+        let g = self.last_composer_geom;
+        let max_cols = g.max_cols.max(1);
+        let line_h = if g.line_h > 0.0 {
+            g.line_h
+        } else {
+            (self.font_px * 1.42).round().max(14.0)
+        };
+        let adv = if g.char_advance > 0.0 {
+            g.char_advance
+        } else {
+            (self.font_px * self.theme.effective_char_aspect()).max(1.0)
+        };
+        let rel_x = (x - g.text_rect[0]).max(0.0);
+        let rel_y = (y - g.text_rect[1] + self.composer.scroll_px()).max(0.0);
+        let visual_line = (rel_y / line_h).floor() as usize;
+        let visual_col = rel_x / adv;
+        (max_cols, visual_line, visual_col)
+    }
+
+    fn selectable_line_directly_at(&self, x: f32, y: f32) -> Option<usize> {
+        let content_y = y - self.last_layout.list_rect[1] + self.scroll.view_top_px();
+        self.last_selectable_lines.iter().position(|line| {
+            content_y >= line.content_y - 2.0
+                && content_y <= line.content_y + line.height + 2.0
+                && x >= line.x - 4.0
+                && x <= line.x + line.width + 6.0
+        })
+    }
+
+    fn text_pos_at_timeline(&self, x: f32, y: f32, allow_nearest: bool) -> Option<ChatTextPos> {
+        if self.last_selectable_lines.is_empty() {
+            return None;
+        }
+        let content_y = y - self.last_layout.list_rect[1] + self.scroll.view_top_px();
+        let line_idx = if let Some(exact) = self.last_selectable_lines.iter().position(|line| {
+            content_y >= line.content_y && content_y <= line.content_y + line.height
+        }) {
+            exact
+        } else if allow_nearest {
+            self.last_selectable_lines
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    let da = if content_y < a.content_y {
+                        a.content_y - content_y
+                    } else if content_y > a.content_y + a.height {
+                        content_y - (a.content_y + a.height)
+                    } else {
+                        0.0
+                    };
+                    let db = if content_y < b.content_y {
+                        b.content_y - content_y
+                    } else if content_y > b.content_y + b.height {
+                        content_y - (b.content_y + b.height)
+                    } else {
+                        0.0
+                    };
+                    da.total_cmp(&db)
+                })
+                .map(|(i, _)| i)?
+        } else {
+            return None;
+        };
+
+        let line = &self.last_selectable_lines[line_idx];
+        let char_col = char_col_at_x(&line.text, x - line.x, line.char_advance);
+        Some(ChatTextPos {
+            block_id: line.block_id,
+            line_idx: line.line_idx,
+            char_col,
+        })
+    }
+
+    fn extract_timeline_selection(&self) -> Option<String> {
+        let sel = self.timeline_selection?;
+        if self.last_selectable_lines.is_empty() {
+            return None;
+        }
+        let find_idx = |pos: ChatTextPos| {
+            self.last_selectable_lines
+                .iter()
+                .position(|l| l.block_id == pos.block_id && l.line_idx == pos.line_idx)
+        };
+        let i0 = find_idx(sel.start)?;
+        let i1 = find_idx(sel.end)?;
+        let ((lo_i, lo_c), (hi_i, hi_c)) = if (i0, sel.start.char_col) <= (i1, sel.end.char_col) {
+            ((i0, sel.start.char_col), (i1, sel.end.char_col))
+        } else {
+            ((i1, sel.end.char_col), (i0, sel.start.char_col))
+        };
+        if lo_i == hi_i && lo_c == hi_c {
+            return None;
+        }
+        let mut out = String::new();
+        let mut prev_block = None;
+        for idx in lo_i..=hi_i {
+            let line = &self.last_selectable_lines[idx];
+            if let Some(prev) = prev_block {
+                if prev != line.block_id {
+                    out.push_str("\n\n");
+                } else {
+                    out.push('\n');
+                }
+            }
+            let len = line.text.chars().count();
+            let c0 = if idx == lo_i { lo_c.min(len) } else { 0 };
+            let c1 = if idx == hi_i { hi_c.min(len) } else { len };
+            out.push_str(slice_chars_range(&line.text, c0, c1));
+            prev_block = Some(line.block_id);
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    fn handle_left_click(&mut self, x: f32, y: f32, mods: Modifiers) {
+        let streak = self.advance_click_streak(x, y);
         let hit = self
             .cached_draw
             .as_deref()
@@ -809,33 +1610,48 @@ impl AgentChatProvider {
                 if let Some(filter) = ChatFilter::parse(suffix) {
                     if self.active_filter != filter {
                         self.active_filter = filter;
+                        self.scroll_anchor_pin = None;
+                        self.timeline_selection = None;
+                        self.unread_below = 0;
                         self.scroll.scroll_to_bottom();
                         self.dirty = true;
                     }
                 }
             }
+            Some(id)
+                if id.starts_with(CHAT_COPY_BLOCK_HIT_PREFIX)
+                    || id.starts_with(CHAT_COPY_CODE_HIT_PREFIX)
+                    || id.starts_with(CHAT_COPY_CALL_HIT_PREFIX) =>
+            {
+                if let Some(text) = self.last_copy_snippets.get(id).cloned() {
+                    self.pending_commands.push(AgentChatCommand::CopyText(text));
+                    self.copied_hit = Some(id.to_owned());
+                    self.copied_flash_remaining_s = COPIED_FLASH_SECS;
+                    self.dirty = true;
+                }
+            }
             Some(id) if id.starts_with(CHAT_TOGGLE_BLOCK_HIT_PREFIX) => {
                 if let Ok(bid) = id[CHAT_TOGGLE_BLOCK_HIT_PREFIX.len()..].parse::<u64>() {
-                    if !self.expanded_blocks.remove(&bid) {
-                        self.expanded_blocks.insert(bid);
-                    }
-                    self.dirty = true;
+                    self.toggle_block_expand(bid);
                 }
             }
             Some(id) if id.starts_with(CHAT_TOGGLE_CALL_HIT_PREFIX) => {
                 let rest = &id[CHAT_TOGGLE_CALL_HIT_PREFIX.len()..];
                 if let Some((bid_s, idx_s)) = rest.split_once(':') {
                     if let (Ok(bid), Ok(idx)) = (bid_s.parse::<u64>(), idx_s.parse::<usize>()) {
-                        let key = (bid, idx);
-                        if !self.expanded_calls.remove(&key) {
-                            self.expanded_calls.insert(key);
-                        }
-                        self.dirty = true;
+                        self.toggle_call_expand(bid, idx);
                     }
                 }
             }
             Some(CHAT_LOAD_OLDER_HIT_ID) => {
+                self.scroll_anchor_pin = None;
                 self.source.request_older_page();
+                self.dirty = true;
+            }
+            Some(CHAT_JUMP_LATEST_HIT_ID) => {
+                self.scroll_anchor_pin = None;
+                self.unread_below = 0;
+                self.scroll.scroll_to_bottom();
                 self.dirty = true;
             }
             Some(CHAT_SEARCH_HIT_ID) => {
@@ -848,11 +1664,48 @@ impl AgentChatProvider {
                 self.search_open = false;
                 self.search_input.clear();
                 self.search_focused = false;
+                self.scroll_anchor_pin = None;
+                self.timeline_selection = None;
                 self.dirty = true;
+            }
+            Some(CHAT_COMPOSER_RESIZE_HIT_ID) => {
+                if streak >= 2 {
+                    if self.composer_height_override.take().is_some() {
+                        self.dirty = true;
+                    }
+                    self.composer_resizing = false;
+                } else {
+                    self.composer_resizing = true;
+                    self.composer_resize_start_y = y;
+                    self.composer_resize_start_h =
+                        self.last_layout.composer_rect[3].max(COMPOSER_MIN_OVERRIDE_H);
+                }
             }
             Some(CHAT_COMPOSER_HIT_ID) => {
                 self.composer_focused = true;
                 self.search_focused = false;
+                let (max_cols, vline, vcol) = self.composer_visual_coords(x, y);
+                if self.last_composer_geom.text_rect[2] > 0.0 {
+                    match streak {
+                        2 => {
+                            let idx = self.composer.char_idx_at_visual(max_cols, vline, vcol);
+                            let _ = self.composer.select_word_at(idx);
+                            self.composer_dragging_sel = false;
+                        }
+                        3 => {
+                            let idx = self.composer.char_idx_at_visual(max_cols, vline, vcol);
+                            let _ = self.composer.select_line_at(idx);
+                            self.composer_dragging_sel = false;
+                        }
+                        _ => {
+                            let _ = self
+                                .composer
+                                .set_cursor_from_click(max_cols, vline, vcol, mods.shift);
+                            self.composer_dragging_sel = true;
+                        }
+                    }
+                    self.ensure_composer_caret_visible();
+                }
                 self.dirty = true;
             }
             Some(CHAT_SEND_HIT_ID) => {
@@ -872,9 +1725,95 @@ impl AgentChatProvider {
                 self.scrub_scrollbar(y);
             }
             _ => {
+                let mut changed = false;
                 if self.composer_focused || self.search_focused {
                     self.composer_focused = false;
                     self.search_focused = false;
+                    changed = true;
+                }
+                if point_in_rect(x, y, self.last_layout.list_rect) {
+                    if let Some(pos) = self.text_pos_at_timeline(x, y, true) {
+                        match streak {
+                            2 => {
+                                if let Some(line) = self.last_selectable_lines.iter().find(|l| {
+                                    l.block_id == pos.block_id && l.line_idx == pos.line_idx
+                                }) {
+                                    let (lo, hi) = word_bounds_at(&line.text, pos.char_col);
+                                    if lo < hi {
+                                        self.timeline_selection = Some(ChatTextSelection {
+                                            start: ChatTextPos {
+                                                char_col: lo,
+                                                ..pos
+                                            },
+                                            end: ChatTextPos {
+                                                char_col: hi,
+                                                ..pos
+                                            },
+                                        });
+                                        if self.copy_on_select {
+                                            if let Some(text) = self.extract_timeline_selection() {
+                                                self.pending_commands
+                                                    .push(AgentChatCommand::CopyPrimary(text));
+                                            }
+                                        }
+                                        changed = true;
+                                    }
+                                }
+                                self.timeline_selecting = false;
+                            }
+                            3 => {
+                                if let Some(line) = self.last_selectable_lines.iter().find(|l| {
+                                    l.block_id == pos.block_id && l.line_idx == pos.line_idx
+                                }) {
+                                    let len = line.text.chars().count();
+                                    if len > 0 {
+                                        self.timeline_selection = Some(ChatTextSelection {
+                                            start: ChatTextPos { char_col: 0, ..pos },
+                                            end: ChatTextPos {
+                                                char_col: len,
+                                                ..pos
+                                            },
+                                        });
+                                        if self.copy_on_select {
+                                            if let Some(text) = self.extract_timeline_selection() {
+                                                self.pending_commands
+                                                    .push(AgentChatCommand::CopyPrimary(text));
+                                            }
+                                        }
+                                        changed = true;
+                                    }
+                                }
+                                self.timeline_selecting = false;
+                            }
+                            _ => {
+                                if mods.shift {
+                                    if let Some(anchor) = self.timeline_select_anchor {
+                                        self.timeline_selection = Some(ChatTextSelection {
+                                            start: anchor,
+                                            end: pos,
+                                        });
+                                        self.timeline_selecting = true;
+                                        changed = true;
+                                    } else {
+                                        self.timeline_select_anchor = Some(pos);
+                                        self.timeline_selecting = true;
+                                    }
+                                } else {
+                                    if self.timeline_selection.take().is_some() {
+                                        changed = true;
+                                    }
+                                    self.timeline_select_anchor = Some(pos);
+                                    self.timeline_selecting = true;
+                                }
+                            }
+                        }
+                    } else if self.timeline_selection.take().is_some() {
+                        changed = true;
+                    }
+                } else if self.timeline_selection.take().is_some() {
+                    changed = true;
+                }
+                if changed {
                     self.dirty = true;
                 }
             }
@@ -931,11 +1870,207 @@ impl AgentChatProvider {
         }
     }
 
+    fn edit_composer_key(&mut self, key: &str, text: Option<&str>, mods: Modifiers) -> bool {
+        let max_cols = self.last_composer_geom.max_cols.max(1);
+        let is_macos = cfg!(target_os = "macos");
+        let primary = if is_macos {
+            mods.super_key && !mods.ctrl && !mods.alt
+        } else {
+            mods.ctrl && !mods.super_key && !mods.alt
+        };
+        let word_mod = if is_macos {
+            mods.alt && !mods.ctrl && !mods.super_key
+        } else {
+            mods.ctrl && !mods.alt && !mods.super_key
+        };
+
+        // Explicit send chord: Cmd+Enter (macOS) or Ctrl+Enter (all platforms).
+        if matches!(key, "Enter" | "Return")
+            && ((is_macos && mods.super_key && !mods.alt && !mods.ctrl)
+                || (mods.ctrl && !mods.alt && !mods.super_key))
+        {
+            self.submit_composer();
+            return true;
+        }
+
+        // Plain / Shift / Alt Enter: toggleable via `fleet.chat_enter_to_send`.
+        if matches!(key, "Enter" | "Return") && !mods.ctrl && !mods.super_key {
+            if self.composer_enter_to_send && !mods.shift && !mods.alt {
+                self.submit_composer();
+                return true;
+            }
+            let changed = self.composer.insert_newline();
+            if changed {
+                self.composer_error = None;
+                self.ensure_composer_caret_visible();
+            }
+            return changed;
+        }
+
+        let key_lower = key.to_ascii_lowercase();
+
+        // Undo / Redo: Cmd+Z / Cmd+Shift+Z on macOS, Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y everywhere.
+        if (primary || (mods.ctrl && !mods.alt && !mods.super_key)) && key_lower == "z" {
+            let changed = if mods.shift {
+                self.composer.redo()
+            } else {
+                self.composer.undo()
+            };
+            if changed {
+                self.composer_error = None;
+                self.ensure_composer_caret_visible();
+            }
+            return changed;
+        }
+        if (primary || (mods.ctrl && !mods.alt && !mods.super_key))
+            && key_lower == "y"
+            && !mods.shift
+        {
+            let changed = self.composer.redo();
+            if changed {
+                self.composer_error = None;
+                self.ensure_composer_caret_visible();
+            }
+            return changed;
+        }
+
+        // Select All / Copy / Cut via primary modifier.
+        if primary && !mods.shift {
+            match key_lower.as_str() {
+                "a" => {
+                    return self.composer.select_all();
+                }
+                "c" => {
+                    if let Some(sel) = self.composer.selected_text() {
+                        if !sel.is_empty() {
+                            self.pending_commands
+                                .push(AgentChatCommand::CopyText(sel.to_owned()));
+                        }
+                    }
+                    return false;
+                }
+                "x" => {
+                    if let Some(cut) = self.composer.cut_selection() {
+                        self.pending_commands.push(AgentChatCommand::CopyText(cut));
+                        self.composer_error = None;
+                        self.ensure_composer_caret_visible();
+                        return true;
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        }
+
+        // macOS Cmd+Arrow / Cmd+Backspace line & doc navigation.
+        if is_macos && mods.super_key && !mods.ctrl && !mods.alt {
+            let changed = match key {
+                "ArrowLeft" | "Left" => self.composer.move_line_start(max_cols, mods.shift),
+                "ArrowRight" | "Right" => self.composer.move_line_end(max_cols, mods.shift),
+                "ArrowUp" | "Up" => self.composer.move_doc_start(mods.shift),
+                "ArrowDown" | "Down" => self.composer.move_doc_end(mods.shift),
+                "Backspace" => self.composer.delete_to_line_start(max_cols),
+                _ => false,
+            };
+            if changed {
+                self.ensure_composer_caret_visible();
+            }
+            return changed;
+        }
+        if mods.super_key {
+            return false;
+        }
+
+        // Word-level navigation and deletion (`Alt` on macOS, `Ctrl` on Linux).
+        if word_mod {
+            let handled = match key {
+                "ArrowLeft" | "Left" => Some(self.composer.move_word_left(mods.shift)),
+                "ArrowRight" | "Right" => Some(self.composer.move_word_right(mods.shift)),
+                "Backspace" => Some(self.composer.delete_word_backward()),
+                "Delete" => Some(self.composer.delete_word_forward()),
+                "Home" if mods.ctrl => Some(self.composer.move_doc_start(mods.shift)),
+                "End" if mods.ctrl => Some(self.composer.move_doc_end(mods.shift)),
+                _ => None,
+            };
+            if let Some(changed) = handled {
+                if changed {
+                    self.composer_error = None;
+                    self.ensure_composer_caret_visible();
+                }
+                return changed;
+            }
+        }
+
+        // Emacs/Unix Ctrl line-editing chords (`Ctrl+W/U/K/E`, and `Ctrl+A` on macOS).
+        if mods.ctrl {
+            if mods.alt {
+                return false;
+            }
+            let changed = match key_lower.as_str() {
+                "w" => self.composer.delete_word_backward(),
+                "u" => self.composer.delete_to_line_start(max_cols),
+                "k" => self.composer.delete_to_line_end(max_cols),
+                "e" => self.composer.move_line_end(max_cols, mods.shift),
+                "a" if is_macos => self.composer.move_line_start(max_cols, mods.shift),
+                "home" => self.composer.move_doc_start(mods.shift),
+                "end" => self.composer.move_doc_end(mods.shift),
+                _ => false,
+            };
+            if changed {
+                self.composer_error = None;
+                self.ensure_composer_caret_visible();
+            }
+            return changed;
+        }
+
+        // Alt+key: on macOS allow Option-composed printable chars; ignore non-macOS Alt chords.
+        if mods.alt {
+            if !is_macos {
+                return false;
+            }
+            let Some(composed) = text.filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+            else {
+                return false;
+            };
+            let changed = self.composer.insert_str(composed);
+            if changed {
+                self.composer_error = None;
+                self.ensure_composer_caret_visible();
+            }
+            return changed;
+        }
+
+        let changed = match key {
+            "Backspace" => self.composer.backspace(),
+            "Delete" => self.composer.delete_forward(),
+            "ArrowLeft" | "Left" => self.composer.move_left(mods.shift),
+            "ArrowRight" | "Right" => self.composer.move_right(mods.shift),
+            "ArrowUp" | "Up" => self.composer.move_up(max_cols, mods.shift),
+            "ArrowDown" | "Down" => self.composer.move_down(max_cols, mods.shift),
+            "Home" => self.composer.move_line_start(max_cols, mods.shift),
+            "End" => self.composer.move_line_end(max_cols, mods.shift),
+            "Tab" => false,
+            _ => {
+                let insert = text.or_else(|| {
+                    (key.chars().count() == 1 && !key.chars().any(char::is_control)).then_some(key)
+                });
+                insert.is_some_and(|s| self.composer.insert_str(s))
+            }
+        };
+        if changed {
+            self.composer_error = None;
+            self.ensure_composer_caret_visible();
+        }
+        changed
+    }
+
     fn scroll_to_edge(&mut self, top: bool) -> bool {
+        self.scroll_anchor_pin = None;
         let before = self.scroll.offset_px();
         if top {
             self.scroll.scroll_to_top();
         } else {
+            self.unread_below = 0;
             self.scroll.scroll_to_bottom();
         }
         (self.scroll.offset_px() - before).abs() > 1e-4
@@ -948,6 +2083,8 @@ impl AgentChatProvider {
                     self.search_open = false;
                     self.search_input.clear();
                     self.search_focused = false;
+                    self.scroll_anchor_pin = None;
+                    self.timeline_selection = None;
                     self.dirty = true;
                 }
                 "Enter" | "Return" => {
@@ -956,6 +2093,8 @@ impl AgentChatProvider {
                 }
                 _ => {
                     if Self::edit_text_input(&mut self.search_input, key, text, mods) {
+                        self.scroll_anchor_pin = None;
+                        self.timeline_selection = None;
                         self.dirty = true;
                     }
                 }
@@ -964,27 +2103,30 @@ impl AgentChatProvider {
         }
 
         if self.composer_focused {
-            match key {
-                "Escape" => {
-                    self.composer_focused = false;
-                    self.dirty = true;
-                }
-                "Enter" | "Return" if !mods.ctrl && !mods.alt && !mods.super_key => {
-                    if !mods.shift {
-                        self.submit_composer();
-                    }
-                }
-                _ => {
-                    if Self::edit_text_input(&mut self.composer, key, text, mods) {
-                        self.composer_error = None;
-                        self.dirty = true;
-                    }
-                }
+            if key == "Escape" {
+                self.composer_focused = false;
+                self.dirty = true;
+                return;
+            }
+            if self.edit_composer_key(key, text, mods) {
+                self.dirty = true;
             }
             return;
         }
 
-        // Unfocused navigation shortcuts.
+        // Unfocused shortcuts: allow Ctrl/Cmd+C to copy timeline selection cleanly.
+        let primary = if cfg!(target_os = "macos") {
+            mods.super_key && !mods.ctrl && !mods.alt
+        } else {
+            mods.ctrl && !mods.super_key && !mods.alt
+        };
+        if primary && !mods.shift && key.eq_ignore_ascii_case("c") {
+            if let Some(sel) = self.extract_timeline_selection() {
+                self.pending_commands.push(AgentChatCommand::CopyText(sel));
+            }
+            return;
+        }
+
         if mods.super_key || mods.alt {
             return;
         }
@@ -1016,10 +2158,19 @@ impl AgentChatProvider {
                 self.composer_focused = false;
                 self.dirty = true;
             }
-            "Escape" if self.search_open => {
-                self.search_open = false;
-                self.search_input.clear();
-                self.dirty = true;
+            "Escape" => {
+                let mut changed = false;
+                if self.timeline_selection.take().is_some() {
+                    changed = true;
+                }
+                if self.search_open {
+                    self.search_open = false;
+                    self.search_input.clear();
+                    changed = true;
+                }
+                if changed {
+                    self.dirty = true;
+                }
             }
             "i" | "Enter" | "Return" => {
                 self.composer_focused = true;
@@ -1027,22 +2178,32 @@ impl AgentChatProvider {
                 self.dirty = true;
             }
             "PageUp" => {
+                self.scroll_anchor_pin = None;
                 if self.scroll.on_line_delta(page_lines, now) {
                     self.dirty = true;
                 }
             }
             "PageDown" => {
+                self.scroll_anchor_pin = None;
                 if self.scroll.on_line_delta(-page_lines, now) {
+                    if self.scroll.offset_px() <= LIVE_BOTTOM_EPS_PX {
+                        self.unread_below = 0;
+                    }
                     self.dirty = true;
                 }
             }
             "k" | "ArrowUp" | "Up" => {
+                self.scroll_anchor_pin = None;
                 if self.scroll.on_line_delta(1.0, now) {
                     self.dirty = true;
                 }
             }
             "j" | "ArrowDown" | "Down" => {
+                self.scroll_anchor_pin = None;
                 if self.scroll.on_line_delta(-1.0, now) {
+                    if self.scroll.offset_px() <= LIVE_BOTTOM_EPS_PX {
+                        self.unread_below = 0;
+                    }
                     self.dirty = true;
                 }
             }
@@ -1063,12 +2224,50 @@ impl AgentChatProvider {
         match event {
             SurfaceInput::PointerLeave => {
                 self.scrollbar_dragging = false;
+                self.composer_resizing = false;
+                self.composer_dragging_sel = false;
+                self.timeline_selecting = false;
                 if self.hovered_hit.take().is_some() {
                     self.dirty = true;
                 }
             }
             SurfaceInput::PointerMotion { x, y, .. } => {
-                if self.scrollbar_dragging {
+                if self.composer_resizing {
+                    let max_h = (self.size.1 * 0.55).max(COMPOSER_MIN_OVERRIDE_H);
+                    let next_h = (self.composer_resize_start_h
+                        + (self.composer_resize_start_y - y))
+                        .clamp(COMPOSER_MIN_OVERRIDE_H, max_h);
+                    if self
+                        .composer_height_override
+                        .is_none_or(|prev| (prev - next_h).abs() > 0.5)
+                    {
+                        self.composer_height_override = Some(next_h);
+                        self.dirty = true;
+                    }
+                } else if self.composer_dragging_sel {
+                    let (max_cols, vline, vcol) = self.composer_visual_coords(x, y);
+                    if self
+                        .composer
+                        .set_cursor_from_click(max_cols, vline, vcol, true)
+                    {
+                        self.ensure_composer_caret_visible();
+                        self.dirty = true;
+                    }
+                } else if self.timeline_selecting {
+                    if let (Some(anchor), Some(cur)) = (
+                        self.timeline_select_anchor,
+                        self.text_pos_at_timeline(x, y, true),
+                    ) {
+                        let next_sel = (cur != anchor).then_some(ChatTextSelection {
+                            start: anchor,
+                            end: cur,
+                        });
+                        if next_sel != self.timeline_selection {
+                            self.timeline_selection = next_sel;
+                            self.dirty = true;
+                        }
+                    }
+                } else if self.scrollbar_dragging {
                     self.scrub_scrollbar(y);
                 } else {
                     let next_hover = self
@@ -1087,21 +2286,51 @@ impl AgentChatProvider {
                 pressed,
                 x,
                 y,
-                ..
+                mods,
             } => {
                 if pressed {
-                    self.handle_left_click(x, y);
+                    self.handle_left_click(x, y, mods);
                 } else {
+                    if self.timeline_selecting && self.copy_on_select {
+                        if let Some(text) = self.extract_timeline_selection() {
+                            self.pending_commands
+                                .push(AgentChatCommand::CopyPrimary(text));
+                        }
+                    }
                     self.scrollbar_dragging = false;
+                    self.composer_resizing = false;
+                    self.composer_dragging_sel = false;
+                    self.timeline_selecting = false;
                 }
             }
             SurfaceInput::PointerButton { .. } => {}
-            SurfaceInput::Scroll { dy, .. } => {
+            SurfaceInput::Scroll { dy, x, y, .. } => {
+                // Wheel over an overflowing multiline composer scrolls the composer itself;
+                // otherwise scroll the chat timeline.
+                if point_in_rect(x, y, self.last_composer_geom.input_rect)
+                    && self.last_composer_geom.content_height
+                        > self.last_composer_geom.viewport_height + 1.0
+                {
+                    let line_h = self.last_composer_geom.line_h.max(14.0);
+                    if self.composer.scroll_by(
+                        -dy * line_h,
+                        self.last_composer_geom.content_height,
+                        self.last_composer_geom.viewport_height,
+                    ) {
+                        self.dirty = true;
+                    }
+                    return;
+                }
+
                 // `SurfaceInput::Scroll.dy` matches winit `LineDelta` (+dy = wheel UP toward
                 // older history, -dy = wheel DOWN toward bottom). Because `self.scroll` uses
                 // `ScrollAnchor::Bottom` (`offset_px == 0` at bottom, increasing upward), `+dy`
                 // scrolls UP into history and `-dy` scrolls DOWN to the live bottom.
+                self.scroll_anchor_pin = None;
                 if self.scroll.on_line_delta(dy, Instant::now()) {
+                    if self.scroll.offset_px() <= LIVE_BOTTOM_EPS_PX {
+                        self.unread_below = 0;
+                    }
                     self.dirty = true;
                 }
             }
@@ -1117,7 +2346,10 @@ impl AgentChatProvider {
             SurfaceInput::Key { pressed: false, .. } => {}
             SurfaceInput::Paste(text) => {
                 if self.search_focused {
-                    if self.search_input.insert_str(&text) {
+                    let clean = sanitize_single_line_text(&text);
+                    if !clean.is_empty() && self.search_input.insert_str(&clean) {
+                        self.scroll_anchor_pin = None;
+                        self.timeline_selection = None;
                         self.dirty = true;
                     }
                 } else {
@@ -1126,6 +2358,7 @@ impl AgentChatProvider {
                     let inserted = self.composer.insert_str(&text);
                     if inserted {
                         self.composer_error = None;
+                        self.ensure_composer_caret_visible();
                     }
                     if focus_changed || inserted {
                         self.dirty = true;
@@ -1158,6 +2391,9 @@ impl SurfaceProvider for AgentChatProvider {
                     self.focused = focused;
                     if !focused {
                         self.scrollbar_dragging = false;
+                        self.composer_resizing = false;
+                        self.composer_dragging_sel = false;
+                        self.timeline_selecting = false;
                     }
                     self.dirty = true;
                 }
@@ -1167,6 +2403,9 @@ impl SurfaceProvider for AgentChatProvider {
                     self.visible = visible;
                     if !visible {
                         self.scrollbar_dragging = false;
+                        self.composer_resizing = false;
+                        self.composer_dragging_sel = false;
+                        self.timeline_selecting = false;
                     } else if self.cached_draw.is_none() {
                         self.dirty = true;
                     }
@@ -1193,7 +2432,22 @@ impl SurfaceProvider for AgentChatProvider {
 
         let (scroll_moved, _) = self.scroll.step_with_change(dt_secs);
         if scroll_moved {
+            if self.scroll.offset_px() <= LIVE_BOTTOM_EPS_PX {
+                self.unread_below = 0;
+            }
             self.dirty = true;
+        }
+
+        if self.step_reveal_animations(dt_secs) {
+            self.dirty = true;
+        }
+
+        if self.copied_flash_remaining_s > 0.0 && dt_secs.is_finite() && dt_secs > 0.0 {
+            self.copied_flash_remaining_s = (self.copied_flash_remaining_s - dt_secs).max(0.0);
+            if self.copied_flash_remaining_s <= 0.0 {
+                self.copied_hit = None;
+                self.dirty = true;
+            }
         }
 
         let rebuilt = self.rebuild_if_dirty();
@@ -1403,6 +2657,7 @@ mod tests {
                 category,
                 calls,
                 expanded,
+                ..
             } => {
                 assert_eq!(*category, ChatToolCategory::Edit);
                 assert!(!expanded);
@@ -1439,7 +2694,7 @@ mod tests {
             ]
         );
 
-        // Click filter chip "talk" -> only User, Assistant, Notice blocks remain and scroll resets to bottom.
+        // Click filter chip "talk" -> only Human User, Assistant, Notice blocks remain and scroll resets to bottom.
         p.test_min_content_height = 2000.0;
         p.test_hit_boxes = vec![
             UiHitBox {
@@ -1464,8 +2719,10 @@ mod tests {
         assert_eq!(talk_proj.blocks.len(), 3);
         assert!(talk_proj.blocks.iter().all(|b| matches!(
             b.kind,
-            ChatBlockKind::User { .. }
-                | ChatBlockKind::Assistant { .. }
+            ChatBlockKind::User {
+                role: ChatPromptRole::Human,
+                ..
+            } | ChatBlockKind::Assistant { .. }
                 | ChatBlockKind::Notice { .. }
         )));
 
@@ -1474,6 +2731,132 @@ mod tests {
         let edit_proj = p.project_fold();
         assert_eq!(edit_proj.blocks.len(), 1);
         assert_eq!(edit_proj.blocks[0].id, 3);
+    }
+
+    #[test]
+    fn fleet_and_sys_origin_classification_filters_and_default_collapse() {
+        let mut fold = sample_fold();
+        fold.entries.push(FoldEntry {
+            id: 7,
+            timestamp: "10:00:07".to_owned(),
+            at: 600,
+            seq: 0,
+            abandoned: false,
+            kind: FoldEntryKind::UserPrompt {
+                text: "[from reviewer@workstation-1] Looks good to merge.".to_owned(),
+                origin: Some("peer".to_owned()),
+            },
+        });
+        fold.entries.push(FoldEntry {
+            id: 8,
+            timestamp: "10:00:08".to_owned(),
+            at: 700,
+            seq: 0,
+            abandoned: false,
+            kind: FoldEntryKind::UserPrompt {
+                text: "<task-notification>\n<status>completed</status>\n<summary>Build lane finished</summary>\n</task-notification>".to_owned(),
+                origin: Some("task-notification".to_owned()),
+            },
+        });
+        fold.entries.push(FoldEntry {
+            id: 9,
+            timestamp: "10:00:09".to_owned(),
+            at: 800,
+            seq: 0,
+            abandoned: false,
+            kind: FoldEntryKind::UserPrompt {
+                text: "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>Compaction done</SYSTEM_MESSAGE>".to_owned(),
+                origin: Some("system".to_owned()),
+            },
+        });
+
+        let mut p = make_provider_with_fold(fold);
+        let proj = p.project_fold();
+
+        // Filter chips include Fleet (1) and Sys (2) while Talk stays strictly 3 (Human + Assistant + Notice).
+        let chip_ids: Vec<(&str, usize)> = proj
+            .filters
+            .iter()
+            .map(|c| (c.id.as_str(), c.count))
+            .collect();
+        assert_eq!(
+            chip_ids,
+            vec![
+                ("all", 9),
+                ("talk", 3),
+                ("fleet", 1),
+                ("sys", 2),
+                ("edit", 2),
+                ("command", 1),
+            ]
+        );
+
+        // Peer block extracts sender and is expanded by default; Task & Sys default collapsed with summaries.
+        match &proj.blocks[6].kind {
+            ChatBlockKind::User {
+                role: ChatPromptRole::Peer { sender },
+                expanded,
+                ..
+            } => {
+                assert_eq!(sender.as_deref(), Some("reviewer@workstation-1"));
+                assert!(*expanded);
+            }
+            other => panic!("expected Peer block, got {other:?}"),
+        }
+        match &proj.blocks[7].kind {
+            ChatBlockKind::User {
+                role: ChatPromptRole::TaskNotification { summary },
+                expanded,
+                reveal,
+                ..
+            } => {
+                assert!(summary.contains("completed"));
+                assert!(summary.contains("Build lane finished"));
+                assert!(!*expanded);
+                assert_eq!(*reveal, 0.0);
+            }
+            other => panic!("expected TaskNotification block, got {other:?}"),
+        }
+        match &proj.blocks[8].kind {
+            ChatBlockKind::User {
+                role: ChatPromptRole::System { summary },
+                expanded,
+                ..
+            } => {
+                assert!(summary.contains("Compaction done"));
+                assert!(!*expanded);
+            }
+            other => panic!("expected System block, got {other:?}"),
+        }
+
+        // Switching to Talk excludes Peer/Task/Sys; Fleet shows only Peer; Sys shows Task + System.
+        p.active_filter = ChatFilter::Talk;
+        assert_eq!(
+            p.project_fold()
+                .blocks
+                .iter()
+                .map(|b| b.id)
+                .collect::<Vec<_>>(),
+            vec![1, 5, 6]
+        );
+        p.active_filter = ChatFilter::Fleet;
+        assert_eq!(
+            p.project_fold()
+                .blocks
+                .iter()
+                .map(|b| b.id)
+                .collect::<Vec<_>>(),
+            vec![7]
+        );
+        p.active_filter = ChatFilter::Sys;
+        assert_eq!(
+            p.project_fold()
+                .blocks
+                .iter()
+                .map(|b| b.id)
+                .collect::<Vec<_>>(),
+            vec![8, 9]
+        );
     }
 
     #[test]
@@ -1552,7 +2935,114 @@ mod tests {
     }
 
     #[test]
-    fn composer_enter_sends_command_and_waiting_hint_jumps_to_terminal() {
+    fn block_anchored_expand_and_collapse_keep_header_fixed_and_animate_to_zero_hz() {
+        let mut fold = TranscriptFold::new();
+        fold.harness = "claude".to_owned();
+        fold.generation = 1;
+        // Build a tall conversation so block 8 sits comfortably mid-scroll with content above and below.
+        for i in 1..=20u64 {
+            let kind = if i == 8 {
+                FoldEntryKind::Thinking {
+                    text: (0..18)
+                        .map(|n| {
+                            format!("Reasoning line {n} with enough text to expand significantly.")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                }
+            } else {
+                FoldEntryKind::AssistantText {
+                    text: format!("Message block {i}\nSecond line of content for block {i}."),
+                }
+            };
+            fold.entries.push(FoldEntry {
+                id: i,
+                timestamp: format!("10:00:{i:02}"),
+                at: (i as i64) * 100,
+                seq: 0,
+                abandoned: false,
+                kind,
+            });
+        }
+
+        let mut p = make_provider_with_fold(fold);
+        let _ = p.poll(0.0);
+
+        // Scroll so block 8 sits near the upper-middle of the viewport (plenty of content below).
+        let top8 = p
+            .last_block_tops
+            .iter()
+            .find(|&&(id, _)| id == 8)
+            .expect("block 8 measured")
+            .1;
+        let max_s = p.scroll.max_scroll_px();
+        assert!(max_s > 400.0, "expected tall conversation, max_s={max_s}");
+        let start_view_top = (top8 - 120.0).clamp(0.0, max_s);
+        let _ = p.scroll.set_offset_px(max_s - start_view_top);
+        p.dirty = true;
+        let _ = p.poll(0.0);
+
+        let before_screen_y = p
+            .last_block_tops
+            .iter()
+            .find(|&&(id, _)| id == 8)
+            .unwrap()
+            .1
+            - p.scroll.view_top_px();
+        let before_content_h = p.scroll.content_height();
+
+        // Expand block 8: animates smoothly and keeps header locked at `before_screen_y` on every frame.
+        p.toggle_block_expand(8);
+        assert!(p.is_animating());
+        let mut frames = 0usize;
+        while p.is_animating() && frames < 120 {
+            let _ = p.poll(1.0 / 60.0);
+            let cur_screen_y = p
+                .last_block_tops
+                .iter()
+                .find(|&&(id, _)| id == 8)
+                .unwrap()
+                .1
+                - p.scroll.view_top_px();
+            assert!(
+                (cur_screen_y - before_screen_y).abs() <= 1.0,
+                "expand frame {frames} moved block 8 header: before={before_screen_y}, cur={cur_screen_y}"
+            );
+            frames += 1;
+        }
+        assert!(!p.is_animating(), "expand animation must reach 0 Hz idle");
+        assert!(p.scroll.content_height() > before_content_h + 100.0);
+        assert!(p.poll(1.0 / 60.0).is_empty(), "settled expand must be 0 Hz");
+
+        // Collapse block 8: content below glides back up while block 8's header stays pinned (NO falling down!).
+        p.toggle_block_expand(8);
+        assert!(p.is_animating());
+        frames = 0;
+        while p.is_animating() && frames < 120 {
+            let _ = p.poll(1.0 / 60.0);
+            let cur_screen_y = p
+                .last_block_tops
+                .iter()
+                .find(|&&(id, _)| id == 8)
+                .unwrap()
+                .1
+                - p.scroll.view_top_px();
+            assert!(
+                (cur_screen_y - before_screen_y).abs() <= 1.0,
+                "collapse frame {frames} moved block 8 header: before={before_screen_y}, cur={cur_screen_y}"
+            );
+            frames += 1;
+        }
+        assert!(!p.is_animating(), "collapse animation must reach 0 Hz idle");
+        assert!((p.scroll.content_height() - before_content_h).abs() <= 1.0);
+        assert!(
+            p.poll(1.0 / 60.0).is_empty(),
+            "settled collapse must be 0 Hz"
+        );
+    }
+
+    #[test]
+    fn composer_editor_mode_multiline_undo_send_toggle_and_waiting_hint() {
         let mut p = make_provider_with_fold(sample_fold());
         p.update_agent_status("WAIT", [0.95, 0.68, 0.18, 1.0], true, "claude");
         assert!(p.waiting);
@@ -1613,7 +3103,8 @@ mod tests {
             assert!(*loading_older);
         }
 
-        // Focus composer via click, type + paste, Shift+Enter does NOT send, Enter sends.
+        // Default editor-style (`composer_enter_to_send == false`): Enter inserts newline,
+        // Ctrl+Enter sends, Ctrl+Z undoes.
         p.set_send_error(Some("previous error".to_owned()));
         click_at(&mut p, 100.0, 560.0);
         assert!(p.composer_focused);
@@ -1626,18 +3117,33 @@ mod tests {
         assert_eq!(p.composer.as_str(), "hi there");
         assert!(p.composer_error.is_none());
 
+        send_key(&mut p, "Enter", None, Modifiers::default());
+        assert!(p.take_host_commands().is_empty());
+        assert_eq!(p.composer.as_str(), "hi there\n");
+
+        send_key(&mut p, "x", Some("x"), Modifiers::default());
+        assert_eq!(p.composer.as_str(), "hi there\nx");
+        assert!(p.can_undo());
+        send_key(
+            &mut p,
+            "z",
+            None,
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(p.composer.as_str(), "hi there\n");
+
         send_key(
             &mut p,
             "Enter",
             None,
             Modifiers {
-                shift: true,
+                ctrl: true,
                 ..Modifiers::default()
             },
         );
-        assert!(p.take_host_commands().is_empty());
-
-        send_key(&mut p, "Enter", None, Modifiers::default());
         assert_eq!(
             p.take_host_commands(),
             vec![AgentChatCommand::SendMessage {
@@ -1648,23 +3154,193 @@ mod tests {
         );
         assert!(p.composer.is_empty());
 
-        // Paste while unfocused focuses composer and inserts; clicking Send submits it.
+        // Toggle `chat_enter_to_send = true`: Shift+Enter inserts newline, Enter sends.
+        p.set_chat_preferences(true, false, true);
+        send_key(&mut p, "o", Some("o"), Modifiers::default());
+        send_key(&mut p, "k", Some("k"), Modifiers::default());
+        send_key(
+            &mut p,
+            "Enter",
+            None,
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        assert!(p.take_host_commands().is_empty());
+        assert_eq!(p.composer.as_str(), "ok\n");
+        send_key(&mut p, "Enter", None, Modifiers::default());
+        assert_eq!(
+            p.take_host_commands(),
+            vec![AgentChatCommand::SendMessage {
+                agent: "builder".to_owned(),
+                host: Some("peer-1".to_owned()),
+                text: "ok".to_owned(),
+            }]
+        );
+
+        // Paste while unfocused focuses composer and preserves newlines; clicking Send submits it.
         send_key(&mut p, "Escape", None, Modifiers::default());
         assert!(!p.composer_focused);
         p.handle_message(CompositorMessage::Input {
             surface: SurfaceId(42),
-            event: SurfaceInput::Paste("via button".to_owned()),
+            event: SurfaceInput::Paste("line 1\nline 2".to_owned()),
         });
         assert!(p.composer_focused);
+        assert_eq!(p.composer.as_str(), "line 1\nline 2");
         click_at(&mut p, 640.0, 560.0);
         assert_eq!(
             p.take_host_commands(),
             vec![AgentChatCommand::SendMessage {
                 agent: "builder".to_owned(),
                 host: Some("peer-1".to_owned()),
-                text: "via button".to_owned(),
+                text: "line 1\nline 2".to_owned(),
             }]
         );
+    }
+
+    #[test]
+    fn timeline_drag_selection_copy_chips_and_jump_to_latest_unread() {
+        let mut fold = sample_fold();
+        fold.entries[4] = FoldEntry {
+            id: 5,
+            timestamp: "10:00:05".to_owned(),
+            at: 400,
+            seq: 0,
+            abandoned: false,
+            kind: FoldEntryKind::AssistantText {
+                text: "Run this command:\n```bash\ncargo test --workspace\n```".to_owned(),
+            },
+        };
+        let mut p = make_provider_with_fold(fold);
+        p.set_chat_preferences(false, true, true);
+        let _ = p.poll(0.0);
+
+        // 1. Copy code fence chip emits CopyText with raw code content and shows Copied flash until settled.
+        let code_copy_id = p
+            .last_copy_snippets
+            .keys()
+            .find(|k| k.starts_with(CHAT_COPY_CODE_HIT_PREFIX))
+            .cloned()
+            .expect("code fence copy snippet emitted");
+        let code_copy_rect = p
+            .ui_draw_list()
+            .unwrap()
+            .hit_boxes
+            .iter()
+            .find(|hb| hb.id == code_copy_id)
+            .expect("code copy hit box")
+            .rect;
+        click_at(
+            &mut p,
+            code_copy_rect[0] + code_copy_rect[2] * 0.5,
+            code_copy_rect[1] + code_copy_rect[3] * 0.5,
+        );
+        assert_eq!(
+            p.take_host_commands(),
+            vec![AgentChatCommand::CopyText(
+                "cargo test --workspace".to_owned()
+            )]
+        );
+        assert_eq!(p.copied_hit.as_deref(), Some(code_copy_id.as_str()));
+        assert!(p.is_animating());
+        let _ = p.poll(COPIED_FLASH_SECS + 0.1);
+        assert!(p.copied_hit.is_none());
+        assert!(!p.is_animating());
+
+        // 2. Drag selection across a selectable line copies via CopyPrimary and copy_active_selection.
+        let target_line = p
+            .last_selectable_lines
+            .iter()
+            .find(|l| l.text.contains("Fix the Z-stack"))
+            .cloned()
+            .expect("human prompt selectable line");
+        let screen_y = p.last_layout.list_rect[1] + target_line.content_y - p.scroll.view_top_px()
+            + target_line.height * 0.5;
+        let x0 = target_line.x + 1.0;
+        let x1 = target_line.x + target_line.char_advance * 15.0;
+        p.handle_message(CompositorMessage::Input {
+            surface: SurfaceId(42),
+            event: SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: true,
+                x: x0,
+                y: screen_y,
+                mods: Modifiers::default(),
+            },
+        });
+        p.handle_message(CompositorMessage::Input {
+            surface: SurfaceId(42),
+            event: SurfaceInput::PointerMotion {
+                x: x1,
+                y: screen_y,
+                mods: Modifiers::default(),
+            },
+        });
+        p.handle_message(CompositorMessage::Input {
+            surface: SurfaceId(42),
+            event: SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: false,
+                x: x1,
+                y: screen_y,
+                mods: Modifiers::default(),
+            },
+        });
+        let selected = p
+            .copy_active_selection()
+            .expect("active timeline selection");
+        assert!(
+            selected.starts_with("Fix the"),
+            "unexpected selection: {selected:?}"
+        );
+        assert_eq!(
+            p.take_host_commands(),
+            vec![AgentChatCommand::CopyPrimary(selected)]
+        );
+
+        // Escape clears timeline selection.
+        send_key(&mut p, "Escape", None, Modifiers::default());
+        assert!(p.copy_active_selection().is_none());
+
+        // 3. Unread counter + Jump to latest pill when scrolled up and new message arrives.
+        p.test_min_content_height = 2400.0;
+        p.dirty = true;
+        let _ = p.poll(0.0);
+        p.scroll.scroll_to_top();
+        p.dirty = true;
+        let _ = p.poll(0.0);
+
+        if let FoldSource::Test { fold, .. } = &mut p.source {
+            fold.entries.push(FoldEntry {
+                id: 99,
+                timestamp: "10:00:59".to_owned(),
+                at: 999,
+                seq: 0,
+                abandoned: false,
+                kind: FoldEntryKind::AssistantText {
+                    text: "Fresh reply while scrolled up".to_owned(),
+                },
+            });
+            fold.generation += 1;
+        }
+        let _ = p.poll(0.0);
+        assert_eq!(p.unread_below, 1);
+        let jump_rect = p
+            .ui_draw_list()
+            .unwrap()
+            .hit_boxes
+            .iter()
+            .find(|hb| hb.id == CHAT_JUMP_LATEST_HIT_ID)
+            .expect("jump-to-latest pill visible")
+            .rect;
+        click_at(
+            &mut p,
+            jump_rect[0] + jump_rect[2] * 0.5,
+            jump_rect[1] + jump_rect[3] * 0.5,
+        );
+        assert_eq!(p.unread_below, 0);
+        assert!(p.scroll.is_at_bottom());
     }
 
     #[test]

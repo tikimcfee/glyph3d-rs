@@ -1,13 +1,18 @@
-//! Vertical chrome partitioning and timeline block measurement for the native Agent Chat view.
+//! Vertical chrome partitioning, multiline composer layout, and timeline block measurement for
+//! the native Agent Chat view.
 
-use super::{AgentChatModel, ChatBlock, ChatBlockKind, ChatToolItem};
+use super::{
+    AgentChatModel, ChatBlock, ChatBlockKind, ChatComposerGeom, ChatPromptRole, ChatSelectableLine,
+    ChatToolItem,
+};
 use crate::display_width::{display_width, grapheme_clusters};
 use crate::layout::clean_non_neg;
 use crate::markdown::{
-    autolinks_char_spans, clean_inline_markdown, parse_rich_inline, wrap_chars, wrap_rich_text,
-    MarkdownBlock, MarkdownBlockScanner, MarkdownListMarker, StyledLine,
+    clean_inline_markdown, parse_rich_inline, wrap_chars, wrap_rich_text, MarkdownBlock,
+    MarkdownBlockScanner, MarkdownListMarker, StyledLine,
 };
 use crate::scroll::SCROLLBAR_GUTTER_PX;
+use crate::text_input::char_to_byte_idx;
 use crate::theme::ThemeTokens;
 
 pub(super) const HEADER_H: f32 = 34.0;
@@ -16,6 +21,12 @@ pub(super) const SEARCH_H: f32 = 32.0;
 pub(super) const WAITING_H: f32 = 28.0;
 pub(super) const COMPOSER_BASE_H: f32 = 46.0;
 pub(super) const COMPOSER_ERROR_H: f32 = 16.0;
+pub(super) const COMPOSER_MIN_LINES: usize = 1;
+pub(super) const COMPOSER_MAX_AUTO_LINES: usize = 6;
+pub(super) const COMPOSER_GRIP_H: f32 = 6.0;
+pub(super) const COMPOSER_TOP_PAD: f32 = 8.0;
+pub(super) const COMPOSER_BOT_PAD: f32 = 7.0;
+pub(super) const COMPOSER_INNER_PAD_Y: f32 = 6.0;
 
 pub(super) const LIST_PAD_TOP: f32 = 10.0;
 pub(super) const LIST_PAD_BOTTOM: f32 = 12.0;
@@ -33,9 +44,76 @@ pub(super) const TOOL_ROW_H: f32 = 24.0;
 pub(super) const TOOL_ROW_GAP: f32 = 3.0;
 pub(super) const NOTICE_H: f32 = 22.0;
 
+pub(super) const REVEAL_MIN_VISIBLE: f32 = 0.001;
+pub(super) const REVEAL_FULL_EPS: f32 = 0.999;
+
 const MAX_CODE_BLOCK_LINES: usize = 120;
 const MAX_TOOL_OUTPUT_LINES: usize = 24;
 const MAX_THINKING_LINES: usize = 80;
+
+/// Sanitize a collapsible body `reveal` factor to `0.0..=1.0` (non-finite becomes `0.0`).
+#[inline]
+pub(super) fn sanitize_reveal(reveal: f32) -> f32 {
+    if reveal.is_finite() {
+        reveal.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Shared animated body height calculation used identically by `layout.rs` and `paint.rs`.
+#[inline]
+pub(super) fn reveal_height(full_h: f32, reveal: f32) -> f32 {
+    let r = sanitize_reveal(reveal);
+    if r <= REVEAL_MIN_VISIBLE || !full_h.is_finite() || full_h <= 0.0 {
+        0.0
+    } else if r >= REVEAL_FULL_EPS {
+        full_h
+    } else {
+        full_h * r
+    }
+}
+
+/// Whether `reveal` is mid-transition and requires drawer clipping + alpha fade.
+#[inline]
+pub(super) fn is_mid_reveal(reveal: f32) -> bool {
+    let r = sanitize_reveal(reveal);
+    r > REVEAL_MIN_VISIBLE && r < REVEAL_FULL_EPS
+}
+
+/// Short status badge text for a tool call status.
+#[inline]
+pub(super) const fn tool_status_label(status: super::ChatToolStatus) -> &'static str {
+    match status {
+        super::ChatToolStatus::Running => "RUN",
+        super::ChatToolStatus::Ok => "OK",
+        super::ChatToolStatus::Error => "ERR",
+        super::ChatToolStatus::Abandoned => "SKIP",
+    }
+}
+
+/// Width of a `Copy` / `Copied ✓` chip at `tiny_px` so text never clips to ellipsis.
+#[inline]
+pub(super) fn copy_chip_width(is_copied: bool, typo: ChatTypo, theme: &ThemeTokens) -> f32 {
+    let label = if is_copied { "Copied ✓" } else { "Copy" };
+    (theme.text_width(label, typo.tiny_px) + 12.0).clamp(34.0, 96.0)
+}
+
+/// Send button label adapting cleanly to shortcut mode and composer width.
+#[inline]
+pub(super) fn composer_send_label(width: f32, enter_to_send: bool) -> &'static str {
+    if width < 220.0 {
+        "→"
+    } else if width < 300.0 {
+        "Send"
+    } else if enter_to_send {
+        "Send ↵"
+    } else if cfg!(target_os = "macos") {
+        "Send ⌘↵"
+    } else {
+        "Send ⌃↵"
+    }
+}
 
 /// Derived font sizes and line heights for one Agent Chat frame.
 #[derive(Clone, Copy, Debug)]
@@ -93,6 +171,65 @@ impl ChatTypo {
     }
 }
 
+/// One visual line produced by soft-wrapping the editable multiline composer text while preserving
+/// exact Unicode scalar index ranges (`char_start..char_end`, excluding `\n`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ComposerWrappedLine {
+    pub text: String,
+    pub char_start: usize,
+    pub char_end: usize,
+}
+
+/// Soft word-wrap editable multiline text into lines of at most `max_cols` display columns,
+/// delegating to [`crate::multiline_input::wrap_editor_text`] so painted lines, caret, selection,
+/// and click hit-testing always share one exact line-break layout.
+pub(super) fn wrap_composer_lines(text: &str, max_cols: usize) -> Vec<ComposerWrappedLine> {
+    crate::multiline_input::wrap_editor_text(text, max_cols)
+        .into_iter()
+        .map(|line| ComposerWrappedLine {
+            text: line.slice(text).to_owned(),
+            char_start: line.start_char,
+            char_end: line.end_char,
+        })
+        .collect()
+}
+
+/// Map a scalar cursor index into `(visual_line_idx, display_col)` inside `lines`.
+pub(super) fn composer_cursor_visual_pos(
+    lines: &[ComposerWrappedLine],
+    cursor_chars: usize,
+) -> (usize, usize) {
+    if lines.is_empty() {
+        return (0, 0);
+    }
+    let mut best_idx = lines.len() - 1;
+    for (i, line) in lines.iter().enumerate() {
+        if cursor_chars < line.char_start {
+            break;
+        }
+        best_idx = i;
+        if cursor_chars < line.char_end {
+            break;
+        }
+    }
+    let line = &lines[best_idx];
+    let rel_chars = cursor_chars
+        .saturating_sub(line.char_start)
+        .min(line.char_end.saturating_sub(line.char_start));
+    let byte_idx = char_to_byte_idx(&line.text, rel_chars);
+    (best_idx, display_width(&line.text[..byte_idx]))
+}
+
+/// Pre-computed multiline composer layout and wrapped visual lines.
+pub(super) struct ChatComposerLayout {
+    pub geom: ChatComposerGeom,
+    pub wrapped: Vec<ComposerWrappedLine>,
+    pub send_rect: [f32; 4],
+    pub send_label: &'static str,
+    pub resize_rect: Option<[f32; 4]>,
+    pub err_rect: Option<[f32; 4]>,
+}
+
 /// Outer chrome region bounds for the Agent Chat view.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ChatChromeGeom {
@@ -109,18 +246,90 @@ pub(super) struct ChatChromeGeom {
     pub has_scrollbar_gutter: bool,
 }
 
+/// Shared budget check for a chrome strip: returns the rect (or `None`) and the advanced `top_y`.
+#[inline]
+fn push_chrome_strip(
+    w: f32,
+    top_y: f32,
+    composer_y: f32,
+    min_list_h: f32,
+    height: f32,
+    condition: bool,
+) -> (Option<[f32; 4]>, f32) {
+    if condition && composer_y - top_y >= height + min_list_h {
+        (Some([0.0, top_y, w, height]), top_y + height)
+    } else {
+        (None, top_y)
+    }
+}
+
 impl ChatChromeGeom {
-    pub(super) fn compute(model: &AgentChatModel<'_>, width: f32, height: f32) -> Self {
+    pub(super) fn compute(
+        model: &AgentChatModel<'_>,
+        width: f32,
+        height: f32,
+        typo: ChatTypo,
+        theme: &ThemeTokens,
+    ) -> (Self, ChatComposerLayout) {
         let w = clean_non_neg(width);
         let h = clean_non_neg(height);
 
+        let pad_x = 10.0_f32.min(w * 0.06);
+        let gap = 6.0;
+        let send_label = composer_send_label(w, model.composer_enter_to_send);
+        let send_w = if w >= 300.0 {
+            (theme.text_width(send_label, typo.small_px) + 18.0).clamp(56.0, 112.0)
+        } else if w >= 220.0 {
+            (theme.text_width(send_label, typo.small_px) + 18.0).clamp(48.0, 68.0)
+        } else {
+            28.0_f32.min(w * 0.3)
+        };
+        let input_w = (w - pad_x * 2.0 - send_w - gap).max(0.0);
+        let text_pad_left = 9.0_f32.min(input_w * 0.2);
+        let text_pad_right = if input_w >= 80.0 {
+            11.0
+        } else {
+            6.0_f32.min(input_w * 0.2)
+        };
+        let text_w = (input_w - text_pad_left - text_pad_right).max(0.0);
+        let composer_font_px = typo.small_px;
+        let composer_line_h = typo.small_line_h;
+        let char_advance = typo.advance(composer_font_px);
+        let max_cols = typo.cols_in(text_w, composer_font_px).max(1);
+
+        let wrapped = wrap_composer_lines(model.composer_text, max_cols);
+        let wrapped_count = wrapped.len().max(1);
+        let composer_content_h = wrapped_count as f32 * composer_line_h;
+
         let has_error = model.composer_error.is_some_and(|e| !e.trim().is_empty());
-        let want_composer_h = COMPOSER_BASE_H + if has_error { COMPOSER_ERROR_H } else { 0.0 };
-        let composer_h = if h >= want_composer_h + 24.0 {
-            want_composer_h
+        let err_extra = if has_error { COMPOSER_ERROR_H } else { 0.0 };
+
+        let max_composer_cap = (h * 0.55).max(COMPOSER_BASE_H);
+        let want_composer_h = match model
+            .composer_height_override
+            .filter(|ov| ov.is_finite() && *ov > 0.0)
+        {
+            Some(ov) => ov.clamp(COMPOSER_BASE_H, max_composer_cap),
+            None => {
+                let auto_lines = wrapped_count.clamp(COMPOSER_MIN_LINES, COMPOSER_MAX_AUTO_LINES);
+                let auto_h = (COMPOSER_TOP_PAD
+                    + COMPOSER_BOT_PAD
+                    + COMPOSER_INNER_PAD_Y * 2.0
+                    + auto_lines as f32 * composer_line_h)
+                    .max(COMPOSER_BASE_H)
+                    + err_extra;
+                auto_h.min(max_composer_cap)
+            }
+        };
+
+        let composer_h = if h >= 120.0 {
+            // Guarantee list retains at least 48px whenever total height >= 120px.
+            want_composer_h.min((h - 48.0).max(0.0))
+        } else if h >= COMPOSER_BASE_H + 24.0 {
+            want_composer_h.min(h - 24.0)
         } else if h >= 32.0 {
             let min_h = 24.0_f32.min(want_composer_h);
-            (h * 0.45).clamp(min_h, want_composer_h)
+            (h * 0.45).clamp(min_h, want_composer_h).min(h)
         } else {
             0.0
         };
@@ -128,13 +337,13 @@ impl ChatChromeGeom {
         let composer_rect = [0.0, composer_y, w, composer_h];
 
         let mut top_y = 0.0_f32;
-        let min_list_h = 24.0_f32;
+        let min_list_h = if h >= 120.0 { 48.0_f32 } else { 24.0_f32 };
 
         let header_rect = if composer_y - top_y >= HEADER_H + min_list_h {
             let r = [0.0, top_y, w, HEADER_H];
             top_y += HEADER_H;
             Some(r)
-        } else if composer_y - top_y >= 24.0 && h >= 56.0 {
+        } else if h < 120.0 && composer_y - top_y >= 24.0 && h >= 56.0 {
             let hh = (composer_y - top_y).min(HEADER_H);
             let r = [0.0, top_y, w, hh];
             top_y += hh;
@@ -143,33 +352,29 @@ impl ChatChromeGeom {
             None
         };
 
-        let filter_rect =
-            if !model.filters.is_empty() && composer_y - top_y >= FILTER_H + min_list_h {
-                let r = [0.0, top_y, w, FILTER_H];
-                top_y += FILTER_H;
-                Some(r)
-            } else {
-                None
-            };
+        let (filter_rect, top_y) = push_chrome_strip(
+            w,
+            top_y,
+            composer_y,
+            min_list_h,
+            FILTER_H,
+            !model.filters.is_empty(),
+        );
 
-        let search_rect = if model.search_open && composer_y - top_y >= SEARCH_H + min_list_h {
-            let r = [0.0, top_y, w, SEARCH_H];
-            top_y += SEARCH_H;
-            Some(r)
-        } else {
-            None
-        };
+        let (search_rect, top_y) = push_chrome_strip(
+            w,
+            top_y,
+            composer_y,
+            min_list_h,
+            SEARCH_H,
+            model.search_open,
+        );
 
         let has_waiting = model
             .waiting_hint
             .is_some_and(|hint| !hint.trim().is_empty());
-        let waiting_rect = if has_waiting && composer_y - top_y >= WAITING_H + min_list_h {
-            let r = [0.0, top_y, w, WAITING_H];
-            top_y += WAITING_H;
-            Some(r)
-        } else {
-            None
-        };
+        let (waiting_rect, top_y) =
+            push_chrome_strip(w, top_y, composer_y, min_list_h, WAITING_H, has_waiting);
 
         let list_h = (composer_y - top_y).max(0.0);
         let list_rect = [0.0, top_y, w, list_h];
@@ -184,7 +389,78 @@ impl ChatChromeGeom {
         let card_x = pad_left;
         let card_w = (w - pad_left - pad_right).max(0.0);
 
-        Self {
+        // Compute exact composer sub-rects strictly inside `composer_rect`.
+        let err_h = if has_error && composer_h >= 46.0 {
+            15.0
+        } else {
+            0.0
+        };
+        let top_pad = if composer_h >= 36.0 {
+            COMPOSER_TOP_PAD
+        } else {
+            ((composer_h - err_h).max(0.0) * 0.14).min(COMPOSER_TOP_PAD)
+        };
+        let bot_pad = if composer_h >= 36.0 {
+            COMPOSER_BOT_PAD
+        } else {
+            ((composer_h - err_h).max(0.0) * 0.14).min(COMPOSER_BOT_PAD)
+        };
+        let row_y = composer_y + top_pad;
+        let row_h = (composer_h - err_h - top_pad - bot_pad).max(0.0);
+        let input_rect = [pad_x, row_y, input_w, row_h];
+        let inner_pad_y = COMPOSER_INNER_PAD_Y.min((row_h - composer_line_h).max(0.0) * 0.5);
+        let text_h = (row_h - inner_pad_y * 2.0).max(0.0);
+        let text_rect = [
+            input_rect[0] + text_pad_left,
+            input_rect[1] + inner_pad_y,
+            text_w,
+            text_h,
+        ];
+
+        let send_h = row_h.min(31.0);
+        let send_x = (w - pad_x - send_w).max(pad_x);
+        let send_y = row_y + (row_h - send_h).max(0.0);
+        let send_rect = if send_w >= 14.0 && send_h >= 12.0 && send_x >= pad_x {
+            [send_x, send_y, send_w, send_h]
+        } else {
+            [0.0; 4]
+        };
+
+        let resize_rect = if top_pad >= COMPOSER_GRIP_H && w >= 32.0 && composer_h >= 36.0 {
+            Some([0.0, composer_y, w, COMPOSER_GRIP_H])
+        } else {
+            None
+        };
+        let err_rect = if err_h > 0.0 && w > pad_x * 2.0 + 4.0 {
+            Some([
+                pad_x,
+                row_y + row_h + 2.0,
+                (w - pad_x * 2.0).max(0.0),
+                err_h,
+            ])
+        } else {
+            None
+        };
+
+        let composer_layout = ChatComposerLayout {
+            geom: ChatComposerGeom {
+                input_rect,
+                text_rect,
+                max_cols,
+                line_h: composer_line_h,
+                font_px: composer_font_px,
+                char_advance,
+                content_height: composer_content_h,
+                viewport_height: text_h,
+            },
+            wrapped,
+            send_rect,
+            send_label,
+            resize_rect,
+            err_rect,
+        };
+
+        let chrome = Self {
             width: w,
             height: h,
             header_rect,
@@ -196,12 +472,14 @@ impl ChatChromeGeom {
             card_x,
             card_w,
             has_scrollbar_gutter,
-        }
+        };
+        (chrome, composer_layout)
     }
 }
 
-/// One pre-measured visual element inside an Assistant Markdown card.
-pub(super) enum AssistantItem {
+/// One pre-measured visual element inside a Markdown message card (Assistant, Human, Peer, or
+/// expanded Task/System body).
+pub(super) enum MarkdownItem {
     Heading {
         level: u8,
         lines: Vec<StyledLine>,
@@ -211,21 +489,30 @@ pub(super) enum AssistantItem {
     },
     Paragraph {
         lines: Vec<StyledLine>,
+        font_px: f32,
+        line_h: f32,
         height: f32,
     },
     CodeBlock {
+        fence_idx: usize,
         lang: String,
+        raw_code: String,
         lines: Vec<String>,
+        header_h: f32,
         height: f32,
     },
     ListItem {
         marker: String,
         indent: u8,
         lines: Vec<StyledLine>,
+        font_px: f32,
+        line_h: f32,
         height: f32,
     },
     Quote {
         lines: Vec<StyledLine>,
+        font_px: f32,
+        line_h: f32,
         height: f32,
     },
     Table {
@@ -241,7 +528,7 @@ pub(super) enum AssistantItem {
     },
 }
 
-impl AssistantItem {
+impl MarkdownItem {
     pub(super) fn height(&self) -> f32 {
         match self {
             Self::Heading { height, .. }
@@ -254,30 +541,60 @@ impl AssistantItem {
             | Self::Blank { height } => *height,
         }
     }
+
+    pub(super) fn selectable_line_count(&self) -> usize {
+        match self {
+            Self::Heading { lines, .. }
+            | Self::Paragraph { lines, .. }
+            | Self::ListItem { lines, .. }
+            | Self::Quote { lines, .. } => lines.len(),
+            Self::CodeBlock { lines, .. } => lines.len(),
+            Self::Table { rows, .. } => 1 + rows.len(),
+            Self::Rule { .. } | Self::Blank { .. } => 0,
+        }
+    }
 }
 
-/// Pre-measured expanded tool call item inside a [`ChatBlockKind::ToolGroup`].
+/// Pre-measured tool call item inside a [`ChatBlockKind::ToolGroup`].
 pub(super) struct MeasuredToolRow {
     pub item_idx: usize,
     pub output_lines: Vec<String>,
     pub row_h: f32,
-    pub output_h: f32,
+    pub full_detail_h: f32,
+    pub anim_detail_h: f32,
+    pub item_reveal: f32,
+    pub display_target: String,
+    pub display_detail: Option<String>,
+    pub row_selectable_text: String,
+    pub row_text_avail_w: f32,
 }
 
 /// Pre-measured variant payload for one timeline card.
 pub(super) enum MeasuredBlockContent {
     User {
-        lines: Vec<StyledLine>,
+        items: Vec<MarkdownItem>,
+    },
+    CollapsibleUser {
+        summary: String,
+        items: Vec<MarkdownItem>,
+        full_body_h: f32,
+        anim_body_h: f32,
+        reveal: f32,
     },
     Assistant {
-        items: Vec<AssistantItem>,
+        items: Vec<MarkdownItem>,
     },
     Thinking {
         line_count: usize,
         lines: Vec<String>,
+        full_body_h: f32,
+        anim_body_h: f32,
+        reveal: f32,
     },
     ToolGroup {
         rows: Vec<MeasuredToolRow>,
+        anim_body_h: f32,
+        reveal: f32,
     },
     Notice {
         label: String,
@@ -289,13 +606,16 @@ pub(super) struct MeasuredBlock {
     pub block_idx: usize,
     pub y0: f32,
     pub y1: f32,
+    pub first_sel_idx: usize,
     pub content: MeasuredBlockContent,
 }
 
-/// Complete measured timeline ready for viewport-culled painting.
+/// Complete measured timeline ready for viewport-culled painting and host hit/selection queries.
 pub(super) struct MeasuredTimeline {
     pub load_older_span: Option<(f32, f32)>,
     pub blocks: Vec<MeasuredBlock>,
+    pub block_tops: Vec<(u64, f32)>,
+    pub selectable_lines: Vec<ChatSelectableLine>,
     pub content_height: f32,
 }
 
@@ -348,39 +668,57 @@ fn wrap_capped_literal_lines(
     out
 }
 
-fn measure_assistant_markdown(text: &str, inner_w: f32, typo: ChatTypo) -> Vec<AssistantItem> {
+fn measure_markdown_items(
+    text: &str,
+    inner_w: f32,
+    typo: ChatTypo,
+    compact: bool,
+) -> Vec<MarkdownItem> {
     let mut scanner = MarkdownBlockScanner::new();
     scanner.push_str(text);
     let events = scanner.finish();
-    let body_cols = typo.cols_in(inner_w, typo.body_px).max(1);
+
+    let base_px = if compact { typo.small_px } else { typo.body_px };
+    let base_lh = if compact {
+        typo.small_line_h
+    } else {
+        typo.line_h
+    };
+    let body_cols = typo.cols_in(inner_w, base_px).max(1);
     let code_inner_w = (inner_w - CODE_PAD_X * 2.0 - 4.0).max(8.0);
     let code_cols = typo.cols_in(code_inner_w, typo.code_px).max(1);
+    let code_header_h = (typo.tiny_px + 6.0).max(18.0);
     let quote_inner_w = (inner_w - 14.0).max(8.0);
-    let quote_cols = typo.cols_in(quote_inner_w, typo.body_px).max(1);
+    let quote_cols = typo.cols_in(quote_inner_w, base_px).max(1);
 
     let mut items = Vec::with_capacity(events.len());
+    let mut next_fence_idx = 0usize;
     for ev in events {
         match ev.block {
             MarkdownBlock::Blank => {
-                if !items.is_empty() && !matches!(items.last(), Some(AssistantItem::Blank { .. })) {
-                    items.push(AssistantItem::Blank {
-                        height: (typo.line_h * 0.42).round().max(4.0),
+                if !items.is_empty() && !matches!(items.last(), Some(MarkdownItem::Blank { .. })) {
+                    items.push(MarkdownItem::Blank {
+                        height: (base_lh * 0.42).round().max(4.0),
                     });
                 }
             }
             MarkdownBlock::Heading { level, text } => {
-                let font_px = match level {
-                    1 => typo.h1_px,
-                    2 => typo.h2_px,
-                    _ => typo.h3_px,
+                let font_px = if compact {
+                    (typo.small_px + 1.0).min(typo.body_px)
+                } else {
+                    match level {
+                        1 => typo.h1_px,
+                        2 => typo.h2_px,
+                        _ => typo.h3_px,
+                    }
                 };
                 let line_h = (font_px * 1.38).round().max(font_px + 4.0);
                 let cols = typo.cols_in(inner_w, font_px).max(1);
                 let (plain, styles, links) = parse_rich_inline(&text);
                 let lines = wrap_rich_text(&plain, &styles, &links, cols);
-                let extra = if level <= 2 { 5.0 } else { 2.0 };
+                let extra = if level <= 2 && !compact { 5.0 } else { 2.0 };
                 let height = lines.len().max(1) as f32 * line_h + extra;
-                items.push(AssistantItem::Heading {
+                items.push(MarkdownItem::Heading {
                     level,
                     lines,
                     font_px,
@@ -391,25 +729,33 @@ fn measure_assistant_markdown(text: &str, inner_w: f32, typo: ChatTypo) -> Vec<A
             MarkdownBlock::ParagraphLine(s) => {
                 let (plain, styles, links) = parse_rich_inline(&s);
                 let lines = wrap_rich_text(&plain, &styles, &links, body_cols);
-                let height = lines.len().max(1) as f32 * typo.line_h;
-                items.push(AssistantItem::Paragraph { lines, height });
+                let height = lines.len().max(1) as f32 * base_lh;
+                items.push(MarkdownItem::Paragraph {
+                    lines,
+                    font_px: base_px,
+                    line_h: base_lh,
+                    height,
+                });
             }
             MarkdownBlock::CodeBlock { lang, lines } => {
+                let fence_idx = next_fence_idx;
+                next_fence_idx += 1;
+                let raw_code = lines.join("\n");
                 let mut wrapped =
                     wrap_capped_literal_lines(lines.iter(), code_cols, MAX_CODE_BLOCK_LINES);
                 if wrapped.is_empty() {
                     wrapped.push(String::new());
                 }
-                let lang_h = if lang.is_empty() {
-                    0.0
-                } else {
-                    typo.tiny_px + 4.0
-                };
-                let height =
-                    CODE_PAD_Y * 2.0 + lang_h + wrapped.len() as f32 * typo.code_line_h + 4.0;
-                items.push(AssistantItem::CodeBlock {
+                let height = code_header_h
+                    + CODE_PAD_Y * 2.0
+                    + wrapped.len() as f32 * typo.code_line_h
+                    + 4.0;
+                items.push(MarkdownItem::CodeBlock {
+                    fence_idx,
                     lang,
+                    raw_code,
                     lines: wrapped,
+                    header_h: code_header_h,
                     height,
                 });
             }
@@ -425,18 +771,19 @@ fn measure_assistant_markdown(text: &str, inner_w: f32, typo: ChatTypo) -> Vec<A
                     MarkdownListMarker::Ordered(n) => n,
                 };
                 let indent_px = f32::from(indent) * 12.0;
-                let marker_w = (display_width(&marker_str) as f32 * typo.advance(typo.body_px)
-                    + 8.0)
+                let marker_w = (display_width(&marker_str) as f32 * typo.advance(base_px) + 8.0)
                     .clamp(16.0, 44.0);
                 let text_w = (inner_w - indent_px - marker_w).max(8.0);
-                let cols = typo.cols_in(text_w, typo.body_px).max(1);
+                let cols = typo.cols_in(text_w, base_px).max(1);
                 let (plain, styles, links) = parse_rich_inline(&text);
                 let lines = wrap_rich_text(&plain, &styles, &links, cols);
-                let height = lines.len().max(1) as f32 * typo.line_h;
-                items.push(AssistantItem::ListItem {
+                let height = lines.len().max(1) as f32 * base_lh;
+                items.push(MarkdownItem::ListItem {
                     marker: marker_str,
                     indent,
                     lines,
+                    font_px: base_px,
+                    line_h: base_lh,
                     height,
                 });
             }
@@ -453,9 +800,11 @@ fn measure_assistant_markdown(text: &str, inner_w: f32, typo: ChatTypo) -> Vec<A
                         links: Vec::new(),
                     });
                 }
-                let height = wrapped.len() as f32 * typo.line_h + 6.0;
-                items.push(AssistantItem::Quote {
+                let height = wrapped.len() as f32 * base_lh + 6.0;
+                items.push(MarkdownItem::Quote {
                     lines: wrapped,
+                    font_px: base_px,
+                    line_h: base_lh,
                     height,
                 });
             }
@@ -471,28 +820,30 @@ fn measure_assistant_markdown(text: &str, inner_w: f32, typo: ChatTypo) -> Vec<A
                 let body_rows: Vec<String> = rows.iter().map(|r| fmt_row(r)).collect();
                 let row_h = typo.code_line_h + 2.0;
                 let height = (1 + body_rows.len()) as f32 * row_h + 6.0;
-                items.push(AssistantItem::Table {
+                items.push(MarkdownItem::Table {
                     header,
                     rows: body_rows,
                     height,
                 });
             }
             MarkdownBlock::Rule => {
-                items.push(AssistantItem::Rule { height: 10.0 });
+                items.push(MarkdownItem::Rule { height: 10.0 });
             }
         }
     }
-    while matches!(items.last(), Some(AssistantItem::Blank { .. })) {
+    while matches!(items.last(), Some(MarkdownItem::Blank { .. })) {
         items.pop();
     }
     if items.is_empty() {
-        items.push(AssistantItem::Paragraph {
+        items.push(MarkdownItem::Paragraph {
             lines: vec![StyledLine {
                 text: String::new(),
                 styles: Vec::new(),
                 links: Vec::new(),
             }],
-            height: typo.line_h,
+            font_px: base_px,
+            line_h: base_lh,
+            height: base_lh,
         });
     }
     items
@@ -501,70 +852,166 @@ fn measure_assistant_markdown(text: &str, inner_w: f32, typo: ChatTypo) -> Vec<A
 fn measure_tool_row(
     item_idx: usize,
     item: &ChatToolItem,
-    inner_w: f32,
+    row_w: f32,
     typo: ChatTypo,
+    theme: &ThemeTokens,
+    is_copied: bool,
 ) -> MeasuredToolRow {
+    let item_reveal = sanitize_reveal(item.reveal);
     let mut output_lines = Vec::new();
-    let mut output_h = 0.0;
-    if item.expanded {
-        if let Some(out) = item.output.as_deref() {
-            if !out.is_empty() {
-                let code_w = (inner_w - CODE_PAD_X * 2.0 - 8.0).max(8.0);
-                let cols = typo.cols_in(code_w, typo.code_px).max(1);
-                output_lines = wrap_capped_literal_lines(out.lines(), cols, MAX_TOOL_OUTPUT_LINES);
-                if !output_lines.is_empty() {
-                    output_h =
-                        CODE_PAD_Y * 2.0 + output_lines.len() as f32 * typo.code_line_h + 4.0;
-                }
+    let mut full_detail_h = 0.0;
+    if item_reveal > REVEAL_MIN_VISIBLE {
+        let detail_src = item
+            .output
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let d = item.detail.trim();
+                (!d.is_empty()).then_some(d)
+            });
+        if let Some(src) = detail_src {
+            let code_w = (row_w - CODE_PAD_X * 2.0 - 8.0).max(8.0);
+            let cols = typo.cols_in(code_w, typo.code_px).max(1);
+            output_lines = wrap_capped_literal_lines(src.lines(), cols, MAX_TOOL_OUTPUT_LINES);
+            if !output_lines.is_empty() {
+                full_detail_h =
+                    CODE_PAD_Y * 2.0 + output_lines.len() as f32 * typo.code_line_h + 4.0;
             }
         }
     }
+    let anim_detail_h = reveal_height(full_detail_h, item_reveal);
+
+    // Compute exact row target/detail layout so painter and selectable_lines agree 100%.
+    let st_label = tool_status_label(item.status);
+    let st_w = (theme.text_width(st_label, typo.tiny_px) + 10.0).clamp(26.0, 44.0);
+    let mut text_right = row_w - 6.0;
+    if text_right - st_w >= 17.0 + 16.0 {
+        text_right -= st_w + 6.0;
+    }
+    if item.expanded {
+        let chip_w = copy_chip_width(is_copied, typo, theme);
+        if text_right - 17.0 >= chip_w + 48.0 {
+            text_right -= chip_w + 6.0;
+        }
+    }
+    let avail = (text_right - 17.0).max(0.0);
+    let target_str = if item.target.trim().is_empty() {
+        item.name.trim()
+    } else {
+        item.target.trim()
+    };
+    let detail_str = item.detail.trim();
+    let (display_target, display_detail, row_selectable_text) =
+        if !detail_str.is_empty() && avail >= 120.0 {
+            let target_lim = (avail * 0.62).max(8.0);
+            let fitted_target = theme
+                .fit(target_str, target_lim, typo.small_px)
+                .into_owned();
+            let used_w = (display_width(&fitted_target) + 2) as f32 * typo.advance(typo.small_px);
+            let detail_avail = (avail - used_w).max(0.0);
+            if detail_avail > 10.0 {
+                let fitted_detail = theme
+                    .fit(detail_str, detail_avail, typo.small_px)
+                    .into_owned();
+                let combined = format!("{fitted_target}  {fitted_detail}");
+                (fitted_target, Some(fitted_detail), combined)
+            } else {
+                let full_target = theme.fit(target_str, avail, typo.small_px).into_owned();
+                (full_target.clone(), None, full_target)
+            }
+        } else {
+            let full_target = if avail > 0.0 {
+                theme.fit(target_str, avail, typo.small_px).into_owned()
+            } else {
+                target_str.to_owned()
+            };
+            (full_target.clone(), None, full_target)
+        };
+
     MeasuredToolRow {
         item_idx,
         output_lines,
         row_h: TOOL_ROW_H,
-        output_h,
+        full_detail_h,
+        anim_detail_h,
+        item_reveal,
+        display_target,
+        display_detail,
+        row_selectable_text,
+        row_text_avail_w: avail,
     }
 }
 
-fn measure_block(block: &ChatBlock, card_w: f32, typo: ChatTypo) -> (f32, MeasuredBlockContent) {
+fn measure_block(
+    block: &ChatBlock,
+    card_w: f32,
+    typo: ChatTypo,
+    theme: &ThemeTokens,
+    copied_hit: Option<&str>,
+) -> (f32, MeasuredBlockContent) {
     let inner_w = (card_w - CARD_PAD_X * 2.0).max(8.0);
     match &block.kind {
-        ChatBlockKind::User { text, .. } => {
-            let user_inner_w = (inner_w - 6.0).max(8.0);
-            let cols = typo.cols_in(user_inner_w, typo.body_px).max(1);
-            let mut lines = Vec::new();
-            for raw_line in text.split('\n') {
-                if raw_line.is_empty() {
-                    lines.push(StyledLine {
-                        text: String::new(),
-                        styles: Vec::new(),
-                        links: Vec::new(),
-                    });
+        ChatBlockKind::User {
+            text, role, reveal, ..
+        } => match role {
+            ChatPromptRole::Human | ChatPromptRole::Peer { .. } => {
+                let user_inner_w = (card_w - CARD_PAD_X * 2.0 - 5.0).max(8.0);
+                let items = measure_markdown_items(text, user_inner_w, typo, false);
+                let body_h: f32 = items.iter().map(MarkdownItem::height).sum();
+                let h = CARD_PAD_Y * 2.0 + META_ROW_H + META_GAP + body_h;
+                (h, MeasuredBlockContent::User { items })
+            }
+            ChatPromptRole::TaskNotification { summary } | ChatPromptRole::System { summary } => {
+                let r = sanitize_reveal(*reveal);
+                let preview = if summary.trim().is_empty() {
+                    text.lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("")
+                        .to_owned()
                 } else {
-                    let links = autolinks_char_spans(raw_line);
-                    lines.extend(wrap_rich_text(raw_line, &[], &links, cols));
+                    summary.trim().to_owned()
+                };
+                if r > REVEAL_MIN_VISIBLE && !text.trim().is_empty() {
+                    let body_w = (card_w - CARD_PAD_X * 2.0 - 10.0).max(8.0);
+                    let items = measure_markdown_items(text, body_w, typo, true);
+                    let items_h: f32 = items.iter().map(MarkdownItem::height).sum();
+                    let full_body_h = 4.0 + items_h + 6.0;
+                    let anim_body_h = reveal_height(full_body_h, r);
+                    (
+                        TOOL_HEADER_H + anim_body_h,
+                        MeasuredBlockContent::CollapsibleUser {
+                            summary: preview,
+                            items,
+                            full_body_h,
+                            anim_body_h,
+                            reveal: r,
+                        },
+                    )
+                } else {
+                    (
+                        TOOL_HEADER_H,
+                        MeasuredBlockContent::CollapsibleUser {
+                            summary: preview,
+                            items: Vec::new(),
+                            full_body_h: 0.0,
+                            anim_body_h: 0.0,
+                            reveal: r,
+                        },
+                    )
                 }
             }
-            if lines.is_empty() {
-                lines.push(StyledLine {
-                    text: String::new(),
-                    styles: Vec::new(),
-                    links: Vec::new(),
-                });
-            }
-            let h = CARD_PAD_Y * 2.0 + META_ROW_H + META_GAP + lines.len() as f32 * typo.line_h;
-            (h, MeasuredBlockContent::User { lines })
-        }
+        },
         ChatBlockKind::Assistant { text } => {
-            let items = measure_assistant_markdown(text, inner_w, typo);
-            let body_h: f32 = items.iter().map(AssistantItem::height).sum();
+            let items = measure_markdown_items(text, inner_w, typo, false);
+            let body_h: f32 = items.iter().map(MarkdownItem::height).sum();
             let h = CARD_PAD_Y * 2.0 + META_ROW_H + META_GAP + body_h;
             (h, MeasuredBlockContent::Assistant { items })
         }
-        ChatBlockKind::Thinking { text, expanded } => {
+        ChatBlockKind::Thinking { text, reveal, .. } => {
             let line_count = text.lines().count();
-            if *expanded {
+            let r = sanitize_reveal(*reveal);
+            if r > REVEAL_MIN_VISIBLE {
                 let think_w = (inner_w - 10.0).max(8.0);
                 let cols = typo.cols_in(think_w, typo.small_px).max(1);
                 let mut wrapped = Vec::new();
@@ -586,17 +1033,20 @@ fn measure_block(block: &ChatBlock, card_w: f32, typo: ChatTypo) -> (f32, Measur
                 if omitted > 0 {
                     wrapped.push(format!("… (+{omitted} more lines)"));
                 }
-                let body_h = if wrapped.is_empty() {
+                let full_body_h = if wrapped.is_empty() {
                     0.0
                 } else {
                     4.0 + wrapped.len() as f32 * typo.small_line_h + 6.0
                 };
-                let h = TOOL_HEADER_H + body_h;
+                let anim_body_h = reveal_height(full_body_h, r);
                 (
-                    h,
+                    TOOL_HEADER_H + anim_body_h,
                     MeasuredBlockContent::Thinking {
                         line_count,
                         lines: wrapped,
+                        full_body_h,
+                        anim_body_h,
+                        reveal: r,
                     },
                 )
             } else {
@@ -605,34 +1055,48 @@ fn measure_block(block: &ChatBlock, card_w: f32, typo: ChatTypo) -> (f32, Measur
                     MeasuredBlockContent::Thinking {
                         line_count,
                         lines: Vec::new(),
+                        full_body_h: 0.0,
+                        anim_body_h: 0.0,
+                        reveal: r,
                     },
                 )
             }
         }
-        ChatBlockKind::ToolGroup {
-            calls, expanded, ..
-        } => {
-            if *expanded && !calls.is_empty() {
+        ChatBlockKind::ToolGroup { calls, reveal, .. } => {
+            let r = sanitize_reveal(*reveal);
+            if r > REVEAL_MIN_VISIBLE && !calls.is_empty() {
                 let row_inner_w = (card_w - CARD_PAD_X * 2.0).max(8.0);
                 let mut rows = Vec::with_capacity(calls.len());
                 let mut rows_h = 4.0_f32;
                 for (idx, call) in calls.iter().enumerate() {
-                    let mr = measure_tool_row(idx, call, row_inner_w, typo);
-                    rows_h += mr.row_h + mr.output_h;
+                    let call_copy_id =
+                        format!("{}{}:{idx}", super::CHAT_COPY_CALL_HIT_PREFIX, block.id);
+                    let is_copied = copied_hit == Some(call_copy_id.as_str());
+                    let mr = measure_tool_row(idx, call, row_inner_w, typo, theme, is_copied);
+                    rows_h += mr.row_h + mr.anim_detail_h;
                     if idx + 1 < calls.len() {
                         rows_h += TOOL_ROW_GAP;
                     }
                     rows.push(mr);
                 }
                 rows_h += 6.0;
+                let anim_body_h = reveal_height(rows_h, r);
                 (
-                    TOOL_HEADER_H + rows_h,
-                    MeasuredBlockContent::ToolGroup { rows },
+                    TOOL_HEADER_H + anim_body_h,
+                    MeasuredBlockContent::ToolGroup {
+                        rows,
+                        anim_body_h,
+                        reveal: r,
+                    },
                 )
             } else {
                 (
                     TOOL_HEADER_H,
-                    MeasuredBlockContent::ToolGroup { rows: Vec::new() },
+                    MeasuredBlockContent::ToolGroup {
+                        rows: Vec::new(),
+                        anim_body_h: 0.0,
+                        reveal: r,
+                    },
                 )
             }
         }
@@ -645,10 +1109,342 @@ fn measure_block(block: &ChatBlock, card_w: f32, typo: ChatTypo) -> (f32, Measur
     }
 }
 
+fn push_markdown_selectable_lines(
+    out: &mut Vec<ChatSelectableLine>,
+    block_id: u64,
+    line_idx: &mut usize,
+    origin: [f32; 2],
+    tw: f32,
+    items: &[MarkdownItem],
+    typo: ChatTypo,
+) {
+    let tx = origin[0];
+    let mut cy = origin[1];
+    for item in items {
+        let ih = item.height();
+        match item {
+            MarkdownItem::Blank { .. } | MarkdownItem::Rule { .. } => {}
+            MarkdownItem::Heading {
+                lines,
+                font_px,
+                line_h,
+                ..
+            } => {
+                let adv = typo.advance(*font_px);
+                let mut ly = cy;
+                for line in lines {
+                    out.push(ChatSelectableLine {
+                        block_id,
+                        line_idx: *line_idx,
+                        content_y: ly,
+                        x: tx,
+                        width: tw,
+                        height: *line_h,
+                        font_px: *font_px,
+                        char_advance: adv,
+                        text: line.text.clone(),
+                    });
+                    *line_idx += 1;
+                    ly += *line_h;
+                }
+            }
+            MarkdownItem::Paragraph {
+                lines,
+                font_px,
+                line_h,
+                ..
+            } => {
+                let adv = typo.advance(*font_px);
+                let mut ly = cy;
+                for line in lines {
+                    out.push(ChatSelectableLine {
+                        block_id,
+                        line_idx: *line_idx,
+                        content_y: ly,
+                        x: tx,
+                        width: tw,
+                        height: *line_h,
+                        font_px: *font_px,
+                        char_advance: adv,
+                        text: line.text.clone(),
+                    });
+                    *line_idx += 1;
+                    ly += *line_h;
+                }
+            }
+            MarkdownItem::CodeBlock {
+                lines, header_h, ..
+            } => {
+                let box_y = cy + 2.0;
+                let code_x = tx + CODE_PAD_X + 2.0;
+                let code_w = (tw - CODE_PAD_X * 2.0 - 2.0).max(0.0);
+                let adv = typo.advance(typo.code_px);
+                let mut ly = box_y + *header_h + CODE_PAD_Y;
+                for code_line in lines {
+                    out.push(ChatSelectableLine {
+                        block_id,
+                        line_idx: *line_idx,
+                        content_y: ly,
+                        x: code_x,
+                        width: code_w,
+                        height: typo.code_line_h,
+                        font_px: typo.code_px,
+                        char_advance: adv,
+                        text: code_line.clone(),
+                    });
+                    *line_idx += 1;
+                    ly += typo.code_line_h;
+                }
+            }
+            MarkdownItem::ListItem {
+                marker,
+                indent,
+                lines,
+                font_px,
+                line_h,
+                ..
+            } => {
+                let indent_px = f32::from(*indent) * 12.0;
+                let marker_w =
+                    (display_width(marker) as f32 * typo.advance(*font_px) + 8.0).clamp(16.0, 44.0);
+                let body_x = tx + indent_px + marker_w;
+                let body_w = (tx + tw - body_x).max(0.0);
+                let adv = typo.advance(*font_px);
+                let mut ly = cy;
+                for line in lines {
+                    out.push(ChatSelectableLine {
+                        block_id,
+                        line_idx: *line_idx,
+                        content_y: ly,
+                        x: body_x,
+                        width: body_w,
+                        height: *line_h,
+                        font_px: *font_px,
+                        char_advance: adv,
+                        text: line.text.clone(),
+                    });
+                    *line_idx += 1;
+                    ly += *line_h;
+                }
+            }
+            MarkdownItem::Quote {
+                lines,
+                font_px,
+                line_h,
+                ..
+            } => {
+                let qx = tx + 10.0;
+                let qw = (tw - 14.0).max(0.0);
+                let adv = typo.advance(*font_px);
+                let mut ly = cy + 3.0;
+                for line in lines {
+                    out.push(ChatSelectableLine {
+                        block_id,
+                        line_idx: *line_idx,
+                        content_y: ly,
+                        x: qx,
+                        width: qw,
+                        height: *line_h,
+                        font_px: *font_px,
+                        char_advance: adv,
+                        text: line.text.clone(),
+                    });
+                    *line_idx += 1;
+                    ly += *line_h;
+                }
+            }
+            MarkdownItem::Table { header, rows, .. } => {
+                let row_h = typo.code_line_h + 2.0;
+                let adv = typo.advance(typo.code_px);
+                let x = tx + 6.0;
+                let w = (tw - 12.0).max(0.0);
+                let mut ly = cy + 3.0;
+                out.push(ChatSelectableLine {
+                    block_id,
+                    line_idx: *line_idx,
+                    content_y: ly,
+                    x,
+                    width: w,
+                    height: row_h,
+                    font_px: typo.code_px,
+                    char_advance: adv,
+                    text: header.clone(),
+                });
+                *line_idx += 1;
+                ly += row_h;
+                for row in rows {
+                    out.push(ChatSelectableLine {
+                        block_id,
+                        line_idx: *line_idx,
+                        content_y: ly,
+                        x,
+                        width: w,
+                        height: row_h,
+                        font_px: typo.code_px,
+                        char_advance: adv,
+                        text: row.clone(),
+                    });
+                    *line_idx += 1;
+                    ly += row_h;
+                }
+            }
+        }
+        cy += ih;
+    }
+}
+
+fn collect_block_selectable_lines(
+    out: &mut Vec<ChatSelectableLine>,
+    block_id: u64,
+    geom: &ChatChromeGeom,
+    y0: f32,
+    content: &MeasuredBlockContent,
+    typo: ChatTypo,
+    theme: &ThemeTokens,
+) {
+    let card_x = geom.card_x;
+    let card_w = geom.card_w;
+    let mut line_idx = 0usize;
+    match content {
+        MeasuredBlockContent::User { items } => {
+            let tx = card_x + CARD_PAD_X + 5.0;
+            let tw = (card_w - CARD_PAD_X * 2.0 - 5.0).max(0.0);
+            let cy = y0 + CARD_PAD_Y + META_ROW_H + META_GAP;
+            push_markdown_selectable_lines(out, block_id, &mut line_idx, [tx, cy], tw, items, typo);
+        }
+        MeasuredBlockContent::CollapsibleUser {
+            items, anim_body_h, ..
+        } => {
+            if *anim_body_h > 0.0 && !items.is_empty() {
+                let tx = card_x + CARD_PAD_X + 10.0;
+                let tw = (card_w - CARD_PAD_X * 2.0 - 10.0).max(0.0);
+                let cy = y0 + TOOL_HEADER_H + 4.0;
+                push_markdown_selectable_lines(
+                    out,
+                    block_id,
+                    &mut line_idx,
+                    [tx, cy],
+                    tw,
+                    items,
+                    typo,
+                );
+            }
+        }
+        MeasuredBlockContent::Assistant { items } => {
+            let tx = card_x + CARD_PAD_X;
+            let tw = (card_w - CARD_PAD_X * 2.0).max(0.0);
+            let cy = y0 + CARD_PAD_Y + META_ROW_H + META_GAP;
+            push_markdown_selectable_lines(out, block_id, &mut line_idx, [tx, cy], tw, items, typo);
+        }
+        MeasuredBlockContent::Thinking {
+            lines, anim_body_h, ..
+        } => {
+            if *anim_body_h > 0.0 && !lines.is_empty() {
+                let tx = card_x + CARD_PAD_X + 10.0;
+                let tw = (card_w - CARD_PAD_X * 2.0 - 10.0).max(0.0);
+                let adv = typo.advance(typo.small_px);
+                let mut ly = y0 + TOOL_HEADER_H + 4.0;
+                for line in lines {
+                    out.push(ChatSelectableLine {
+                        block_id,
+                        line_idx,
+                        content_y: ly,
+                        x: tx,
+                        width: tw,
+                        height: typo.small_line_h,
+                        font_px: typo.small_px,
+                        char_advance: adv,
+                        text: line.clone(),
+                    });
+                    line_idx += 1;
+                    ly += typo.small_line_h;
+                }
+            }
+        }
+        MeasuredBlockContent::ToolGroup {
+            rows, anim_body_h, ..
+        } => {
+            if *anim_body_h > 0.0 && !rows.is_empty() {
+                let row_x = card_x + CARD_PAD_X;
+                let row_w = (card_w - CARD_PAD_X * 2.0).max(0.0);
+                let text_x = row_x + 17.0;
+                let row_adv = typo.advance(typo.small_px);
+                let code_adv = typo.advance(typo.code_px);
+                let mut cy = y0 + TOOL_HEADER_H + 4.0;
+                for (ri, mr) in rows.iter().enumerate() {
+                    out.push(ChatSelectableLine {
+                        block_id,
+                        line_idx,
+                        content_y: cy,
+                        x: text_x,
+                        width: mr.row_text_avail_w,
+                        height: mr.row_h,
+                        font_px: typo.small_px,
+                        char_advance: row_adv,
+                        text: mr.row_selectable_text.clone(),
+                    });
+                    line_idx += 1;
+                    cy += mr.row_h;
+
+                    if mr.anim_detail_h > 0.0 && !mr.output_lines.is_empty() {
+                        let ox = row_x + 4.0 + CODE_PAD_X;
+                        let ow = ((row_w - 8.0).max(4.0) - CODE_PAD_X * 2.0).max(0.0);
+                        let mut ly = cy + 2.0 + CODE_PAD_Y;
+                        for oline in &mr.output_lines {
+                            out.push(ChatSelectableLine {
+                                block_id,
+                                line_idx,
+                                content_y: ly,
+                                x: ox,
+                                width: ow,
+                                height: typo.code_line_h,
+                                font_px: typo.code_px,
+                                char_advance: code_adv,
+                                text: oline.clone(),
+                            });
+                            line_idx += 1;
+                            ly += typo.code_line_h;
+                        }
+                        cy += mr.anim_detail_h;
+                    }
+                    if ri + 1 < rows.len() {
+                        cy += TOOL_ROW_GAP;
+                    }
+                }
+            }
+        }
+        MeasuredBlockContent::Notice { label } => {
+            if !label.is_empty() && card_w > 0.0 {
+                let min_pill = card_w.min(36.0);
+                let pill_w = (theme.text_width(label, typo.tiny_px) + 18.0)
+                    .min(card_w)
+                    .max(min_pill);
+                let pill_x = card_x + ((card_w - pill_w) * 0.5).max(0.0);
+                let avail = (pill_w - 12.0).max(0.0);
+                let fitted = theme.fit(label, avail, typo.tiny_px);
+                let tw = theme.text_width(&fitted, typo.tiny_px).min(avail);
+                let tx = pill_x + 6.0 + ((avail - tw) * 0.5).max(0.0);
+                out.push(ChatSelectableLine {
+                    block_id,
+                    line_idx,
+                    content_y: y0,
+                    x: tx,
+                    width: avail,
+                    height: NOTICE_H,
+                    font_px: typo.tiny_px,
+                    char_advance: typo.advance(typo.tiny_px),
+                    text: fitted.into_owned(),
+                });
+            }
+        }
+    }
+}
+
 pub(super) fn measure_timeline(
     model: &AgentChatModel<'_>,
     geom: &ChatChromeGeom,
     typo: ChatTypo,
+    theme: &ThemeTokens,
 ) -> MeasuredTimeline {
     let mut y = LIST_PAD_TOP;
     let load_older_span = if model.has_older_history {
@@ -660,14 +1456,29 @@ pub(super) fn measure_timeline(
     };
 
     let mut blocks = Vec::with_capacity(model.blocks.len());
+    let mut block_tops = Vec::with_capacity(model.blocks.len());
+    let mut selectable_lines = Vec::with_capacity(model.blocks.len() * 4);
+
     for (idx, block) in model.blocks.iter().enumerate() {
-        let (h, content) = measure_block(block, geom.card_w, typo);
+        let (h, content) = measure_block(block, geom.card_w, typo, theme, model.copied_hit);
         let y0 = y;
         let y1 = y0 + h;
+        let first_sel_idx = selectable_lines.len();
+        collect_block_selectable_lines(
+            &mut selectable_lines,
+            block.id,
+            geom,
+            y0,
+            &content,
+            typo,
+            theme,
+        );
+        block_tops.push((block.id, y0));
         blocks.push(MeasuredBlock {
             block_idx: idx,
             y0,
             y1,
+            first_sel_idx,
             content,
         });
         y = y1 + BLOCK_GAP;
@@ -682,6 +1493,8 @@ pub(super) fn measure_timeline(
     MeasuredTimeline {
         load_older_span,
         blocks,
+        block_tops,
+        selectable_lines,
         content_height,
     }
 }

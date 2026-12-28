@@ -210,6 +210,7 @@ impl StageApp {
         };
         let copied = match self.providers.get_mut(&surface) {
             Some(HostProvider::Terminal(term)) => term.copy_and_clear_selection(),
+            Some(HostProvider::AgentChat(chat)) => chat.copy_active_selection(),
             _ => None,
         };
         if let Some(text) = copied {

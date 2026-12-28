@@ -416,6 +416,7 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 | Behavior & Dock | `dock.group_sort` | Dock Group Sort | `Host` | `Host` / `Active` / `Name` | Order of machines, groups, and terminals in the dock Groups list |
 | Behavior & Dock | `dock.row_style` | Dock Row Style | `Cards` | `Cards` / `2-line` / `Adapt` / `Compact` / `Classic` | Visual layout and density of rows in the dock sidebar lists |
 | Behavior & Dock | `fleet.auto_attach_chat` | Auto-Attach Agent Chat Layer | `false` | `true` / `false` | Automatically mount a live Agent Chat Z-stack layer behind fleet agent terminals (off = lazy on Mod+Z or CHAT chip) |
+| Behavior & Dock | `fleet.chat_enter_to_send` | Chat Enter to Send | `false` | `true` / `false` | Send Agent Chat messages on Enter (off = editor-style: Enter inserts newline, Cmd/Ctrl+Enter sends) |
 | Behavior & Dock | `keybinds.wm_mod` | Primary Modifier | `Super` | `Super` (`Cmd` on macOS) / `Ctrl+Alt` | Primary modifier key for Stage shortcuts and drag |
 | Behavior & Dock | `terminal.macos_option_as_alt` | macOS Option as Alt | `Both` | `Both` / `Left` / `Right` / `None` | Which macOS Option key sends Alt/Meta (ESC) in focused terminals |
 | Behavior & Dock | `terminal.selection_clear_on_typing` | Clear Selection on Typing | `true` | `true` / `false` | Automatically clear active terminal text selection when typing |

@@ -40,6 +40,7 @@ pub use transcript::{
     ChatEntry, EntryKind, RespondKind,
 };
 pub use transcript_fold::{
-    FoldEntry, FoldEntryKind, FoldToolCall, FoldToolCategory, FoldToolStatus, TranscriptFold,
+    classify_prompt_origin, parse_peer_sender, summarize_system_prompt, FoldEntry, FoldEntryKind,
+    FoldToolCall, FoldToolCategory, FoldToolStatus, PromptOriginClass, TranscriptFold,
 };
 pub use transcript_stream::{TranscriptFollowState, TranscriptFollower, TranscriptTarget};

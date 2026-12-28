@@ -262,6 +262,11 @@ impl StageApp {
         );
         let fleet = self.fleet.view();
         Self::apply_fleet_status_to_chat(&fleet, self.local_host_name().as_deref(), &mut provider);
+        provider.set_chat_preferences(
+            self.live_config.fleet.chat_enter_to_send,
+            self.live_config.terminal.copy_on_select,
+            self.live_config.anim.enabled,
+        );
         provider.sync_theme(&self.live_config.theme);
         let meta = glyph_port::SurfaceProvider::meta(&provider).clone();
         let spec = WindowSpec::new(surface_id, meta.title, meta.app_id);
@@ -430,6 +435,22 @@ impl StageApp {
         }
     }
 
+    /// Synchronize live chat preferences (`fleet.chat_enter_to_send`, `terminal.copy_on_select`,
+    /// `anim.enabled`) across all open `AgentChatProvider`s.
+    pub(in crate::app) fn sync_agent_chat_preferences(&mut self) -> bool {
+        let enter_to_send = self.live_config.fleet.chat_enter_to_send;
+        let copy_on_select = self.live_config.terminal.copy_on_select;
+        let anim_enabled = self.live_config.anim.enabled;
+        let mut any_dirty = false;
+        for provider in self.providers.values_mut() {
+            if let HostProvider::AgentChat(chat) = provider {
+                chat.set_chat_preferences(enter_to_send, copy_on_select, anim_enabled);
+                any_dirty |= chat.is_dirty();
+            }
+        }
+        any_dirty
+    }
+
     /// Synchronize live fleet status badges/waiting cues across all open `AgentChatProvider`s.
     pub(in crate::app) fn sync_agent_chat_statuses(&mut self) -> bool {
         let fleet = self.fleet.view();
@@ -522,6 +543,21 @@ impl StageApp {
                         base_dir.as_deref(),
                         false,
                     );
+                }
+                AgentChatCommand::CopyText(text) => {
+                    self.write_stage_clipboard(text);
+                }
+                AgentChatCommand::CopyPrimary(text) => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        if let Some(cb) = self.clipboard.as_mut() {
+                            cb.set_primary_text(text);
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        self.write_stage_clipboard(text);
+                    }
                 }
             }
         }
@@ -1217,14 +1253,21 @@ mod tests {
                     text: None,
                     pressed: true,
                     repeat: false,
-                    mods: Modifiers::default(),
+                    mods: Modifiers {
+                        ctrl: true,
+                        ..Modifiers::default()
+                    },
                 },
             ),
         ]);
         let _ = app.prepare_base_windows(out);
         let dl = app.providers[&chat_sid].ui_draw_list().unwrap();
+        let all_texts = dl
+            .texts
+            .iter()
+            .chain(dl.clips.iter().flat_map(|c| c.texts.iter()));
         assert!(
-            dl.texts.iter().any(|t| t.text.contains("keep my draft")),
+            all_texts.clone().any(|t| t.text.contains("keep my draft")),
             "failed send must restore the typed draft into the composer"
         );
 
@@ -1316,5 +1359,87 @@ mod tests {
             .expect("closing AgentChat ghost should snapshot its UiDrawList");
         let draws = StageApp::build_window_draws(&[], std::slice::from_ref(ghost), [0.1; 4], true);
         assert!(matches!(draws[0].content, WindowContent::Ui(_)));
+    }
+
+    #[test]
+    fn agent_chat_copy_interception_live_enter_to_send_sync_and_cursor_hints() {
+        let (_dir, mut app, out) = setup_stage_with_fleet(
+            "zstk-chat-polish",
+            vec![local_worker_agent(AgentStatus::Idle)],
+        );
+        let (term_win, _) = open_local_terminal(&mut app, "agent-worker");
+        let chat_win = app
+            .open_or_flip_agent_chat_for_window(term_win, true)
+            .expect("open chat");
+        let chat_sid = app.wm.windows[&chat_win].surface;
+        app.wm.dispatch(WmAction::FocusWindow(chat_win));
+        let _ = app.prepare_base_windows(out);
+
+        // Host Copy & Paste keybinds both route to a focused AgentChat window.
+        assert!(app.should_intercept_keybind(&crate::input::HostKeyCommand::Copy, false));
+        assert!(app.should_intercept_keybind(&crate::input::HostKeyCommand::Paste, false));
+
+        // Composer resize grip & input report NsResize and Text cursor hints.
+        let dl = app.providers[&chat_sid].ui_draw_list().unwrap();
+        let grip = dl
+            .hit_boxes
+            .iter()
+            .find(|hb| hb.id == glyph_ui::CHAT_COMPOSER_RESIZE_HIT_ID)
+            .expect("composer resize grip hit box")
+            .rect;
+        let comp = dl
+            .hit_boxes
+            .iter()
+            .find(|hb| hb.id == glyph_ui::CHAT_COMPOSER_HIT_ID)
+            .expect("composer hit box")
+            .rect;
+        if let Some(HostProvider::AgentChat(chat)) = app.providers.get(&chat_sid) {
+            assert_eq!(
+                chat.cursor_hint_at(grip[0] + grip[2] * 0.5, grip[1] + grip[3] * 0.5),
+                crate::providers::ChatCursorHint::NsResize
+            );
+            assert_eq!(
+                chat.cursor_hint_at(comp[0] + 10.0, comp[1] + 10.0),
+                crate::providers::ChatCursorHint::Text
+            );
+        } else {
+            panic!("expected AgentChat provider");
+        }
+
+        // Flipping `fleet.chat_enter_to_send` syncs live to open AgentChat providers so Enter sends.
+        app.live_config.fleet.chat_enter_to_send = true;
+        assert!(app.sync_agent_chat_preferences());
+        app.fleet = FleetBridge::disabled();
+        app.route_surface_events(vec![
+            (chat_sid, SurfaceInput::Paste("send via enter".to_owned())),
+            (
+                chat_sid,
+                SurfaceInput::Key {
+                    key: "Enter".to_owned(),
+                    code: Some("Enter".to_owned()),
+                    text: None,
+                    pressed: true,
+                    repeat: false,
+                    mods: Modifiers::default(),
+                },
+            ),
+        ]);
+        let _ = app.prepare_base_windows(out);
+        let dl = app.providers[&chat_sid].ui_draw_list().unwrap();
+        assert!(
+            dl.texts.iter().any(|t| !t.text.is_empty()),
+            "rebuilt draw list after live enter-to-send"
+        );
+        // When Enter sent while disconnected, draft was restored (not turned into a newline!).
+        let all_texts: Vec<&str> = dl
+            .texts
+            .iter()
+            .chain(dl.clips.iter().flat_map(|c| c.texts.iter()))
+            .map(|t| t.text.as_str())
+            .collect();
+        assert!(
+            all_texts.iter().any(|t| t.contains("send via enter")),
+            "live enter-to-send must submit (and restore on disconnected error): {all_texts:?}"
+        );
     }
 }
