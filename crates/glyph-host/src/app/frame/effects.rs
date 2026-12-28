@@ -163,7 +163,8 @@ impl StageApp {
                     self.sync_camera_for_output(output);
                     policy.mark_output(&mut self.screens, output);
                 }
-                WmEffect::WorldOriginShift { output, .. } => {
+                WmEffect::WorldOriginShift { output, delta } => {
+                    self.apply_world_origin_shift(output, delta);
                     policy.mark_output(&mut self.screens, output);
                 }
                 WmEffect::Damage { output } => policy.mark_output(&mut self.screens, output),
@@ -320,27 +321,15 @@ impl StageApp {
 
     fn projection_changed(&mut self, output: OutputId, projection: CameraProjection) {
         let output_ids = self.screens.output_ids();
+        self.screens.set_camera_anim_config(&self.live_config.anim);
         match projection {
             CameraProjection::Perspective => {
                 for out_id in &output_ids {
-                    if !self.user_orbited_3d(*out_id) {
-                        if let Some(screen) = self.screens.get_mut(*out_id) {
-                            if screen.camera.projection == CameraProjection::Ortho {
-                                // Seed a straight-on perspective pose that matches
-                                // the current ortho view 1:1 so `step_camera` swoops
-                                // smoothly into the angled 3D landing view.
-                                let vis_h = screen.logical_size.1 / screen.camera.zoom.max(0.08);
-                                screen.camera.projection = CameraProjection::Perspective;
-                                screen.camera.yaw = 0.0;
-                                screen.camera.pitch = 0.0;
-                                screen.camera.zoom = 1.0;
-                                screen.camera.distance = perspective_ortho_equivalent_distance(
-                                    vis_h,
-                                    screen.camera.fov_y,
-                                );
-                            }
-                        }
-                    }
+                    // Seed a pixel-identical straight-on Perspective pose when transitioning
+                    // from Ortho, conserving any in-flight target/zoom velocity. If `camera` is
+                    // already Perspective (mid-unwind reversal or live Alt-orbit drag), this is a
+                    // no-op so live yaw/pitch/distance and velocities reverse seamlessly!
+                    let _ = self.screens.seed_perspective_from_ortho(*out_id);
                     self.sync_camera_for_output(*out_id);
                     self.screens.mark_redraw(*out_id);
                 }
@@ -350,6 +339,7 @@ impl StageApp {
                 let all_outputs: Vec<OutputId> = self.wm.outputs.keys().copied().collect();
                 for out_id in all_outputs {
                     self.clear_pending_latencies_for_hidden_on_output(out_id);
+                    self.screens.set_pre_fit_all_distance(out_id, None);
                 }
                 for out_id in &output_ids {
                     self.sync_camera_for_output(*out_id);
@@ -422,6 +412,7 @@ impl StageApp {
 
         match proj {
             CameraProjection::Ortho => {
+                self.screens.set_pre_fit_all_distance(out_id, None);
                 let (target, zoom) = if overview && overview_fit_all {
                     compute_fit_all_ortho(
                         &self.wm,
@@ -440,14 +431,29 @@ impl StageApp {
                         compose_cfg.overview_zoom,
                     )
                 };
+                let equiv_d = perspective_ortho_equivalent_distance(
+                    logical_size.1.max(1.0) / zoom.max(0.08),
+                    fov_y,
+                );
                 if let Some(target_cam) = self.screens.target_camera_mut(out_id) {
                     target_cam.projection = CameraProjection::Ortho;
                     target_cam.target = target;
                     target_cam.zoom = zoom;
+                    target_cam.yaw = 0.0;
+                    target_cam.pitch = 0.0;
+                    target_cam.distance = equiv_d;
                 }
             }
             CameraProjection::Perspective => {
                 if overview && overview_fit_all {
+                    if user_orbited {
+                        if self.screens.pre_fit_all_distance(out_id).is_none() {
+                            self.screens
+                                .set_pre_fit_all_distance(out_id, Some(cur_distance));
+                        }
+                    } else {
+                        self.screens.set_pre_fit_all_distance(out_id, None);
+                    }
                     let (yaw, pitch) = if user_orbited {
                         (cur_yaw, cur_pitch)
                     } else {
@@ -475,6 +481,10 @@ impl StageApp {
                         target_cam.target = target;
                     }
                 } else if user_orbited {
+                    let restored_distance = self
+                        .screens
+                        .take_pre_fit_all_distance(out_id)
+                        .unwrap_or(cur_distance);
                     let target = compute_perspective_target(
                         &self.wm,
                         out_id,
@@ -482,15 +492,17 @@ impl StageApp {
                         wa,
                         cur_yaw,
                         cur_pitch,
-                        cur_distance,
+                        restored_distance,
                         fov_y,
                     );
                     if let Some(target_cam) = self.screens.target_camera_mut(out_id) {
                         target_cam.projection = CameraProjection::Perspective;
                         target_cam.zoom = 1.0;
+                        target_cam.distance = restored_distance;
                         target_cam.target = target;
                     }
                 } else {
+                    self.screens.set_pre_fit_all_distance(out_id, None);
                     let landing = compute_perspective_landing(
                         &self.wm,
                         out_id,
@@ -509,5 +521,88 @@ impl StageApp {
                 }
             }
         }
+    }
+
+    /// Shift `output`'s live camera, target camera, in-flight spring trajectories, and window
+    /// poses uniformly by `delta` when `WmState` emits [`WmEffect::WorldOriginShift`].
+    pub(super) fn apply_world_origin_shift(&mut self, output: OutputId, delta: [f32; 3]) {
+        let shift = glam::Vec3::from_array(delta);
+        if !shift.is_finite() || shift == glam::Vec3::ZERO {
+            return;
+        }
+        self.screens.shift_camera_origin(output, shift);
+        // Keep stationary window poses aligned 1:1 with the shifted world origin (zero visual
+        // jump). Coordinator may upgrade this to `WindowAnimator::shift_output_poses` during
+        // integration to preserve mid-flight window velocity across origin prepends.
+        self.animator.snap_output(&self.wm, output);
+    }
+}
+
+#[cfg(test)]
+mod world_origin_shift_tests {
+    use glam::Vec3;
+    use glyph_wm::{SurfaceId, WindowSpec};
+
+    use crate::app::control::tests::{private_dir, test_app};
+
+    #[test]
+    fn world_origin_shift_keeps_stationary_pane_screen_locked_and_preserves_spring_velocity() {
+        let dir = private_dir("effects-origin-shift");
+        let mut app = test_app(&dir.0);
+        let out = *app.wm.outputs.keys().next().expect("output");
+        let vp = app.wm.outputs[&out].logical_size;
+        app.screens.register_test_camera(out, vp);
+        app.live_config.anim.enabled = true;
+        app.sync_and_snap_camera(out);
+
+        let w1 = app
+            .wm
+            .open_window(WindowSpec::new(SurfaceId(1), "w1", "term"))
+            .unwrap();
+        app.drain_wm_effects();
+        app.wm.snap_views();
+        app.animator.snap_all(&app.wm);
+        app.sync_and_snap_camera(out);
+
+        // Start a camera pan so the spring carries non-zero velocity.
+        app.screens.target_camera_mut(out).unwrap().target.x += 600.0;
+        for _ in 0..4 {
+            assert!(app.screens.step_camera(out, 1.0 / 60.0));
+        }
+        let (cam_before, target_before) = app.screens.test_camera(out).unwrap();
+        let vel_before = app.screens.test_camera_target_velocity(out).unwrap();
+        assert!(vel_before.x > 400.0);
+        let win_before = app
+            .animator
+            .visual_window(&app.wm.windows[&w1])
+            .transform
+            .translation;
+        let rel_before = win_before - cam_before.target;
+
+        // Simulate WM shifting every world coordinate on `out` by `delta` and emitting
+        // `WmEffect::WorldOriginShift { output: out, delta }`.
+        let delta = Vec3::new(1560.0, 0.0, 0.0);
+        app.wm.windows.get_mut(&w1).unwrap().pose.translation += delta;
+        app.apply_world_origin_shift(out, delta.to_array());
+
+        let (cam_after, target_after) = app.screens.test_camera(out).unwrap();
+        let vel_after = app.screens.test_camera_target_velocity(out).unwrap();
+        let win_after = app
+            .animator
+            .visual_window(&app.wm.windows[&w1])
+            .transform
+            .translation;
+        let rel_after = win_after - cam_after.target;
+
+        assert_eq!(cam_after.target, cam_before.target + delta);
+        assert_eq!(target_after.target, target_before.target + delta);
+        assert!(
+            (vel_after - vel_before).length() < 1e-3,
+            "spring velocity must survive WorldOriginShift: {vel_before:?} vs {vel_after:?}"
+        );
+        assert!(
+            (rel_after - rel_before).length() < 1e-4,
+            "relative window-to-camera position must have 0-pixel jump: before={rel_before:?} after={rel_after:?}"
+        );
     }
 }

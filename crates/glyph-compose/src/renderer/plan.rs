@@ -7,13 +7,13 @@ use glam::{Mat4, Vec3};
 use glyph_field::{GlesDrawUniform, GroupRow, ItemParamsGpu};
 use glyph_field_derived::DerivedSlot;
 use glyph_gpu::gpu::GpuContext;
-use glyph_wm::{CameraProjection, ClipBox, WindowId};
+use glyph_wm::{CameraProjection, ClipBox, Transform3D, WindowId};
 
 use crate::batch::{
     floor_grid, floor_model, hud_view_proj, push_text_unified_with_scratch, push_ui_rects,
-    CellInstance, DrawUniform, ShapeInstance, StageFontMetrics,
+    slab_model, CellInstance, DrawUniform, ShapeInstance, StageFontMetrics,
 };
-use crate::frame::{ComposeFrame, HudLayerDraw};
+use crate::frame::{ComposeFrame, HudLayerDraw, WorldEmptySlot};
 
 use super::window::PlanPass;
 use super::{lock_or_recover, StageCompositor};
@@ -302,33 +302,41 @@ impl StageCompositor {
             now,
         };
 
-        if self.floor_grid && frame.camera.projection == CameraProjection::Perspective {
-            let floor_y = frame
-                .windows
-                .iter()
-                .map(|w| {
-                    w.transform
-                        .transform_point(Vec3::new(0.0, -w.bounds.height, 0.0))
-                        .y
-                        .min(w.transform.translation.y)
-                })
-                .fold(frame.camera.target.y - 400.0, f32::min)
-                - 60.0;
-            let d = plan.push_draw(DrawUniform::new(
-                view_proj,
-                floor_model(frame.camera.target.x, floor_y, frame.camera.target.z),
-                None,
-                1.0,
-                0.0,
-                target_srgb,
-            ));
-            let grid_color = self.floor_grid_color;
-            if let Some(c) = plan.shapes(d, |out| {
-                out.push(floor_grid(6000.0, 100.0, 2.0, grid_color));
-            }) {
-                plan.world.push(c);
+        if self.floor_grid
+            && self.floor_grid_alpha > 0.001
+            && frame.camera.projection == CameraProjection::Perspective
+        {
+            let mut grid_color = self.floor_grid_color;
+            grid_color[3] = (grid_color[3] * self.floor_grid_alpha.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            if grid_color[3] > 0.001 {
+                let floor_y = frame
+                    .windows
+                    .iter()
+                    .map(|w| {
+                        w.transform
+                            .transform_point(Vec3::new(0.0, -w.bounds.height, 0.0))
+                            .y
+                            .min(w.transform.translation.y)
+                    })
+                    .fold(frame.camera.target.y - 400.0, f32::min)
+                    - 60.0;
+                let d = plan.push_draw(DrawUniform::new(
+                    view_proj,
+                    floor_model(frame.camera.target.x, floor_y, frame.camera.target.z),
+                    None,
+                    1.0,
+                    0.0,
+                    target_srgb,
+                ));
+                if let Some(c) = plan.shapes(d, |out| {
+                    out.push(floor_grid(6000.0, 100.0, 2.0, grid_color));
+                }) {
+                    plan.world.push(c);
+                }
             }
         }
+
+        self.plan_world_empty_slots(&mut plan, &pass);
 
         self.plan_windows(gpu, &mut plan, &pass, frame.windows);
         // Unclipped popups draw AFTER all window slabs (with depth-write disabled) so
@@ -379,6 +387,362 @@ impl StageCompositor {
         self.telemetry.stats.cell_instances =
             (plan.ui_slots.len() + plan.cached_cells.len()) as u32;
         plan
+    }
+
+    /// Plan world-space empty content slot frames (`self.world_empty_slots`) ahead of window slabs
+    /// so every empty viewport renders a subtle, luminous faded landing frame in Flat, Overview,
+    /// and 3D Perspective (brightening on `active` / `hovered`, with a crisp corner tag when
+    /// `zoomed_out`).
+    fn plan_world_empty_slots(&mut self, plan: &mut Plan, pass: &PlanPass) {
+        if self.world_empty_slots.is_empty() {
+            return;
+        }
+        let slots = std::mem::take(&mut self.world_empty_slots);
+        let metrics_copy = self.atlas.font_metrics.as_ref().map(|m| m.layout_copy());
+        let slot_atlas = pass.atlas_for(pass.glyph_mode);
+
+        for slot in &slots {
+            self.plan_one_world_empty_slot(plan, pass, slot, metrics_copy.as_ref(), slot_atlas);
+        }
+
+        self.world_empty_slots = slots;
+    }
+
+    fn plan_one_world_empty_slot(
+        &mut self,
+        plan: &mut Plan,
+        pass: &PlanPass,
+        slot: &WorldEmptySlot,
+        metrics: Option<&StageFontMetrics>,
+        slot_atlas: Option<AtlasPass>,
+    ) {
+        const SHAPE_MODE_OUTSET_FRAME: f32 = 3.0;
+        const CORNERS_TOP: u32 = 8 | 4; // TL + TR
+        const Z_BASE: f32 = -0.25;
+        const Z_GRADIENT: f32 = -0.22;
+        const Z_TICKS: f32 = -0.18;
+        const Z_OUTSET: f32 = -0.16;
+        const Z_BADGE: f32 = -0.14;
+        const Z_LABEL: f32 = -0.10;
+
+        let (w, h) = slot.size;
+        if !slot.origin.is_finite()
+            || !w.is_finite()
+            || !h.is_finite()
+            || w < 16.0
+            || h < 16.0
+            || !slot.opacity.is_finite()
+            || slot.opacity <= 0.001
+        {
+            return;
+        }
+        let op = slot.opacity.clamp(0.0, 1.0);
+        let radius = self.theme.radius_md.clamp(0.0, 0.25 * w.min(h));
+        let model = slab_model(Transform3D::from_translation(slot.origin));
+
+        let accent = self.theme.accent.0;
+        let focused = self.theme.border_focused.0;
+        let subtle = self.theme.border_subtle.0;
+        let panel = self.theme.bg_panel.0;
+        let raised = self.theme.bg_raised.0;
+        let primary = self.theme.text_primary.0;
+        let muted = self.theme.text_muted.0;
+
+        let scale_w = if slot.zoomed_out { 1.45_f32 } else { 1.0_f32 };
+        let (fill_col, inner_border, sheen_col, tick_col, outset_hairline, outset_glow, glow_w, bw) =
+            if slot.hovered {
+                (
+                    [
+                        panel[0] * 0.65 + accent[0] * 0.35,
+                        panel[1] * 0.65 + accent[1] * 0.35,
+                        panel[2] * 0.65 + accent[2] * 0.35,
+                        if slot.zoomed_out { 0.14 } else { 0.10 },
+                    ],
+                    [accent[0], accent[1], accent[2], 0.42],
+                    [accent[0], accent[1], accent[2], 0.09],
+                    [accent[0], accent[1], accent[2], 0.85],
+                    [accent[0], accent[1], accent[2], 0.78],
+                    [accent[0], accent[1], accent[2], 0.28],
+                    16.0 * scale_w,
+                    2.0 * scale_w,
+                )
+            } else if slot.active {
+                (
+                    [
+                        panel[0] * 0.82 + focused[0] * 0.18,
+                        panel[1] * 0.82 + focused[1] * 0.18,
+                        panel[2] * 0.82 + focused[2] * 0.18,
+                        if slot.zoomed_out { 0.09 } else { 0.05 },
+                    ],
+                    [focused[0], focused[1], focused[2], 0.26],
+                    [focused[0], focused[1], focused[2], 0.055],
+                    [focused[0], focused[1], focused[2], 0.56],
+                    [focused[0], focused[1], focused[2], 0.46],
+                    [focused[0], focused[1], focused[2], 0.15],
+                    10.0 * scale_w,
+                    1.35 * scale_w,
+                )
+            } else {
+                (
+                    [
+                        panel[0] * 0.88 + subtle[0] * 0.12,
+                        panel[1] * 0.88 + subtle[1] * 0.12,
+                        panel[2] * 0.88 + subtle[2] * 0.12,
+                        if slot.zoomed_out { 0.065 } else { 0.04 },
+                    ],
+                    [subtle[0], subtle[1], subtle[2], 0.22],
+                    [subtle[0], subtle[1], subtle[2], 0.04],
+                    [muted[0], muted[1], muted[2], 0.42],
+                    [subtle[0], subtle[1], subtle[2], 0.30],
+                    [subtle[0], subtle[1], subtle[2], 0.08],
+                    6.0 * scale_w,
+                    1.0 * scale_w,
+                )
+            };
+
+        let inset = (radius * 0.55).clamp(5.0, 12.0);
+        let tick_len = (16.0 * scale_w).min(w * 0.12).min(h * 0.12).max(4.0);
+        let tick_t = (1.5 * scale_w).clamp(1.25, 3.0);
+
+        // Optional corner coordinate badge geometry when zoomed out (`Overview` / `3D`).
+        let badge_info = if slot.zoomed_out && !slot.label.is_empty() {
+            let font_px = (self.theme.font_px * 1.75).clamp(18.0, 34.0).min(h * 0.25);
+            let pad_x = (font_px * 0.45).clamp(8.0, 16.0);
+            let pad_y = (font_px * 0.24).clamp(4.0, 10.0);
+            let max_text_w = (w - 2.0 * (inset + pad_x + 8.0)).max(0.0);
+            let text_w = metrics
+                .map_or_else(
+                    || slot.label.len() as f32 * font_px * self.theme.char_aspect.max(0.45),
+                    |m| m.measure(&slot.label, font_px),
+                )
+                .min(max_text_w);
+            let badge_w = text_w + 2.0 * pad_x;
+            let badge_h = font_px + 2.0 * pad_y;
+            let bx = inset + 10.0;
+            let by = inset + 10.0;
+            (text_w > 2.0 && bx + badge_w + inset <= w && by + badge_h + inset <= h)
+                .then_some((bx, by, badge_w, badge_h, pad_x, pad_y, font_px, max_text_w))
+        } else {
+            None
+        };
+
+        // Draw 1: subtle translucent landing rect, stepped top-to-bottom faded gradient sheen &
+        // edge bands, clean corner ticks, and optional zoomed-out corner label badge.
+        let base_u = DrawUniform::new(pass.view_proj, model, None, op, 0.0, pass.target_srgb);
+        let base_draw = plan.push_draw(AtlasPass::sampled_by(slot_atlas, base_u));
+        if let Some(cmd) = plan.shapes(base_draw, |out| {
+            // 1. Main rounded landing rect (subtle interior wash + soft hairline).
+            out.push(ShapeInstance::new(
+                [0.0, 0.0, w, h],
+                fill_col,
+                inner_border,
+                1.0 * scale_w,
+                radius,
+                Z_BASE,
+            ));
+
+            // 2. Stepped top-to-bottom faded sheen bands inside the rounded frame.
+            let inner_x = 1.0;
+            let inner_w = (w - 2.0).max(0.0);
+            if inner_w > 4.0 && h > 16.0 {
+                let band1_h = (h * 0.20).min(h - 2.0);
+                let band2_h = (h * 0.42).min(h - 2.0);
+                let inner_r = (radius - 1.0).max(0.0);
+                let mut band2 = ShapeInstance::new(
+                    [inner_x, 1.0, inner_w, band2_h],
+                    [
+                        sheen_col[0],
+                        sheen_col[1],
+                        sheen_col[2],
+                        sheen_col[3] * 0.45,
+                    ],
+                    [0.0; 4],
+                    0.0,
+                    inner_r,
+                    Z_GRADIENT - 0.01,
+                );
+                band2.corners = CORNERS_TOP;
+                out.push(band2);
+
+                let mut band1 = ShapeInstance::new(
+                    [inner_x, 1.0, inner_w, band1_h],
+                    sheen_col,
+                    [0.0; 4],
+                    0.0,
+                    inner_r,
+                    Z_GRADIENT,
+                );
+                band1.corners = CORNERS_TOP;
+                out.push(band1);
+            }
+
+            // 3. Multi-band top-edge luminous hairline fading cleanly along the upper sides.
+            let straight_w = (w - 2.0 * radius).max(0.0);
+            if straight_w > 8.0 {
+                let top_hi = [
+                    outset_hairline[0],
+                    outset_hairline[1],
+                    outset_hairline[2],
+                    outset_hairline[3] * 0.65,
+                ];
+                out.push(ShapeInstance::new(
+                    [radius, 0.0, straight_w, tick_t],
+                    top_hi,
+                    [0.0; 4],
+                    0.0,
+                    0.0,
+                    Z_GRADIENT + 0.01,
+                ));
+            }
+
+            // 4. Crisp L-shaped architectural corner ticks tucked cleanly inside the radius.
+            if w > 2.0 * (inset + tick_len) + 4.0 && h > 2.0 * (inset + tick_len) + 4.0 {
+                let v_leg = (tick_len - tick_t).max(1.0);
+                let corner_segs = [
+                    // Top-left
+                    [inset, inset, tick_len, tick_t],
+                    [inset, inset + tick_t, tick_t, v_leg],
+                    // Top-right
+                    [w - inset - tick_len, inset, tick_len, tick_t],
+                    [w - inset - tick_t, inset + tick_t, tick_t, v_leg],
+                    // Bottom-left
+                    [inset, h - inset - tick_t, tick_len, tick_t],
+                    [inset, h - inset - tick_len, tick_t, v_leg],
+                    // Bottom-right
+                    [w - inset - tick_len, h - inset - tick_t, tick_len, tick_t],
+                    [w - inset - tick_t, h - inset - tick_len, tick_t, v_leg],
+                ];
+                for seg in corner_segs {
+                    out.push(ShapeInstance::new(
+                        seg, tick_col, [0.0; 4], 0.0, 0.0, Z_TICKS,
+                    ));
+                }
+            }
+
+            // 5. Optional corner tag pill behind the zoomed-out coordinate label.
+            if let Some((bx, by, badge_w, badge_h, _, _, _, _)) = badge_info {
+                let badge_fill = if slot.hovered {
+                    [
+                        raised[0] * 0.6 + accent[0] * 0.4,
+                        raised[1] * 0.6 + accent[1] * 0.4,
+                        raised[2] * 0.6 + accent[2] * 0.4,
+                        0.72,
+                    ]
+                } else if slot.active {
+                    [raised[0], raised[1], raised[2], 0.62]
+                } else {
+                    [panel[0], panel[1], panel[2], 0.52]
+                };
+                let badge_border = if slot.hovered {
+                    [accent[0], accent[1], accent[2], 0.72]
+                } else if slot.active {
+                    [focused[0], focused[1], focused[2], 0.48]
+                } else {
+                    [subtle[0], subtle[1], subtle[2], 0.36]
+                };
+                out.push(ShapeInstance::new(
+                    [bx, by, badge_w, badge_h],
+                    badge_fill,
+                    badge_border,
+                    1.0 * scale_w,
+                    (radius * 0.75).clamp(4.0, 8.0),
+                    Z_BADGE,
+                ));
+            }
+        }) {
+            plan.world.push(cmd);
+        }
+
+        // Draw 2: soft outer luminous halo + crisp perimeter hairline (`SHAPE_MODE_OUTSET_FRAME`)
+        // using 4 non-overlapping perimeter strips when large enough to avoid interior overdraw.
+        let mut outset_u = DrawUniform::new(pass.view_proj, model, None, op, 0.0, pass.target_srgb);
+        outset_u.aux[0] = glow_w;
+        let outer_pad = bw + glow_w + 2.0;
+        let inner_pad = radius + 6.0;
+        let use_strips = w > 2.0 * inner_pad + 1.0 && h > 2.0 * inner_pad + 1.0;
+        if use_strips {
+            outset_u.rect = [0.0, 0.0, w, h];
+        }
+        let outset_draw = plan.push_draw(outset_u);
+        if let Some(cmd) = plan.shapes(outset_draw, |out| {
+            let make_strip = |rect: [f32; 4]| {
+                let mut s =
+                    ShapeInstance::new(rect, outset_glow, outset_hairline, bw, radius, Z_OUTSET);
+                s.style[3] = SHAPE_MODE_OUTSET_FRAME;
+                s
+            };
+            if use_strips {
+                let (x0, x1) = (-outer_pad, w + outer_pad);
+                let (y0, y1) = (-outer_pad, h + outer_pad);
+                let (ix0, ix1) = (inner_pad, w - inner_pad);
+                let (iy0, iy1) = (inner_pad, h - inner_pad);
+                out.push(make_strip([x0, y0, x1 - x0, iy0 - y0]));
+                out.push(make_strip([x0, iy1, x1 - x0, y1 - iy1]));
+                out.push(make_strip([x0, iy0, ix0 - x0, iy1 - iy0]));
+                out.push(make_strip([ix1, iy0, x1 - ix1, iy1 - iy0]));
+            } else {
+                out.push(make_strip([0.0, 0.0, w, h]));
+            }
+        }) {
+            plan.world.push(cmd);
+        }
+
+        // Draw 3: crisp world-space corner label when zoomed out (Overview / 3D).
+        if let (Some(metrics), Some((bx, by, _, _, pad_x, pad_y, font_px, max_text_w))) =
+            (metrics, badge_info)
+        {
+            let label_color = if slot.hovered {
+                [primary[0], primary[1], primary[2], 0.96]
+            } else if slot.active {
+                [primary[0], primary[1], primary[2], 0.84]
+            } else {
+                [muted[0], muted[1], muted[2], 0.76]
+            };
+            let group_row = GroupRow::from_trs(
+                slot.origin.to_array(),
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0, op],
+            );
+            let group_id = plan.push_field_group(group_row);
+            let cached_start = plan.cached_cells.len() as u32;
+            let field_start = plan.ui_slots.len() as u32;
+            let mut gles_spans = Vec::new();
+            let run = UiTextRun {
+                text: &slot.label,
+                x: bx + pad_x,
+                y: by + pad_y,
+                font_px,
+                color: label_color,
+                max_width: Some(max_text_w),
+                z: Z_LABEL,
+            };
+            self.append_ui_text_runs(
+                plan,
+                metrics,
+                group_id,
+                group_row,
+                None,
+                slot_atlas,
+                std::iter::once(run),
+                &mut gles_spans,
+            );
+            let cached_end = plan.cached_cells.len() as u32;
+            let field_end = plan.ui_slots.len() as u32;
+            if cached_end > cached_start {
+                plan.world.push(Cmd::CellsCached {
+                    draw: base_draw,
+                    range: cached_start..cached_end,
+                });
+            }
+            if field_end > field_start {
+                plan.world.push(Cmd::FieldText {
+                    draw: base_draw,
+                    range: field_start..field_end,
+                    gles_spans,
+                });
+            }
+        }
     }
 
     fn plan_hud_layers(
@@ -771,5 +1135,298 @@ mod tests {
         assert!((with_shadow[0] - 84.0).abs() < 0.01, "{with_shadow:?}");
         assert!((with_shadow[1] - 256.0).abs() < 0.01, "{with_shadow:?}");
         assert!((with_shadow[3] - 232.0).abs() < 0.01, "{with_shadow:?}");
+    }
+
+    #[test]
+    fn gpu_plan_floor_grid_alpha_scales_and_skips_draw_at_zero() {
+        use crate::batch::SHAPE_MODE_GRID;
+        use crate::camera::StageCamera;
+        use crate::renderer::OFFSCREEN_FORMAT;
+        use glyph_wm::OutputId;
+
+        let gpu = glyph_gpu::gpu::test_device::context();
+        let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+        comp.set_floor_grid(true);
+        comp.set_floor_grid_color([0.30, 0.35, 0.45, 0.60]);
+
+        let cam = StageCamera {
+            projection: CameraProjection::Perspective,
+            target: Vec3::new(640.0, -400.0, 0.0),
+            yaw: 0.25,
+            pitch: -0.25,
+            distance: 1800.0,
+            ..StageCamera::default()
+        };
+        let frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: cam,
+            clear_color: [0.02, 0.02, 0.03, 1.0],
+            windows: &[],
+            hud_layers: &[],
+            drag_hint: None,
+            glyph_mode: None,
+        };
+
+        // 1. floor_grid_alpha = 0.0 skips floor grid draw completely.
+        comp.set_floor_grid_alpha(0.0);
+        let plan_zero = comp.plan(
+            &gpu,
+            &frame,
+            (1280.0, 800.0),
+            1.0,
+            true,
+            false,
+            Instant::now(),
+        );
+        assert!(
+            plan_zero
+                .shapes
+                .iter()
+                .all(|s| s.style[3] != SHAPE_MODE_GRID),
+            "floor_grid_alpha=0 must emit zero floor grid shapes"
+        );
+        assert!(
+            plan_zero.world.is_empty(),
+            "floor_grid_alpha=0 with empty scene must emit zero world draws"
+        );
+        drop(plan_zero);
+
+        // 2. floor_grid_alpha = 0.5 emits 1 floor grid shape with halved alpha.
+        comp.set_floor_grid_alpha(0.5);
+        let plan_half = comp.plan(
+            &gpu,
+            &frame,
+            (1280.0, 800.0),
+            1.0,
+            true,
+            false,
+            Instant::now(),
+        );
+        let half_grid = plan_half
+            .shapes
+            .iter()
+            .find(|s| s.style[3] == SHAPE_MODE_GRID)
+            .expect("floor_grid_alpha=0.5 must emit floor grid");
+        assert!(
+            (half_grid.fill[3] - 0.30).abs() < 1e-4,
+            "expected scaled grid alpha 0.30, got {}",
+            half_grid.fill[3]
+        );
+        drop(plan_half);
+
+        // 3. floor_grid_alpha = 1.0 emits full configured alpha.
+        comp.set_floor_grid_alpha(1.0);
+        let plan_full = comp.plan(
+            &gpu,
+            &frame,
+            (1280.0, 800.0),
+            1.0,
+            true,
+            false,
+            Instant::now(),
+        );
+        let full_grid = plan_full
+            .shapes
+            .iter()
+            .find(|s| s.style[3] == SHAPE_MODE_GRID)
+            .expect("floor_grid_alpha=1.0 must emit floor grid");
+        assert!((full_grid.fill[3] - 0.60).abs() < 1e-4);
+        drop(plan_full);
+    }
+
+    #[test]
+    fn gpu_plan_world_empty_slots_emit_valid_world_shapes_and_zoomed_out_labels() {
+        use crate::camera::StageCamera;
+        use crate::frame::{WindowContent, WindowDraw};
+        use crate::renderer::OFFSCREEN_FORMAT;
+        use glyph_wm::{Bounds3D, OutputId};
+
+        let gpu = glyph_gpu::gpu::test_device::context();
+        let mut comp = StageCompositor::new(&gpu, OFFSCREEN_FORMAT);
+        comp.set_floor_grid_alpha(0.0);
+
+        let window = WindowDraw {
+            id: WindowId(7),
+            transform: Transform3D::from_translation(Vec3::new(8.0, -8.0, 0.0)),
+            bounds: Bounds3D::flat(600.0, 400.0),
+            clip: None,
+            focused: true,
+            urgent: false,
+            floating: false,
+            kill_arm_progress: 0.0,
+            opacity: 1.0,
+            title_bar: None,
+            content: WindowContent::Placeholder {
+                color: [0.2, 0.3, 0.4, 1.0],
+                label: "",
+            },
+            overlays: &[],
+            glyph_mode: None,
+        };
+        let ortho_cam = StageCamera {
+            projection: CameraProjection::Ortho,
+            target: Vec3::new(640.0, -400.0, 0.0),
+            zoom: 0.55,
+            ..StageCamera::default()
+        };
+        let persp_cam = StageCamera {
+            projection: CameraProjection::Perspective,
+            target: Vec3::new(640.0, -400.0, 0.0),
+            yaw: 0.28,
+            pitch: -0.34,
+            distance: 2600.0,
+            ..StageCamera::default()
+        };
+
+        // Baseline with zero slots.
+        let frame_base = ComposeFrame {
+            output_id: OutputId(1),
+            camera: ortho_cam,
+            clear_color: [0.02, 0.02, 0.03, 1.0],
+            windows: &[window],
+            hud_layers: &[],
+            drag_hint: None,
+            glyph_mode: None,
+        };
+        let base_plan = comp.plan(
+            &gpu,
+            &frame_base,
+            (1280.0, 800.0),
+            1.0,
+            true,
+            false,
+            Instant::now(),
+        );
+        let base_shapes = base_plan.shapes.len();
+        let base_world_cmds = base_plan.world.len();
+        drop(base_plan);
+
+        // Stage two world empty slots: one inactive zoomed-out ("2"), one hovered zoomed-out ("1.2").
+        comp.set_world_empty_slots(vec![
+            WorldEmptySlot {
+                workspace_id: 2,
+                origin: Vec3::new(8.0, -928.0, 0.0),
+                size: (1264.0, 784.0),
+                label: "2".to_owned(),
+                active: false,
+                hovered: false,
+                zoomed_out: true,
+                opacity: 1.0,
+            },
+            WorldEmptySlot {
+                workspace_id: 3,
+                origin: Vec3::new(1408.0, -8.0, 0.0),
+                size: (1264.0, 784.0),
+                label: "1.2".to_owned(),
+                active: false,
+                hovered: true,
+                zoomed_out: true,
+                opacity: 1.0,
+            },
+        ]);
+
+        for cam in [ortho_cam, persp_cam] {
+            let frame = ComposeFrame {
+                camera: cam,
+                ..frame_base
+            };
+            let plan = comp.plan(
+                &gpu,
+                &frame,
+                (1280.0, 800.0),
+                1.0,
+                true,
+                false,
+                Instant::now(),
+            );
+            // Empty slots emit world shapes (base rect + sheen + ticks + badge + outset strips)
+            // ahead of the window slab draws!
+            assert!(
+                plan.shapes.len() >= base_shapes + 24,
+                "{:?}: expected empty slot shapes, got {} vs base {base_shapes}",
+                cam.projection,
+                plan.shapes.len()
+            );
+            assert!(plan.world.len() > base_world_cmds);
+            // Both zoomed-out slots emit corner label glyphs.
+            assert!(
+                !plan.ui_slots.is_empty() || !plan.cached_cells.is_empty(),
+                "{:?}: zoomed_out empty slots must emit corner label text",
+                cam.projection
+            );
+            // Outset glow frames (`style[3] == 3.0`) exist for empty slots and hover brightens
+            // above inactive slots.
+            let slot_outsets: Vec<&ShapeInstance> = plan
+                .shapes
+                .iter()
+                .filter(|s| s.style[3] == 3.0 && s.style[2] < 0.0)
+                .collect();
+            assert!(
+                slot_outsets.len() >= 8,
+                "expected outset glow strips for both empty slots, got {}",
+                slot_outsets.len()
+            );
+            let inactive_alpha = slot_outsets[0].border[3];
+            let hovered_alpha = slot_outsets.last().unwrap().border[3];
+            assert!(
+                hovered_alpha > inactive_alpha + 0.2,
+                "hovered empty slot border ({hovered_alpha}) must brighten over inactive ({inactive_alpha})"
+            );
+            // Every emitted empty-slot shape has finite rect/color/style values.
+            for s in &plan.shapes {
+                assert!(s.rect.iter().all(|v| v.is_finite()));
+                assert!(s
+                    .fill
+                    .iter()
+                    .all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+                assert!(s
+                    .border
+                    .iter()
+                    .all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+            }
+            drop(plan);
+        }
+
+        // Flat (non-zoomed-out) slot omits the world-space corner label while still emitting
+        // the rounded landing frame.
+        comp.set_world_empty_slots(vec![WorldEmptySlot {
+            workspace_id: 1,
+            origin: Vec3::new(8.0, -8.0, 0.0),
+            size: (1264.0, 784.0),
+            label: "1".to_owned(),
+            active: true,
+            hovered: false,
+            zoomed_out: false,
+            opacity: 1.0,
+        }]);
+        let flat_frame = ComposeFrame {
+            output_id: OutputId(1),
+            camera: StageCamera {
+                projection: CameraProjection::Ortho,
+                target: Vec3::new(640.0, -400.0, 0.0),
+                zoom: 1.0,
+                ..StageCamera::default()
+            },
+            clear_color: [0.02, 0.02, 0.03, 1.0],
+            windows: &[],
+            hud_layers: &[],
+            drag_hint: None,
+            glyph_mode: None,
+        };
+        let flat_plan = comp.plan(
+            &gpu,
+            &flat_frame,
+            (1280.0, 800.0),
+            1.0,
+            true,
+            false,
+            Instant::now(),
+        );
+        assert!(!flat_plan.shapes.is_empty());
+        assert!(
+            flat_plan.ui_slots.is_empty() && flat_plan.cached_cells.is_empty(),
+            "non-zoomed-out Flat empty slot must omit corner label text"
+        );
+        drop(flat_plan);
     }
 }

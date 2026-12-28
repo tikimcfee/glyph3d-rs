@@ -15,7 +15,7 @@ use winit::window::{UserAttentionType, Window, WindowId as WinitWindowId};
 #[cfg(test)]
 use super::camera::TestOutputCamera;
 use super::camera::{
-    default_camera_for_viewport, smooth_step_camera_with_rate, snap_camera_to_target,
+    default_camera_for_viewport, snap_camera_to_target, CameraAnimParams, CameraSpringState,
     CAMERA_LERP_RATE,
 };
 use super::draw_state::{log_acquire_event, OutputDrawState};
@@ -78,6 +78,11 @@ pub struct OutputScreen {
     pub camera: StageCamera,
     pub target_camera: StageCamera,
     pub camera_lerp_rate: f32,
+    pub(super) camera_anim: CameraAnimParams,
+    pub(super) camera_springs: CameraSpringState,
+    /// User's orbited 3D perspective distance saved on entering Fit-All Overview (`Mod+G`) so
+    /// exiting Fit-All restores the custom orbit distance instead of sticking at `fit_all_distance`.
+    pub pre_fit_all_distance: Option<f32>,
     /// Measured macOS native traffic-light clearance and native-fullscreen transition tracking.
     pub traffic_lights: TrafficLightWindowState,
     #[cfg(target_os = "macos")]
@@ -103,19 +108,44 @@ impl OutputScreen {
         self.logical_size = physical_to_logical((w, h), self.scale_factor);
     }
 
-    /// Advance `camera` smoothly toward `target_camera`; returns `true` if the camera moved.
+    /// Advance `camera` smoothly toward `target_camera` via velocity-conserving spring physics
+    /// and zero-pop `Ortho <-> Perspective` handoffs; returns `true` if the camera moved.
     pub fn step_camera(&mut self, dt_secs: f32) -> bool {
-        smooth_step_camera_with_rate(
+        self.camera_springs.step_camera(
             &mut self.camera,
             &self.target_camera,
+            self.logical_size,
             dt_secs,
-            self.camera_lerp_rate,
+            self.camera_anim,
         )
     }
 
-    /// Snap `camera` immediately to `target_camera`, eliminating any residual lerp delta.
+    /// Snap `camera` immediately to `target_camera`, clearing any residual spring velocity.
     pub fn snap_camera(&mut self) -> bool {
-        snap_camera_to_target(&mut self.camera, &self.target_camera)
+        let changed = snap_camera_to_target(&mut self.camera, &self.target_camera);
+        let had_vel = self
+            .camera_springs
+            .needs_step(&self.camera, &self.target_camera);
+        self.camera_springs.snap(&self.camera);
+        changed || had_vel
+    }
+
+    /// Seed straight-on perspective from live Ortho without a Frame-0 pop, conserving target and
+    /// zoom velocities.
+    pub fn seed_perspective_from_ortho(&mut self) -> bool {
+        self.camera_springs.seed_perspective_from_ortho(
+            &mut self.camera,
+            &self.target_camera,
+            self.logical_size,
+            self.camera_anim.spring,
+        )
+    }
+
+    /// Shift live camera, target camera, and in-flight target springs uniformly by `+delta`.
+    pub fn shift_camera_origin(&mut self, delta: glam::Vec3) {
+        self.camera.target += delta;
+        self.target_camera.target += delta;
+        self.camera_springs.shift_target_origin(delta);
     }
 
     /// Reset orbit/zoom parameters back to clean defaults for the current logical viewport.
@@ -124,6 +154,7 @@ impl OutputScreen {
         let mut reset = default_camera_for_viewport(self.logical_size);
         reset.projection = proj;
         self.target_camera = reset;
+        self.pre_fit_all_distance = None;
     }
 }
 
@@ -134,6 +165,7 @@ pub struct ScreenSet {
     by_window: HashMap<WinitWindowId, OutputId>,
     preferred_format: Option<wgpu::TextureFormat>,
     pub(super) camera_lerp_rate: f32,
+    pub(super) camera_anim: CameraAnimParams,
     frame_latency: u32,
     /// Scoped tick timestamp active during `StageApp::tick_frame(now)` so all paced
     /// `mark_redraw` calls inside a tick share `now` deterministically without extra syscalls.
@@ -174,6 +206,7 @@ impl ScreenSet {
             by_window: HashMap::new(),
             preferred_format: None,
             camera_lerp_rate: CAMERA_LERP_RATE,
+            camera_anim: CameraAnimParams::default(),
             frame_latency: clamp_frame_latency(glyph_config::settings().gpu.frame_latency()),
             tick_now: None,
             traffic_light_layout: TrafficLightLayout::default(),
@@ -436,6 +469,9 @@ impl ScreenSet {
             camera: initial_camera,
             target_camera: initial_camera,
             camera_lerp_rate: self.camera_lerp_rate,
+            camera_anim: self.camera_anim,
+            camera_springs: CameraSpringState::rest(&initial_camera),
+            pre_fit_all_distance: None,
             traffic_lights,
             #[cfg(target_os = "macos")]
             display_link,

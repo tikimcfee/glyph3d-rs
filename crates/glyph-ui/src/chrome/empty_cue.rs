@@ -54,6 +54,23 @@ impl Default for EmptyViewportCueModel {
     }
 }
 
+impl EmptyViewportCueModel {
+    /// Build the calm empty-viewport cue draw list inside `working_area`, omitting the redundant
+    /// outer 1px dashed boundary frame when `world_slot_drawn` is `true` (because the compositor
+    /// already draws the world-space empty-slot frame at the exact landing rect), while keeping
+    /// the top-left grid coordinate whisper, centered shortcut/nav hint, and clickable
+    /// `+ Terminal` / `+ Agent` action pills intact.
+    #[must_use]
+    pub fn build_draw_list(
+        &self,
+        size: (f32, f32),
+        theme: &ThemeTokens,
+        world_slot_drawn: bool,
+    ) -> UiDrawList {
+        build_empty_viewport_cue_inner(self, size, theme, world_slot_drawn)
+    }
+}
+
 /// Canonical hit-box ID for the clickable `+ Terminal` button on the empty-viewport cue.
 pub const EMPTY_VIEWPORT_SPAWN_HIT_ID: &str = "empty_viewport:spawn_terminal";
 
@@ -289,11 +306,24 @@ impl CuePillPainter<'_> {
 /// matching a full-viewport pane), a quiet top-left grid coordinate whisper (`1, 2`), muted
 /// keyboard hints, and a subtle clickable `+ Terminal` pill (`EMPTY_VIEWPORT_SPAWN_HIT_ID`)
 /// scaled cleanly by `model.opacity` (`0.0..=1.0`) for smooth fade-in.
+///
+/// Call [`EmptyViewportCueModel::build_draw_list`] with `world_slot_drawn = true` when the
+/// compositor is already drawing the world-space empty-slot frame to omit the redundant outer
+/// dashed border.
 #[must_use]
 pub fn build_empty_viewport_cue(
     model: &EmptyViewportCueModel,
     size: (f32, f32),
     theme: &ThemeTokens,
+) -> UiDrawList {
+    build_empty_viewport_cue_inner(model, size, theme, false)
+}
+
+fn build_empty_viewport_cue_inner(
+    model: &EmptyViewportCueModel,
+    size: (f32, f32),
+    theme: &ThemeTokens,
+    world_slot_drawn: bool,
 ) -> UiDrawList {
     let w = clean_non_neg(size.0);
     let h = clean_non_neg(size.1);
@@ -310,9 +340,16 @@ pub fn build_empty_viewport_cue(
     let visible = op > 0.001;
     let frame = CueFrame::new(w, h, model.pad);
 
-    // Light 1px dashed border tracing exact content boundaries + crisp corner L-ticks.
+    // Light 1px dashed border tracing exact content boundaries + crisp corner L-ticks
+    // (omitted when the compositor already renders the world-space empty-slot frame).
     if visible {
-        frame.emit_dashed_border(&mut dl, theme, op);
+        if world_slot_drawn {
+            dl.rects.reserve(2);
+            dl.texts.reserve(4);
+            dl.hit_boxes.reserve(2);
+        } else {
+            frame.emit_dashed_border(&mut dl, theme, op);
+        }
     }
 
     let base_font = clean_non_neg(theme.font_px).max(10.0);
@@ -472,4 +509,46 @@ pub fn build_empty_viewport_cue(
     }
 
     dl
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_draw_list_omits_outer_dashed_frame_when_world_slot_drawn() {
+        let theme = ThemeTokens::dark();
+        let model = EmptyViewportCueModel {
+            grid_row: 1,
+            grid_col: 2,
+            spawn_shortcut: "Super+T".into(),
+            nav_hint: "Super+Arrows / H J L to navigate".into(),
+            pad: 8.0,
+            opacity: 1.0,
+            fleet_enabled: true,
+        };
+
+        // Default (`world_slot_drawn = false`) matches `build_empty_viewport_cue` identically.
+        let with_dashes = model.build_draw_list((1280.0, 800.0), &theme, false);
+        assert_eq!(
+            with_dashes,
+            build_empty_viewport_cue(&model, (1280.0, 800.0), &theme)
+        );
+        assert!(
+            with_dashes.rects.len() > 20,
+            "legacy HUD dashed border should emit dash + corner rects"
+        );
+
+        // `world_slot_drawn = true` omits the redundant outer dashed frame while preserving
+        // coordinate whisper, nav hint, and both clickable action pills.
+        let without_dashes = model.build_draw_list((1280.0, 800.0), &theme, true);
+        crate::validate_draw_list(&without_dashes).expect("plugin wire validation");
+        assert_eq!(
+            without_dashes.rects.len(),
+            2,
+            "only the + Terminal and + Agent pill rects should remain when world_slot_drawn=true"
+        );
+        assert_eq!(without_dashes.hit_boxes, with_dashes.hit_boxes);
+        assert_eq!(without_dashes.texts, with_dashes.texts);
+    }
 }

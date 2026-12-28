@@ -3,9 +3,12 @@
 
 use std::time::Instant;
 
-use glyph_wm::{CameraProjection, OutputId, WorkspaceId};
+use glam::{Vec2, Vec3};
+use glyph_compose::WorldEmptySlot;
+use glyph_wm::{Bounds3D, CameraProjection, OutputId, Transform3D, WorkspaceId};
 
 use crate::app::StageApp;
+use crate::camera_framing::compute_floor_grid_alpha;
 use crate::dock::DockController;
 
 /// Result of advancing or snapping an output's empty-viewport boundary cue.
@@ -27,6 +30,191 @@ impl EmptyCueStep {
 }
 
 impl StageApp {
+    /// Smooth 3D floor-grid opacity multiplier in `0.0..=1.0` driven by `output_id`'s live
+    /// camera perspective tilt (`0.0` in Flat/Ortho and on straight-on Frame 0, ramping smoothly
+    /// to `1.0` when tilted in 3D, and fading cleanly to `0.0` during `Perspective -> Ortho`
+    /// unwind).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "integration hook called by app/render.rs during t700 coordinator merge"
+        )
+    )]
+    #[must_use]
+    pub(in crate::app) fn floor_grid_alpha_for_output(&self, output_id: OutputId) -> f32 {
+        if !self.live_config.compose.floor_grid {
+            return 0.0;
+        }
+        let Some((cam, _)) = self.screens.live_camera(output_id) else {
+            return 0.0;
+        };
+        compute_floor_grid_alpha(&cam, &self.live_config.compose)
+    }
+
+    /// Whether `output_id`'s live camera can currently see neighbor workspaces beyond
+    /// `out.active_workspace` — true in Overview, in 3D Perspective, while unwinding from
+    /// Perspective -> Ortho, while zooming in from Overview (`zoom < 0.995`), or while the
+    /// camera target is gliding between workspaces.
+    ///
+    /// Keeping neighbor workspaces included in window preparation and world empty slots while
+    /// this returns `true` guarantees exiting Overview or 3D never culls neighbor rows on
+    /// Frame 0.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "integration hook called by app/render/prepare.rs during t700 coordinator merge"
+        )
+    )]
+    #[must_use]
+    pub(in crate::app) fn camera_shows_neighbor_workspaces(&self, output_id: OutputId) -> bool {
+        let Some(out) = self.wm.outputs.get(&output_id) else {
+            return false;
+        };
+        if out.overview || self.wm.projection == CameraProjection::Perspective {
+            return true;
+        }
+        let Some((cam, _)) = self.screens.live_camera(output_id) else {
+            return false;
+        };
+        if cam.projection == CameraProjection::Perspective || cam.zoom < 0.995 {
+            return true;
+        }
+        out.workspaces.len() > 1 && self.screens.camera_target_is_moving(output_id)
+    }
+
+    /// Collect world-space empty content slots visible on `output_id` (the active empty
+    /// workspace in settled Flat mode; all empty workspaces on `output_id` in Overview, 3D,
+    /// unwind, or workspace-switch transitions) at the exact `pad`-inset landing rectangle where
+    /// a newly spawned pane will appear.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "integration hook called by app/render.rs during t700 coordinator merge"
+        )
+    )]
+    #[must_use]
+    pub(in crate::app) fn collect_world_empty_slots(
+        &self,
+        output_id: OutputId,
+        hovered_ws: Option<WorkspaceId>,
+    ) -> Vec<WorldEmptySlot> {
+        if self.world_field.is_active() {
+            return Vec::new();
+        }
+        let Some(out) = self.wm.outputs.get(&output_id) else {
+            return Vec::new();
+        };
+        let la = self.wm.layout_area(output_id);
+        let pad = self.wm.pad.max(0.0);
+        let work_w = (la.width - 2.0 * pad).max(0.0);
+        let work_h = (la.height - 2.0 * pad).max(0.0);
+        if work_w < 32.0 || work_h < 32.0 {
+            return Vec::new();
+        }
+
+        let show_neighbors = self.camera_shows_neighbor_workspaces(output_id);
+        let live_cam = self.screens.live_camera(output_id).map(|(c, _)| c);
+        let zoomed_out = out.overview
+            || self.wm.projection == CameraProjection::Perspective
+            || live_cam
+                .is_some_and(|c| c.projection == CameraProjection::Perspective || c.zoom < 0.95);
+        let anim_enabled = self.live_config.anim.enabled;
+        let single = [out.active_workspace];
+        let ws_slice: &[WorkspaceId] = if show_neighbors {
+            out.workspaces.as_slice()
+        } else {
+            &single
+        };
+
+        let mut slots = Vec::new();
+        for &ws_id in ws_slice {
+            let Some(ws) = self.wm.workspaces.get(&ws_id) else {
+                continue;
+            };
+            if !ws.is_empty() {
+                continue;
+            }
+            let active = ws_id == out.active_workspace;
+            let hovered = hovered_ws == Some(ws_id);
+            let opacity = if zoomed_out || !anim_enabled {
+                1.0
+            } else if active {
+                self.outputs
+                    .get(&output_id)
+                    .filter(|o| o.empty_cue_workspace == Some(ws_id))
+                    .map_or(1.0, |o| o.empty_cue_opacity)
+            } else {
+                1.0
+            };
+            let label = if !ws.name.trim().is_empty() {
+                ws.name.trim().to_owned()
+            } else if ws.grid_col == 0 {
+                (ws.grid_row + 1).to_string()
+            } else {
+                format!("{}.{}", ws.grid_row + 1, ws.grid_col + 1)
+            };
+            // Matches `StripLayout::place_3d_into` for a lone pane: `ws.world_origin` is the
+            // workspace's `layout_area` top-left in world space, inset by `pad` on every side.
+            let origin = Vec3::new(
+                ws.world_origin.x + pad,
+                ws.world_origin.y - pad,
+                ws.world_origin.z,
+            );
+            slots.push(WorldEmptySlot {
+                workspace_id: ws.id.0,
+                origin,
+                size: (work_w, work_h),
+                label,
+                active,
+                hovered,
+                zoomed_out,
+                opacity,
+            });
+        }
+        slots
+    }
+
+    /// Project logical `screen_px` through `output_id`'s live camera onto the `z = slot.origin.z`
+    /// plane of each visible empty slot, returning the closest hit [`WorkspaceId`] (for Overview
+    /// / 3D hover highlight, click-to-jump, and double-click-to-spawn).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "integration hook called by app/input/pointer.rs during t700 coordinator merge"
+        )
+    )]
+    #[must_use]
+    pub(in crate::app) fn hit_test_world_empty_slot(
+        &self,
+        output_id: OutputId,
+        screen_px: Vec2,
+    ) -> Option<WorkspaceId> {
+        if !screen_px.x.is_finite() || !screen_px.y.is_finite() {
+            return None;
+        }
+        let (cam, viewport) = self.screens.live_camera(output_id)?;
+        let slots = self.collect_world_empty_slots(output_id, None);
+        if slots.is_empty() {
+            return None;
+        }
+        let ray = cam.screen_ray(screen_px, viewport);
+        let mut best: Option<(f32, WorkspaceId)> = None;
+        for slot in &slots {
+            let transform = Transform3D::from_translation(slot.origin);
+            let bounds = Bounds3D::flat(slot.size.0, slot.size.1);
+            if let Some((t, _)) = ray.intersect_slab_front(transform, bounds) {
+                if best.is_none_or(|(best_t, _)| t < best_t) {
+                    best = Some((t, WorkspaceId(slot.workspace_id)));
+                }
+            }
+        }
+        best.map(|(_, ws_id)| ws_id)
+    }
+
     /// Active empty workspace on `output_id` eligible for the calm empty-viewport boundary cue.
     fn active_empty_workspace_on(&self, output_id: OutputId) -> Option<WorkspaceId> {
         if self.world_field.is_active() {
@@ -320,7 +508,9 @@ impl StageApp {
             }
         }
 
-        // Re-sync `target_camera` after `wm.tick_output` may have moved `view_offset`.
+        // Re-sync `target_camera` and camera spring config after `wm.tick_output` may have moved
+        // `view_offset`.
+        self.screens.set_camera_anim_config(&self.live_config.anim);
         self.sync_output_camera_target(output_id);
         let snap_for_dock_drag = dock_resizing
             && (self.wm.projection == CameraProjection::Perspective
@@ -373,6 +563,7 @@ impl StageApp {
             false
         };
 
+        self.screens.set_camera_anim_config(&self.live_config.anim);
         let output_ids = self.screens.output_ids();
         for out_id in output_ids {
             self.sync_output_camera_target(out_id);
@@ -456,5 +647,387 @@ impl StageApp {
         }
 
         animating
+    }
+}
+
+#[cfg(test)]
+mod lane_c_tests {
+    use glam::{Vec2, Vec3};
+    use glyph_wm::{CameraProjection, SurfaceId, WindowSpec, WmAction, WorkspaceId};
+
+    use crate::app::control::tests::{private_dir, test_app};
+    use crate::camera_framing::effective_camera_zoom;
+
+    const DT60: f32 = 1.0 / 60.0;
+
+    fn project_px(cam: &glyph_compose::StageCamera, world: Vec3, vp: (f32, f32)) -> Vec2 {
+        let ndc = cam.view_proj(vp).project_point3(world);
+        Vec2::new((ndc.x + 1.0) * 0.5 * vp.0, (1.0 - ndc.y) * 0.5 * vp.1)
+    }
+
+    #[test]
+    fn orbited_3d_distance_is_preserved_across_fit_all_toggle() {
+        let dir = private_dir("orbited-3d-fit-all");
+        let mut app = test_app(&dir.0);
+        let out = *app.wm.outputs.keys().next().expect("output");
+        let vp = app.wm.outputs[&out].logical_size;
+        app.screens.register_test_camera(out, vp);
+        app.sync_and_snap_camera(out);
+
+        // Populate 3 rows x 3 cols so Fit-All pulls out substantially farther than custom orbit.
+        let mut sid = 100u64;
+        for row in 0..3 {
+            if row > 0 {
+                app.wm.dispatch(WmAction::CreateWorkspace {
+                    output: out,
+                    name: format!("row-{}", row + 1),
+                });
+            }
+            for _ in 0..3 {
+                app.wm
+                    .open_window(WindowSpec::new(SurfaceId(sid), format!("w{sid}"), "term"))
+                    .unwrap();
+                sid += 1;
+            }
+        }
+        app.drain_wm_effects();
+        app.wm.snap_views();
+        app.sync_and_snap_camera(out);
+
+        // Enter 3D Perspective and simulate user orbiting + zooming to a custom distance.
+        app.wm
+            .dispatch(WmAction::SetProjection(CameraProjection::Perspective));
+        app.drain_wm_effects();
+        app.sync_and_snap_camera(out);
+
+        let custom_dist = 1850.0_f32;
+        let custom_yaw = 0.42_f32;
+        let custom_pitch = -0.31_f32;
+        app.outputs
+            .entry(out)
+            .or_insert_with(|| {
+                crate::app::output::OutputState::new(crate::app::hud::OutputHudIds {
+                    dock: glyph_wm::LayerSurfaceId(701),
+                    minimap: glyph_wm::LayerSurfaceId(702),
+                })
+            })
+            .user_orbited_3d = true;
+        assert!(app.user_orbited_3d(out));
+        {
+            let tc = app.screens.target_camera_mut(out).unwrap();
+            tc.yaw = custom_yaw;
+            tc.pitch = custom_pitch;
+            tc.distance = custom_dist;
+        }
+        app.screens.snap_camera(out);
+
+        // Enter Fit-All Overview (`Mod+G`) in 3D: distance pulls back to fit_all_distance while
+        // `pre_fit_all_distance` remembers `custom_dist` across multiple sync frames!
+        app.wm.dispatch(WmAction::ToggleFitAllOverview);
+        app.drain_wm_effects();
+        for _ in 0..10 {
+            let _ = app.step_animations(DT60);
+        }
+        let (_, target_in_fit_all) = app.screens.test_camera(out).unwrap();
+        assert!(
+            target_in_fit_all.distance > custom_dist + 400.0,
+            "Fit-All should pull back farther than custom_dist: got {}",
+            target_in_fit_all.distance
+        );
+        assert_eq!(app.screens.pre_fit_all_distance(out), Some(custom_dist));
+
+        // Exit Fit-All Overview (`Mod+G` again): target_camera.distance MUST return to `custom_dist`
+        // (never stuck at `fit_all_distance`)!
+        app.wm.dispatch(WmAction::ToggleFitAllOverview);
+        app.drain_wm_effects();
+        let (_, target_after_exit) = app.screens.test_camera(out).unwrap();
+        assert!(
+            (target_after_exit.distance - custom_dist).abs() < 1e-3,
+            "exiting 3D Fit-All must restore orbited distance {custom_dist}, got {}",
+            target_after_exit.distance
+        );
+        assert!((target_after_exit.yaw - custom_yaw).abs() < 1e-4);
+        assert!((target_after_exit.pitch - custom_pitch).abs() < 1e-4);
+        assert_eq!(app.screens.pre_fit_all_distance(out), None);
+    }
+
+    #[test]
+    fn floor_grid_alpha_and_neighbor_workspaces_stay_smooth_across_3d_overview_flat_transitions() {
+        let dir = private_dir("grid-alpha-neighbors");
+        let mut app = test_app(&dir.0);
+        let out = *app.wm.outputs.keys().next().expect("output");
+        let vp = app.wm.outputs[&out].logical_size;
+        app.screens.register_test_camera(out, vp);
+        app.live_config.anim.enabled = true;
+        app.sync_and_snap_camera(out);
+
+        // Open a window on ws 0 so dynamic growing grid creates neighbor empty workspaces!
+        app.wm
+            .open_window(WindowSpec::new(SurfaceId(1), "w1", "term"))
+            .unwrap();
+        app.drain_wm_effects();
+        app.wm.snap_views();
+        app.sync_and_snap_camera(out);
+
+        // 1. Settled Flat: floor grid alpha == 0.0, neighbor workspaces culled (`false`).
+        assert_eq!(app.floor_grid_alpha_for_output(out), 0.0);
+        assert!(!app.camera_shows_neighbor_workspaces(out));
+
+        // 2. Enter 3D Perspective: Frame 0 starts at straight-on Perspective (`alpha == 0.0`)
+        //    with neighbor workspaces immediately visible (`true`), then fades smoothly to `1.0`.
+        app.wm
+            .dispatch(WmAction::SetProjection(CameraProjection::Perspective));
+        app.drain_wm_effects();
+        assert_eq!(
+            app.floor_grid_alpha_for_output(out),
+            0.0,
+            "Frame 0 of Flat -> 3D must start floor grid at 0.0"
+        );
+        assert!(app.camera_shows_neighbor_workspaces(out));
+
+        let mut saw_mid_alpha = false;
+        for _ in 0..180 {
+            let _ = app.step_animations(DT60);
+            let a = app.floor_grid_alpha_for_output(out);
+            if a > 0.1 && a < 0.9 {
+                saw_mid_alpha = true;
+            }
+        }
+        assert!(saw_mid_alpha, "floor grid must fade smoothly in (0.1..0.9)");
+        assert!((app.floor_grid_alpha_for_output(out) - 1.0).abs() < 1e-4);
+
+        // 3. Exit 3D -> Flat: Frame 0 MUST keep neighbor workspaces visible (no Frame-0 cull!),
+        //    floor grid fades smoothly back to 0.0, and once settled neighbor workspaces cull.
+        app.wm
+            .dispatch(WmAction::SetProjection(CameraProjection::Ortho));
+        app.drain_wm_effects();
+        assert!(
+            app.camera_shows_neighbor_workspaces(out),
+            "Frame 0 of 3D -> Flat unwind must NOT cull neighbor workspaces"
+        );
+        assert!(app.floor_grid_alpha_for_output(out) > 0.9);
+
+        let mut saw_fade_out = false;
+        let mut saw_unwind_neighbors = false;
+        for _ in 0..180 {
+            let _ = app.step_animations(DT60);
+            let a = app.floor_grid_alpha_for_output(out);
+            if a > 0.05 && a < 0.85 {
+                saw_fade_out = true;
+                assert!(
+                    app.camera_shows_neighbor_workspaces(out),
+                    "neighbor workspaces must remain visible throughout 3D unwind"
+                );
+                saw_unwind_neighbors = true;
+            }
+        }
+        assert!(saw_fade_out && saw_unwind_neighbors);
+        assert_eq!(app.floor_grid_alpha_for_output(out), 0.0);
+        assert!(!app.camera_shows_neighbor_workspaces(out));
+
+        // 4. Flat Overview -> Flat zoom-in ALSO keeps neighbor workspaces visible while zoom < 0.995!
+        app.wm.dispatch(WmAction::ToggleOverview);
+        app.drain_wm_effects();
+        for _ in 0..180 {
+            let _ = app.step_animations(DT60);
+        }
+        assert!(app.camera_shows_neighbor_workspaces(out));
+        app.wm.dispatch(WmAction::ToggleOverview);
+        app.drain_wm_effects();
+        assert!(
+            app.camera_shows_neighbor_workspaces(out),
+            "Frame 0 of exiting Flat Overview must keep neighbor workspaces visible while zooming in"
+        );
+        let _ = app.step_animations(DT60);
+        assert!(app.camera_shows_neighbor_workspaces(out));
+        for _ in 0..180 {
+            let _ = app.step_animations(DT60);
+        }
+        assert!(!app.camera_shows_neighbor_workspaces(out));
+
+        // 5. `anim.enabled = false` snaps 3D <-> Flat instantly with no pending unwind.
+        app.live_config.anim.enabled = false;
+        app.wm
+            .dispatch(WmAction::SetProjection(CameraProjection::Perspective));
+        app.drain_wm_effects();
+        assert!((app.floor_grid_alpha_for_output(out) - 1.0).abs() < 1e-4);
+        app.wm
+            .dispatch(WmAction::SetProjection(CameraProjection::Ortho));
+        app.drain_wm_effects();
+        assert_eq!(app.floor_grid_alpha_for_output(out), 0.0);
+        assert!(!app.camera_shows_neighbor_workspaces(out));
+    }
+
+    #[test]
+    fn perspective_fit_all_to_flat_overview_through_stage_app_never_pops_zoom() {
+        let dir = private_dir("fit-all-3d-to-flat-ov");
+        let mut app = test_app(&dir.0);
+        let out = *app.wm.outputs.keys().next().expect("output");
+        let vp = app.wm.outputs[&out].logical_size;
+        app.screens.register_test_camera(out, vp);
+        app.live_config.anim.enabled = true;
+        app.sync_and_snap_camera(out);
+
+        for i in 1..=4u64 {
+            if i > 1 {
+                app.wm.dispatch(WmAction::CreateWorkspace {
+                    output: out,
+                    name: format!("ws-{i}"),
+                });
+            }
+            app.wm
+                .open_window(WindowSpec::new(SurfaceId(i), format!("w{i}"), "term"))
+                .unwrap();
+        }
+        app.drain_wm_effects();
+        app.wm.snap_views();
+        app.sync_and_snap_camera(out);
+
+        // Enter 3D Fit-All Overview and let it settle.
+        app.wm
+            .dispatch(WmAction::SetProjection(CameraProjection::Perspective));
+        app.drain_wm_effects();
+        app.wm.dispatch(WmAction::ToggleFitAllOverview);
+        app.drain_wm_effects();
+        for _ in 0..180 {
+            let _ = app.step_animations(DT60);
+        }
+        let (cam_3d_fa, _) = app.screens.test_camera(out).unwrap();
+        let zoom_3d = effective_camera_zoom(&cam_3d_fa, vp.1);
+        assert!(zoom_3d < 0.65, "expected zoomed-out 3D Fit-All: {zoom_3d}");
+
+        // Switch 3D Fit-All -> Flat Fit-All Overview (`SetProjection(Ortho)` while overview stays true).
+        app.wm
+            .dispatch(WmAction::SetProjection(CameraProjection::Ortho));
+        app.drain_wm_effects();
+        let (_, target_flat_fa) = app.screens.test_camera(out).unwrap();
+        assert_eq!(target_flat_fa.projection, CameraProjection::Ortho);
+        assert!(target_flat_fa.zoom < 0.65);
+
+        for frame in 0..180 {
+            let _ = app.step_animations(DT60);
+            let (cam, _) = app.screens.test_camera(out).unwrap();
+            let eff = effective_camera_zoom(&cam, vp.1);
+            assert!(
+                eff < 0.75,
+                "frame {frame}: 3D Fit-All -> Flat Overview popped toward zoom=1.0 (eff={eff:.3}, proj={:?}, zoom={})",
+                cam.projection,
+                cam.zoom
+            );
+        }
+        let (final_cam, _) = app.screens.test_camera(out).unwrap();
+        assert_eq!(final_cam.projection, CameraProjection::Ortho);
+        assert!((final_cam.zoom - target_flat_fa.zoom).abs() < 1e-4);
+    }
+
+    #[test]
+    fn collect_world_empty_slots_matches_spawned_pane_rect_and_hit_tests_in_overview_and_3d() {
+        let dir = private_dir("world-empty-slots");
+        let mut app = test_app(&dir.0);
+        let out = *app.wm.outputs.keys().next().expect("output");
+        let vp = app.wm.outputs[&out].logical_size;
+        app.screens.register_test_camera(out, vp);
+        app.live_config.anim.enabled = false;
+        app.sync_and_snap_camera(out);
+
+        let ws0 = app.wm.outputs[&out].active_workspace;
+
+        // 1. Empty Flat workspace: exactly 1 world empty slot matching exact landing rect.
+        let flat_slots = app.collect_world_empty_slots(out, None);
+        assert_eq!(flat_slots.len(), 1);
+        let slot0 = flat_slots[0].clone();
+        assert_eq!(slot0.workspace_id, ws0.0);
+        assert!(slot0.active && !slot0.hovered && !slot0.zoomed_out);
+
+        // Open a real window on ws0 and verify its placed `(pose.translation, bounds)` matches
+        // `slot0.origin` and `slot0.size` bit-for-bit!
+        let w1 = app
+            .wm
+            .open_window(WindowSpec::new(SurfaceId(1), "first", "term"))
+            .unwrap();
+        app.drain_wm_effects();
+        app.wm.snap_views();
+        app.sync_and_snap_camera(out);
+
+        let (placed_pos, placed_bounds) = {
+            let placed = &app.wm.windows[&w1];
+            (placed.pose.translation, placed.bounds)
+        };
+        assert!(
+            (placed_pos - slot0.origin).length() < 1e-3,
+            "world empty slot origin {:?} must match newly spawned pane translation {:?}",
+            slot0.origin,
+            placed_pos
+        );
+        assert!(
+            (placed_bounds.width - slot0.size.0).abs() < 1e-3
+                && (placed_bounds.height - slot0.size.1).abs() < 1e-3,
+            "world empty slot size {:?} must match newly spawned pane bounds ({}, {})",
+            slot0.size,
+            placed_bounds.width,
+            placed_bounds.height
+        );
+
+        // Populated Flat workspace emits zero empty slots.
+        assert!(app.collect_world_empty_slots(out, None).is_empty());
+
+        // Dynamic growing grid created empty neighbor slots (+1 right "1.2" and +1 bottom "2").
+        // Entering Flat Overview exposes ALL empty slots with `zoomed_out = true`!
+        app.wm.dispatch(WmAction::ToggleFitAllOverview);
+        app.drain_wm_effects();
+        app.sync_and_snap_camera(out);
+
+        let ov_slots = app.collect_world_empty_slots(out, None);
+        assert!(
+            ov_slots.len() >= 2,
+            "Overview must expose empty neighbor slots, got {}",
+            ov_slots.len()
+        );
+        assert!(ov_slots.iter().all(|s| s.zoomed_out && !s.label.is_empty()));
+        let target_slot = ov_slots[0].clone();
+        let target_ws = WorkspaceId(target_slot.workspace_id);
+
+        // Hover state propagates cleanly.
+        let hovered_slots = app.collect_world_empty_slots(out, Some(target_ws));
+        assert!(hovered_slots
+            .iter()
+            .find(|s| s.workspace_id == target_ws.0)
+            .is_some_and(|s| s.hovered));
+
+        // Hit-testing projected center of `target_slot` hits `target_ws` in BOTH Flat Overview
+        // (Ortho) AND 3D Perspective!
+        for mode in ["Flat Overview", "3D Perspective"] {
+            if mode == "3D Perspective" {
+                app.wm
+                    .dispatch(WmAction::SetProjection(CameraProjection::Perspective));
+                app.drain_wm_effects();
+                app.sync_and_snap_camera(out);
+            }
+            let (cam, _) = app.screens.test_camera(out).unwrap();
+            let slot_center = Vec3::new(
+                target_slot.origin.x + target_slot.size.0 * 0.5,
+                target_slot.origin.y - target_slot.size.1 * 0.5,
+                target_slot.origin.z,
+            );
+            let px = project_px(&cam, slot_center, vp);
+            assert_eq!(
+                app.hit_test_world_empty_slot(out, px),
+                Some(target_ws),
+                "{mode}: ray hit at {px:?} must hit empty workspace {target_ws:?}"
+            );
+
+            // Projecting onto the populated window `w1` must NOT hit any empty slot.
+            let win_center = Vec3::new(
+                placed_pos.x + placed_bounds.width * 0.5,
+                placed_pos.y - placed_bounds.height * 0.5,
+                placed_pos.z,
+            );
+            let win_px = project_px(&cam, win_center, vp);
+            assert_eq!(
+                app.hit_test_world_empty_slot(out, win_px),
+                None,
+                "{mode}: populated window center must not hit an empty slot"
+            );
+        }
     }
 }

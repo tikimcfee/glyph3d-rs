@@ -260,14 +260,69 @@ fn perspective_dock_shift_x(
     (wa_cx - vp_cx) * world_per_px(distance, half_tan, vp_h) / yaw.cos().abs().max(0.3)
 }
 
+/// Maximum distance returned by [`perspective_ortho_equivalent_distance`] (stays safely inside
+/// `StageCamera::default().far = 20_000.0` so even unscaled 4K Fit-All unwinds with 0-pixel error).
+const PERSPECTIVE_ORTHO_EQUIV_MAX_DISTANCE: f32 = 18_000.0;
+
 /// Distance at which a straight-on perspective camera (`yaw = 0`, `pitch = 0`) frames exactly
-/// `logical_h` world units vertically — used to seed the `Ortho -> Perspective` fly-out transition
-/// cleanly from 1:1 view without a harsh jump.
+/// `logical_h` world units vertically — used to seed the `Ortho -> Perspective` fly-out and to
+/// unwind `Perspective -> Ortho` to a pixel-identical 0-pixel handoff at `z = 0`.
 #[must_use]
 pub fn perspective_ortho_equivalent_distance(logical_h: f32, fov_y: f32) -> f32 {
     let h = logical_h.max(1.0);
     let half_tan = (fov_y.clamp(0.05, 3.0) * 0.5).tan().max(1e-3);
-    (h / (2.0 * half_tan)).clamp(150.0, PERSPECTIVE_FIT_ALL_MAX_DISTANCE)
+    (h / (2.0 * half_tan)).clamp(150.0, PERSPECTIVE_ORTHO_EQUIV_MAX_DISTANCE)
+}
+
+/// Apparent logical-pixels-per-world-unit scale of `camera` on the `z = camera.target.z` plane
+/// (`camera.zoom` in Ortho; `logical_h / (2 * distance * tan(fov_y / 2))` in Perspective).
+#[cfg(test)]
+#[must_use]
+pub fn effective_camera_zoom(camera: &StageCamera, logical_h: f32) -> f32 {
+    match camera.projection {
+        CameraProjection::Ortho => camera.zoom.max(1e-4),
+        CameraProjection::Perspective => {
+            let half_tan = (camera.fov_y.clamp(0.05, 3.0) * 0.5).tan().max(1e-3);
+            logical_h.max(1.0) / (2.0 * camera.distance.max(10.0) * half_tan)
+        }
+    }
+}
+
+/// Smooth 3D floor-grid opacity multiplier in `0.0..=1.0` driven by the live camera's
+/// perspective tilt: `0.0` in Ortho and on straight-on Frame 0 (`yaw = 0, pitch = 0`), ramping
+/// smoothly via cubic Hermite smoothstep to `1.0` at full 3D landing/orbited tilt and fading
+/// cleanly to `0.0` before a `Perspective -> Ortho` handoff completes.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "called by StageApp::floor_grid_alpha_for_output integration hook"
+    )
+)]
+#[must_use]
+pub fn compute_floor_grid_alpha(camera: &StageCamera, cfg: &ComposeConfig) -> f32 {
+    if camera.projection != CameraProjection::Perspective {
+        return 0.0;
+    }
+    let yaw = if camera.yaw.is_finite() {
+        camera.yaw
+    } else {
+        0.0
+    };
+    let pitch = if camera.pitch.is_finite() {
+        camera.pitch
+    } else {
+        0.0
+    };
+    let tilt = yaw.hypot(pitch);
+    if !tilt.is_finite() || tilt <= 1e-4 {
+        return 0.0;
+    }
+    let ref_yaw = cfg.perspective_yaw_deg.clamp(-75.0, 75.0).to_radians();
+    let ref_pitch = cfg.perspective_pitch_deg.clamp(-75.0, 75.0).to_radians();
+    let full_tilt = (ref_yaw.hypot(ref_pitch) * 0.85).clamp(0.12, 0.85);
+    let t = (tilt / full_tilt).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// Shift an orthographic world center `(cx, cy)` so it projects to the center of `working_area`
@@ -1504,5 +1559,119 @@ mod tests {
         wm.dispatch(WmAction::SetProjection(CameraProjection::Ortho));
         assert_eq!(wm.layout_area(out), wm.working_area(out));
         assert!(wm.windows[&w1].bounds.width < bounds_before[0].width - 100.0);
+    }
+
+    #[test]
+    fn floor_grid_alpha_fades_smoothly_across_ortho_straight_on_and_3d_tilt() {
+        let cfg = ComposeConfig::default();
+        let ortho = StageCamera {
+            projection: CameraProjection::Ortho,
+            yaw: 0.4,
+            pitch: -0.4,
+            ..StageCamera::default()
+        };
+        assert_eq!(
+            compute_floor_grid_alpha(&ortho, &cfg),
+            0.0,
+            "Ortho projection must always report 0.0 floor grid alpha"
+        );
+
+        let straight_on = StageCamera {
+            projection: CameraProjection::Perspective,
+            yaw: 0.0,
+            pitch: 0.0,
+            ..StageCamera::default()
+        };
+        assert_eq!(
+            compute_floor_grid_alpha(&straight_on, &cfg),
+            0.0,
+            "straight-on Frame-0 Perspective (yaw=0, pitch=0) must start at 0.0 alpha"
+        );
+
+        let full_yaw = cfg.perspective_yaw_deg.to_radians();
+        let full_pitch = cfg.perspective_pitch_deg.to_radians();
+        let mut prev = 0.0_f32;
+        for step in 1..=20 {
+            let frac = step as f32 / 20.0;
+            let cam = StageCamera {
+                projection: CameraProjection::Perspective,
+                yaw: full_yaw * frac,
+                pitch: full_pitch * frac,
+                ..StageCamera::default()
+            };
+            let a = compute_floor_grid_alpha(&cam, &cfg);
+            assert!(
+                (0.0..=1.0).contains(&a) && a >= prev,
+                "floor grid alpha must increase monotonically with tilt: step={step} prev={prev} a={a}"
+            );
+            prev = a;
+        }
+        assert!(
+            (prev - 1.0).abs() < 1e-6,
+            "full 3D landing tilt must reach 1.0 alpha, got {prev}"
+        );
+
+        // Near-unwound tilt (< 2e-4 rad) must already be below the compositor's 0.001 skip floor
+        // so the floor grid vanishes smoothly BEFORE the Perspective -> Ortho handoff!
+        let near_flat = StageCamera {
+            projection: CameraProjection::Perspective,
+            yaw: 2e-4,
+            pitch: -2e-4,
+            ..StageCamera::default()
+        };
+        assert!(
+            compute_floor_grid_alpha(&near_flat, &cfg) < 0.001,
+            "floor grid must fade below 0.001 before unwind handoff"
+        );
+    }
+
+    #[test]
+    fn perspective_ortho_equivalent_distance_matches_ortho_corners_to_subpixel_across_zooms() {
+        let fov = StageCamera::default().fov_y;
+        for (vp, zoom) in [
+            ((1440.0, 900.0), 1.0_f32),
+            ((1440.0, 900.0), 0.55),
+            ((1440.0, 900.0), 0.18),
+            ((3840.0, 2160.0), 0.18),
+        ] {
+            let target = Vec3::new(720.0, -450.0, 0.0);
+            let ortho = StageCamera {
+                projection: CameraProjection::Ortho,
+                target,
+                zoom,
+                fov_y: fov,
+                ..StageCamera::default()
+            };
+            let d = perspective_ortho_equivalent_distance(vp.1 / zoom, fov);
+            let persp = StageCamera {
+                projection: CameraProjection::Perspective,
+                target,
+                zoom: 1.0,
+                yaw: 0.0,
+                pitch: 0.0,
+                distance: d,
+                fov_y: fov,
+                ..StageCamera::default()
+            };
+            assert!(
+                (effective_camera_zoom(&persp, vp.1) - zoom).abs() < 1e-4,
+                "effective zoom mismatch for vp={vp:?} zoom={zoom}: got {}",
+                effective_camera_zoom(&persp, vp.1)
+            );
+            let vp_o = ortho.view_proj(vp);
+            let vp_p = persp.view_proj(vp);
+            for pt in [
+                Vec3::new(target.x, target.y, 0.0),
+                Vec3::new(target.x - 600.0, target.y + 350.0, 0.0),
+                Vec3::new(target.x + 600.0, target.y - 350.0, 0.0),
+            ] {
+                let po = ndc_to_px(vp_o.project_point3(pt), vp);
+                let pp = ndc_to_px(vp_p.project_point3(pt), vp);
+                assert!(
+                    (po - pp).length() < 1e-2,
+                    "vp={vp:?} zoom={zoom}: Ortho {po:?} != Perspective {pp:?}"
+                );
+            }
+        }
     }
 }
