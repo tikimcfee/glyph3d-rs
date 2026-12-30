@@ -59,8 +59,12 @@ impl ShaperFontSource for FontAtlas {
 
     fn fallback_chain(&self, family_key: ShapingFamilyKey, out_font_indices: &mut Vec<usize>) {
         let family_id = FamilyId(family_key.family_index as usize);
-        let face = face_for_weight_and_italic(family_key.font_weight, family_key.is_italic);
-        self.family_fallback_route(family_id, face, out_font_indices);
+        self.family_fallback_route_for_weight(
+            family_id,
+            family_key.font_weight,
+            family_key.is_italic,
+            out_font_indices,
+        );
     }
 
     #[inline]

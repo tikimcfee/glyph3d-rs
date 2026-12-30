@@ -1716,14 +1716,25 @@ mod tests {
             resolve_ui_sans_family_spec(&fonts_dir, Some("NoSuchUiSansFamilyXYZ999")).unwrap_err();
         assert!(matches!(err, FontError::FamilyNotFound(_)), "got {err}");
 
+        // Explicit bundled override resolves deterministically on every host.
+        let explicit_noto = resolve_ui_sans_family_spec(&fonts_dir, Some("noto-sans"))
+            .expect("explicit bundled noto-sans override must resolve");
+        assert_eq!(explicit_noto.family.as_deref(), Some(NOTO_SANS_FAMILY));
+
         // Without bundled fonts in the target directory, resolution falls back cleanly to
-        // installed OS system sans fonts from DEFAULT_SYSTEM_SANS_FAMILIES (if any are present).
+        // installed OS system sans fonts from DEFAULT_SYSTEM_SANS_FAMILIES (must succeed whenever
+        // at least one default OS sans family is installed on this host).
         let empty_directory = std::env::temp_dir().join(format!(
             "glyph_font_empty_ui_sans_probe_{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&empty_directory);
-        if let Ok(system_sans) = resolve_ui_sans_family_spec(&empty_directory, None) {
+        let host_has_default_system_sans = crate::DEFAULT_SYSTEM_SANS_FAMILIES
+            .iter()
+            .any(|family| resolve_system_family_spec(family).is_some());
+        if host_has_default_system_sans {
+            let system_sans = resolve_ui_sans_family_spec(&empty_directory, None)
+                .expect("installed OS system sans must resolve when bundled dir is empty");
             let mut atlas = FontAtlas::load(std::slice::from_ref(&system_sans))
                 .expect("load OS system sans fallback");
             let family = atlas.default_family();
@@ -1740,28 +1751,37 @@ mod tests {
                 chain_atlas.glyph(chain_atlas.default_family(), Face::Regular, 'A'),
                 0
             );
+        } else {
+            let missing_error = resolve_ui_sans_family_spec(&empty_directory, None).unwrap_err();
+            assert!(matches!(missing_error, FontError::FamilyNotFound(_)));
         }
         let _ = std::fs::remove_dir(&empty_directory);
 
         // Requesting an installed non-Noto OS sans family explicitly against `assets/fonts`
-        // overrides the bundled Noto Sans Variable default with the OS font.
-        for candidate in [
+        // MUST override the bundled Noto Sans Variable default with the OS font.
+        let installed_non_noto = [
             "DejaVu Sans",
             "Liberation Sans",
             "Inter",
             "SF Pro Text",
             "Arial",
-        ] {
-            if let Ok(override_spec) = resolve_ui_sans_family_spec(&fonts_dir, Some(candidate)) {
-                assert_eq!(
-                    normalize_family_key(override_spec.family.as_deref().unwrap_or("")),
-                    normalize_family_key(candidate)
-                );
-                let mut atlas = FontAtlas::load(std::slice::from_ref(&override_spec))
-                    .expect("load explicit OS sans override");
-                assert_ne!(atlas.glyph(atlas.default_family(), Face::Regular, 'A'), 0);
-                break;
-            }
+        ]
+        .into_iter()
+        .find(|candidate| resolve_system_family_spec(candidate).is_some());
+        if let Some(candidate) = installed_non_noto {
+            let override_spec = resolve_ui_sans_family_spec(&fonts_dir, Some(candidate))
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "installed OS sans '{candidate}' must override bundled Noto Sans: {error}"
+                    )
+                });
+            assert_eq!(
+                normalize_family_key(override_spec.family.as_deref().unwrap_or("")),
+                normalize_family_key(candidate)
+            );
+            let mut atlas = FontAtlas::load(std::slice::from_ref(&override_spec))
+                .expect("load explicit OS sans override");
+            assert_ne!(atlas.glyph(atlas.default_family(), Face::Regular, 'A'), 0);
         }
 
         // Bundled chain includes bundled fallbacks lazily alongside Noto Sans Variable.

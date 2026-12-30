@@ -585,8 +585,8 @@ impl TextMeasure for MonospaceMeasure {
         if text.is_empty() || !x_px.is_finite() || x_px <= 0.0 {
             return 0;
         }
-        let column_advance_px = self.column_advance_px(style);
-        if column_advance_px <= 0.0 {
+        let font_size_px = style.effective_font_size_px();
+        if font_size_px <= 0.0 {
             return 0;
         }
         let mut cluster_start_byte = 0usize;
@@ -594,8 +594,13 @@ impl TextMeasure for MonospaceMeasure {
         for (cluster, cluster_columns) in grapheme_clusters(text) {
             let cluster_end_byte = cluster_start_byte + cluster.len();
             if cluster_columns > 0 {
-                let start_x_px = cumulative_columns as f32 * column_advance_px;
-                let end_x_px = (cumulative_columns + cluster_columns) as f32 * column_advance_px;
+                let start_x_px =
+                    cols_width(cumulative_columns, font_size_px, self.character_aspect);
+                let end_x_px = cols_width(
+                    cumulative_columns + cluster_columns,
+                    font_size_px,
+                    self.character_aspect,
+                );
                 let midpoint_x_px = start_x_px + (end_x_px - start_x_px) * 0.5;
                 if x_px < midpoint_x_px {
                     return cluster_start_byte;
@@ -611,7 +616,6 @@ impl TextMeasure for MonospaceMeasure {
     }
 
     fn wrap_lines(&self, text: &str, max_width_px: f32, style: TextStyle) -> Vec<WrappedTextLine> {
-        let column_advance_px = self.column_advance_px(style);
         let mut lines = Vec::new();
         for (paragraph_start, paragraph_end) in split_paragraphs(text) {
             wrap_paragraph_monospace(
@@ -619,7 +623,8 @@ impl TextMeasure for MonospaceMeasure {
                 paragraph_start,
                 paragraph_end,
                 max_width_px,
-                column_advance_px,
+                style.font_size_px,
+                self.character_aspect,
                 &mut lines,
             );
         }
@@ -666,8 +671,8 @@ fn floor_grapheme_boundary(text: &str, byte_offset: usize) -> usize {
 fn split_paragraphs(text: &str) -> Vec<(usize, usize)> {
     let mut paragraphs = Vec::new();
     let mut paragraph_start = 0usize;
-    for (byte_index, ch) in text.char_indices() {
-        if ch == '\n' {
+    for (byte_index, scalar) in text.char_indices() {
+        if scalar == '\n' {
             let paragraph_end =
                 if byte_index > paragraph_start && text.as_bytes()[byte_index - 1] == b'\r' {
                     byte_index - 1
@@ -685,6 +690,18 @@ fn split_paragraphs(text: &str) -> Vec<(usize, usize)> {
 #[inline]
 fn is_whitespace_cluster(cluster: &str) -> bool {
     !cluster.is_empty() && cluster.chars().all(char::is_whitespace)
+}
+
+/// Advance `start_offset` past all consecutive whitespace grapheme clusters in `paragraph`.
+fn skip_leading_whitespace_clusters(paragraph: &str, mut start_offset: usize) -> usize {
+    for (cluster, _) in grapheme_clusters(&paragraph[start_offset..]) {
+        if is_whitespace_cluster(cluster) {
+            start_offset += cluster.len();
+        } else {
+            break;
+        }
+    }
+    start_offset
 }
 
 fn wrap_paragraph_generic<M: TextMeasure + ?Sized>(
@@ -783,7 +800,7 @@ fn wrap_paragraph_generic<M: TextMeasure + ?Sized>(
                     ..(paragraph_start + line_end_offset),
                 width_px: line_width_px,
             });
-            line_start_offset = next_line_start_offset;
+            line_start_offset = skip_leading_whitespace_clusters(paragraph, next_line_start_offset);
         } else {
             debug_assert!(best_fit_end_offset > line_start_offset);
             out_lines.push(WrappedTextLine {
@@ -801,7 +818,8 @@ fn wrap_paragraph_monospace(
     paragraph_start: usize,
     paragraph_end: usize,
     max_width_px: f32,
-    column_advance_px: f32,
+    font_size_px: f32,
+    character_aspect: f32,
     out_lines: &mut Vec<WrappedTextLine>,
 ) {
     let paragraph = &full_text[paragraph_start..paragraph_end];
@@ -812,11 +830,16 @@ fn wrap_paragraph_monospace(
         });
         return;
     }
-    if max_width_px == f32::INFINITY || column_advance_px <= 0.0 {
+    let effective_font_size_px = if font_size_px.is_finite() && font_size_px > 0.0 {
+        font_size_px
+    } else {
+        0.0
+    };
+    if max_width_px == f32::INFINITY || effective_font_size_px <= 0.0 {
         let total_columns = display_width(paragraph);
         out_lines.push(WrappedTextLine {
             byte_range: paragraph_start..paragraph_end,
-            width_px: total_columns as f32 * column_advance_px,
+            width_px: cols_width(total_columns, effective_font_size_px, character_aspect),
         });
         return;
     }
@@ -852,8 +875,11 @@ fn wrap_paragraph_monospace(
                     pending_word_columns = cumulative_columns;
                 }
                 if in_break_whitespace
-                    && (pending_word_columns as f32 * column_advance_px)
-                        <= width_limit_px + FIT_SLACK_PX
+                    && cols_width(
+                        pending_word_columns,
+                        effective_font_size_px,
+                        character_aspect,
+                    ) <= width_limit_px + FIT_SLACK_PX
                 {
                     last_word_break = Some((
                         pending_word_end_offset,
@@ -867,7 +893,7 @@ fn wrap_paragraph_monospace(
             }
 
             let next_columns = cumulative_columns + cluster_columns;
-            let next_width_px = next_columns as f32 * column_advance_px;
+            let next_width_px = cols_width(next_columns, effective_font_size_px, character_aspect);
             if next_width_px <= width_limit_px + FIT_SLACK_PX {
                 cumulative_columns = next_columns;
                 best_fit_end_offset = cluster_end_offset;
@@ -886,7 +912,7 @@ fn wrap_paragraph_monospace(
         if !overflowed {
             out_lines.push(WrappedTextLine {
                 byte_range: (paragraph_start + line_start_offset)..paragraph_end,
-                width_px: cumulative_columns as f32 * column_advance_px,
+                width_px: cols_width(cumulative_columns, effective_font_size_px, character_aspect),
             });
             break;
         }
@@ -895,15 +921,15 @@ fn wrap_paragraph_monospace(
             out_lines.push(WrappedTextLine {
                 byte_range: (paragraph_start + line_start_offset)
                     ..(paragraph_start + line_end_offset),
-                width_px: line_columns as f32 * column_advance_px,
+                width_px: cols_width(line_columns, effective_font_size_px, character_aspect),
             });
-            line_start_offset = next_line_start_offset;
+            line_start_offset = skip_leading_whitespace_clusters(paragraph, next_line_start_offset);
         } else {
             debug_assert!(best_fit_end_offset > line_start_offset);
             out_lines.push(WrappedTextLine {
                 byte_range: (paragraph_start + line_start_offset)
                     ..(paragraph_start + best_fit_end_offset),
-                width_px: best_fit_columns as f32 * column_advance_px,
+                width_px: cols_width(best_fit_columns, effective_font_size_px, character_aspect),
             });
             line_start_offset = best_fit_end_offset;
         }
@@ -1249,13 +1275,55 @@ mod tests {
             }
         }
         let generic = GenericMonospaceWrapper(monospace_measure);
-        for sample in ["", "hello world", "  indent  here\nnext line", "漢字漢字a"] {
-            for width in [0.0f32, 25.0, 50.0, 120.0, f32::INFINITY] {
+        for sample in [
+            "",
+            "hello world",
+            "ab  cd",
+            "ab   cd",
+            "  indent  here\nnext line",
+            "漢字漢字a",
+        ] {
+            for width in [0.0f32, 20.0, 25.0, 50.0, 120.0, f32::INFINITY] {
                 assert_eq!(
                     monospace_measure.wrap_lines(sample, width, style),
                     generic.wrap_lines(sample, width, style),
                     "monospace vs generic wrap_lines mismatch on {sample:?} width={width}"
                 );
+            }
+        }
+
+        // Regression D11: doubled inter-word whitespace at a soft break is fully consumed (no
+        // stray whitespace-only line between wrapped words) in both monospace and generic wrap.
+        let doubled_mono = monospace_measure.wrap_lines("ab  cd", 20.0, style);
+        let doubled_mono_slices: Vec<&str> = doubled_mono
+            .iter()
+            .map(|line| line.slice("ab  cd"))
+            .collect();
+        assert_eq!(doubled_mono_slices, vec!["ab", "cd"]);
+        let doubled_generic = generic.wrap_lines("ab  cd", 20.0, style);
+        assert_eq!(doubled_generic, doubled_mono);
+
+        // Regression D12: MonospaceMeasure::wrap_lines widths are bit-identical to measure_width
+        // at non-power-of-two sizes and aspects (`11`, `13`, `14` px × `0.6`).
+        let aspect_measure = MonospaceMeasure::new(0.6);
+        let aspect_generic = GenericMonospaceWrapper(aspect_measure);
+        let sample = "abcdefg hijklmn opqrstu vwxyz 1234567";
+        for font_size_px in [11.0f32, 13.0, 14.0] {
+            let sized_style = TextStyle::monospace(font_size_px);
+            for cols_budget in [7usize, 10, 15, 40] {
+                let budget_px = cols_width(cols_budget, font_size_px, 0.6);
+                let wrapped_mono = aspect_measure.wrap_lines(sample, budget_px, sized_style);
+                let wrapped_generic = aspect_generic.wrap_lines(sample, budget_px, sized_style);
+                assert_eq!(wrapped_mono, wrapped_generic);
+                for line in &wrapped_mono {
+                    let exact_width = aspect_measure.measure_width(line.slice(sample), sized_style);
+                    assert_eq!(
+                        line.width_px.to_bits(),
+                        exact_width.to_bits(),
+                        "width mismatch at {font_size_px}px budget={cols_budget} for {:?}",
+                        line.slice(sample)
+                    );
+                }
             }
         }
     }

@@ -13,6 +13,7 @@ use crate::encode::{encode_glyph, encode_ink_glyph, CompositePart, InkBounds, Pa
 use crate::fast_hash::FxHashMap;
 use crate::sprites::encode_sprite;
 
+use super::loader::VARIABLE_FACE_INDEX_BASE;
 use super::resolve::FontAtlas;
 use super::types::{
     Face, FamilyId, Slot, SlotInfo, SlotKind, SLOT_MODE_BITMAP, SLOT_MODE_INK, SLOT_MODE_OTHER,
@@ -467,9 +468,16 @@ impl FontAtlas {
         })
     }
 
-    /// Human-readable name of a registered font index (e.g. for describing composite parts).
+    /// Human-readable name of a registered or lazily instantiated variable font index (e.g. for
+    /// describing composite parts or shaped ink slots).
     pub fn font_name(&self, font_index: usize) -> Option<&str> {
-        self.fonts.get(font_index).map(|f| f.name.as_str())
+        if font_index >= VARIABLE_FACE_INDEX_BASE {
+            return self
+                .variable_faces
+                .get(font_index - VARIABLE_FACE_INDEX_BASE)
+                .map(|font| font.name.as_str());
+        }
+        self.fonts.get(font_index).map(|font| font.name.as_str())
     }
 
     /// Check whether two font indices share the same underlying font byte buffer

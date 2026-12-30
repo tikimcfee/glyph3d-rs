@@ -2,7 +2,7 @@
 //! metrics computation, and on-miss OS script fallback discovery for [`FontAtlas`].
 
 use std::collections::HashSet;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use skrifa::instance::{Location, LocationRef};
 use skrifa::raw::TableProvider;
@@ -10,7 +10,7 @@ use skrifa::{FontRef, MetadataProvider, Tag};
 
 use crate::buffer::SlugBuffer;
 use crate::families::{FaceSpec, FontSource, FontSpec, Variation};
-use crate::fast_hash::FxHashSet;
+use crate::fast_hash::{FxHashMap, FxHashSet};
 use crate::metrics::{FamilyMetrics, FontExtents};
 use crate::sprites::SpriteMetrics;
 use crate::text_run::is_non_printing_or_zero_width;
@@ -20,6 +20,73 @@ use super::slots::SlotTable;
 use super::types::{
     next_routing_epoch, CmapCache, Face, FamilyId, FontError, FontFaceData, MissingGlyphPolicy,
 };
+
+/// Starting `font_index` reserved for lazily instantiated variable-axis faces stored in
+/// [`VariableFacePool`] so dynamic weight/italic instances never collide with `FontAtlas::fonts`
+/// (even when `register_family` or `discover_os_fallback_font` later appends static fonts).
+pub(super) const VARIABLE_FACE_INDEX_BASE: usize = 1 << 24;
+
+const VARIABLE_FACE_CHUNK_SIZE: usize = 16;
+const VARIABLE_FACE_CHUNK_COUNT: usize = 64;
+const VARIABLE_FACE_POOL_CAPACITY: usize = VARIABLE_FACE_CHUNK_SIZE * VARIABLE_FACE_CHUNK_COUNT;
+
+/// Append-only, zero-boot-allocation pool of lazily instantiated variable-axis [`LoadedFont`]
+/// faces sharing `Arc<[u8]>` and `Arc<CmapCache>` with their base font.
+///
+/// Uses chunked `OnceLock` storage so `&FontAtlas` callers (such as `ShaperFontSource`) can
+/// instantiate optical weights on demand and return bare `&self`-lifetime [`FontFaceData`]
+/// references with zero `unsafe` code and zero boot-time overhead.
+pub(super) struct VariableFacePool {
+    index_by_key: Mutex<FxHashMap<(usize, u16), usize>>,
+    chunks: [OnceLock<Box<[OnceLock<LoadedFont>; VARIABLE_FACE_CHUNK_SIZE]>>;
+        VARIABLE_FACE_CHUNK_COUNT],
+}
+
+impl VariableFacePool {
+    pub(super) fn new() -> Self {
+        Self {
+            index_by_key: Mutex::new(FxHashMap::default()),
+            chunks: std::array::from_fn(|_| OnceLock::new()),
+        }
+    }
+
+    pub(super) fn get(&self, pool_slot: usize) -> Option<&LoadedFont> {
+        let chunk_index = pool_slot / VARIABLE_FACE_CHUNK_SIZE;
+        let slot_in_chunk = pool_slot % VARIABLE_FACE_CHUNK_SIZE;
+        self.chunks
+            .get(chunk_index)?
+            .get()?
+            .get(slot_in_chunk)?
+            .get()
+    }
+
+    pub(super) fn get_or_insert(
+        &self,
+        base_font_index: usize,
+        quantized_weight: u16,
+        build: impl FnOnce() -> Option<LoadedFont>,
+    ) -> Option<usize> {
+        let mut index_map = self
+            .index_by_key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(&existing_slot) = index_map.get(&(base_font_index, quantized_weight)) {
+            return Some(VARIABLE_FACE_INDEX_BASE + existing_slot);
+        }
+        let next_slot = index_map.len();
+        if next_slot >= VARIABLE_FACE_POOL_CAPACITY {
+            return None;
+        }
+        let loaded = build()?;
+        let chunk_index = next_slot / VARIABLE_FACE_CHUNK_SIZE;
+        let slot_in_chunk = next_slot % VARIABLE_FACE_CHUNK_SIZE;
+        let chunk = self.chunks[chunk_index]
+            .get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
+        let _ = chunk[slot_in_chunk].set(loaded);
+        index_map.insert((base_font_index, quantized_weight), next_slot);
+        Some(VARIABLE_FACE_INDEX_BASE + next_slot)
+    }
+}
 
 const FACE_SUFFIXES: [(Face, &str); 3] = [
     (Face::Bold, " Bold"),
@@ -39,6 +106,10 @@ pub(super) struct LoadedFont {
     cmap: Arc<CmapCache>,
     pub(super) upem: u16,
     pub(super) extents: FontExtents,
+    /// OpenType `wght` axis `(min, max)` range when this face is a variable font declaring `wght`.
+    pub(super) wght_axis_range: Option<(f32, f32)>,
+    pub(super) include_line_gap: bool,
+    pub(super) line_height_scale: f64,
     /// Index of the font whose bytes this one shares (`None` if it owns its own file).
     pub(super) instance_of: Option<usize>,
     #[cfg(test)]
@@ -147,6 +218,11 @@ impl FontLoadRequest<'_> {
         let upem = face.head().map(|h| h.units_per_em()).unwrap_or(0);
         let extents = FontExtents::from_face(&face, self.include_line_gap)
             .with_line_height(self.line_height_scale);
+        let wght_axis_range = face
+            .axes()
+            .iter()
+            .find(|axis| axis.tag() == Tag::new(b"wght"))
+            .map(|axis| (axis.min_value(), axis.max_value()));
         let cmap = self
             .shared_cmap
             .unwrap_or_else(|| Arc::new(CmapCache::from_face(&face)));
@@ -159,6 +235,9 @@ impl FontLoadRequest<'_> {
             cmap,
             upem,
             extents,
+            wght_axis_range,
+            include_line_gap: self.include_line_gap,
+            line_height_scale: self.line_height_scale,
             instance_of: self.instance_of,
             #[cfg(test)]
             parse_calls: std::sync::atomic::AtomicUsize::new(0),
@@ -255,6 +334,7 @@ impl FontAtlas {
         let caches = LookupCaches::new(families.len());
         Ok(Self {
             fonts,
+            variable_faces: VariableFacePool::new(),
             families,
             shared_fallbacks: fallbacks,
             buffer: SlugBuffer::with_initial_rows(curve_rows, map_rows),
@@ -341,6 +421,9 @@ impl FontAtlas {
 
     /// Ensure font entry `idx` is loaded from disk/bytes (no-op once initialized).
     pub(super) fn ensure_font(&self, idx: usize) -> Option<&LoadedFont> {
+        if idx >= VARIABLE_FACE_INDEX_BASE {
+            return self.variable_faces.get(idx - VARIABLE_FACE_INDEX_BASE);
+        }
         let entry = self.fonts.get(idx)?;
         if let Some(opt) = entry.loaded.get() {
             return opt.as_ref();
@@ -461,9 +544,179 @@ impl FontAtlas {
         }
     }
 
+    /// Populate `out_font_indices` with the ordered font fallback chain for
+    /// `(family, font_weight, is_italic)`, lazily instantiating variable-font `wght` faces
+    /// sharing `Arc<[u8]>` and `Arc<CmapCache>` whenever a font declares an OpenType `wght` axis.
+    ///
+    /// - Weights `400` (`Regular`/`Italic`) and `700` (`Bold`/`BoldItalic`) reuse registered faces
+    ///   directly with zero pool allocations.
+    /// - Optical weights such as `Light (300)`, `Medium (500)`, `SemiBold (600)`, `ExtraBold
+    ///   (800)`, and `Black (900)` instantiate exact clamped `wght` faces on variable fonts (both
+    ///   upright and italic, preserving other axes like `slnt`), while static fonts fall back
+    ///   cleanly to the closest 4-way [`Face`].
+    /// - Preserves lazy loading of unloaded secondary fallback fonts in `family`'s route.
+    pub fn family_fallback_route_for_weight(
+        &self,
+        family: FamilyId,
+        font_weight: u16,
+        is_italic: bool,
+        out_font_indices: &mut Vec<usize>,
+    ) {
+        out_font_indices.clear();
+        let Some(entry) = self.families.get(family.0) else {
+            return;
+        };
+        for (route_position, &upright_font_index) in entry.route.iter().enumerate() {
+            let allow_lazy_load = route_position == 0
+                || self
+                    .fonts
+                    .get(upright_font_index)
+                    .is_some_and(|font_entry| font_entry.loaded.get().is_some());
+            if let Some(styled_font_index) = self.resolve_weight_and_italic_font(
+                upright_font_index,
+                font_weight,
+                is_italic,
+                allow_lazy_load,
+            ) {
+                if !out_font_indices.contains(&styled_font_index) {
+                    out_font_indices.push(styled_font_index);
+                }
+            }
+            if !out_font_indices.contains(&upright_font_index) {
+                out_font_indices.push(upright_font_index);
+            }
+        }
+    }
+
+    fn resolve_weight_and_italic_font(
+        &self,
+        upright_font_index: usize,
+        font_weight: u16,
+        is_italic: bool,
+        allow_lazy_load: bool,
+    ) -> Option<usize> {
+        let entry = self.fonts.get(upright_font_index)?;
+
+        // Standard regular weight (400) preserves any family's registered upright/italic face
+        // (including custom weight-override families registered via `register_family`).
+        if font_weight == 400 {
+            return if is_italic {
+                self.face_font(upright_font_index, Face::Italic)
+            } else {
+                None
+            };
+        }
+
+        // Standard bold weight (700) reuses any explicitly registered Bold / BoldItalic face first.
+        if font_weight == 700 {
+            let target_face = if is_italic {
+                Face::BoldItalic
+            } else {
+                Face::Bold
+            };
+            if let Some(explicit_bold_index) = entry.faces[target_face.as_index()] {
+                return Some(explicit_bold_index);
+            }
+        }
+
+        // Choose the matching style base (Italic face if requested and present, else upright) and
+        // check whether it exposes a variable `wght` axis.
+        let style_base_index = if is_italic {
+            self.face_font(upright_font_index, Face::Italic)
+                .unwrap_or(upright_font_index)
+        } else {
+            upright_font_index
+        };
+
+        if allow_lazy_load {
+            if let Some(style_base) = self.ensure_font(style_base_index) {
+                if let Some((min_weight, max_weight)) = style_base.wght_axis_range {
+                    let clamped_weight = f32::from(font_weight).clamp(min_weight, max_weight);
+                    let quantized_weight = clamped_weight.round() as u16;
+
+                    let base_weight = style_base
+                        .variations
+                        .iter()
+                        .find(|variation| variation.tag == *b"wght")
+                        .map_or(400.0, |variation| variation.value);
+                    if (base_weight - clamped_weight).abs() < 0.5 {
+                        return Some(style_base_index);
+                    }
+
+                    // Reuse an already-registered Bold / BoldItalic face if its configured `wght`
+                    // already matches `clamped_weight` (for example clamped `900 -> 800` on
+                    // MonaspaceNeonVar where Bold is `700`, or `700` on NotoSans Variable).
+                    let bold_face = if is_italic {
+                        Face::BoldItalic
+                    } else {
+                        Face::Bold
+                    };
+                    if let Some(bold_index) = entry.faces[bold_face.as_index()] {
+                        if let Some(bold_font) = self.ensure_font(bold_index) {
+                            let bold_weight = bold_font
+                                .variations
+                                .iter()
+                                .find(|variation| variation.tag == *b"wght")
+                                .map_or(700.0, |variation| variation.value);
+                            if (bold_weight - clamped_weight).abs() < 0.5 {
+                                return Some(bold_index);
+                            }
+                        }
+                    }
+
+                    let mut varied_settings = style_base.variations.clone();
+                    if let Some(existing) = varied_settings
+                        .iter_mut()
+                        .find(|variation| variation.tag == *b"wght")
+                    {
+                        existing.value = clamped_weight;
+                    } else {
+                        varied_settings.push(Variation::new(*b"wght", clamped_weight));
+                    }
+                    let base_owner = style_base.instance_of.unwrap_or(style_base_index);
+                    let varied_name = format!("{} (wght={quantized_weight})", style_base.name);
+
+                    if let Some(variable_index) = self.variable_faces.get_or_insert(
+                        style_base_index,
+                        quantized_weight,
+                        || {
+                            FontLoadRequest {
+                                name: varied_name,
+                                bytes: Arc::clone(&style_base.bytes),
+                                face_index: style_base.face_index,
+                                variations: &varied_settings,
+                                include_line_gap: style_base.include_line_gap,
+                                line_height_scale: style_base.line_height_scale,
+                                instance_of: Some(base_owner),
+                                shared_cmap: Some(Arc::clone(&style_base.cmap)),
+                            }
+                            .build()
+                            .ok()
+                        },
+                    ) {
+                        return Some(variable_index);
+                    }
+                }
+            }
+        }
+
+        // Static font fallback (or pool capacity fallback): map to closest registered 4-way face.
+        let fallback_face = match (font_weight >= 600, is_italic) {
+            (false, false) => Face::Regular,
+            (true, false) => Face::Bold,
+            (false, true) => Face::Italic,
+            (true, true) => Face::BoldItalic,
+        };
+        if fallback_face == Face::Regular {
+            None
+        } else {
+            self.face_font(upright_font_index, fallback_face)
+        }
+    }
+
     /// Probe the host OS once for a fallback font covering `codepoint` (when
     /// [`Self::os_script_fallback`] is enabled), appending any newly discovered font to every
-    /// family's fallback route and returning its font index.
+    /// family's fallback route, advancing [`Self::routing_epoch`], and returning its font index.
     pub fn discover_os_fallback_font(&mut self, codepoint: char) -> Option<usize> {
         self.try_discover_os_fallback(codepoint as u32)
     }
@@ -500,6 +753,9 @@ impl FontAtlas {
         for fam in &mut self.families {
             fam.route.push(new_idx);
         }
+        // Advance `routing_epoch` and invalidate stale miss caches so all external shapers
+        // (and subsequent glyph lookups) pick up the newly discovered fallback font automatically.
+        self.invalidate_routing_caches();
         Some(new_idx)
     }
 }

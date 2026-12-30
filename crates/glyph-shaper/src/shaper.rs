@@ -1,23 +1,30 @@
 //! Core OpenType shaping engine ([`TextShaper`]), recursive multi-font fallback, integer
 //! font-unit pen accumulation, logical-order BiDi emission, and em-space LRU shaping cache.
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
+use glyph_unicode::text_grapheme_clusters;
 use harfrust::{
     BufferClusterLevel, BufferFlags, Direction, Feature, GlyphBuffer, ShapeOptions, ShaperData,
     ShaperInstance, Tag, UnicodeBuffer,
 };
+use icu_properties::props::GeneralCategory;
+use icu_properties::CodePointMapData;
 use skrifa::instance::{Location, LocationRef};
 use skrifa::{FontRef, MetadataProvider};
 
 use crate::bidi::compute_visual_runs;
 use crate::font_source::{DynamicFontSource, ShaperFontSource, VariationCoordinates};
-use crate::layout::{truncate_with_ellipsis_em, wrap_lines_em};
-use crate::marks::{apply_cluster_mark_stacking, is_combining_mark_scalar, DraftClusterGlyph};
+use crate::layout::{truncate_with_ellipsis_em, wrap_lines_em, CaretAffinity, CaretHit};
+use crate::marks::{
+    apply_cluster_mark_stacking, canonical_combining_class_value, is_combining_mark_scalar,
+    DraftClusterGlyph,
+};
 use crate::script_runs::{itemize_visual_run, prefers_color_emoji_presentation, RunItem};
 use crate::space_safety::{font_has_gpos_mark_positioning, font_space_is_shaping_neutral};
 use crate::{
@@ -31,8 +38,19 @@ const DEFAULT_LINE_CACHE_CAPACITY: usize = 2048;
 /// Default capacity of the word-chunk em-space LRU cache (used for long splittable LTR lines).
 const DEFAULT_CHUNK_CACHE_CAPACITY: usize = 4096;
 
+/// Default heap byte budget for the whole-line em-space LRU cache (8 MiB).
+const DEFAULT_LINE_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Default heap byte budget for the word-chunk em-space LRU cache (8 MiB).
+const DEFAULT_CHUNK_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
 /// Lines at or below this UTF-8 byte length are cached directly as whole `Arc<ShapedLine>` entries.
 const SHORT_LINE_CACHE_THRESHOLD_BYTES: usize = 128;
+
+/// Giant lines exceeding this UTF-8 byte length bypass whole-line cache insertion so a pasted log
+/// or document paragraph never retains multi-megabyte shaped buffers in the line cache (while
+/// still benefiting from the bounded word-chunk cache on space-neutral LTR runs).
+const MAX_CACHED_LINE_TEXT_BYTES: usize = 4096;
 
 /// Default square advance in em units when a [`ShaperFontSource`] does not specify a custom
 /// color-emoji advance.
@@ -53,9 +71,40 @@ pub struct ShapingCacheStats {
     pub cached_line_entries: usize,
     /// Current number of cached word-chunk entries.
     pub cached_chunk_entries: usize,
+    /// Estimated retained heap bytes inside the whole-line cache.
+    pub cached_line_bytes: usize,
+    /// Estimated retained heap bytes inside the word-chunk cache.
+    pub cached_chunk_bytes: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+trait LineKeyLookup {
+    fn family_key(&self) -> ShapingFamilyKey;
+    fn base_direction(&self) -> BaseDirection;
+    fn open_type_features(&self) -> &[OpenTypeFeature];
+    fn text(&self) -> &str;
+}
+
+impl PartialEq for dyn LineKeyLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.family_key() == other.family_key()
+            && self.base_direction() == other.base_direction()
+            && self.open_type_features() == other.open_type_features()
+            && self.text() == other.text()
+    }
+}
+
+impl Eq for dyn LineKeyLookup + '_ {}
+
+impl Hash for dyn LineKeyLookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.family_key().hash(state);
+        self.base_direction().hash(state);
+        self.open_type_features().hash(state);
+        self.text().hash(state);
+    }
+}
+
+#[derive(Clone, Debug)]
 struct LineCacheKey {
     family_key: ShapingFamilyKey,
     base_direction: BaseDirection,
@@ -63,13 +112,195 @@ struct LineCacheKey {
     text: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+impl LineKeyLookup for LineCacheKey {
+    #[inline]
+    fn family_key(&self) -> ShapingFamilyKey {
+        self.family_key
+    }
+    #[inline]
+    fn base_direction(&self) -> BaseDirection {
+        self.base_direction
+    }
+    #[inline]
+    fn open_type_features(&self) -> &[OpenTypeFeature] {
+        &self.open_type_features
+    }
+    #[inline]
+    fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+impl PartialEq for LineCacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        (self as &dyn LineKeyLookup) == (other as &dyn LineKeyLookup)
+    }
+}
+
+impl Eq for LineCacheKey {}
+
+impl Hash for LineCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self as &dyn LineKeyLookup).hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn LineKeyLookup + 'a> for LineCacheKey {
+    fn borrow(&self) -> &(dyn LineKeyLookup + 'a) {
+        self
+    }
+}
+
+struct LineCacheKeyRef<'a> {
+    family_key: ShapingFamilyKey,
+    base_direction: BaseDirection,
+    open_type_features: &'a [OpenTypeFeature],
+    text: &'a str,
+}
+
+impl LineKeyLookup for LineCacheKeyRef<'_> {
+    #[inline]
+    fn family_key(&self) -> ShapingFamilyKey {
+        self.family_key
+    }
+    #[inline]
+    fn base_direction(&self) -> BaseDirection {
+        self.base_direction
+    }
+    #[inline]
+    fn open_type_features(&self) -> &[OpenTypeFeature] {
+        self.open_type_features
+    }
+    #[inline]
+    fn text(&self) -> &str {
+        self.text
+    }
+}
+
+trait ChunkKeyLookup {
+    fn family_key(&self) -> ShapingFamilyKey;
+    fn open_type_features(&self) -> &[OpenTypeFeature];
+    fn script(&self) -> harfrust::Script;
+    fn is_line_start(&self) -> bool;
+    fn is_line_end(&self) -> bool;
+    fn chunk_text(&self) -> &str;
+}
+
+impl PartialEq for dyn ChunkKeyLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.family_key() == other.family_key()
+            && self.open_type_features() == other.open_type_features()
+            && self.script() == other.script()
+            && self.is_line_start() == other.is_line_start()
+            && self.is_line_end() == other.is_line_end()
+            && self.chunk_text() == other.chunk_text()
+    }
+}
+
+impl Eq for dyn ChunkKeyLookup + '_ {}
+
+impl Hash for dyn ChunkKeyLookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.family_key().hash(state);
+        self.open_type_features().hash(state);
+        self.script().hash(state);
+        self.is_line_start().hash(state);
+        self.is_line_end().hash(state);
+        self.chunk_text().hash(state);
+    }
+}
+
+#[derive(Clone, Debug)]
 struct ChunkCacheKey {
     family_key: ShapingFamilyKey,
     open_type_features: Vec<OpenTypeFeature>,
+    script: harfrust::Script,
     is_line_start: bool,
     is_line_end: bool,
     chunk_text: String,
+}
+
+impl ChunkKeyLookup for ChunkCacheKey {
+    #[inline]
+    fn family_key(&self) -> ShapingFamilyKey {
+        self.family_key
+    }
+    #[inline]
+    fn open_type_features(&self) -> &[OpenTypeFeature] {
+        &self.open_type_features
+    }
+    #[inline]
+    fn script(&self) -> harfrust::Script {
+        self.script
+    }
+    #[inline]
+    fn is_line_start(&self) -> bool {
+        self.is_line_start
+    }
+    #[inline]
+    fn is_line_end(&self) -> bool {
+        self.is_line_end
+    }
+    #[inline]
+    fn chunk_text(&self) -> &str {
+        &self.chunk_text
+    }
+}
+
+impl PartialEq for ChunkCacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        (self as &dyn ChunkKeyLookup) == (other as &dyn ChunkKeyLookup)
+    }
+}
+
+impl Eq for ChunkCacheKey {}
+
+impl Hash for ChunkCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self as &dyn ChunkKeyLookup).hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn ChunkKeyLookup + 'a> for ChunkCacheKey {
+    fn borrow(&self) -> &(dyn ChunkKeyLookup + 'a) {
+        self
+    }
+}
+
+struct ChunkCacheKeyRef<'a> {
+    family_key: ShapingFamilyKey,
+    open_type_features: &'a [OpenTypeFeature],
+    script: harfrust::Script,
+    is_line_start: bool,
+    is_line_end: bool,
+    chunk_text: &'a str,
+}
+
+impl ChunkKeyLookup for ChunkCacheKeyRef<'_> {
+    #[inline]
+    fn family_key(&self) -> ShapingFamilyKey {
+        self.family_key
+    }
+    #[inline]
+    fn open_type_features(&self) -> &[OpenTypeFeature] {
+        self.open_type_features
+    }
+    #[inline]
+    fn script(&self) -> harfrust::Script {
+        self.script
+    }
+    #[inline]
+    fn is_line_start(&self) -> bool {
+        self.is_line_start
+    }
+    #[inline]
+    fn is_line_end(&self) -> bool {
+        self.is_line_end
+    }
+    #[inline]
+    fn chunk_text(&self) -> &str {
+        self.chunk_text
+    }
 }
 
 /// Whether a slice being shaped sits at the true start and/or end of the full logical line
@@ -110,53 +341,206 @@ struct CachedChunk {
     starts_unsafe_to_break: bool,
 }
 
-/// Lightweight bounded FIFO/LRU-evicting map with zero external dependencies.
-struct BoundedCache<K, V> {
-    capacity: usize,
-    entries: HashMap<K, V>,
-    insertion_order: VecDeque<K>,
+struct LruNode<K, V> {
+    key: K,
+    value: V,
+    entry_bytes: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
-impl<K, V> BoundedCache<K, V>
+/// True O(1) doubly-linked LRU cache bounded by BOTH entry count and estimated heap byte budget,
+/// supporting zero-allocation borrowed lookups on cache hits with zero external dependencies.
+struct LruByteCache<K, V> {
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    index_by_key: HashMap<K, usize>,
+    nodes: Vec<Option<LruNode<K, V>>>,
+    free_indices: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl<K, V> LruByteCache<K, V>
 where
-    K: Eq + std::hash::Hash + Clone,
+    K: Eq + Hash + Clone,
 {
-    fn with_capacity(capacity: usize) -> Self {
+    fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        let clamped_entries = max_entries.max(1);
         Self {
-            capacity: capacity.max(1),
-            entries: HashMap::with_capacity(capacity.min(256)),
-            insertion_order: VecDeque::with_capacity(capacity.min(256)),
+            max_entries: clamped_entries,
+            max_bytes: max_bytes.max(1024),
+            total_bytes: 0,
+            index_by_key: HashMap::with_capacity(clamped_entries.min(256)),
+            nodes: Vec::with_capacity(clamped_entries.min(256)),
+            free_indices: Vec::new(),
+            head: None,
+            tail: None,
         }
     }
 
-    fn get(&self, key: &K) -> Option<&V> {
-        self.entries.get(key)
+    fn get<Q>(&mut self, lookup_key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let node_index = *self.index_by_key.get(lookup_key)?;
+        self.move_to_tail(node_index);
+        self.nodes[node_index].as_ref().map(|node| &node.value)
     }
 
-    fn insert(&mut self, key: K, value: V) {
-        if let Entry::Occupied(mut existing) = self.entries.entry(key.clone()) {
-            existing.insert(value);
+    fn insert(&mut self, key: K, value: V, entry_bytes: usize) {
+        if entry_bytes > self.max_bytes {
             return;
         }
-        while self.entries.len() >= self.capacity {
-            if let Some(evicted_key) = self.insertion_order.pop_front() {
-                self.entries.remove(&evicted_key);
-            } else {
-                break;
+        if let Some(&existing_index) = self.index_by_key.get(&key) {
+            if let Some(existing_node) = self.nodes[existing_index].as_mut() {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(existing_node.entry_bytes)
+                    .saturating_add(entry_bytes);
+                existing_node.value = value;
+                existing_node.entry_bytes = entry_bytes;
             }
+            self.move_to_tail(existing_index);
+            while self.total_bytes > self.max_bytes && self.index_by_key.len() > 1 {
+                self.evict_head();
+            }
+            return;
         }
-        self.insertion_order.push_back(key.clone());
-        self.entries.insert(key, value);
+
+        while (self.index_by_key.len() >= self.max_entries
+            || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes)
+            && !self.index_by_key.is_empty()
+        {
+            self.evict_head();
+        }
+
+        let node_index = if let Some(reused) = self.free_indices.pop() {
+            reused
+        } else {
+            let next_index = self.nodes.len();
+            self.nodes.push(None);
+            next_index
+        };
+
+        let previous_tail = self.tail;
+        if let Some(tail_index) = previous_tail {
+            if let Some(tail_node) = self.nodes[tail_index].as_mut() {
+                tail_node.next = Some(node_index);
+            }
+        } else {
+            self.head = Some(node_index);
+        }
+        self.tail = Some(node_index);
+
+        self.index_by_key.insert(key.clone(), node_index);
+        self.nodes[node_index] = Some(LruNode {
+            key,
+            value,
+            entry_bytes,
+            prev: previous_tail,
+            next: None,
+        });
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+    }
+
+    fn move_to_tail(&mut self, node_index: usize) {
+        if self.tail == Some(node_index) {
+            return;
+        }
+        let Some((prev_index, next_index)) = self.nodes[node_index]
+            .as_ref()
+            .map(|node| (node.prev, node.next))
+        else {
+            return;
+        };
+
+        if let Some(prev) = prev_index {
+            if let Some(prev_node) = self.nodes[prev].as_mut() {
+                prev_node.next = next_index;
+            }
+        } else {
+            self.head = next_index;
+        }
+        if let Some(next) = next_index {
+            if let Some(next_node) = self.nodes[next].as_mut() {
+                next_node.prev = prev_index;
+            }
+        } else {
+            self.tail = prev_index;
+        }
+
+        let previous_tail = self.tail;
+        if let Some(tail_index) = previous_tail {
+            if let Some(tail_node) = self.nodes[tail_index].as_mut() {
+                tail_node.next = Some(node_index);
+            }
+        } else {
+            self.head = Some(node_index);
+        }
+        if let Some(moved_node) = self.nodes[node_index].as_mut() {
+            moved_node.prev = previous_tail;
+            moved_node.next = None;
+        }
+        self.tail = Some(node_index);
+    }
+
+    fn evict_head(&mut self) {
+        let Some(head_index) = self.head else {
+            return;
+        };
+        let Some(evicted) = self.nodes[head_index].take() else {
+            self.head = None;
+            self.tail = None;
+            return;
+        };
+        self.head = evicted.next;
+        if let Some(new_head) = self.head {
+            if let Some(new_head_node) = self.nodes[new_head].as_mut() {
+                new_head_node.prev = None;
+            }
+        } else {
+            self.tail = None;
+        }
+        self.index_by_key.remove(&evicted.key);
+        self.total_bytes = self.total_bytes.saturating_sub(evicted.entry_bytes);
+        self.free_indices.push(head_index);
     }
 
     fn clear(&mut self) {
-        self.entries.clear();
-        self.insertion_order.clear();
+        self.index_by_key.clear();
+        self.nodes.clear();
+        self.free_indices.clear();
+        self.head = None;
+        self.tail = None;
+        self.total_bytes = 0;
     }
 
     fn len(&self) -> usize {
-        self.entries.len()
+        self.index_by_key.len()
     }
+
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
+fn estimate_line_entry_bytes(key: &LineCacheKey, line: &ShapedLine) -> usize {
+    std::mem::size_of::<LineCacheKey>()
+        + key.text.capacity()
+        + key.open_type_features.capacity() * std::mem::size_of::<OpenTypeFeature>()
+        + std::mem::size_of::<ShapedLine>()
+        + line.glyphs.capacity() * std::mem::size_of::<ShapedGlyph>()
+}
+
+fn estimate_chunk_entry_bytes(key: &ChunkCacheKey, chunk: &CachedChunk) -> usize {
+    std::mem::size_of::<ChunkCacheKey>()
+        + key.chunk_text.capacity()
+        + key.open_type_features.capacity() * std::mem::size_of::<OpenTypeFeature>()
+        + std::mem::size_of::<CachedChunk>()
+        + chunk.glyphs.capacity() * std::mem::size_of::<CachedChunkGlyph>()
 }
 
 /// Per-font pre-parsed HarfBuzz tables, variation instance, and safety flags cached per
@@ -262,8 +646,8 @@ struct EmittedGlyphRecord {
 pub struct TextShaper {
     cached_routing_epoch: u64,
     font_states: HashMap<usize, CachedFontState>,
-    line_cache: BoundedCache<LineCacheKey, Arc<ShapedLine>>,
-    chunk_cache: BoundedCache<ChunkCacheKey, CachedChunk>,
+    line_cache: LruByteCache<LineCacheKey, Arc<ShapedLine>>,
+    chunk_cache: LruByteCache<ChunkCacheKey, CachedChunk>,
     stats: ShapingCacheStats,
     reusable_buffer: Option<UnicodeBuffer>,
 }
@@ -275,28 +659,37 @@ impl Default for TextShaper {
 }
 
 impl TextShaper {
-    /// Create a new [`TextShaper`] with default cache capacities.
+    /// Create a new [`TextShaper`] with default cache capacities and byte budgets.
     pub fn new() -> Self {
         Self::with_cache_capacities(DEFAULT_LINE_CACHE_CAPACITY, DEFAULT_CHUNK_CACHE_CAPACITY)
     }
 
-    /// Create a new [`TextShaper`] with explicit whole-line and word-chunk cache capacities.
+    /// Create a new [`TextShaper`] with explicit whole-line and word-chunk entry capacities
+    /// (with default 8 MiB byte budgets per cache).
     pub fn with_cache_capacities(line_cache_capacity: usize, chunk_cache_capacity: usize) -> Self {
         Self {
             cached_routing_epoch: 0,
             font_states: HashMap::new(),
-            line_cache: BoundedCache::with_capacity(line_cache_capacity),
-            chunk_cache: BoundedCache::with_capacity(chunk_cache_capacity),
+            line_cache: LruByteCache::with_limits(
+                line_cache_capacity,
+                DEFAULT_LINE_CACHE_MAX_BYTES,
+            ),
+            chunk_cache: LruByteCache::with_limits(
+                chunk_cache_capacity,
+                DEFAULT_CHUNK_CACHE_MAX_BYTES,
+            ),
             stats: ShapingCacheStats::default(),
             reusable_buffer: Some(UnicodeBuffer::new()),
         }
     }
 
-    /// Return current cache hit/miss and occupancy statistics.
+    /// Return current cache hit/miss, entry-count, and estimated heap byte occupancy statistics.
     pub fn cache_stats(&self) -> ShapingCacheStats {
         ShapingCacheStats {
             cached_line_entries: self.line_cache.len(),
             cached_chunk_entries: self.chunk_cache.len(),
+            cached_line_bytes: self.line_cache.total_bytes(),
+            cached_chunk_bytes: self.chunk_cache.total_bytes(),
             ..self.stats
         }
     }
@@ -322,33 +715,44 @@ impl TextShaper {
     ) -> Arc<ShapedLine> {
         self.sync_routing_epoch(font_source.routing_epoch());
 
-        let line_key = LineCacheKey {
-            family_key,
-            base_direction: options.base_direction,
-            open_type_features: options.open_type_features.clone(),
-            text: text.to_owned(),
-        };
-        if let Some(cached) = self.line_cache.get(&line_key) {
-            self.stats.line_cache_hits += 1;
-            return Arc::clone(cached);
+        let should_cache_whole_line = text.len() <= MAX_CACHED_LINE_TEXT_BYTES;
+        if should_cache_whole_line {
+            let lookup_key = LineCacheKeyRef {
+                family_key,
+                base_direction: options.base_direction,
+                open_type_features: &options.open_type_features,
+                text,
+            };
+            if let Some(cached) = self.line_cache.get(&lookup_key as &dyn LineKeyLookup) {
+                self.stats.line_cache_hits += 1;
+                return Arc::clone(cached);
+            }
         }
         self.stats.line_cache_misses += 1;
 
-        // Long pure-LTR lines can reuse cached word chunks when every candidate font's space
-        // glyph has zero GSUB/GPOS/kern/AAT interactions and no combining mark follows a space.
-        if text.len() > SHORT_LINE_CACHE_THRESHOLD_BYTES {
-            if let Some(assembled) =
-                self.try_shape_long_line_via_chunks(font_source, family_key, text, options)
-            {
-                let arc_line = Arc::new(assembled);
-                self.line_cache.insert(line_key, Arc::clone(&arc_line));
-                return arc_line;
-            }
-        }
+        // Long pure-LTR lines (up to `MAX_CACHED_LINE_TEXT_BYTES`) reuse cached script-uniform
+        // word chunks when every candidate font's space glyph has zero GSUB/GPOS/kern/AAT
+        // interactions. Giant lines (> 4 KiB) shape in a single unsplit O(N) HarfBuzz pass so a
+        // pasted multi-kilobyte log line never thrashes the word-chunk cache.
+        let shaped = if should_cache_whole_line && text.len() > SHORT_LINE_CACHE_THRESHOLD_BYTES {
+            self.try_shape_long_line_via_chunks(font_source, family_key, text, options)
+                .unwrap_or_else(|| self.shape_line_uncached(font_source, family_key, text, options))
+        } else {
+            self.shape_line_uncached(font_source, family_key, text, options)
+        };
 
-        let shaped = self.shape_line_uncached(font_source, family_key, text, options);
         let arc_line = Arc::new(shaped);
-        self.line_cache.insert(line_key, Arc::clone(&arc_line));
+        if should_cache_whole_line {
+            let owned_key = LineCacheKey {
+                family_key,
+                base_direction: options.base_direction,
+                open_type_features: options.open_type_features.clone(),
+                text: text.to_owned(),
+            };
+            let entry_bytes = estimate_line_entry_bytes(&owned_key, &arc_line);
+            self.line_cache
+                .insert(owned_key, Arc::clone(&arc_line), entry_bytes);
+        }
         arc_line
     }
 
@@ -365,15 +769,13 @@ impl TextShaper {
         self.sync_routing_epoch(font_source.routing_epoch());
         let mut fallback_chain = Vec::new();
         font_source.fallback_chain(family_key, &mut fallback_chain);
-        let (shaped_line, _) = self.shape_line_internal(
+        self.shape_line_internal(
             font_source,
             &mut fallback_chain,
             text,
             options,
             LineBoundaryContext::FULL_LINE,
-            None,
-        );
-        shaped_line
+        )
     }
 
     /// Shape a single line against a mutable [`DynamicFontSource`], allowing on-miss OS script
@@ -387,15 +789,18 @@ impl TextShaper {
     ) -> Arc<ShapedLine> {
         self.sync_routing_epoch(font_source.routing_epoch());
 
-        let line_key = LineCacheKey {
-            family_key,
-            base_direction: options.base_direction,
-            open_type_features: options.open_type_features.clone(),
-            text: text.to_owned(),
-        };
-        if let Some(cached) = self.line_cache.get(&line_key) {
-            self.stats.line_cache_hits += 1;
-            return Arc::clone(cached);
+        let should_cache_whole_line = text.len() <= MAX_CACHED_LINE_TEXT_BYTES;
+        if should_cache_whole_line {
+            let lookup_key = LineCacheKeyRef {
+                family_key,
+                base_direction: options.base_direction,
+                open_type_features: &options.open_type_features,
+                text,
+            };
+            if let Some(cached) = self.line_cache.get(&lookup_key as &dyn LineKeyLookup) {
+                self.stats.line_cache_hits += 1;
+                return Arc::clone(cached);
+            }
         }
         self.stats.line_cache_misses += 1;
 
@@ -407,7 +812,7 @@ impl TextShaper {
         // unnecessary OS font probes.
         let mut discovered_any = false;
         let mut probed_chars = Vec::new();
-        for cluster in glyph_unicode::text_grapheme_clusters(text) {
+        for cluster in text_grapheme_clusters(text) {
             if prefers_color_emoji_presentation(cluster) && font_source.has_emoji_cluster(cluster) {
                 continue;
             }
@@ -438,20 +843,30 @@ impl TextShaper {
             font_source.fallback_chain(family_key, &mut fallback_chain);
         }
 
-        let (shaped, _) = self.shape_line_internal(
+        let shaped = self.shape_line_internal(
             font_source,
             &mut fallback_chain,
             text,
             options,
             LineBoundaryContext::FULL_LINE,
-            None,
         );
         let arc_line = Arc::new(shaped);
-        self.line_cache.insert(line_key, Arc::clone(&arc_line));
+        if should_cache_whole_line {
+            let owned_key = LineCacheKey {
+                family_key,
+                base_direction: options.base_direction,
+                open_type_features: options.open_type_features.clone(),
+                text: text.to_owned(),
+            };
+            let entry_bytes = estimate_line_entry_bytes(&owned_key, &arc_line);
+            self.line_cache
+                .insert(owned_key, Arc::clone(&arc_line), entry_bytes);
+        }
         arc_line
     }
 
-    /// Compute the visual caret X coordinate (in em units) for `byte_offset` inside `text`.
+    /// Compute the visual caret X coordinate (in em units) for `byte_offset` inside `text`
+    /// using default [`CaretAffinity::Leading`].
     pub fn caret_x_em(
         &mut self,
         font_source: &impl ShaperFontSource,
@@ -462,6 +877,21 @@ impl TextShaper {
     ) -> f32 {
         let shaped = self.shape_line(font_source, family_key, text, options);
         shaped.caret_x_em(text, byte_offset)
+    }
+
+    /// Compute the visual caret X coordinate (in em units) for `byte_offset` inside `text`
+    /// with explicit [`CaretAffinity`] (`Leading` or `Trailing` at BiDi run boundaries).
+    pub fn caret_x_em_with_affinity(
+        &mut self,
+        font_source: &impl ShaperFontSource,
+        family_key: ShapingFamilyKey,
+        text: &str,
+        byte_offset: usize,
+        affinity: CaretAffinity,
+        options: &ShapingOptions,
+    ) -> f32 {
+        let shaped = self.shape_line(font_source, family_key, text, options);
+        shaped.caret_x_em_with_affinity(text, byte_offset, affinity)
     }
 
     /// Hit-test a visual X coordinate (in em units) back to a grapheme-cluster byte offset in `text`.
@@ -475,6 +905,21 @@ impl TextShaper {
     ) -> usize {
         let shaped = self.shape_line(font_source, family_key, text, options);
         shaped.hit_byte_at_x_em(text, target_x_em)
+    }
+
+    /// Hit-test a visual X coordinate (in em units) back to a [`CaretHit`] (byte offset +
+    /// [`CaretAffinity`]) so round-tripping through [`Self::caret_x_em_with_affinity`] preserves
+    /// the exact visual edge at BiDi boundaries.
+    pub fn hit_caret_at_x_em(
+        &mut self,
+        font_source: &impl ShaperFontSource,
+        family_key: ShapingFamilyKey,
+        text: &str,
+        target_x_em: f32,
+        options: &ShapingOptions,
+    ) -> CaretHit {
+        let shaped = self.shape_line(font_source, family_key, text, options);
+        shaped.hit_caret_at_x_em(text, target_x_em)
     }
 
     /// Wrap `text` into visual lines fitting within `max_width_em` using true shaped advances and
@@ -552,8 +997,12 @@ impl TextShaper {
         })
     }
 
-    /// Attempt to assemble a long pure-LTR line from cached space-delimited chunks while
-    /// preserving bit-for-bit equality with uncached whole-line shaping.
+    /// Attempt to assemble a long pure-LTR line from cached script-uniform, space-delimited chunks
+    /// while preserving bit-for-bit equality with uncached whole-line shaping.
+    ///
+    /// Itemizes the full LTR line into UAX #24 script runs FIRST (so leading script-neutral
+    /// punctuation never re-adopts the following script on a chunk boundary) and bails early if
+    /// any color-emoji cluster is present.
     fn try_shape_long_line_via_chunks(
         &mut self,
         font_source: &impl ShaperFontSource,
@@ -584,67 +1033,108 @@ impl TextShaper {
             }
         }
 
-        // Partition the line into chunks ending after each ASCII space `' '` where the next
-        // scalar is not a combining mark, joiner, or variation selector.
-        let chunk_ranges = split_safe_space_chunks(text);
-        if chunk_ranges.len() < 2 {
+        // Itemize the full LTR run into script-uniform spans up-front so every chunk receives the
+        // exact same `harfrust::Script` as uncached whole-line shaping, and bail immediately if
+        // any color-emoji cluster is present (avoiding wasted chunk work).
+        let run_items = itemize_visual_run(text, 0..text.len(), false, font_source);
+        struct PlannedChunk {
+            byte_range: Range<usize>,
+            script: harfrust::Script,
+            split_within_script_run: bool,
+        }
+        let mut planned_chunks: Vec<PlannedChunk> = Vec::new();
+        for item in run_items {
+            match item {
+                RunItem::Emoji { .. } => return None,
+                RunItem::Text { byte_range, script } => {
+                    let sub_ranges = split_safe_space_chunks(&text[byte_range.clone()]);
+                    for (sub_index, relative_range) in sub_ranges.into_iter().enumerate() {
+                        planned_chunks.push(PlannedChunk {
+                            byte_range: (byte_range.start + relative_range.start)
+                                ..(byte_range.start + relative_range.end),
+                            script,
+                            split_within_script_run: sub_index > 0,
+                        });
+                    }
+                }
+            }
+        }
+
+        if planned_chunks.len() < 2 {
             return None;
         }
 
         let (ascender_em, descender_em, line_height_em) =
             primary_line_metrics_em(font_source, &fallback_chain);
+        let harfbuzz_features: Vec<Feature> = options
+            .open_type_features
+            .iter()
+            .map(|feature| Feature::new(Tag::new(&feature.tag), feature.value, ..))
+            .collect();
 
         let mut assembled_glyphs: Vec<ShapedGlyph> = Vec::with_capacity(text.len());
         let mut pen = PenAccumulator::new();
-        let chunk_options = ShapingOptions {
-            base_direction: BaseDirection::LeftToRight,
-            open_type_features: options.open_type_features.clone(),
-        };
+        let original_chain_len = fallback_chain.len();
 
-        let chunk_count = chunk_ranges.len();
-        for (chunk_index, range) in chunk_ranges.iter().enumerate() {
-            let chunk_slice = &text[range.clone()];
+        for planned in &planned_chunks {
+            let chunk_slice = &text[planned.byte_range.clone()];
             let boundary_context = LineBoundaryContext {
-                is_line_start: chunk_index == 0,
-                is_line_end: chunk_index + 1 == chunk_count,
+                is_line_start: planned.byte_range.start == 0,
+                is_line_end: planned.byte_range.end == text.len(),
             };
-            let chunk_key = ChunkCacheKey {
+            let lookup_key = ChunkCacheKeyRef {
                 family_key,
-                open_type_features: options.open_type_features.clone(),
+                open_type_features: &options.open_type_features,
+                script: planned.script,
                 is_line_start: boundary_context.is_line_start,
                 is_line_end: boundary_context.is_line_end,
-                chunk_text: chunk_slice.to_owned(),
+                chunk_text: chunk_slice,
             };
 
-            let cached_chunk = if let Some(existing) = self.chunk_cache.get(&chunk_key) {
+            let cached_chunk: &CachedChunk = if self
+                .chunk_cache
+                .get(&lookup_key as &dyn ChunkKeyLookup)
+                .is_some()
+            {
                 self.stats.chunk_cache_hits += 1;
-                existing.clone()
+                self.chunk_cache
+                    .get(&lookup_key as &dyn ChunkKeyLookup)
+                    .expect("chunk cache hit must still be present")
             } else {
                 self.stats.chunk_cache_misses += 1;
-                let mut local_chain = fallback_chain.clone();
-                let (_, chunk_data) = self.shape_line_internal(
+                fallback_chain.truncate(original_chain_len);
+                let built = self.shape_single_script_chunk(
                     font_source,
-                    &mut local_chain,
+                    &mut fallback_chain,
                     chunk_slice,
-                    &chunk_options,
+                    planned.script,
+                    &harfbuzz_features,
                     boundary_context,
-                    Some(CaptureChunkMode),
                 );
-                let built = chunk_data?;
-                self.chunk_cache.insert(chunk_key, built.clone());
-                built
+                let owned_key = ChunkCacheKey {
+                    family_key,
+                    open_type_features: options.open_type_features.clone(),
+                    script: planned.script,
+                    is_line_start: boundary_context.is_line_start,
+                    is_line_end: boundary_context.is_line_end,
+                    chunk_text: chunk_slice.to_owned(),
+                };
+                let entry_bytes = estimate_chunk_entry_bytes(&owned_key, &built);
+                self.chunk_cache.insert(owned_key, built, entry_bytes);
+                self.chunk_cache.get(&lookup_key as &dyn ChunkKeyLookup)?
             };
 
-            // If HarfBuzz flagged the start of a non-first chunk as unsafe-to-break, abort chunk
-            // splicing and fall back to whole-line shaping so bit-equality is never violated.
-            if chunk_index > 0 && cached_chunk.starts_unsafe_to_break {
+            // If HarfBuzz flagged the start of a chunk split inside a script run as
+            // unsafe-to-break, abort chunk splicing and fall back to whole-line shaping so
+            // bit-equality is never violated.
+            if planned.split_within_script_run && cached_chunk.starts_unsafe_to_break {
                 return None;
             }
 
             // Rebase every glyph in the chunk strictly via exact integer font-unit accumulation;
             // bail to whole-line shaping for any mixed-`units_per_em` or synthetically-repositioned
             // chunk so zero ULP drift can occur.
-            let chunk_byte_offset = range.start;
+            let chunk_byte_offset = planned.byte_range.start;
             let chunk_units_per_em = cached_chunk.homogeneous_units_per_em?;
             pen.switch_to_units_per_em(chunk_units_per_em);
             let base_origin_em = pen.span_origin_x_em;
@@ -677,20 +1167,20 @@ impl TextShaper {
         })
     }
 
-    fn shape_line_internal(
+    /// Shape a single pure-LTR, script-uniform chunk directly with its pre-resolved `script`
+    /// (bypassing re-itemization so leading script-neutral characters keep their whole-line
+    /// script assignment bit-for-bit).
+    fn shape_single_script_chunk(
         &mut self,
         font_source: &impl ShaperFontSource,
         fallback_chain: &mut Vec<usize>,
-        text: &str,
-        options: &ShapingOptions,
+        chunk_text: &str,
+        script: harfrust::Script,
+        harfbuzz_features: &[Feature],
         boundary_context: LineBoundaryContext,
-        capture_chunk: Option<CaptureChunkMode>,
-    ) -> (ShapedLine, Option<CachedChunk>) {
-        let (ascender_em, descender_em, line_height_em) =
-            primary_line_metrics_em(font_source, fallback_chain);
-
-        if text.is_empty() {
-            let empty_chunk = capture_chunk.map(|_| CachedChunk {
+    ) -> CachedChunk {
+        if chunk_text.is_empty() {
+            return CachedChunk {
                 glyphs: Vec::new(),
                 total_advance_font_units: 0,
                 homogeneous_units_per_em: fallback_chain
@@ -698,18 +1188,76 @@ impl TextShaper {
                     .and_then(|&font_index| font_source.font_face(font_index))
                     .map(|record| record.units_per_em.max(1)),
                 starts_unsafe_to_break: false,
-            });
-            return (
-                ShapedLine {
-                    glyphs: Vec::new(),
-                    total_advance_em: 0.0,
-                    ascender_em,
-                    descender_em,
-                    line_height_em,
-                    has_rtl: matches!(options.base_direction, BaseDirection::RightToLeft),
-                },
-                empty_chunk,
-            );
+            };
+        }
+
+        let mut pen = PenAccumulator::new();
+        let mut all_emitted: Vec<EmittedGlyphRecord> = Vec::with_capacity(chunk_text.len());
+        self.shape_text_run_with_fallback(
+            font_source,
+            fallback_chain,
+            0,
+            chunk_text,
+            0..chunk_text.len(),
+            script,
+            false,
+            harfbuzz_features,
+            boundary_context,
+            &mut pen,
+            &mut all_emitted,
+        );
+
+        self.apply_mark_stacking_pass(chunk_text, font_source, &mut all_emitted);
+
+        let starts_unsafe_to_break = all_emitted
+            .first()
+            .is_some_and(|first| first.draft.glyph.is_unsafe_to_break);
+        let all_exact_font_unit_origins = all_emitted
+            .iter()
+            .all(|record| record.exact_font_unit_origin);
+        let homogeneous_units_per_em =
+            if pen.is_homogeneous_font_units && all_exact_font_unit_origins {
+                pen.active_units_per_em
+            } else {
+                None
+            };
+        let chunk_glyphs = all_emitted
+            .into_iter()
+            .map(|record| CachedChunkGlyph {
+                glyph: record.draft.glyph,
+                local_pen_x_font_units: record.local_pen_x_font_units,
+                x_offset_font_units: record.x_offset_font_units,
+            })
+            .collect();
+
+        CachedChunk {
+            glyphs: chunk_glyphs,
+            total_advance_font_units: pen.span_pen_x_font_units,
+            homogeneous_units_per_em,
+            starts_unsafe_to_break,
+        }
+    }
+
+    fn shape_line_internal(
+        &mut self,
+        font_source: &impl ShaperFontSource,
+        fallback_chain: &mut Vec<usize>,
+        text: &str,
+        options: &ShapingOptions,
+        boundary_context: LineBoundaryContext,
+    ) -> ShapedLine {
+        let (ascender_em, descender_em, line_height_em) =
+            primary_line_metrics_em(font_source, fallback_chain);
+
+        if text.is_empty() {
+            return ShapedLine {
+                glyphs: Vec::new(),
+                total_advance_em: 0.0,
+                ascender_em,
+                descender_em,
+                line_height_em,
+                has_rtl: matches!(options.base_direction, BaseDirection::RightToLeft),
+            };
         }
 
         let bidi_analysis = compute_visual_runs(text, options.base_direction);
@@ -804,52 +1352,19 @@ impl TextShaper {
         self.apply_mark_stacking_pass(text, font_source, &mut all_emitted);
 
         let total_advance_em = pen.current_pen_x_em_f64() as f32;
-
-        let captured_chunk = capture_chunk.map(|_| {
-            let starts_unsafe_to_break = all_emitted
-                .first()
-                .is_some_and(|first| first.draft.glyph.is_unsafe_to_break);
-            let all_exact_font_unit_origins = all_emitted
-                .iter()
-                .all(|record| record.exact_font_unit_origin);
-            let homogeneous_units_per_em =
-                if pen.is_homogeneous_font_units && all_exact_font_unit_origins {
-                    pen.active_units_per_em
-                } else {
-                    None
-                };
-            let chunk_glyphs = all_emitted
-                .iter()
-                .map(|record| CachedChunkGlyph {
-                    glyph: record.draft.glyph.clone(),
-                    local_pen_x_font_units: record.local_pen_x_font_units,
-                    x_offset_font_units: record.x_offset_font_units,
-                })
-                .collect();
-            CachedChunk {
-                glyphs: chunk_glyphs,
-                total_advance_font_units: pen.span_pen_x_font_units,
-                homogeneous_units_per_em,
-                starts_unsafe_to_break,
-            }
-        });
-
         let glyphs = all_emitted
             .into_iter()
             .map(|record| record.draft.glyph)
             .collect();
 
-        (
-            ShapedLine {
-                glyphs,
-                total_advance_em,
-                ascender_em,
-                descender_em,
-                line_height_em,
-                has_rtl: bidi_analysis.has_rtl,
-            },
-            captured_chunk,
-        )
+        ShapedLine {
+            glyphs,
+            total_advance_em,
+            ascender_em,
+            descender_em,
+            line_height_em,
+            has_rtl: bidi_analysis.has_rtl,
+        }
     }
 
     #[expect(
@@ -929,7 +1444,7 @@ impl TextShaper {
 
         // Group visual glyphs into contiguous HarfBuzz clusters and locate each cluster's exact
         // logical byte range inside `byte_range`.
-        let visual_clusters = extract_visual_clusters(infos, byte_range.clone(), is_rtl);
+        let visual_clusters = extract_visual_clusters(infos, byte_range.clone());
 
         // Determine if any fallback fonts exist after `chain_offset` (or can be discovered lazily).
         let can_try_fallback = chain_offset + 1 < fallback_chain.len();
@@ -1000,10 +1515,9 @@ impl TextShaper {
 
             // Full missing cluster: batch consecutive full-missing clusters so cursive/ligature
             // runs (like Arabic, Devanagari, Thai, CJK) shape together in the fallback font!
+            let batch_cluster_start = cluster_index;
             let mut batch_byte_start = cluster.byte_range.start;
             let mut batch_byte_end = cluster.byte_range.end;
-            let batch_glyph_start = cluster.glyph_start;
-            let mut batch_glyph_end = cluster.glyph_end;
             cluster_index += 1;
             while cluster_index < visual_clusters.len() && visual_clusters[cluster_index].has_notdef
             {
@@ -1018,9 +1532,9 @@ impl TextShaper {
                 }
                 batch_byte_start = batch_byte_start.min(next_cluster.byte_range.start);
                 batch_byte_end = batch_byte_end.max(next_cluster.byte_range.end);
-                batch_glyph_end = next_cluster.glyph_end;
                 cluster_index += 1;
             }
+            let batch_cluster_end = cluster_index;
 
             // Try interior-mutable OS fallback discovery if we're at the end of `fallback_chain`.
             let mut next_offset = chain_offset + 1;
@@ -1062,55 +1576,56 @@ impl TextShaper {
                     out_records,
                 );
             } else {
-                // No fallback font left: check if emoji source handles a fallback BMP cluster
-                // (like `❤` without VS16 when no outline font covers it), else emit `.notdef`.
-                let missing_slice = &full_line[batch_byte_start..batch_byte_end];
-                if !missing_slice.contains('\u{FE0E}')
-                    && font_source.has_emoji_cluster(missing_slice)
-                {
-                    let advance_em = font_source
-                        .emoji_advance_em(missing_slice)
-                        .filter(|&value| value.is_finite() && value >= 0.0)
-                        .unwrap_or(DEFAULT_EMOJI_ADVANCE_EM);
-                    let pen_x_em = pen.current_pen_x_em_f64() as f32;
-                    pen.advance_em_f64(f64::from(advance_em));
-                    out_records.push(EmittedGlyphRecord {
-                        draft: DraftClusterGlyph {
-                            glyph: ShapedGlyph {
-                                kind: ShapedGlyphKind::Emoji {
-                                    cluster_text: missing_slice.to_owned(),
+                // No fallback font left: check `has_emoji_cluster` per individual grapheme cluster
+                // (never on concatenated missing batches such as `"❤❤"`) so adjacent text-default
+                // emoji still route cleanly to the emoji source while respecting VS15 (`U+FE0E`).
+                for sub_cluster in &visual_clusters[batch_cluster_start..batch_cluster_end] {
+                    let sub_slice = &full_line[sub_cluster.byte_range.clone()];
+                    if !sub_slice.contains('\u{FE0E}') && font_source.has_emoji_cluster(sub_slice) {
+                        let advance_em = font_source
+                            .emoji_advance_em(sub_slice)
+                            .filter(|&value| value.is_finite() && value >= 0.0)
+                            .unwrap_or(DEFAULT_EMOJI_ADVANCE_EM);
+                        let pen_x_em = pen.current_pen_x_em_f64() as f32;
+                        pen.advance_em_f64(f64::from(advance_em));
+                        out_records.push(EmittedGlyphRecord {
+                            draft: DraftClusterGlyph {
+                                glyph: ShapedGlyph {
+                                    kind: ShapedGlyphKind::Emoji {
+                                        cluster_text: sub_slice.to_owned(),
+                                    },
+                                    cluster_byte_start: sub_cluster.byte_range.start,
+                                    cluster_byte_end: sub_cluster.byte_range.end,
+                                    pen_x_em,
+                                    x_position_em: pen_x_em,
+                                    x_offset_em: 0.0,
+                                    vertical_offset_em: 0.0,
+                                    advance_em,
+                                    is_unsafe_to_break: false,
+                                    is_rtl,
                                 },
-                                cluster_byte_start: batch_byte_start,
-                                cluster_byte_end: batch_byte_end,
-                                pen_x_em,
-                                x_position_em: pen_x_em,
-                                x_offset_em: 0.0,
-                                vertical_offset_em: 0.0,
-                                advance_em,
-                                is_unsafe_to_break: false,
-                                is_rtl,
+                                source_scalar: None,
+                                had_zero_harfbuzz_offset: true,
+                                font_has_gpos_mark: false,
+                                is_cross_font_fallback_mark: false,
                             },
-                            source_scalar: None,
-                            had_zero_harfbuzz_offset: true,
-                            font_has_gpos_mark: false,
-                            is_cross_font_fallback_mark: false,
-                        },
-                        local_pen_x_font_units: 0,
-                        x_offset_font_units: 0,
-                        exact_font_unit_origin: false,
-                    });
-                } else {
-                    emit_harfbuzz_glyphs(
-                        &infos[batch_glyph_start..batch_glyph_end],
-                        &positions[batch_glyph_start..batch_glyph_end],
-                        font_index,
-                        units_per_em,
-                        font_has_gpos_mark,
-                        batch_byte_start..batch_byte_end,
-                        is_rtl,
-                        pen,
-                        out_records,
-                    );
+                            local_pen_x_font_units: 0,
+                            x_offset_font_units: 0,
+                            exact_font_unit_origin: false,
+                        });
+                    } else {
+                        emit_harfbuzz_glyphs(
+                            &infos[sub_cluster.glyph_start..sub_cluster.glyph_end],
+                            &positions[sub_cluster.glyph_start..sub_cluster.glyph_end],
+                            font_index,
+                            units_per_em,
+                            font_has_gpos_mark,
+                            sub_cluster.byte_range.clone(),
+                            is_rtl,
+                            pen,
+                            out_records,
+                        );
+                    }
                 }
             }
         }
@@ -1468,8 +1983,6 @@ impl TextShaper {
     }
 }
 
-struct CaptureChunkMode;
-
 fn apply_cluster_mark_stacking_with_locations(
     cluster_text: &str,
     drafts: &mut [DraftClusterGlyph],
@@ -1494,7 +2007,6 @@ struct VisualCluster {
 fn extract_visual_clusters(
     infos: &[harfrust::GlyphInfo],
     run_byte_range: Range<usize>,
-    is_rtl: bool,
 ) -> Vec<VisualCluster> {
     if infos.is_empty() {
         return Vec::new();
@@ -1536,7 +2048,6 @@ fn extract_visual_clusters(
             has_notdef,
         });
     }
-    let _ = is_rtl;
     visual_clusters
 }
 
@@ -1670,35 +2181,64 @@ fn primary_line_metrics_em(
     (ascender_em, descender_em, line_height_em)
 }
 
-/// Split `text` into space-terminated chunks at ASCII `' '` boundaries only when the following
-/// character is neither a combining mark nor a joiner/variation selector.
+/// Returns `true` if `scalar` can extend, modify, or cluster-merge with a preceding ASCII space
+/// in HarfBuzz `MonotoneGraphemes` shaping (blocking chunk splitting right before `scalar`).
+fn is_space_split_blocking_scalar(scalar: char) -> bool {
+    let codepoint = scalar as u32;
+    if matches!(
+        codepoint,
+        0x200C
+            | 0x200D
+            | 0xFE00..=0xFE0F
+            | 0xFF9E
+            | 0xFF9F
+            | 0x1F3FB..=0x1F3FF
+            | 0xE0020..=0xE007F
+            | 0xE0100..=0xE01EF
+    ) {
+        return true;
+    }
+    if canonical_combining_class_value(scalar) > 0 {
+        return true;
+    }
+    let category = CodePointMapData::<GeneralCategory>::new().get(scalar);
+    matches!(
+        category,
+        GeneralCategory::NonspacingMark
+            | GeneralCategory::EnclosingMark
+            | GeneralCategory::SpacingMark
+            | GeneralCategory::Format
+    )
+}
+
+/// Split `text` into space-terminated chunks at true UAX #29 grapheme cluster boundaries ending in
+/// a standalone ASCII space `" "`, refusing splits before any combining mark, spacing mark,
+/// halfwidth voiced mark (`U+FF9E`/`U+FF9F`), emoji modifier (`U+1F3FB..=U+1F3FF`), tag character,
+/// joiner, format control, or variation selector.
 fn split_safe_space_chunks(text: &str) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut chunk_start = 0usize;
-    let bytes = text.as_bytes();
-    let mut index = 0usize;
+    let mut cluster_start = 0usize;
+    let mut has_non_space_before = false;
 
-    while index < bytes.len() {
-        if bytes[index] == b' ' {
-            let split_at = index + 1;
-            let has_non_space_before = bytes[chunk_start..index].iter().any(|&byte| byte != b' ');
-            if has_non_space_before && split_at < bytes.len() {
-                let next_char = text[split_at..].chars().next();
-                let next_is_dependent = next_char.is_some_and(|scalar| {
-                    let codepoint = scalar as u32;
-                    is_combining_mark_scalar(scalar)
-                        || matches!(
-                            codepoint,
-                            0x200C | 0x200D | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF
-                        )
-                });
-                if !next_is_dependent {
-                    ranges.push(chunk_start..split_at);
-                    chunk_start = split_at;
+    for cluster in text_grapheme_clusters(text) {
+        let cluster_end = cluster_start + cluster.len();
+        if cluster == " " {
+            if has_non_space_before && cluster_end < text.len() {
+                let next_blocks_split = text[cluster_end..]
+                    .chars()
+                    .next()
+                    .is_some_and(is_space_split_blocking_scalar);
+                if !next_blocks_split {
+                    ranges.push(chunk_start..cluster_end);
+                    chunk_start = cluster_end;
+                    has_non_space_before = false;
                 }
             }
+        } else {
+            has_non_space_before = true;
         }
-        index += 1;
+        cluster_start = cluster_end;
     }
 
     if chunk_start < text.len() {

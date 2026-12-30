@@ -286,10 +286,16 @@ pub struct UiSettings {
     /// Optional UI proportional sans-serif font family override (e.g. `"noto-sans"`,
     /// `"SF Pro Text"`, `"Inter"`, `"DejaVu Sans"`). Omitted or blank uses the bundled
     /// Noto Sans Variable default (falling back to OS system sans when unbundled).
+    ///
+    /// Note: forward-looking schema scaffolding — parsed and validated by `glyph-config`,
+    /// not yet wired into Stage panel rendering.
     #[serde(default)]
     pub ui_font_family: Option<String>,
     /// Optional UI proportional sans-serif OpenType `wght` optical weight override
     /// (`100.0..=900.0`; e.g. `400.0` regular, `500.0` medium, `600.0` semibold, `700.0` bold).
+    ///
+    /// Note: forward-looking schema scaffolding — parsed and validated by `glyph-config`,
+    /// not yet wired into Stage panel rendering.
     #[serde(default)]
     pub ui_font_weight: Option<f32>,
 }
@@ -297,6 +303,9 @@ pub struct UiSettings {
 impl UiSettings {
     /// Trimmed non-empty UI proportional sans-serif family override, or `None` to use the
     /// default bundled Noto Sans Variable / OS system sans chain.
+    ///
+    /// Forward-looking scaffolding: validated at config load time and ready for Stage UI
+    /// consumers when panel shaping is wired.
     #[must_use]
     pub fn effective_ui_font_family(&self) -> Option<&str> {
         self.ui_font_family
@@ -307,6 +316,9 @@ impl UiSettings {
 
     /// Validated UI proportional sans-serif OpenType `wght` override clamped to
     /// [`MIN_UI_FONT_WEIGHT`]..=[`MAX_UI_FONT_WEIGHT`] (`100.0..=900.0`), or `None` when unset.
+    ///
+    /// Forward-looking scaffolding: validated at config load time and ready for Stage UI
+    /// consumers when panel shaping is wired.
     #[must_use]
     pub fn effective_ui_font_weight(&self) -> Option<f32> {
         self.ui_font_weight

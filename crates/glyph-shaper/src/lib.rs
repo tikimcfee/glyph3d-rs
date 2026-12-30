@@ -31,7 +31,7 @@ pub use font_source::{
     DynamicFontSource, FontFaceExtents, FontFaceRecord, FontLoadError, FontVariationSetting,
     LoadedFontSet, ShaperFontSource, VariationCoordinates,
 };
-pub use layout::ClusterSpan;
+pub use layout::{CaretAffinity, CaretHit, ClusterSpan};
 pub use shaper::{ShapingCacheStats, TextShaper};
 pub use space_safety::font_space_is_shaping_neutral;
 

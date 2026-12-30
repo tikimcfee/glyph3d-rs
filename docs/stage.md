@@ -90,6 +90,10 @@ An arrow means "is used by". Each line ends with what the crate must not depend 
   persistent Linux user unit `g3d-desk.service` under `graphical-session.target` and macOS
   `.app` bundling). No `wgpu`, `winit`, `glyph-compose`, `glyph-wm` or `egui`.
 - `glyph-ui`: draw lists for chrome, dock, palette, settings, templates. No GPU or window.
+- `glyph-shaper`: pure-Rust OpenType shaping (`harfrust` + `skrifa`), UAX #9 BiDi, multi-font
+  fallback, Zalgo combining-mark stacking, em-space LRU cache, and layout helpers (`caret`,
+  `hit`, `wrap`, `truncate`). `glyph-font` (no `term-cells`) and `glyph-unicode` only: no GPU,
+  window, `glyph-ui`, or agents.
 - `glyph-compose`: the `wgpu` compositor: cameras, slabs, Slug text cells, HUD layers.
   No window, termd or agents.
 - `glyph-wayland`: a pure-Rust nested Wayland server (Linux; a stub elsewhere). No

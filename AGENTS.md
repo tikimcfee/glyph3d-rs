@@ -158,6 +158,9 @@ The full map, with each crate's history and contracts, is
   - `definition-engine`: the definition engine's UI-free core and its `defn` CLI.
   - `glyph-font`: font loading, Slug curves, cell sprites, clusters, the emoji
     index, `FontAtlas`. No wgpu, no window.
+  - `glyph-shaper`: pure-Rust OpenType shaping (`harfrust` + `skrifa`), UAX #9
+    BiDi, multi-font fallback, Zalgo mark stacking, em-space cache & layout
+    helpers. No wgpu, no window, no `glyph-ui`.
   - Stage and its terminals: `term-cells`, `glyph-vt`, `termd-client`,
     `term-session`, `local-sock`, `fleet-client`, `glyph-motion`, `glyph-verify`,
     `glyph-sim`, `glyph-wm`, `glyph-port`, `glyph-media`, `glyph-desk` (`g3d-desk`),

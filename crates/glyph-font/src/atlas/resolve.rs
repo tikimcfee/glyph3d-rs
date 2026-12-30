@@ -18,7 +18,7 @@ use crate::text_run::{
     is_non_printing_or_zero_width,
 };
 
-use super::loader::{Family, FontEntry};
+use super::loader::{Family, FontEntry, VariableFacePool};
 use super::slots::SlotTable;
 #[cfg(feature = "term-cells")]
 use super::types::ResolvedCell;
@@ -156,6 +156,9 @@ impl LookupCaches {
 /// Runtime font chain and growable Slug atlas.
 pub struct FontAtlas {
     pub(super) fonts: Vec<FontEntry>,
+    /// Append-only pool of lazily instantiated variable-axis font faces sharing `Arc<[u8]>` and
+    /// `Arc<CmapCache>` with their base font (indexed from `VARIABLE_FACE_INDEX_BASE`).
+    pub(super) variable_faces: VariableFacePool,
     pub(super) families: Vec<Family>,
     /// Ordered shared fallback font indices (bundled fallbacks + dynamically discovered OS
     /// script fallbacks), inherited automatically by every family including those added via

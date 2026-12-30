@@ -2200,6 +2200,7 @@ version = "0.1.0"
 dependencies = [
  "glyph-unicode",
  "icu_normalizer",
+ "log",
  "skrifa",
  "term-cells",
 ]

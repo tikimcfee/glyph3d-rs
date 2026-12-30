@@ -156,15 +156,31 @@ pub(crate) fn apply_cluster_mark_stacking<'loc, F>(
         return;
     }
 
-    // Collect combining-mark scalars from the logical cluster text and apply Unicode Canonical
-    // Ordering (stable sort by `CanonicalCombiningClass` ascending, matching HarfBuzz's UAX #15
-    // normalization pass) so same-font marks align 1-to-1 with HarfBuzz's emitted mark order.
+    // Collect combining-mark scalars from the logical cluster text and apply Unicode UAX #15
+    // Canonical Ordering (stable sort by `CanonicalCombiningClass` ascending ONLY within
+    // contiguous runs of `ccc > 0`, never reordering across `ccc == 0` starters) so same-font
+    // marks align 1-to-1 with HarfBuzz's emitted mark order.
     let mut text_combining_scalars: Vec<char> = cluster_text
         .chars()
         .skip(1)
         .filter(|&scalar| is_combining_mark_scalar(scalar))
         .collect();
-    text_combining_scalars.sort_by_key(|&scalar| canonical_combining_class_value(scalar));
+    let mut run_start = 0usize;
+    while run_start < text_combining_scalars.len() {
+        if canonical_combining_class_value(text_combining_scalars[run_start]) == 0 {
+            run_start += 1;
+            continue;
+        }
+        let mut run_end = run_start + 1;
+        while run_end < text_combining_scalars.len()
+            && canonical_combining_class_value(text_combining_scalars[run_end]) > 0
+        {
+            run_end += 1;
+        }
+        text_combining_scalars[run_start..run_end]
+            .sort_by_key(|&scalar| canonical_combining_class_value(scalar));
+        run_start = run_end;
+    }
     if text_combining_scalars.is_empty()
         && !cluster_glyphs
             .iter()

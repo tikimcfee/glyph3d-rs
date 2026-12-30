@@ -700,10 +700,33 @@ impl FontChainBuilder {
         if !self.include_ui_sans {
             return None;
         }
-        let mut ui_sans_spec =
-            resolve_ui_sans_family_spec(probe_directory, self.ui_sans_family.as_deref())
-                .or_else(|_| resolve_ui_sans_family_spec(probe_directory, None))
-                .ok()?;
+        let mut ui_sans_spec = match resolve_ui_sans_family_spec(
+            probe_directory,
+            self.ui_sans_family.as_deref(),
+        ) {
+            Ok(spec) => spec,
+            Err(requested_error) => {
+                if let Some(requested_family) = self.ui_sans_family.as_deref() {
+                    log::warn!(
+                            "configured UI sans font family '{requested_family}' could not be resolved ({requested_error}); falling back to default UI sans chain"
+                        );
+                    match resolve_ui_sans_family_spec(probe_directory, None) {
+                        Ok(default_spec) => default_spec,
+                        Err(fallback_error) => {
+                            log::warn!(
+                                    "default UI sans fallback chain also failed to resolve ({fallback_error}); continuing without dedicated UI sans family"
+                                );
+                            return None;
+                        }
+                    }
+                } else {
+                    log::warn!(
+                            "default UI sans family could not be resolved ({requested_error}); continuing without dedicated UI sans family"
+                        );
+                    return None;
+                }
+            }
+        };
         ui_sans_spec.line_height_scale = self.line_height_scale;
         if let Some(weight) = self.ui_sans_weight_override {
             ui_sans_spec.apply_weight_override(weight);

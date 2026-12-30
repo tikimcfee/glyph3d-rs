@@ -13,6 +13,7 @@ term-cells = ["dep:term-cells"]
 [dependencies]
 glyph-unicode.workspace = true
 icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
+log = "0.4"
 term-cells = { path = "../term-cells", optional = true }
 skrifa = "0.44"
 
