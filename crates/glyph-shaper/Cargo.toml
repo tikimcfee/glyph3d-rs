@@ -1,0 +1,17 @@
+[package]
+name = "glyph-shaper"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license.workspace = true
+description = "Pure-Rust OpenType text shaping, UAX #9 BiDi, recursive multi-font fallback, Zalgo mark stacking, and em-space shaping cache."
+
+[dependencies]
+glyph-unicode.workspace = true
+harfrust = "0.12"
+icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }
+skrifa = "0.44"
+unicode-bidi = "0.3"
+
+[lints]
+workspace = true
