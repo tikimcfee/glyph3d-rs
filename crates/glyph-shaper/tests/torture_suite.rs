@@ -1666,6 +1666,42 @@ fn wrap_lines_128kb_paragraph_is_linear_time_and_bounded_cache_memory() {
         hits_before + 1,
         "true LRU must retain refreshed 'alpha' over stale 'beta'"
     );
+
+    // Regression R1: wrapping 128 KB of pure spaces at both narrow (80 em) and wide (20,000 em)
+    // budgets must stay strictly O(N) (< 250 ms debug) without quadratic backward whitespace scans!
+    let giant_spaces = " ".repeat(128 * 1024);
+    for max_width_em in [80.0_f32, 20_000.0_f32] {
+        let mut space_shaper = TextShaper::new();
+        let space_start = std::time::Instant::now();
+        let wrapped_spaces = space_shaper.wrap_lines_em(
+            &cousine_fonts,
+            family,
+            &giant_spaces,
+            max_width_em,
+            &options,
+        );
+        let space_elapsed = space_start.elapsed();
+        assert!(
+            space_elapsed < std::time::Duration::from_millis(250),
+            "R1: 128 KB whitespace wrap at max_width_em={max_width_em} must stay O(N) (<250ms debug), took {space_elapsed:?}"
+        );
+        let mut covered_bytes = 0usize;
+        for line in &wrapped_spaces {
+            assert!(
+                line.width_em <= max_width_em + 1e-2,
+                "wrapped whitespace line exceeded {max_width_em} em: {}",
+                line.width_em
+            );
+            assert_eq!(line.byte_range.start, covered_bytes);
+            assert!(!line.is_empty());
+            covered_bytes = line.byte_range.end;
+        }
+        assert_eq!(
+            covered_bytes,
+            giant_spaces.len(),
+            "wrapped whitespace lines must partition the entire 128 KB input cleanly"
+        );
+    }
 }
 
 #[test]

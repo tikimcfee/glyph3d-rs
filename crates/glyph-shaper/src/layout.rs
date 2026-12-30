@@ -530,10 +530,11 @@ fn wrap_single_paragraph_em(
     let paragraph_spans = full_shaped.cluster_spans();
     let paragraph_has_rtl = full_shaped.has_rtl;
 
-    // Precompute O(N) cumulative logical span widths in `f64` (and exact integer font units when
-    // every glyph shares a uniform `units_per_em`) so remaining-suffix checks, BiDi upper bounds,
-    // and O(1) safe-break line slicing have zero re-shaping AND bit-for-bit exactness with
-    // `TextShaper::shape_line` even across 128 KB+ paragraphs.
+    // Precompute O(N) cumulative logical span widths in `f64` (plus exact integer font-unit
+    // prefixes when every glyph shares a uniform `units_per_em`) so remaining-suffix checks, BiDi
+    // upper bounds, and O(1) safe-break line slicing avoid re-shaping — bit-for-bit exact with
+    // `TextShaper::shape_line` on uniform-`units_per_em` paragraphs, and `f64`-accumulated
+    // fallback across mixed-`units_per_em` or emoji paragraphs.
     let mut logical_prefix_width_em: Vec<f64> = Vec::with_capacity(paragraph_spans.len() + 1);
     logical_prefix_width_em.push(0.0_f64);
     let mut running_width_f64 = 0.0_f64;
@@ -957,6 +958,8 @@ fn estimate_fitting_grapheme_index(
 ///
 /// Returns `Some((trimmed_line_end_index, next_line_start_index))` where trailing ASCII/Unicode
 /// whitespace that caused the wrap is trimmed from the ended line and skipped on the next line.
+/// Runs strictly in O(`max_end_index - line_start_index` + consumed whitespace run) even on
+/// all-whitespace paragraphs (never re-scanning a whitespace prefix backwards).
 fn find_last_word_break(
     paragraph_text: &str,
     grapheme_boundaries: &[usize],
@@ -976,23 +979,21 @@ fn find_last_word_break(
                 line_start_index,
                 max_end_index,
             );
-            let mut resume_index = max_end_index + 1;
-            while resume_index < last_index {
-                let candidate = &paragraph_text
-                    [grapheme_boundaries[resume_index]..grapheme_boundaries[resume_index + 1]];
-                if is_wrap_whitespace(candidate) {
-                    resume_index += 1;
-                } else {
-                    break;
-                }
+            if trimmed_end == line_start_index {
+                // Entire `[line_start_index..max_end_index]` is whitespace: no word break exists.
+                return None;
             }
-            if trimmed_end > line_start_index {
-                return Some((trimmed_end, resume_index));
-            }
+            let resume_index = skip_forward_whitespace_index(
+                paragraph_text,
+                grapheme_boundaries,
+                max_end_index + 1,
+                last_index,
+            );
+            return Some((trimmed_end, resume_index));
         }
     }
 
-    // Scan backward within `(line_start_index..max_end_index]` for a whitespace break.
+    // Scan backward within `(line_start_index..max_end_index]` for the rightmost whitespace run.
     let mut index = max_end_index;
     while index > line_start_index {
         let grapheme = &paragraph_text[grapheme_boundaries[index - 1]..grapheme_boundaries[index]];
@@ -1003,25 +1004,41 @@ fn find_last_word_break(
                 line_start_index,
                 index - 1,
             );
-            if trimmed_end > line_start_index {
-                // Consume all consecutive inter-word whitespace forward too.
-                let mut resume_index = index;
-                while resume_index < last_index {
-                    let candidate = &paragraph_text
-                        [grapheme_boundaries[resume_index]..grapheme_boundaries[resume_index + 1]];
-                    if is_wrap_whitespace(candidate) {
-                        resume_index += 1;
-                    } else {
-                        break;
-                    }
-                }
-                return Some((trimmed_end, resume_index));
+            if trimmed_end == line_start_index {
+                // Every remaining grapheme down to `line_start_index` is whitespace: stop immediately
+                // instead of re-scanning the same whitespace prefix O(N^2) times.
+                return None;
             }
+            let resume_index = skip_forward_whitespace_index(
+                paragraph_text,
+                grapheme_boundaries,
+                index,
+                last_index,
+            );
+            return Some((trimmed_end, resume_index));
         }
         index -= 1;
     }
 
     None
+}
+
+fn skip_forward_whitespace_index(
+    paragraph_text: &str,
+    grapheme_boundaries: &[usize],
+    mut resume_index: usize,
+    last_index: usize,
+) -> usize {
+    while resume_index < last_index {
+        let candidate = &paragraph_text
+            [grapheme_boundaries[resume_index]..grapheme_boundaries[resume_index + 1]];
+        if is_wrap_whitespace(candidate) {
+            resume_index += 1;
+        } else {
+            break;
+        }
+    }
+    resume_index
 }
 
 fn trim_trailing_whitespace_index(
