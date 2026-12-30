@@ -1,7 +1,7 @@
 //! `wgpu` multi-output 3D compositor backend (behind the `wgpu` feature).
 //!
 //! One [`StageCompositor`] shares a central `Arc<Mutex<DerivedPipelines>>` and
-//! `Arc<Mutex<SharedGlyphAtlas>>` (with `StageApp`, `WorldFieldHost`, and `Scene3DProvider`),
+//! `Arc<Mutex<SharedGlyphAtlas>>` (with `StageApp` and `Scene3DProvider`),
 //! alongside Stage's own shape/quad/cached-atlas pipelines, registered slab textures, and
 //! per-window terminal caches. Each [`StageCompositor::render`] call draws one [`ComposeFrame`]
 //! into one [`StageTarget`]:
@@ -424,7 +424,7 @@ impl StageCompositor {
 
     /// Create a compositor wired to a host-shared [`DerivedPipelines`] and [`SharedGlyphAtlas`]
     /// with active primary `family`, so `StageApp` shares ONE atlas and ONE pipeline cache across
-    /// `StageCompositor`, `WorldFieldHost`, and `Scene3DProvider`.
+    /// `StageCompositor` and `Scene3DProvider`.
     #[must_use]
     pub fn with_shared_atlas(
         gpu: &GpuContext,

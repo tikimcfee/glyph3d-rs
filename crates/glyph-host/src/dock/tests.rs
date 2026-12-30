@@ -4,7 +4,7 @@ use glam::Vec2;
 use glyph_port::MouseButton;
 use glyph_ui::{
     build_dock_collapsed_tab, build_dock_sidebar, DockListScrollBounds, DockSide, DockSidebarModel,
-    DockSurfaceEntry, DockTab, DockViewportBounds, ThemeTokens, DOCK_COLLAPSED_TAB_SIZE,
+    DockSurfaceEntry, DockViewportBounds, ThemeTokens, DOCK_COLLAPSED_TAB_SIZE,
 };
 use glyph_wm::{
     KeyboardInteractivity, LayerSurfaceId, LayerZ, OutputId, Rect2D, SurfaceId, WindowId,
@@ -450,7 +450,6 @@ fn wheel_scroll_advances_and_clamps_without_dead_zone_or_leaking() {
             content_height: hidden.0,
             viewport_height: hidden.1,
         },
-        live_apps: DockViewportBounds::default(),
     };
 
     // Outside dock -> not consumed.
@@ -862,32 +861,7 @@ fn hidden_hit_actions_and_dual_wheel_scroll_work_independently() {
 }
 
 #[test]
-fn dock_apps_tab_clicks_hover_cursor_and_wheel_scroll() {
-    use glyph_ui::{build_dock_sidebar_with_bounds, DockLiveAppEntry, DockLiveSummary};
-
-    assert_eq!(
-        parse_dock_hit_action("dock:tab:workspace"),
-        Some(DockAction::SetTab(DockTab::Workspace))
-    );
-    assert_eq!(
-        parse_dock_hit_action("dock:tab:apps"),
-        Some(DockAction::SetTab(DockTab::Apps))
-    );
-    assert_eq!(
-        parse_dock_hit_action("dock:app:toggle:arc_stage"),
-        Some(DockAction::ToggleLiveApp("arc_stage".into()))
-    );
-    assert_eq!(
-        parse_dock_hit_action("dock:app:keep:arc_stage"),
-        Some(DockAction::ToggleKeepLiveApp("arc_stage".into()))
-    );
-    assert_eq!(
-        parse_dock_hit_action("dock:app:unload:arc_stage"),
-        Some(DockAction::UnloadLiveApp("arc_stage".into()))
-    );
-    assert_eq!(parse_dock_hit_action("dock:app:toggle:"), None);
-    assert_eq!(parse_dock_hit_action("dock:app:keep:"), None);
-    assert_eq!(parse_dock_hit_action("dock:app:unload:"), None);
+fn dock_stream_desk_hit_actions_parse_and_reject_empty() {
     assert_eq!(
         parse_dock_hit_action("dock:stream_desk:workstation"),
         Some(DockAction::Host(HostKeyCommand::ConnectRemoteStream(
@@ -902,100 +876,6 @@ fn dock_apps_tab_clicks_hover_cursor_and_wheel_scroll() {
     );
     assert_eq!(parse_dock_hit_action("dock:stream_desk:"), None);
     assert_eq!(parse_dock_hit_action("dock:stream_virtual:"), None);
-
-    let theme = ThemeTokens::dark();
-    let mut ctrl = DockController::new(DockConfig::default());
-    let out = OutputId(1);
-    let viewport = (1440.0, 900.0);
-    let rect = Rect2D::new(0.0, 0.0, 240.0, 480.0);
-
-    let ws_dl = build_dock_sidebar(&DockSidebarModel::default(), (240.0, 480.0), &theme);
-    let apps_tab = ws_dl
-        .hit_boxes
-        .iter()
-        .find(|h| h.id == "dock:tab:apps")
-        .expect("dock:tab:apps hit box");
-    let tab_pt = Vec2::new(
-        apps_tab.rect[0] + apps_tab.rect[2] * 0.5,
-        apps_tab.rect[1] + apps_tab.rect[3] * 0.5,
-    );
-    assert_eq!(
-        ctrl.hover_cursor(Some(rect), Some(&ws_dl), tab_pt),
-        Some(CursorIcon::Pointer)
-    );
-    let ev = ctrl.on_mouse_press(
-        out,
-        tab_pt,
-        viewport,
-        Some(rect),
-        Some(&ws_dl),
-        MouseButton::Left,
-    );
-    assert!(ev.consumed && ev.redraw);
-    assert!(!ev.config_mutated && !ev.config_committed);
-    assert_eq!(ev.actions, vec![DockAction::SetTab(DockTab::Apps)]);
-    assert_eq!(ctrl.active_tab(), DockTab::Apps);
-    let _ = ctrl.on_mouse_release(MouseButton::Left);
-
-    let apps_model = DockSidebarModel {
-        active_tab: DockTab::Apps,
-        live_summary: DockLiveSummary {
-            live_runtime: true,
-            running_count: 10,
-            total_count: 10,
-            ..DockLiveSummary::default()
-        },
-        live_apps: (0..10)
-            .map(|i| DockLiveAppEntry {
-                name: format!("app_{i}"),
-                enabled: true,
-                hooks: vec!["hud".into()],
-                ..DockLiveAppEntry::default()
-            })
-            .collect(),
-        ..DockSidebarModel::default()
-    };
-    let (apps_dl, bounds) = build_dock_sidebar_with_bounds(&apps_model, (240.0, 480.0), &theme);
-    assert!(bounds.live_apps.max_scroll_px() > 0.0);
-
-    // Empty list space inside `dock:app_list` shows default cursor, not pointer.
-    let empty_model = DockSidebarModel {
-        active_tab: DockTab::Apps,
-        ..DockSidebarModel::default()
-    };
-    let (empty_dl, _) = build_dock_sidebar_with_bounds(&empty_model, (240.0, 480.0), &theme);
-    let list_hb = empty_dl
-        .hit_boxes
-        .iter()
-        .find(|h| h.id == "dock:app_list")
-        .expect("dock:app_list");
-    let list_pt = Vec2::new(list_hb.rect[0] + 20.0, list_hb.rect[1] + 20.0);
-    assert_eq!(
-        ctrl.hover_cursor(Some(rect), Some(&empty_dl), list_pt),
-        Some(CursorIcon::Default)
-    );
-
-    // Wheel scroll on Apps tab scrolls only app_scroll.
-    let now = Instant::now();
-    assert_eq!(
-        ctrl.on_mouse_wheel_in_dock(
-            Vec2::new(80.0, 220.0),
-            Some(rect),
-            Some(&apps_dl),
-            VerticalWheel::Pixels(74.0),
-            now,
-            bounds,
-        ),
-        (true, true)
-    );
-    assert!((ctrl.app_scroll_px() - 74.0).abs() < 1e-3);
-    assert_eq!(ctrl.surface_scroll_px(), 0.0);
-    assert_eq!(ctrl.hidden_scroll_px(), 0.0);
-    ctrl.sync_app_bounds(DockViewportBounds {
-        content_height: 50.0,
-        viewport_height: bounds.live_apps.viewport_height,
-    });
-    assert_eq!(ctrl.app_scroll_px(), 0.0);
 }
 
 #[test]
@@ -1308,7 +1188,8 @@ fn list_reconciliation_retains_exiting_ghosts_groups_contiguous_runs_and_reverse
 }
 
 #[test]
-fn list_reconciliation_animates_individual_surface_card_enter_and_exit_and_snaps_on_sort_or_tab() {
+fn list_reconciliation_animates_individual_surface_card_enter_and_exit_and_snaps_on_sort_or_collapse(
+) {
     let mut ctrl = DockController::new(DockConfig::default());
     let win = |id: u64| DockSurfaceEntry {
         window_id: id,
@@ -1368,30 +1249,15 @@ fn list_reconciliation_animates_individual_surface_card_enter_and_exit_and_snaps
         "H12: sort change must snap list animations"
     );
 
-    // D4: closing rows while on the Apps tab (or while collapsed) must NOT resurrect stale ghosts
-    // on return to Workspace; the list reseeds cleanly at rest.
-    let mut m_seed3 = DockSidebarModel {
-        surfaces: vec![win(1), win(2), win(3)],
-        ..DockSidebarModel::default()
-    };
-    ctrl.reconcile_list_animations(&mut m_seed3, true);
-    ctrl.set_active_tab(DockTab::Apps);
-    ctrl.set_active_tab(DockTab::Workspace);
-    let mut m_after_apps = DockSidebarModel {
-        surfaces: vec![win(2)],
-        ..DockSidebarModel::default()
-    };
-    ctrl.reconcile_list_animations(&mut m_after_apps, true);
-    assert!(
-        !ctrl.is_list_animating(),
-        "D4: tab round-trip must not resurrect stale ghosts"
-    );
-    assert_eq!(m_after_apps.surfaces.len(), 1);
-    assert!(m_after_apps.surfaces[0].reveal.is_none());
-
     // H11 + D4: collapsing the dock to rest snaps lists & clears seed so reopening shows live rows.
-    let mut m_before_collapse = DockSidebarModel {
+    let mut m_reseed = DockSidebarModel {
         surfaces: vec![win(2), win(3)],
+        ..DockSidebarModel::default()
+    };
+    ctrl.reconcile_list_animations(&mut m_reseed, true);
+    assert!(!ctrl.is_list_animating());
+    let mut m_before_collapse = DockSidebarModel {
+        surfaces: vec![win(2), win(3), win(4)],
         ..DockSidebarModel::default()
     };
     ctrl.reconcile_list_animations(&mut m_before_collapse, true);

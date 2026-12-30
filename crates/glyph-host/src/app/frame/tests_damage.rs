@@ -2,12 +2,10 @@
 //! hidden Scene3D suspension, and multi-output DPI scale isolation, plus shared two-output
 //! frame-test fixtures.
 
+use glyph_wm::{OutputId, SplitPlacement, SurfaceId, WindowId, WmAction, WorkspaceId};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-use glyph_ui::DockTab;
-use glyph_wm::{OutputId, SplitPlacement, SurfaceId, WindowId, WmAction, WorkspaceId};
 use term_session::TermInfo;
 use winit::event_loop::ControlFlow;
 
@@ -503,31 +501,15 @@ fn update_meta_marks_only_outputs_displaying_title_or_urgency() {
         .unwrap()
         .toggle_machine_collapsed(&term_host);
 
-    // 2g. Switch B's dock to `Apps` tab -> unfocused terminal urgency no longer appears on B,
-    //     but focused terminal title change on B MUST still redraw A for the dock footer.
-    app.dock_for_mut(out_b)
-        .unwrap()
-        .set_active_tab(DockTab::Apps);
-    if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid_a_vis) {
-        t.push_meta_update_for_test(None, Some(true));
-    }
-    now += Duration::from_millis(5);
-    let _ = app.tick_frame(now);
-    assert!(app.screens.needs_redraw(out_a));
-    assert!(
-        !app.screens.needs_redraw(out_b),
-        "Apps-tab dock on B does not render GROUPS terminal urgency"
-    );
-    app.screens.clear_redraw(out_a);
-
+    // 2g. Focused terminal title change on B MUST still redraw A for the dock footer.
     if let Some(HostProvider::Terminal(t)) = app.providers.get_mut(&sid_b_foc) {
-        t.push_meta_update_for_test(Some("b-shell-apps-footer".into()), None);
+        t.push_meta_update_for_test(Some("b-shell-footer".into()), None);
     }
     now += Duration::from_millis(5);
     let _ = app.tick_frame(now);
     assert!(
         app.screens.needs_redraw(out_a),
-        "expanded dock footer on A must still redraw for focused title on Apps tab"
+        "expanded dock footer on A must redraw for focused title on B"
     );
     assert!(app.screens.needs_redraw(out_b));
 }

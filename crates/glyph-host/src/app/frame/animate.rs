@@ -80,9 +80,6 @@ impl StageApp {
         output_id: OutputId,
         hovered_ws: Option<WorkspaceId>,
     ) -> Vec<WorldEmptySlot> {
-        if self.world_field.is_active() {
-            return Vec::new();
-        }
         let Some(out) = self.wm.outputs.get(&output_id) else {
             return Vec::new();
         };
@@ -189,9 +186,6 @@ impl StageApp {
 
     /// Active empty workspace on `output_id` eligible for the calm empty-viewport boundary cue.
     fn active_empty_workspace_on(&self, output_id: OutputId) -> Option<WorkspaceId> {
-        if self.world_field.is_active() {
-            return None;
-        }
         self.wm.outputs.get(&output_id).and_then(|out| {
             (!out.overview
                 && self
@@ -361,7 +355,6 @@ impl StageApp {
         self.output_has_per_output_animation(output_id)
             || self.output_has_animating_provider(output_id)
             || self.kill_arm.is_active(now)
-            || self.live_wants_tick()
     }
 
     /// Handle a hardware VSync callback (`HostUserEvent::Vsync`) for `output_id` (macOS 14+

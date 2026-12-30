@@ -1,7 +1,7 @@
 //! Zero-dependency C-ABI, 128-bit BLAKE3 structural+nominal ABI digests, ABA-proof
 //! generational handle tables, and unified `(op, &[u8]) -> Result<Vec<u8>, PluginCallError>`
-//! contract shared by Stage Tier-2 `cdylib` plugins (`glyph-ui-live`), live resident host
-//! handles (`glyph-live-api`), and future Tier-3 sandboxed WASM modules.
+//! contract shared by Stage Tier-2 `cdylib` plugins (`glyph-ui-live`) and future Tier-3
+//! sandboxed WASM modules.
 //!
 //! # Safety Model
 //!

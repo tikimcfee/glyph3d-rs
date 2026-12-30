@@ -10,7 +10,7 @@
 //!
 //! Two constructors:
 //! - [`GlyphRenderer::new_shared`]: shares an existing `Arc<Mutex<DerivedPipelines>>` and
-//!   `Arc<Mutex<SharedGlyphAtlas>>` (for `StageApp`, `WorldFieldHost`, `Scene3DProvider`,
+//!   `Arc<Mutex<SharedGlyphAtlas>>` (for `StageApp`, `Scene3DProvider`,
 //!   and windowed `relayout`/`poll_live` — zero per-renderer atlas upload, zero shader
 //!   recompilation).
 //! - [`GlyphRenderer::new`]: standalone convenience constructor (for `glyph3d-native`

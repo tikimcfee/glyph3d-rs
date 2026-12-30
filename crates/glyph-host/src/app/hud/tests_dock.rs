@@ -1,17 +1,9 @@
-//! Unit tests for multi-output dock models, status-bar notices, dock/minimap Arc caching,
-//! and dock Apps tab control/actions.
+//! Unit tests for multi-output dock models, status-bar notices, and dock/minimap Arc caching.
 
 use super::*;
 use crate::app::control::tests::{private_dir, test_app};
 use crate::dock::DockConfig;
-use glyph_ui::DockTab;
 use term_session::{NsState, Snapshot, Target, TermInfo};
-
-fn all_texts(dl: &UiDrawList) -> impl Iterator<Item = &glyph_ui::UiText> {
-    dl.texts
-        .iter()
-        .chain(dl.clips.iter().flat_map(|c| c.texts.iter()))
-}
 
 pub(super) fn fake_term(id: &str) -> TermInfo {
     serde_json::from_value(serde_json::json!({
@@ -159,250 +151,6 @@ fn status_bar_notice_distinguishes_skipped_unknown_keys_from_hard_config_errors(
 }
 
 #[test]
-fn dock_apps_tab_control_port_switches_tab_and_emits_apps_hit_boxes() {
-    use glyph_port::{ControlCommand, ControlRequest};
-
-    let dir = private_dir("dock-apps-tab-ctl");
-    let mut app = test_app(&dir.0);
-    let out_id = *app.wm.outputs.keys().next().expect("output");
-    app.install_output_hud_layers(out_id);
-    assert_eq!(
-        app.dock_for(out_id).unwrap().active_tab(),
-        DockTab::Workspace
-    );
-
-    // Switch to `apps` via ControlPort.
-    let (resp, mutated) = app.handle_control_request(&ControlRequest {
-        id: 1,
-        command: ControlCommand::SetDockTab {
-            tab: "apps".to_owned(),
-        },
-    });
-    assert!(resp.ok && mutated);
-    assert_eq!(resp.result.as_ref().unwrap()["tab"], "apps");
-    assert_eq!(app.dock_for(out_id).unwrap().active_tab(), DockTab::Apps);
-
-    // Built dock layer reflects `Apps` tab with `dock:app_list` and tab hit boxes.
-    let huds = app.build_hud_for_output(out_id, None);
-    let dock_id = app.outputs[&out_id].hud.dock;
-    let (_, dock_rect, dock_dl) = huds
-        .iter()
-        .find(|(id, _, _)| *id == dock_id)
-        .expect("dock HUD layer");
-    assert!(dock_dl
-        .hit_boxes
-        .iter()
-        .any(|h| h.id == "dock:tab:workspace"));
-    assert!(dock_dl.hit_boxes.iter().any(|h| h.id == "dock:tab:apps"));
-    assert!(dock_dl.hit_boxes.iter().any(|h| h.id == "dock:app_list"));
-    if !crate::live::runtime::LiveRuntime::is_available() {
-        assert!(all_texts(dock_dl).any(|t| t.text == "Run cargo glyph live for live apps"));
-    }
-
-    // SurfaceTree includes `active_tab: "apps"` on the dock layer.
-    if let Some(out) = app.outputs.get_mut(&out_id) {
-        out.hit_regions = vec![crate::input::HudHitRegion {
-            layer_id: dock_id,
-            rect: *dock_rect,
-            draw_list: dock_dl.clone(),
-        }];
-    }
-    let tree = app.build_surface_tree();
-    let dock_json = tree["outputs"][0]["hud_layers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|l| l["kind"] == "dock")
-        .expect("dock layer in SurfaceTree");
-    assert_eq!(dock_json["active_tab"], "apps");
-
-    // Invalid tab returns an error without mutating active_tab.
-    let (bad, bad_mut) = app.handle_control_request(&ControlRequest {
-        id: 2,
-        command: ControlCommand::SetDockTab {
-            tab: "bogus".to_owned(),
-        },
-    });
-    assert!(!bad.ok && !bad_mut);
-    assert_eq!(app.dock_for(out_id).unwrap().active_tab(), DockTab::Apps);
-
-    // Switch back to `workspace`.
-    let (back, back_mut) = app.handle_control_request(&ControlRequest {
-        id: 3,
-        command: ControlCommand::SetDockTab {
-            tab: "workspace".to_owned(),
-        },
-    });
-    assert!(back.ok && back_mut);
-    assert_eq!(
-        app.dock_for(out_id).unwrap().active_tab(),
-        DockTab::Workspace
-    );
-}
-
-#[cfg(relax)]
-#[test]
-fn dock_apps_tab_toggle_keep_and_unload_manage_stateful_resident_program() {
-    use glyph_port::{LiveCommand, MouseButton};
-
-    let _guard = crate::live::runtime::lock_relax_test();
-
-    let dir = private_dir("dock-apps-tab-live");
-    let mut app = test_app(&dir.0);
-    let _ = app.live.warm_up();
-    let out_id = *app.wm.outputs.keys().next().expect("output");
-    app.install_output_hud_layers(out_id);
-
-    // Load a stateful resident app with `arrange`, `hud`, and `on_command`.
-    let src = r#"
-use glyph_live_api::{self as live, Host, LiveCtx};
-
-pub struct State {
-    pub count: u64,
-}
-
-pub fn init() -> Box<State> {
-    Box::new(State { count: 41 })
-}
-
-pub fn on_command(s: &mut State, h: Host<LiveCtx>) {
-    s.count += 1;
-    let msg = format!("count={}", s.count);
-    live::reply(h, &msg);
-}
-
-pub fn arrange(_s: &mut State, _h: Host<LiveCtx>) {}
-
-pub fn hud(s: &mut State, h: Host<LiveCtx>) {
-    live::canvas_card(h, 24.0, 24.0, 160.0, 42.0);
-    let label = format!("CNT {}", s.count);
-    live::canvas_text(h, 8.0, 12.0, &label, 13.0, [1.0; 4]);
-}
-"#;
-    let loaded = app.live.load_or_replace("dock_prog", src);
-    assert!(loaded.ok, "dock_prog load failed: {:?}", loaded.error);
-    // Bump stateful Inst counter once (41 -> 42).
-    let (call_resp, _) = app.live_reply(
-        1,
-        LiveCommand::Call {
-            name: "dock_prog".to_owned(),
-            payload: "bump".to_owned(),
-        },
-    );
-    assert_eq!(call_resp.result.as_ref().unwrap()["reply"], "count=42");
-
-    // Helper to click a dock hit box by id on the freshly rendered dock layer.
-    let click_dock = |app: &mut StageApp, hit_id: &str| {
-        let huds = app.build_hud_for_output(out_id, None);
-        let dock_id = app.outputs[&out_id].hud.dock;
-        let (_, dock_rect, dock_dl) = huds
-            .into_iter()
-            .find(|(id, _, _)| *id == dock_id)
-            .expect("dock layer");
-        let hb = dock_dl
-            .hit_boxes
-            .iter()
-            .find(|h| h.id == hit_id)
-            .unwrap_or_else(|| panic!("missing dock hit box '{hit_id}'"));
-        let pt = Vec2::new(
-            dock_rect.x + hb.rect[0] + hb.rect[2] * 0.5,
-            dock_rect.y + hb.rect[1] + hb.rect[3] * 0.5,
-        );
-        let ev = app.dock_for_mut(out_id).unwrap().on_mouse_press(
-            out_id,
-            pt,
-            (1440.0, 900.0),
-            Some(dock_rect),
-            Some(&dock_dl),
-            MouseButton::Left,
-        );
-        let _ = app
-            .dock_for_mut(out_id)
-            .unwrap()
-            .on_mouse_release(MouseButton::Left);
-        assert!(ev.consumed, "click on '{hit_id}' must be consumed");
-        assert!(
-            !ev.config_committed,
-            "apps tab actions must not rewrite stage.json"
-        );
-        for act in &ev.actions {
-            let _ = app.apply_dock_live_action(act);
-        }
-        (ev, dock_dl)
-    };
-
-    // 1. Click `dock:tab:apps` to switch to the Apps tab.
-    let (tab_ev, _) = click_dock(&mut app, "dock:tab:apps");
-    assert_eq!(tab_ev.actions, vec![DockAction::SetTab(DockTab::Apps)]);
-    assert_eq!(app.dock_for(out_id).unwrap().active_tab(), DockTab::Apps);
-
-    // Confirm program is RUNNING and emitting its HUD card before pausing.
-    let (_, _, huds_before) = app.run_presentation_forward_pass(out_id);
-    assert!(huds_before
-        .iter()
-        .any(|(id, _, _)| StageApp::is_live_hud_layer(*id)));
-
-    // 2. Click `dock:app:toggle:dock_prog` -> PAUSED + 0-frame teardown!
-    let (pause_ev, apps_dl) = click_dock(&mut app, "dock:app:toggle:dock_prog");
-    assert_eq!(
-        pause_ev.actions,
-        vec![DockAction::ToggleLiveApp("dock_prog".to_owned())]
-    );
-    assert!(all_texts(&apps_dl).any(|t| t.text == "RUNNING"));
-    assert!(!app.has_live_render_work());
-    let (_, _, huds_paused) = app.run_presentation_forward_pass(out_id);
-    assert!(!huds_paused
-        .iter()
-        .any(|(id, _, _)| StageApp::is_live_hud_layer(*id)));
-
-    // Re-built Apps tab shows PAUSED.
-    let paused_huds = app.build_hud_for_output(out_id, None);
-    let dock_id = app.outputs[&out_id].hud.dock;
-    let (_, _, paused_dock_dl) = paused_huds
-        .iter()
-        .find(|(id, _, _)| *id == dock_id)
-        .unwrap();
-    assert!(all_texts(paused_dock_dl).any(|t| t.text == "PAUSED"));
-
-    // 3. Click `dock:app:toggle:dock_prog` again -> RUNNING with preserved Inst state (42 -> 43)!
-    let _ = click_dock(&mut app, "dock:app:toggle:dock_prog");
-    assert!(app.has_live_render_work());
-    let (call2, _) = app.live_reply(
-        2,
-        LiveCommand::Call {
-            name: "dock_prog".to_owned(),
-            payload: "bump".to_owned(),
-        },
-    );
-    assert_eq!(
-        call2.result.as_ref().unwrap()["reply"],
-        "count=43",
-        "Inst memory must survive Pause/Resume from dock Apps tab"
-    );
-
-    // 4. Click `dock:app:keep:dock_prog` -> persisted to live/dock_prog.rs, then click again -> dropped.
-    let store = app.live_store.clone().expect("test_app has live_store");
-    assert!(!store.is_kept("dock_prog"));
-    let _ = click_dock(&mut app, "dock:app:keep:dock_prog");
-    assert!(store.is_kept("dock_prog"));
-    let kept_huds = app.build_hud_for_output(out_id, None);
-    let (_, _, kept_dl) = kept_huds.iter().find(|(id, _, _)| *id == dock_id).unwrap();
-    assert!(all_texts(kept_dl).any(|t| t.text == "Kept"));
-
-    let _ = click_dock(&mut app, "dock:app:keep:dock_prog");
-    assert!(!store.is_kept("dock_prog"));
-
-    // 5. Click `dock:app:unload:dock_prog` -> unloaded & immediate teardown.
-    let _ = click_dock(&mut app, "dock:app:unload:dock_prog");
-    assert!(app.live.list().is_empty());
-    assert!(!app.has_live_render_work());
-    let (_, _, huds_unloaded) = app.run_presentation_forward_pass(out_id);
-    assert!(!huds_unloaded
-        .iter()
-        .any(|(id, _, _)| StageApp::is_live_hud_layer(*id)));
-}
-
-#[test]
 fn dock_and_minimap_caches_reuse_arc_when_unchanged_and_invalidate_on_mutation() {
     let dir = private_dir("hud-cache");
     let mut app = test_app(&dir.0);
@@ -435,8 +183,8 @@ fn dock_and_minimap_caches_reuse_arc_when_unchanged_and_invalidate_on_mutation()
             .expect("layer present")
     };
 
-    let b1 = app.build_hud_for_output(out_id, None);
-    let b2 = app.build_hud_for_output(out_id, None);
+    let b1 = app.build_hud_for_output(out_id);
+    let b2 = app.build_hud_for_output(out_id);
     let d1 = find_layer(&b1, ids.dock);
     let d2 = find_layer(&b2, ids.dock);
     let m1 = find_layer(&b1, ids.minimap);
@@ -452,7 +200,7 @@ fn dock_and_minimap_caches_reuse_arc_when_unchanged_and_invalidate_on_mutation()
 
     // Mutating a window title invalidates the Dock cache (not Minimap).
     app.wm.windows.get_mut(&win1).unwrap().title = "renamed-shell".to_owned();
-    let b3 = app.build_hud_for_output(out_id, None);
+    let b3 = app.build_hud_for_output(out_id);
     let d3 = find_layer(&b3, ids.dock);
     let m3 = find_layer(&b3, ids.minimap);
     assert!(
@@ -463,7 +211,7 @@ fn dock_and_minimap_caches_reuse_arc_when_unchanged_and_invalidate_on_mutation()
         Arc::ptr_eq(&m2, &m3),
         "window title change should not invalidate Minimap cache"
     );
-    let b4 = app.build_hud_for_output(out_id, None);
+    let b4 = app.build_hud_for_output(out_id);
     assert!(
         Arc::ptr_eq(&d3, &find_layer(&b4, ids.dock)),
         "subsequent unchanged Dock build must hit cache again"
@@ -471,13 +219,13 @@ fn dock_and_minimap_caches_reuse_arc_when_unchanged_and_invalidate_on_mutation()
 
     // Toggling projection invalidates Dock cache cleanly.
     app.wm.dispatch(WmAction::ToggleProjection);
-    let b5 = app.build_hud_for_output(out_id, None);
+    let b5 = app.build_hud_for_output(out_id);
     assert!(!Arc::ptr_eq(&d3, &find_layer(&b5, ids.dock)));
 
     // Shifting active workspace view_offset invalidates Minimap cache.
     let active_ws = app.wm.outputs[&out_id].active_workspace;
     app.wm.workspaces.get_mut(&active_ws).unwrap().view_offset += 120.0;
-    let b6 = app.build_hud_for_output(out_id, None);
+    let b6 = app.build_hud_for_output(out_id);
     assert!(!Arc::ptr_eq(&m3, &find_layer(&b6, ids.minimap)));
 }
 
@@ -507,7 +255,7 @@ fn dock_row_style_patch_persists_to_stage_json_invalidates_cache_and_header_omit
 
     let dock_id = app.outputs[&out_id].hud.dock;
     let get_dock_layer = |app: &mut StageApp| {
-        app.build_hud_for_output(out_id, None)
+        app.build_hud_for_output(out_id)
             .into_iter()
             .find(|(id, _, _)| *id == dock_id)
             .expect("dock layer")
@@ -597,7 +345,7 @@ fn dock_hover_updates_cache_reveals_close_button_and_clears_on_cursor_left() {
     });
 
     // Build initial frame tables (Cards default: unselected `t1` has NO `dock:close:<win1>` box).
-    let (prepared, _, built_huds) = app.run_presentation_forward_pass(out_id);
+    let (prepared, built_huds) = app.run_presentation_forward_pass(out_id);
     app.store_frame_tables(out_id, &prepared, &built_huds);
     let dock_id = app.outputs[&out_id].hud.dock;
     let (_, dock_rect, dl_idle) = built_huds
@@ -637,7 +385,7 @@ fn dock_hover_updates_cache_reveals_close_button_and_clears_on_cursor_left() {
 
     // Rebuilding the dock MUST miss `cached_dock` (DockCacheKey.hovered changed) and emit `dock:close:`.
     let (_, _, dl_hovered) = app
-        .build_hud_for_output(out_id, None)
+        .build_hud_for_output(out_id)
         .into_iter()
         .find(|(id, _, _)| *id == dock_id)
         .expect("hovered dock");
@@ -661,7 +409,7 @@ fn dock_hover_updates_cache_reveals_close_button_and_clears_on_cursor_left() {
     );
     assert_eq!(app.dock_for(out_id).unwrap().hovered(), None);
     let (_, _, dl_left) = app
-        .build_hud_for_output(out_id, None)
+        .build_hud_for_output(out_id)
         .into_iter()
         .find(|(id, _, _)| *id == dock_id)
         .expect("post-leave dock");
@@ -678,7 +426,7 @@ fn sync_ui_char_aspect_drops_cached_dock_on_advance_change() {
 
     let dock_id = app.outputs[&out_id].hud.dock;
     let (_, _, dl_before) = app
-        .build_hud_for_output(out_id, None)
+        .build_hud_for_output(out_id)
         .into_iter()
         .find(|(id, _, _)| *id == dock_id)
         .expect("dock before");
@@ -692,7 +440,7 @@ fn sync_ui_char_aspect_drops_cached_dock_on_advance_change() {
         "sync_ui_char_aspect must drop cached_dock when font advance changes"
     );
     let (_, _, dl_after) = app
-        .build_hud_for_output(out_id, None)
+        .build_hud_for_output(out_id)
         .into_iter()
         .find(|(id, _, _)| *id == dock_id)
         .expect("dock after");
@@ -788,7 +536,7 @@ fn stage_app_dock_collapse_slides_drawer_emits_single_relayout_and_settles_to_ze
     let dock_id = app.outputs[&out_id].hud.dock;
 
     let dock_entry = |app: &mut StageApp| {
-        app.build_hud_for_output(out_id, None)
+        app.build_hud_for_output(out_id)
             .into_iter()
             .find(|(id, _, _)| *id == dock_id)
             .expect("dock HUD entry")
@@ -943,7 +691,7 @@ fn stage_app_machine_fold_and_hidden_toggle_animate_smoothly_and_return_to_cache
     });
     let dock_id = app.outputs[&out_id].hud.dock;
     let dock_dl = |app: &mut StageApp| {
-        app.build_hud_for_output(out_id, None)
+        app.build_hud_for_output(out_id)
             .into_iter()
             .find(|(id, _, _)| *id == dock_id)
             .expect("dock")
@@ -1077,7 +825,7 @@ fn stage_app_closing_surface_card_collapses_smoothly_and_anim_disabled_snaps_mid
         .wm
         .open_window(make_spec(s2, "repo-b"))
         .expect("window 2");
-    let _ = app.build_hud_for_output(out_id, None);
+    let _ = app.build_hud_for_output(out_id);
     let h_two = app.outputs[&out_id]
         .dock_scroll_bounds
         .open_surfaces
@@ -1086,11 +834,11 @@ fn stage_app_closing_surface_card_collapses_smoothly_and_anim_disabled_snaps_mid
 
     // Closing w1 starts an exiting ghost collapse in OTHER WINDOWS.
     app.wm.dispatch(WmAction::CloseWindow(w1));
-    let _ = app.build_hud_for_output(out_id, None);
+    let _ = app.build_hud_for_output(out_id);
     assert!(app.dock_for(out_id).unwrap().is_list_animating());
     for _ in 0..4 {
         let _ = app.step_animations(1.0 / 60.0);
-        let _ = app.build_hud_for_output(out_id, None);
+        let _ = app.build_hud_for_output(out_id);
     }
     let h_mid = app.outputs[&out_id]
         .dock_scroll_bounds
@@ -1104,7 +852,7 @@ fn stage_app_closing_surface_card_collapses_smoothly_and_anim_disabled_snaps_mid
 
     // Disabling anim mid-flight snaps immediately on the next build.
     app.live_config.anim.enabled = false;
-    let _ = app.build_hud_for_output(out_id, None);
+    let _ = app.build_hud_for_output(out_id);
     assert!(!app.dock_for(out_id).unwrap().is_list_animating());
     let h_one = app.outputs[&out_id]
         .dock_scroll_bounds
@@ -1182,7 +930,7 @@ fn stage_app_group_fold_collapses_open_and_hidden_terminals_smoothly_and_peeks_h
 
     let dock_id = app.outputs[&out_id].hud.dock;
     let build_dock = |app: &mut StageApp| {
-        app.build_hud_for_output(out_id, None)
+        app.build_hud_for_output(out_id)
             .into_iter()
             .find(|(id, _, _)| *id == dock_id)
             .expect("dock")
@@ -1373,7 +1121,7 @@ fn dock_group_peek_is_ephemeral_and_fold_unfold_clears_back_to_default() {
     let bus_key = terminals::group_key(&bus);
     let dock_id = app.outputs[&out_id].hud.dock;
     let build_dock = |app: &mut StageApp| {
-        app.build_hud_for_output(out_id, None)
+        app.build_hud_for_output(out_id)
             .into_iter()
             .find(|(id, _, _)| *id == dock_id)
             .expect("dock")

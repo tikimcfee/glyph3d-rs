@@ -948,7 +948,6 @@ pub fn handle_wm_control(wm: &mut WmState, req: &ControlRequest) -> Option<Contr
         | ControlCommand::RemoveProbe { .. }
         | ControlCommand::ListProbes
         | ControlCommand::SetSettingsWindow { .. }
-        | ControlCommand::SetDockTab { .. }
         | ControlCommand::AttachTerminal { .. }
         | ControlCommand::RenameTerminal { .. }
         | ControlCommand::ResetCamera
@@ -958,7 +957,6 @@ pub fn handle_wm_control(wm: &mut WmState, req: &ControlRequest) -> Option<Contr
         | ControlCommand::SetFileViewer { .. }
         | ControlCommand::SetSpawnModal { .. }
         | ControlCommand::ZoomContent { .. }
-        | ControlCommand::Live { .. }
         | ControlCommand::Input { .. }
         | ControlCommand::ListElements { .. }
         | ControlCommand::SubscribeEvents => None,

@@ -4,8 +4,6 @@ use std::path::PathBuf;
 
 use glyph_port::{ControlCommand, StageShaderKind, STAGECTL_VERBS};
 
-use crate::stagectl_live;
-
 /// Maximum inline WGSL file size accepted for `shader reload --inline` (leaves JSON envelope room
 /// under the 1 MiB server request cap).
 pub(crate) const MAX_INLINE_SHADER_BYTES: u64 = 960 * 1024;
@@ -59,8 +57,6 @@ pub(crate) enum ParsedAction {
     Tour {
         start_step: usize,
     },
-    /// `live ...`: run by `stagectl_live`, which reads the guest's source and may send it in parts.
-    Live(stagectl_live::LiveAction),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

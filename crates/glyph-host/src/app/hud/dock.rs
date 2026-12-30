@@ -1,13 +1,10 @@
-//! Dock layer installation & width sync, dock action dispatch, resident Apps tab actions,
+//! Dock layer installation & width sync, dock action dispatch,
 //! sidebar model building, and dock draw-list cache-key hashing.
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
 
-use glyph_live_api::HookKind;
-use glyph_port::{validate_live_name, WmEvent};
-use glyph_ui::DockTab;
 use glyph_wm::{CameraProjection, OutputId, SurfaceId, WindowId, WmAction, WmState};
 use winit::event_loop::ActiveEventLoop;
 
@@ -16,13 +13,11 @@ use crate::app::output::{DockCacheKey, OutputState};
 use crate::app::terminals::local_terminal_badge_with_view;
 use crate::app::{
     collect_dock_surfaces, dock_layer_layout, provider_kind_badge,
-    sync_output_dock_and_minimap_layers, ArmedBy, ArmedKillTarget, DockAction, DockLiveAppEntry,
-    DockLiveSummary, DockSidebarModel, KeyboardInteractivity, LayerAnchor, LayerZ, Rect2D,
-    StageApp,
+    sync_output_dock_and_minimap_layers, ArmedBy, ArmedKillTarget, DockAction, DockSidebarModel,
+    KeyboardInteractivity, LayerAnchor, LayerZ, Rect2D, StageApp,
 };
 use crate::dock::{DockConfig, DockController};
 use crate::input::HostKeyCommand;
-use crate::metrics::NOTICE_ACTION_WARN_COLOR;
 use crate::providers::HostProvider;
 
 /// Read-only view over WM windows and host providers used to hash dock-visible state into a
@@ -299,10 +294,6 @@ impl StageApp {
                 DockAction::StopGroup(key) => {
                     let _ = self.trigger_stop_group(&key, ArmedBy::Ui);
                 }
-                DockAction::SetTab(_) => {
-                    self.mark_state_dirty();
-                    self.screens.mark_redraw(output_id);
-                }
                 DockAction::ToggleCollapse
                 | DockAction::FlipSide
                 | DockAction::SetSide(_)
@@ -311,11 +302,6 @@ impl StageApp {
                 | DockAction::ToggleHiddenTerminals
                 | DockAction::CycleGroupSort
                 | DockAction::ContextMenu(_) => {}
-                DockAction::ToggleLiveApp(_)
-                | DockAction::ToggleKeepLiveApp(_)
-                | DockAction::UnloadLiveApp(_) => {
-                    let _ = self.apply_dock_live_action(&action);
-                }
             }
         }
     }
@@ -337,135 +323,6 @@ impl StageApp {
             glyph_ui::SpawnMode::Agent
         } else {
             glyph_ui::SpawnMode::Shell
-        }
-    }
-
-    /// Apply a resident-app button action from the dock sidebar's `Apps` tab:
-    /// pause/resume (with 0-frame teardown & `Inst` preserved), keep/drop, or unload.
-    pub(in crate::app) fn apply_dock_live_action(&mut self, action: &DockAction) -> bool {
-        match action {
-            DockAction::ToggleLiveApp(name) => {
-                if validate_live_name(name).is_err() {
-                    return false;
-                }
-                let Some(current) = self.live.list().into_iter().find(|m| m.name == *name) else {
-                    return false;
-                };
-                let next_enabled = !current.enabled;
-                match self.live.set_enabled(name, next_enabled) {
-                    Ok(info) => {
-                        self.persist_live_program_state(name);
-                        if !self.live.has_active_hook(HookKind::World) {
-                            self.world_field.clear_active();
-                        }
-                        if let Some(srv) = self.control_server.as_ref() {
-                            srv.broadcast_event(&WmEvent::LiveChanged {
-                                name: info.name,
-                                what: if info.enabled { "enabled" } else { "disabled" }.to_owned(),
-                                gen: info.gen,
-                                error: None,
-                            });
-                        }
-                        self.screens.mark_redraw_all();
-                        true
-                    }
-                    Err(why) => {
-                        log::debug!(
-                            "glyph-host dock: toggle live app '{name}' -> {next_enabled} failed: {why}"
-                        );
-                        false
-                    }
-                }
-            }
-            DockAction::ToggleKeepLiveApp(name) => {
-                if validate_live_name(name).is_err() {
-                    return false;
-                }
-                let Some(store) = self.live_store.clone() else {
-                    self.record_diagnostic_notice(
-                        "warn",
-                        "live",
-                        "NO LIVE DIR",
-                        "this Stage has no config directory, so nothing can be kept",
-                        NOTICE_ACTION_WARN_COLOR,
-                    );
-                    return false;
-                };
-                let generation = self
-                    .live
-                    .list()
-                    .into_iter()
-                    .find(|m| m.name == *name)
-                    .map_or(0, |m| m.gen);
-                if store.is_kept(name) {
-                    match store.drop_kept(name) {
-                        Ok(removed) => {
-                            if removed {
-                                if let Some(srv) = self.control_server.as_ref() {
-                                    srv.broadcast_event(&WmEvent::LiveChanged {
-                                        name: name.clone(),
-                                        what: "dropped".to_owned(),
-                                        gen: generation,
-                                        error: None,
-                                    });
-                                }
-                            }
-                            self.screens.mark_redraw_all();
-                            true
-                        }
-                        Err(why) => {
-                            self.record_diagnostic_error("live", "DROP ERR", why);
-                            false
-                        }
-                    }
-                } else {
-                    let Some(source) = self.live.source_of(name).map(str::to_owned) else {
-                        return false;
-                    };
-                    match store.keep(name, &source) {
-                        Ok(_) => {
-                            self.persist_live_program_state(name);
-                            if let Some(srv) = self.control_server.as_ref() {
-                                srv.broadcast_event(&WmEvent::LiveChanged {
-                                    name: name.clone(),
-                                    what: "kept".to_owned(),
-                                    gen: generation,
-                                    error: None,
-                                });
-                            }
-                            self.screens.mark_redraw_all();
-                            true
-                        }
-                        Err(why) => {
-                            self.record_diagnostic_error("live", "KEEP ERR", why);
-                            false
-                        }
-                    }
-                }
-            }
-            DockAction::UnloadLiveApp(name) => {
-                if validate_live_name(name).is_err() {
-                    return false;
-                }
-                if self.live.unload(name) {
-                    if !self.live.has_active_hook(HookKind::World) {
-                        self.world_field.clear_active();
-                    }
-                    if let Some(srv) = self.control_server.as_ref() {
-                        srv.broadcast_event(&WmEvent::LiveChanged {
-                            name: name.clone(),
-                            what: "unloaded".to_owned(),
-                            gen: 0,
-                            error: None,
-                        });
-                    }
-                    self.screens.mark_redraw_all();
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => false,
         }
     }
 
@@ -541,7 +398,6 @@ impl StageApp {
             group_sort: dock_cfg.group_sort,
             row_style: dock_cfg.row_style,
             hovered: dock.and_then(DockController::hovered).map(str::to_owned),
-            active_tab: dock.map_or(DockTab::Workspace, DockController::active_tab),
             moving: dock.is_some_and(DockController::is_moving),
             resizing: dock.is_some_and(DockController::is_resizing),
             surface_scroll_bits: dock
@@ -550,7 +406,6 @@ impl StageApp {
             hidden_scroll_bits: dock
                 .map_or(0.0f32, DockController::hidden_scroll_px)
                 .to_bits(),
-            app_scroll_bits: dock.map_or(0.0f32, DockController::app_scroll_px).to_bits(),
             settings_open: self.settings_open_on(output_id),
             overview: out.overview,
             fit_all_overview: out.overview && out.overview_fit_all,
@@ -622,53 +477,43 @@ impl StageApp {
             .collect();
 
         let dock = self.dock_for(output_id);
-        let active_tab = dock.map_or(DockTab::Workspace, DockController::active_tab);
-        let (surfaces, hidden_terminals, hidden_terminal_count) =
-            if active_tab == DockTab::Workspace {
-                let now = Instant::now();
-                let describe_window = |win: &glyph_wm::Window| {
-                    let provider = self.providers.get(&win.surface);
-                    let kind = provider_kind_badge(provider, &win.app_id);
-                    let badge = local_terminal_badge_with_view(fleet, provider, &win.title);
-                    (kind, badge)
-                };
-                let surfaces = collect_dock_surfaces(&self.wm, output_id, describe_window);
-                // Terminals are listed, open or not, in their group below, with their windows.
-                let (mut terminal_windows, mut surfaces): (Vec<_>, Vec<_>) = surfaces
-                    .into_iter()
-                    .partition(|e| matches!(e.kind_badge.as_str(), "TERM" | "RMT"));
-                // `GROUPS` spans all outputs, so include open terminal windows hosted on other
-                // outputs too; otherwise their row on this dock would fall back to the
-                // hidden-terminal kill `×`.
-                for &other_out in self.wm.outputs.keys() {
-                    if other_out == output_id {
-                        continue;
-                    }
-                    for entry in collect_dock_surfaces(&self.wm, other_out, describe_window) {
-                        if matches!(entry.kind_badge.as_str(), "TERM" | "RMT") {
-                            terminal_windows.push(entry);
-                        }
-                    }
+        let now = Instant::now();
+        let describe_window = |win: &glyph_wm::Window| {
+            let provider = self.providers.get(&win.surface);
+            let kind = provider_kind_badge(provider, &win.app_id);
+            let badge = local_terminal_badge_with_view(fleet, provider, &win.title);
+            (kind, badge)
+        };
+        let surfaces = collect_dock_surfaces(&self.wm, output_id, describe_window);
+        // Terminals are listed, open or not, in their group below, with their windows.
+        let (mut terminal_windows, mut surfaces): (Vec<_>, Vec<_>) = surfaces
+            .into_iter()
+            .partition(|e| matches!(e.kind_badge.as_str(), "TERM" | "RMT"));
+        // `GROUPS` spans all outputs, so include open terminal windows hosted on other
+        // outputs too; otherwise their row on this dock would fall back to the
+        // hidden-terminal kill `×`.
+        for &other_out in self.wm.outputs.keys() {
+            if other_out == output_id {
+                continue;
+            }
+            for entry in collect_dock_surfaces(&self.wm, other_out, describe_window) {
+                if matches!(entry.kind_badge.as_str(), "TERM" | "RMT") {
+                    terminal_windows.push(entry);
                 }
-                for entry in &mut surfaces {
-                    entry.kill_armed_progress = self
-                        .kill_arm
-                        .window_progress(WindowId(entry.window_id), now);
-                }
-                let (hidden_terminals, hidden_terminal_count) = self
-                    .build_dock_group_entries_with_fleet(
-                        Some(output_id),
-                        now,
-                        &terminal_windows,
-                        dock_cfg,
-                        fleet,
-                    );
-                (surfaces, hidden_terminals, hidden_terminal_count)
-            } else {
-                (Vec::new(), Vec::new(), 0)
-            };
-
-        let (live_summary, live_apps) = self.build_dock_live_section(active_tab);
+            }
+        }
+        for entry in &mut surfaces {
+            entry.kill_armed_progress = self
+                .kill_arm
+                .window_progress(WindowId(entry.window_id), now);
+        }
+        let (hidden_terminals, hidden_terminal_count) = self.build_dock_group_entries_with_fleet(
+            Some(output_id),
+            now,
+            &terminal_windows,
+            dock_cfg,
+            fleet,
+        );
 
         DockSidebarModel {
             side: dock_cfg.side,
@@ -694,76 +539,7 @@ impl StageApp {
             traffic_light_inset: self.dock_traffic_light_inset(output_id, dock_cfg),
             moving: dock.is_some_and(DockController::is_moving),
             resizing: dock.is_some_and(DockController::is_resizing),
-            active_tab,
-            live_summary,
-            live_apps,
-            live_app_scroll_px: dock.map_or(0.0, DockController::app_scroll_px),
             fleet_enabled: self.fleet.is_enabled(),
         }
-    }
-
-    fn build_dock_live_section(
-        &self,
-        active_tab: DockTab,
-    ) -> (DockLiveSummary, Vec<DockLiveAppEntry>) {
-        if active_tab == DockTab::Workspace && self.live.loaded_count() == 0 {
-            return (
-                DockLiveSummary {
-                    live_runtime: crate::live::runtime::LiveRuntime::is_available(),
-                    running_count: 0,
-                    total_count: 0,
-                    world_owner: None,
-                    arrange_owner: None,
-                    boot_errors: Vec::new(),
-                },
-                Vec::new(),
-            );
-        }
-        let live_infos = self.live.list();
-        let running_count = live_infos
-            .iter()
-            .filter(|m| m.enabled && !m.faulted)
-            .count();
-        let live_summary = DockLiveSummary {
-            live_runtime: crate::live::runtime::LiveRuntime::is_available(),
-            running_count,
-            total_count: live_infos.len(),
-            world_owner: self.live.owner_of(HookKind::World),
-            arrange_owner: self.live.owner_of(HookKind::Arrange),
-            boot_errors: if active_tab == DockTab::Apps {
-                self.live.boot_errors()
-            } else {
-                Vec::new()
-            },
-        };
-        let live_apps = if active_tab == DockTab::Apps {
-            let store = self.live_store.as_ref();
-            live_infos
-                .into_iter()
-                .map(|info| {
-                    let kept = store.is_some_and(|s| s.is_kept(&info.name));
-                    let kept_current = kept
-                        && store.and_then(|s| s.read(&info.name).ok()).as_deref()
-                            == self.live.source_of(&info.name);
-                    DockLiveAppEntry {
-                        name: info.name,
-                        enabled: info.enabled,
-                        faulted: info.faulted,
-                        kept,
-                        kept_current,
-                        hooks: info.hooks,
-                        muted_hooks: info.muted_hooks,
-                        world_owner: info.world_owner,
-                        arrange_owner: info.arrange_owner,
-                        fuel: info.last_fuel,
-                        alloc_bytes: info.last_alloc_bytes,
-                        last_error: info.last_error,
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        (live_summary, live_apps)
     }
 }

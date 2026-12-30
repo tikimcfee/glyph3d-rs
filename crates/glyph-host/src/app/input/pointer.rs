@@ -40,13 +40,6 @@ impl StageApp {
         self.cursor_pos.insert(window_id, pt);
         self.pointer_output = Some(output_id);
 
-        if self.world_field.is_dragging_look(output_id) {
-            self.world_field.update_look_drag(pt);
-            self.set_output_cursor(output_id, CursorIcon::Grabbing);
-            self.screens.mark_redraw(output_id);
-            return;
-        }
-
         let view = MotionView {
             palette_open: self.palette_open_on(output_id),
             spawn_modal_open: self.spawn_modal_open_on(output_id),
@@ -330,11 +323,7 @@ impl StageApp {
         }
         let zoomed_out_for_empty = self.wm.outputs.get(&output_id).is_some_and(|o| o.overview)
             || self.wm.projection == CameraProjection::Perspective;
-        let empty_slot_hovered = if !over_popup
-            && zoomed_out_for_empty
-            && res.owner.is_none()
-            && !self.world_field.is_active()
-        {
+        let empty_slot_hovered = if !over_popup && zoomed_out_for_empty && res.owner.is_none() {
             self.hit_test_world_empty_slot(output_id, pt)
         } else {
             None
@@ -546,11 +535,6 @@ impl StageApp {
                 self.wm.dispatch(WmAction::FocusOutput(output_id));
                 self.drain_wm_effects();
             }
-        } else if self.world_field.end_look_drag(output_id) {
-            self.set_output_cursor(output_id, CursorIcon::Default);
-            self.screens.mark_redraw(output_id);
-            self.sync_macos_option_as_alt();
-            return;
         }
         let pt = self
             .cursor_pos
@@ -624,7 +608,6 @@ impl StageApp {
             settings_here: self.settings_open_on(output_id),
             overlay_captured: self.template_pointer_captured
                 || self.perf_hud_pointer_captured
-                || self.live_pointer_captured
                 || self.empty_cue_pointer_captured
                 || self.spawn_modal_pointer_captured,
             link_click_captured: self.link_click_captured,
@@ -632,8 +615,7 @@ impl StageApp {
             dock_pointer_active: self
                 .dock_for(output_id)
                 .is_some_and(crate::dock::DockController::is_pointer_active),
-            over_template: (pressed && self.live_hud_hit(output_id, pt).is_some())
-                || self.template_hit(output_id, pt).is_some(),
+            over_template: self.template_hit(output_id, pt).is_some(),
             over_perf_hud: self.perf_hud_hit(output_id, pt).is_some(),
             over_empty_cue_button: pressed
                 && left
@@ -770,7 +752,6 @@ impl StageApp {
             ButtonStage::OverlayCaptureRelease => {
                 self.template_pointer_captured = false;
                 self.perf_hud_pointer_captured = false;
-                self.live_pointer_captured = false;
                 self.empty_cue_pointer_captured = false;
                 self.spawn_modal_pointer_captured = false;
                 true
@@ -804,11 +785,7 @@ impl StageApp {
             ButtonStage::GuidePress => self.guide_press(output_id, pt, btn),
             ButtonStage::SettingsPress => self.settings_press(output_id, pt, btn),
             ButtonStage::Template => {
-                if let Some((mod_name, hit_id)) = self.live_hud_hit(output_id, pt) {
-                    if left_press {
-                        self.press_live_hud(&mod_name, &hit_id);
-                    }
-                } else if let Some((tpl_id, hit_id)) = self.template_hit(output_id, pt) {
+                if let Some((tpl_id, hit_id)) = self.template_hit(output_id, pt) {
                     if left_press {
                         self.press_template(&tpl_id, &hit_id);
                     }
@@ -1236,14 +1213,11 @@ impl StageApp {
             return;
         }
         if let Some(win_id) = res.focus_window {
-            self.world_field.set_focused(false);
             self.wm.dispatch(WmAction::FocusWindow(win_id));
-        } else if pressed && !res.surface_events.is_empty() {
-            self.world_field.set_focused(false);
         } else if pressed
             && btn == MouseButton::Left
+            && res.surface_events.is_empty()
             && res.wm_action.is_none()
-            && !self.world_field.is_active()
             && self.pointer_router.hovered().is_none()
             && (self.wm.outputs.get(&output_id).is_some_and(|o| o.overview)
                 || self.wm.projection == CameraProjection::Perspective)
@@ -1267,16 +1241,8 @@ impl StageApp {
                     });
                 }
             }
-        } else if pressed
-            && self.world_field.is_active()
-            && res.wm_action.is_none()
-            && btn == MouseButton::Left
-        {
-            self.world_field.begin_look_drag(output_id, pt);
-            self.set_output_cursor(output_id, CursorIcon::Grabbing);
         }
         if let Some((hit_win, hit_id)) = res.titlebar_hit_id {
-            self.world_field.set_focused(false);
             if let Some(rest) = hit_id.strip_prefix(glyph_ui::TITLEBAR_ZCHAT_HIT_PREFIX) {
                 let target_win = rest
                     .parse::<u64>()
@@ -1299,7 +1265,6 @@ impl StageApp {
             }
         }
         if let Some(action) = res.wm_action {
-            self.world_field.set_focused(false);
             self.dispatch_wm_action(action);
         }
         self.route_surface_events(res.surface_events);
@@ -1487,9 +1452,6 @@ impl StageApp {
         ) {
             self.route_surface_events(vec![ev]);
             self.screens.mark_redraw(output_id);
-        } else if self.world_field.is_active() {
-            self.world_field.push_scroll(dy);
-            self.screens.mark_redraw(output_id);
         }
     }
 }
@@ -1552,7 +1514,7 @@ mod t700_pointer_integration_tests {
         app.sync_and_snap_camera(out);
 
         // Prepare frame tables so `window_titlebars` has `titlebar:pin:<w2>`.
-        let (prepared, _, built_huds) = app.run_presentation_forward_pass(out);
+        let (prepared, built_huds) = app.run_presentation_forward_pass(out);
         app.store_frame_tables(out, &prepared, &built_huds);
 
         let ws_id = app.wm.outputs[&out].active_workspace;
@@ -1614,7 +1576,7 @@ mod t700_pointer_integration_tests {
         app.animator.snap_all(&app.wm);
         app.sync_and_snap_camera(out);
 
-        let (prepared, _, built_huds) = app.run_presentation_forward_pass(out);
+        let (prepared, built_huds) = app.run_presentation_forward_pass(out);
         app.store_frame_tables(out, &prepared, &built_huds);
 
         let slots = app.collect_world_empty_slots(out, None);

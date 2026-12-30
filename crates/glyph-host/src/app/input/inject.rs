@@ -538,7 +538,7 @@ impl StageApp {
         let scale = self
             .pointer_scale_factor(output)
             .ok_or_else(|| format!("output {} has no window", output.0))?;
-        self.rebuild_frame_tables_without_guests(output);
+        self.rebuild_frame_tables(output);
         let target = match event.at()? {
             None | Some(InputAt::Pointer) => None,
             Some(InputAt::Point { x, y }) => {

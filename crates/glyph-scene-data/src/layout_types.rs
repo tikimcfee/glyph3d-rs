@@ -468,9 +468,8 @@ pub struct FileTintAccum {
 /// blocks on the way (so nothing reads the slots back for them).
 pub struct EmittedSlots {
     /// The slots, on the host in blocks that are the chunks: the Derived
-    /// field's form since 2026-10-26, the one host copy a makepad renderer
-    /// publishes and the wgpu field uploads from. (Instanced slots were
-    /// emitted to the device directly until 2026-10-31.)
+    /// field's form since 2026-10-26, the one host copy the wgpu field uploads
+    /// from. (Instanced slots were emitted to the device directly until 2026-10-31.)
     pub slots: glyph_field::HostSlots,
     /// Slots per chunk (uniform; the last chunk may hold fewer).
     pub chunk_slots: usize,

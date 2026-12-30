@@ -55,7 +55,7 @@ impl GlyphScene {
         )
     }
 
-    /// Shared-host constructor (`StageApp`, `WorldFieldHost`, `Scene3DProvider`,
+    /// Shared-host constructor (`StageApp`, `Scene3DProvider`,
     /// windowed `relayout`/`poll_live`): attaches directly to an existing
     /// `Arc<Mutex<DerivedPipelines>>` and `Arc<Mutex<SharedGlyphAtlas>>` with zero
     /// duplicate `FontAtlas` or GPU atlas upload.
@@ -620,9 +620,9 @@ mod tests {
     }
 
     /// The edits touch one block (all are in alpha.rs), and only it moves:
-    /// its version, and, held as a makepad host holds the blocks, its
-    /// identity (a fresh allocation, copy-on-write). An untouched block
-    /// republished or re-uploaded would go up for nothing.
+    /// its version, and its allocation identity (a fresh copy-on-write
+    /// allocation when another handle holds the previous block). An untouched
+    /// block republished or re-uploaded would go up for nothing.
     #[test]
     fn edits_move_only_the_block_they_touch() {
         let ctx = glyph_gpu::gpu::test_device::context();

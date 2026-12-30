@@ -4,7 +4,6 @@ use super::*;
 use term_session::Target;
 
 use crate::app::terminals::group_key;
-use crate::dock::DockController;
 use crate::state_store::{
     dedup_and_cap_saved_outputs, physical_monitor_to_logical, validate_restored_window_position,
     MonitorRect, SavedOutputState,
@@ -213,8 +212,6 @@ impl StageApp {
         let compositor = StageCompositor::new(gpu_ref, format);
         let shared_pipelines = Arc::clone(compositor.shared_pipelines());
         let shared_atlas = Arc::clone(compositor.shared_atlas());
-        self.world_field
-            .bind_shared(Arc::clone(&shared_pipelines), Arc::clone(&shared_atlas));
         self.shared_pipelines = Some(shared_pipelines);
         self.shared_atlas = Some(shared_atlas);
         self.compositor = Some(compositor);
@@ -404,8 +401,6 @@ impl StageApp {
             }
         }
         self.load_initial_ui_plugin();
-        crate::live::tree::start(self.make_wake_fn());
-        self.load_kept_live_guests();
     }
 
     /// Persisted state decides which terminals reopen; detached ones stay under HIDDEN.
@@ -706,7 +701,6 @@ impl StageApp {
             } else {
                 out_state.dock_customized = false;
             }
-            out_state.dock.set_active_tab(saved_out.dock_tab);
             let folds = if is_primary && saved_out.dock_folds.is_empty() {
                 top_folds.clone()
             } else {
@@ -1021,8 +1015,6 @@ impl StageApp {
                     .get(&out.id)
                     .is_some_and(|o| o.dock_customized && !is_primary)
                     .then(|| dock_cfg.clone());
-                let dock_tab =
-                    dock_ctrl.map_or(glyph_ui::DockTab::Workspace, DockController::active_tab);
                 // Primary's folds mirror into top-level `dock_folds`/`dock_machine_folds` for v1
                 // compatibility; secondary outputs store their own fold maps directly.
                 let dock_folds = if is_primary {
@@ -1044,7 +1036,6 @@ impl StageApp {
                     logical_size,
                     outer_position,
                     dock,
-                    dock_tab,
                     dock_folds,
                     dock_machine_folds,
                 }

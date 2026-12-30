@@ -96,27 +96,13 @@ pub(crate) fn sweep() -> PathBuf {
         .unwrap_or_else(|| root().join("out/tooling-ab/sweep"))
 }
 
-/// The renderer the gates run: `GLYPH_RENDERER` when it is set (`test --relax`
-/// sets it to the renderer under relax), otherwise the built product. Every
-/// gate reaches the renderer through this one path; `sh` exports it, so a
-/// gate's command and scripts read `$GLYPH_RENDERER`.
+/// The renderer the gates run: `GLYPH_RENDERER` when it is set, otherwise the built product.
+/// Every gate reaches the renderer through this one path; `sh` exports it, so a gate's command
+/// and scripts read `$GLYPH_RENDERER`.
 pub(crate) fn renderer() -> PathBuf {
     std::env::var_os("GLYPH_RENDERER")
         .map(PathBuf::from)
         .unwrap_or_else(|| root().join("target/release/glyph3d-native"))
-}
-
-/// The env var `glyph test --relax` sets for its gates: how many relax
-/// processes cargo-test's suite runs at once. Its presence is the mode.
-pub(crate) const UNDER_RELAX: &str = "GLYPH_UNDER_RELAX";
-
-/// Whether this run is `glyph test --relax`, and its suite's job count: the
-/// gates read the tree from source under relax, and no product is built.
-pub(crate) fn under_relax() -> Option<usize> {
-    std::env::var(UNDER_RELAX)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .filter(|&j| j > 0)
 }
 
 /// Every external command goes through here so failures look the same.

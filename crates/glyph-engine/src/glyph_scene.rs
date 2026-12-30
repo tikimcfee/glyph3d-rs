@@ -116,7 +116,7 @@ pub mod world;
 /// Standalone scenes start as `Host(Some(EngineAtlas))` (zero GPU dependency until
 /// rendered) and lazily promote into `Shared` on the first [`GlyphRenderer::new`] call
 /// so repeated renderer creation never re-uploads. Shared hosts (`StageApp`,
-/// `WorldFieldHost`, `Scene3DProvider`, windowed `relayout`/`poll_live`) start directly
+/// `Scene3DProvider`, windowed `relayout`/`poll_live`) start directly
 /// in `Shared`.
 #[cfg(feature = "wgpu")]
 pub(crate) enum SceneAtlasOwner {

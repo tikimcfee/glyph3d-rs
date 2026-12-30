@@ -5,7 +5,7 @@
 //! field's blocks, the uniforms, the backdrops, then the passes:
 //! environment, backdrops, faces and regions, scene meshes, glyphs; the
 //! selection mask and tint; the composite. It reads nothing of the scene
-//! but the frame, as a host renderer (the makepad port) reads nothing else.
+//! but the frame, so any custom host renderer needs nothing else.
 
 use crate::glyph_scene::cull::Phase;
 use crate::glyph_scene::environment::EnvironmentGpu;

@@ -39,9 +39,8 @@ pub const WM_GAP: f32 = 8.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GalleryScene {
     DockWorkspace,
-    /// The Workspace tab with the pointer on an agent's row.
+    /// The dock with the pointer on an agent's row.
     DockWorkspaceHover,
-    DockApps,
     PaletteBrowse,
     PaletteSearch,
     PaletteRename,
@@ -52,10 +51,9 @@ pub enum GalleryScene {
 
 impl GalleryScene {
     /// Every scene, in the order the gallery lists them.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::DockWorkspace,
         Self::DockWorkspaceHover,
-        Self::DockApps,
         Self::PaletteBrowse,
         Self::PaletteSearch,
         Self::PaletteRename,
@@ -70,7 +68,6 @@ impl GalleryScene {
         match self {
             Self::DockWorkspace => "dock-workspace",
             Self::DockWorkspaceHover => "dock-workspace-hover",
-            Self::DockApps => "dock-apps",
             Self::PaletteBrowse => "palette-browse",
             Self::PaletteSearch => "palette-search",
             Self::PaletteRename => "palette-rename",
@@ -85,12 +82,11 @@ impl GalleryScene {
     pub const fn description(self) -> &'static str {
         match self {
             Self::DockWorkspace => {
-                "dock, Workspace tab: 4 workspaces, 10 windows, 3 machines, agents with status pills"
+                "dock: 4 workspaces, 10 windows, 3 machines, agents with status pills"
             }
             Self::DockWorkspaceHover => {
-                "dock, Workspace tab, the pointer on an idle agent's row (the quiet row styles show it)"
+                "dock, the pointer on an idle agent's row (the quiet row styles show it)"
             }
-            Self::DockApps => "dock, Apps tab: running, paused and faulted resident apps",
             Self::PaletteBrowse => "command palette, every scope, grouped browsing, over the dock",
             Self::PaletteSearch => "command palette, `tog` typed: 8 hits with glyphs and keycaps",
             Self::PaletteRename => "command palette as a terminal's rename prompt",
@@ -360,7 +356,7 @@ fn grown(rect: [f32; 4], margin: f32, viewport: (f32, f32)) -> [f32; 4] {
 fn frame_is_the_dock(scene: GalleryScene) -> bool {
     matches!(
         scene,
-        GalleryScene::DockWorkspace | GalleryScene::DockWorkspaceHover | GalleryScene::DockApps
+        GalleryScene::DockWorkspace | GalleryScene::DockWorkspaceHover
     )
 }
 
@@ -381,15 +377,6 @@ pub fn build_scene(scene: GalleryScene, viewport: (f32, f32), look: &GalleryLook
         GalleryScene::DockWorkspaceHover => (
             vec![dock_layer(
                 &fixtures::dock_workspace_hover_model(),
-                viewport,
-                look,
-                true,
-            )],
-            false,
-        ),
-        GalleryScene::DockApps => (
-            vec![dock_layer(
-                &fixtures::dock_apps_model(),
                 viewport,
                 look,
                 true,

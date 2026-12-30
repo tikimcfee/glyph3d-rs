@@ -335,7 +335,6 @@ impl Painter<'_> {
             hidden_terminals: groups_h.map_or_else(DockViewportBounds::default, |h| {
                 self.group_list(h, has_windows)
             }),
-            live_apps: DockViewportBounds::default(),
         }
     }
 

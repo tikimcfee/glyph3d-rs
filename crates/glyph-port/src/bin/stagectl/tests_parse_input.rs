@@ -60,12 +60,12 @@ fn pointer_forms_take_a_point_or_an_element_id() {
         InputEvent::move_to(120.0, 48.5)
     );
     assert_eq!(
-        event(&["input", "move", "--id", "dock:tab:apps"]),
-        InputEvent::move_to_id("dock:tab:apps")
+        event(&["input", "move", "--id", "dock:toggle_settings"]),
+        InputEvent::move_to_id("dock:toggle_settings")
     );
     assert_eq!(
-        event(&["input", "move", "--id=dock:tab:apps"]),
-        InputEvent::move_to_id("dock:tab:apps")
+        event(&["input", "move", "--id=dock:toggle_settings"]),
+        InputEvent::move_to_id("dock:toggle_settings")
     );
     // A negative coordinate is a number, not an option.
     assert_eq!(
@@ -275,7 +275,7 @@ fn the_verb_table_lists_input_and_elements() {
 #[test]
 fn replies_read_as_one_line_per_fact() {
     let click = ControlCommand::Input {
-        event: InputEvent::click_id("dock:tab:apps"),
+        event: InputEvent::click_id("dock:toggle_settings"),
         output_id: None,
     };
     let resp = ControlResponse::ok(
@@ -287,15 +287,15 @@ fn replies_read_as_one_line_per_fact() {
             "at": [150.0, 22.0],
             "hit": {
                 "layer": "dock",
-                "id": "dock:tab:apps",
+                "id": "dock:toggle_settings",
                 "rect": [121.0, 8.0, 110.0, 28.0],
-                "label": "Apps",
+                "label": "Settings",
             },
         }),
     );
     assert_eq!(
         format_response_human(&click, &resp),
-        "click: 3 event(s) to output 1 at 150,22 on dock dock:tab:apps [121,8 110x28] \"Apps\""
+        "click: 3 event(s) to output 1 at 150,22 on dock dock:toggle_settings [121,8 110x28] \"Settings\""
     );
     let miss = ControlResponse::ok(
         1,

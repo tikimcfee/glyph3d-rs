@@ -193,10 +193,10 @@ enum Takes {
 /// Where button routing offers a left press to a layer of this kind when nothing holds a
 /// capture, and how much of the output the layer takes: `route_button`'s order
 /// (`app/input/route.rs`) written as a table. A lower rank is offered the press first; among
-/// layers of one rank the one drawn last is. Cards a guest or a template draws and the perf HUD
+/// layers of one rank the one drawn last is. Cards a template draws and the perf HUD
 /// are in it although they are kept out of the WM's `hit_regions`: routing reaches them through
-/// its own stages (`Template`, `PerfHud`), ahead of the dock, by `live_hud_hit` (anywhere on a
-/// guest's card), `template_hit` (on a template's hit boxes) and `perf_hud_hit` (on the card).
+/// its own stages (`Template`, `PerfHud`), ahead of the dock, by `template_hit` (on a
+/// template's hit boxes) and `perf_hud_hit` (on the card).
 fn routing_of(kind: &str) -> (u8, Takes) {
     match kind {
         "palette" => (0, Takes::Output),
@@ -205,14 +205,13 @@ fn routing_of(kind: &str) -> (u8, Takes) {
         "viewer" => (3, Takes::Rect),
         "guide" => (4, Takes::Rect),
         "settings" => (5, Takes::Rect),
-        "live" => (6, Takes::Rect),
         // A template card takes a press on the hit boxes its nodes declare and nowhere else.
-        "template" => (7, Takes::HitBoxes),
-        "perf_hud" => (8, Takes::Card),
-        "dock" => (9, Takes::Rect),
-        "empty_cue" => (10, Takes::HitBoxes),
+        "template" => (6, Takes::HitBoxes),
+        "perf_hud" => (7, Takes::Card),
+        "dock" => (8, Takes::Rect),
+        "empty_cue" => (9, Takes::HitBoxes),
         // The minimap and any other WM layer: the pointer router's, topmost first.
-        _ => (11, Takes::Rect),
+        _ => (10, Takes::Rect),
     }
 }
 
@@ -225,9 +224,8 @@ impl StageApp {
         prepared: &[PreparedWindow],
         built_huds: &[BuiltHudLayer],
     ) {
-        // Modal overlays, `perf_hud_layer`, live `UiTemplate` layers and sandboxed live guest
-        // HUD cards stay out of the WM `hit_regions`, so a click on a guest card can never
-        // reach `parse_hud_hit_action` (e.g. a guest emitting `close:7`).
+        // Modal overlays, `perf_hud_layer`, and `UiTemplate` layers stay out of the WM
+        // `hit_regions`.
         let region = |(layer_id, rect, dl): &BuiltHudLayer| HudHitRegion {
             layer_id: *layer_id,
             rect: *rect,
@@ -259,52 +257,14 @@ impl StageApp {
     /// what a command a moment ago put on screen. `ListElements` and `tree` never call this;
     /// they read what the last frame stored.
     ///
-    /// It is not the presentation forward pass. No live guest hook runs (`arrange`, `world`,
-    /// `hud`), no frame time is taken (`live_last_arrange`, the world field's dt), and no
-    /// live or plugin event is flushed. What a guest drew last frame stays as it was: its HUD
-    /// cards are carried over from the stored tables, in their place in the draw order. What
-    /// does run is Stage's own drawing of its chrome, as every frame runs it: the title bars
-    /// (`prepare_base_windows`) and the HUD layers (`build_hud_for_output`), with the caches
-    /// those keep (title bars, the dock's and minimap's draw lists and scroll bounds, the
-    /// palette's layout, the perf HUD and template cards, the empty-viewport cue) and, when a
-    /// dev UI plugin is loaded, that plugin's draw functions.
-    pub(super) fn rebuild_frame_tables_without_guests(&mut self, output_id: OutputId) {
+    /// Runs Stage's own chrome drawing as every frame runs it: title bars (`prepare_base_windows`)
+    /// and HUD layers (`build_hud_for_output`), with their caches and any loaded dev UI plugin.
+    pub(super) fn rebuild_frame_tables(&mut self, output_id: OutputId) {
         if !self.wm.outputs.contains_key(&output_id) {
             return;
         }
         let prepared = self.prepare_base_windows(output_id);
-        // `build_hud_for_output` without a guest snapshot draws no guest card and forgets the
-        // ones it had: keep them, and the tick they asked for.
-        let live_cards = self
-            .outputs
-            .get(&output_id)
-            .map(|o| o.live_hud_cards.clone())
-            .unwrap_or_default();
-        let wants_tick = self.live_hud_wants_tick;
-        let mut built_huds = self.build_hud_for_output(output_id, None);
-        self.live_hud_wants_tick = wants_tick;
-        // Guest cards are drawn after template cards and under every window Stage floats.
-        let above = [
-            self.settings_layer,
-            self.guide_layer,
-            self.viewer_layer,
-            self.spawn_modal_layer,
-            self.palette_layer,
-            self.context_menu_layer,
-        ];
-        let at = built_huds
-            .iter()
-            .position(|(id, _, _)| above.contains(id))
-            .unwrap_or(built_huds.len());
-        built_huds.splice(
-            at..at,
-            live_cards
-                .iter()
-                .map(|c| (c.layer_id, c.rect, Arc::clone(&c.draw_list))),
-        );
-        if let Some(out) = self.outputs.get_mut(&output_id) {
-            out.live_hud_cards = live_cards;
-        }
+        let built_huds = self.build_hud_for_output(output_id);
         self.store_frame_tables(output_id, &prepared, &built_huds);
     }
 
@@ -358,8 +318,6 @@ impl StageApp {
             "perf_hud"
         } else if layer_id == self.empty_viewport_layer {
             "empty_cue"
-        } else if Self::is_live_hud_layer(layer_id) {
-            "live"
         } else if self.templates.values().any(|(lid, _)| *lid == layer_id) {
             "template"
         } else {

@@ -1,6 +1,6 @@
 //! The 3-bind-group GPU resource contract shared across every consumer of the
 //! unified `GlyphField` (`glyph3d-native`, `glyph-engine`, `StageCompositor`,
-//! `WorldFieldHost`, `Scene3DProvider`), plus the GLES 3.1 zero-storage-buffer
+//! `Scene3DProvider`), plus the GLES 3.1 zero-storage-buffer
 //! downlevel layout.
 //!
 //! ## Desktop 3-Bind-Group Map (`max_storage_buffers_per_shader_stage >= 4`)

@@ -206,10 +206,8 @@ NOT exempted so hidden dead code or test modules still fail loud.
 **doc-refs** (`cargo glyph gate doc-refs`, `glyph/src/doc_refs.rs`). Verifies
 backticked repo paths and `:line` bounds in `README.md`, `AGENTS.md`,
 `docs/**/*.md`, `.agents/**/*.md`, `assets/atlas/FORMAT.md`, and `pixi.toml`,
-fails on unclosed fenced code blocks, checks
-`tools/live-demo/worlds/explainer_world.rs` source-file line bounds and
-item-start alignment, and checks `Cargo.toml` cross-repo SHA comments against
-actual git `rev` pins.
+fails on unclosed fenced code blocks, and checks `Cargo.toml` cross-repo SHA
+comments against actual git `rev` pins.
 
 **`cargo glyph check`** (`glyph/src/check.rs`). Unified single-call Rust check
 running `fmt`, `clippy --all-targets -D warnings`, `doc-refs`, `cargo nextest`

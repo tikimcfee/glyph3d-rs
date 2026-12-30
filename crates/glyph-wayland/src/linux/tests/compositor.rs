@@ -877,16 +877,10 @@ fn host_text_is_the_clients_selection() {
     let (surf, dev, pdev) = o.devices();
     turn(&mut w);
     o.c.events();
-    w.comp.set_host_selection(
-        &mut w.srv.core,
-        Board::Clipboard,
-        "from a makepad app".into(),
-    );
-    w.comp.set_host_selection(
-        &mut w.srv.core,
-        Board::Primary,
-        "selected in makepad".into(),
-    );
+    w.comp
+        .set_host_selection(&mut w.srv.core, Board::Clipboard, "from a host app".into());
+    w.comp
+        .set_host_selection(&mut w.srv.core, Board::Primary, "selected in host".into());
     turn(&mut w);
     assert!(o.c.events().is_empty(), "no selection before the keyboard");
     w.comp.keyboard_focus(&mut w.srv.core, Some((2, surf)));
@@ -906,12 +900,12 @@ fn host_text_is_the_clients_selection() {
         .collect();
     assert_eq!(mimes, crate::linux::compositor::data::TEXT_MIMES);
     for mime in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"] {
-        assert_eq!(o.paste(&mut w, offer, false, mime), "from a makepad app");
+        assert_eq!(o.paste(&mut w, offer, false, mime), "from a host app");
     }
     let poffer = Other::selection(&evs, pdev);
     assert_eq!(
         o.paste(&mut w, poffer, true, "text/plain;charset=utf-8"),
-        "selected in makepad"
+        "selected in host"
     );
     // a newer host copy: the focused client hears it at once, the old offer is stale (closed unanswered)
     w.comp

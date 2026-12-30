@@ -1,23 +1,16 @@
 //! Dock, HUD, palette and settings layers, and the notices they show.
 //!
 //! Cohesive submodules split the subsystem by concern:
-//! - `dock`: dock layer layout/sync, dock action dispatch, Apps tab live actions, sidebar model,
+//! - `dock`: dock layer layout/sync, dock action dispatch, sidebar model,
 //!   and dock cache-key hashing.
 //! - `layers`: per-output HUD draw-list assembly, empty-viewport cue, minimap model/cache, and
 //!   top-of-stack overlay composition.
-//! - `live_snapshot`: Phase 3 `HostSnapshot` construction, deferred effect queueing, and live
-//!   guest HUD card rendering & hit-testing.
-//! - `live_reconcile`: Phase 2 bounded micro-drain reconciler and terminal/agent live syscalls.
 
 mod dock;
 mod layers;
-mod live_reconcile;
-mod live_snapshot;
 mod minimap;
 #[cfg(test)]
 mod tests_dock;
-#[cfg(test)]
-mod tests_live;
 
 use super::*;
 use crate::metrics::{NOTICE_ACTION_ERROR_COLOR, NOTICE_ACTION_WARN_COLOR};

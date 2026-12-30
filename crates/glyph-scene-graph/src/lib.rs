@@ -21,7 +21,7 @@
 //! one local row written and one subtree resolved, a settled scene resolves
 //! nothing. Until 2026-10-26 the resolve was a GPU compute pass over GPU
 //! mirrors of the tables; it moved onto the CPU when the renderer dropped
-//! compute from its default path (the makepad port draws with no compute
+//! compute from its default path (draw-only hosts need no compute
 //! dispatch), and the crate no longer touches a device.
 //!
 //! ## Sources (techniques adapted, not code linked)

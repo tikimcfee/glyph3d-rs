@@ -179,7 +179,7 @@ pub fn build_world_blocks_scene(
 
 /// Build a live 3D [`GlyphScene`] from procedural text blocks directly into a shared
 /// `Arc<Mutex<glyph_text::SharedGlyphAtlas>>` + `Arc<Mutex<glyph_field_derived::DerivedPipelines>>`
-/// (Stage's `WorldFieldHost` zero-duplicate-atlas path).
+/// (zero-duplicate-atlas path).
 #[cfg(feature = "wgpu")]
 pub fn build_world_blocks_scene_shared(
     pipelines: Arc<Mutex<glyph_field_derived::DerivedPipelines>>,
@@ -279,7 +279,7 @@ pub fn build_repo_world_scene(
 /// Build a live 3D repository [`GlyphScene`] from an already-walked [`PrefetchedRepo`]
 /// directly into a shared `Arc<Mutex<glyph_text::SharedGlyphAtlas>>` +
 /// `Arc<Mutex<glyph_field_derived::DerivedPipelines>>`
-/// (Stage's `WorldFieldHost` zero-duplicate-atlas path).
+/// (Stage's `Scene3DProvider` zero-duplicate-atlas path).
 #[cfg(feature = "wgpu")]
 pub fn build_repo_world_scene_from_prefetched_shared(
     pipelines: Arc<Mutex<glyph_field_derived::DerivedPipelines>>,
@@ -325,7 +325,7 @@ pub fn build_repo_world_scene_from_prefetched_shared(
 
 /// Build a live 3D repository [`GlyphScene`] directly into a shared
 /// `Arc<Mutex<glyph_text::SharedGlyphAtlas>>` + `Arc<Mutex<glyph_field_derived::DerivedPipelines>>`
-/// (Stage's `WorldFieldHost` zero-duplicate-atlas path).
+/// (Stage's `Scene3DProvider` zero-duplicate-atlas path).
 #[cfg(feature = "wgpu")]
 pub fn build_repo_world_scene_shared(
     pipelines: Arc<Mutex<glyph_field_derived::DerivedPipelines>>,

@@ -43,7 +43,6 @@ glyph-ui ─────────────────┼──> glyph-com
                           │         │             │               │
                           └──> glyph-host <───────┴── fleet-client┘   (binary: glyph3d-stage)
 glyph-plugin-abi, glyph-wayland ──> glyph-host
-glyph-ui ──> glyph-live-api ──> glyph-host
 ```
 
 An arrow means "is used by". Each line ends with what the crate must not depend on.
@@ -97,9 +96,6 @@ An arrow means "is used by". Each line ends with what the crate must not depend 
   `libwayland`, `libxkbcommon` or agents.
 - `glyph-plugin-abi`, `glyph-ui-live`: the C ABI for hot-reloaded UI plugins, and one plugin.
   The ABI has no dependencies; the plugin is outside `glyph3d-stage`'s dependency tree.
-- `glyph-live-api`: what a live guest module is written against: lent canvases and the free
-  functions over them (§ Stage as a live session). `glyph-ui` only: no GPU, window or makepad,
-  and nothing of `std::relax` in what a guest sees.
 - `glyph-host`: the Stage app. Event loop, providers, control server, dock, settings.
 
 No crate here depends on `egui`. `glyph-wm`, `glyph-port`, `glyph-ui`, `glyph-compose` and
@@ -245,9 +241,9 @@ glyph or a cluster (a letter under combining marks, an emoji sequence) is drawn,
   is loaded again and every holder of slot numbers resolves again. Not more often than every
   `ATLAS_REBUILD_MIN_INTERVAL` (10 s, whatever the display's rate; the loop sleeps until then).
 - Who rebuilds: the compositor itself as a frame begins, for as long as nobody else has taken
-  the atlas (`StageCompositor::shared_atlas`). `glyph-host` takes it, for the world field and
-  repo scenes, so there `app/render.rs` (`sync_text_render_config`) rebuilds it and tells
-  those two, and `app/frame.rs` keeps frames coming until it has.
+  the atlas (`StageCompositor::shared_atlas`). `glyph-host` takes it for 3D repo scenes, so
+  there `app/render.rs` (`sync_text_render_config`) rebuilds it and notifies open repo scenes,
+  and `app/frame.rs` keeps frames coming until it has.
 - A replaced atlas has every open 3D repo scene loaded again
   (`Scene3DProvider::reload_for_shared_atlas`), in the background: the scene and its renderer
   are dropped, the window shows what the scene last drew, and the new scene looks from where
@@ -310,67 +306,6 @@ glyph or a cluster (a letter under combining marks, an emoji sequence) is drawn,
 Shaders and stage.json also reload live (`live_config.rs`): a WGSL edit is validated before it
 reaches the GPU, so a bad edit leaves the running pipelines alone.
 
-## Stage as a live session
-
-`cargo glyph live` runs Stage under makepad's `relax` JIT instead of as a rustc binary
-(`relax run --allow-c glyph-host`; `relax` is `$GLYPH_RELAX`, else the one built in the makepad
-checkout beside this repository). Stage's source is then the running program, and source text
-changes it while it runs, three ways:
-
-- **A save.** Relax watches the tree and settles each saved edit as one transaction: installed
-  whole, refused with the compiler's diagnostics, or offered as a restart when it cannot land
-  in place. `glyph-host/src/live/tree.rs` is Stage's side: it redraws after an install, reads
-  Relax's verdicts from its session log (`RELAX_LIVE_LOG`, a watched file) into
-  `stagectl live list` and `WmEvent::LiveTreeEdit`, and takes a restart offer itself. Stage
-  then leaves through its normal exit, which saves the layout, and `std::relax::restart_now`
-  replaces the process; the terminals are termd's and are there when Stage is back.
-- **`stagectl live patch PATH [FILE|-] [--keep]`, `live revert PATH`.** The same transaction
-  with the text arriving on the control socket: the running Stage changes and the file does
-  not, unless `--keep` writes it. A text can be tried in memory and then kept as it runs. A
-  text that needs a restart lands only with `--keep`, because a restart reads the files:
-  unkept it is dropped and Stage keeps running.
-  `live patch` is one call: it exits 0 only when Stage runs the new text, and for a text that
-  does not compile it waits for Relax's refusal and prints the compiler's lines. `live list`
-  names the files that run a text their file does not hold.
-- **`stagectl live load NAME [FILE|-] [--keep]`, `stream`, `call`, `unload`, `keep`, `drop`,
-  `list`.**
-  A guest: one safe `.rs` file written against `crates/glyph-live-api`, loaded by
-  `glyph-host/src/live/runtime.rs` as a sandboxed `std::relax::Module` (its memory confined,
-  fuel and allocation budgets per frame, a deadline; a failed call keeps the last good
-  output). A guest draws HUD cards, poses windows in 3D and answers hits through the hooks it
-  exports; the call sites are in `app/hud.rs`, `app/render.rs` and `app/input/pointer.rs`.
-  `stream` takes the text so far and applies each complete item as it arrives. A refused
-  `load` is a handled command: exit 1 with the compiler's text, the running generation
-  untouched. A kept guest is a file in `live/` beside `stage.json` (`live/store.rs`: the
-  directory listing is the record, there is no manifest), and Stage loads that directory at
-  boot.
-
-The commands are `glyph-port/src/live.rs`, their dispatch `glyph-host/src/app/live.rs`.
-Everything that names `std::relax` sits behind `cfg(relax)`, which only Relax sets. A
-rustc-built Stage compiles the rest, answers `live list` (not live, and the kept files it
-finds) and says "not live" to every other `live` command. The `cfg(relax)` code has one
-compiler: check it with `cargo glyph live --check`.
-
-`cargo glyph live --run PROGRAM` runs a program against a private live Stage, with `--hidden` on
-a hidden display (the recipe under § Test, with the boot, the wait and the cleanup done);
-`--export REV` runs an export of a commit instead of the working tree, where every save by anyone is a live edit.
-`crates/glyph-host/examples/live_demo.rs` demonstrates all three ways, and
-`docs/stage-live.md` is the short guide to using them: a sample run, the guest contract, the limits.
-
-Measured 2026-12-17 on a Linux workstation (Vulkan): a warm start answers on the control socket
-in about 5 s, about 18 s after source changes; a saved edit to a drawing function is on screen
-after 40 to 115 ms of work; a restart for an edit that cannot land in place is back in about
-9 s; RSS is about 2.5 GB; compose p50 0.2 ms. Relax's cache is about 6 GB, 5 GB of it the
-cargo-built C dependencies. A `live patch` or `live load` is compiled on the event loop: Stage
-draws no frame while Relax checks the text (30 to 110 ms for a body edit, about 0.8 s to find
-that a text needs a restart).
-
-Under relax the pixels are not always the rustc build's. Seen 2026-12-17: the labels of
-unselected dock buttons, which the code draws in `text_muted`, came out green in some captures
-and muted in others, changing within one process after a live patch. The cause was not found;
-it is the JIT's code, not Stage's. Judge a pixel change of your own against a capture taken
-just before it, in the same process.
-
 ## Test
 
 ```sh
@@ -384,8 +319,8 @@ cargo test -p glyph-host --test stage_perf -- --ignored --nocapture   # a privat
   `settings/table.rs` are pure and table-tested. Test there first.
 
 **The chrome alone, as pictures.** `glyph_ui::fixtures` (feature `test-support`) holds
-deterministic models of a busy day, and `glyph_ui::gallery` places them in scenes (the dock's
-two tabs, the palette browsing, searching and renaming, the spawn modal, a context menu, title
+deterministic models of a busy day, and `glyph_ui::gallery` places them in scenes (the dock,
+the palette browsing, searching and renaming, the spawn modal, a context menu, title
 bars) where Stage places them, audits them (`audit_draw_list`) and lists every hit box and text
 run in viewport pixels. `crates/glyph-ui/src/gallery/tests.rs` holds every scene, for every
 preset at three sizes, to a clean default audit and to the strict audit's pinned findings. The
@@ -420,8 +355,7 @@ at `on_key_parts`, which is all `on_key` does with a real `KeyEvent`'s parts, be
 `KeyEvent` cannot be built outside winit); `app/elements.rs` is the element table, read off the
 frame's draw lists. `elements` and `tree` read what the last frame stored and nothing else; a
 pointer event first rebuilds the tables from the state as it is
-(`rebuild_frame_tables_without_guests`: Stage's own chrome, no presentation pass, no live guest
-hook). A Stage takes input only when started with `--stage-allow-input-injection`.
+(`rebuild_frame_tables`: Stage's own chrome, no presentation pass). A Stage takes input only when started with `--stage-allow-input-injection`.
 
 `elements` says `frame_pending` for each output: the output's `needs_redraw`, true from the
 request for a frame until that frame is drawn. On a Stage at rest that is within one refresh,
@@ -431,7 +365,7 @@ opening, the empty viewport's cue fading in after the last window closes, an arm
 Frames are drawn at the display's rate meanwhile, so the table is at most a frame old, but a
 poller that waits for `frame_pending` to be false waits for the animation to end. Measured
 2026-12-26 on a hidden display (`kwin_wayland --virtual`), sampling every 15 ms: a dock
-tab switched by command was in the table, with no frame pending, 2 to 11 ms later and one
+state change by command was in the table, with no frame pending, 2 to 11 ms later and one
 frame on; a window opening held `frame_pending` for 0.32 s with 19 frames drawn; the cue's
 fade-in after a group was stopped held it for 0.55 s with 32 frames drawn (59 a second); at
 rest, twelve looks over half a second found no frame pending and no frame drawn. No redraw
@@ -503,7 +437,7 @@ cargo glyph gpu-run dbus-run-session kwin_wayland --virtual --no-lockscreen --wi
 # once target/ui-drive/hold/hold.json is there:
 S="target/debug/stagectl --socket $(sed -E 's/.*"socket":"([^"]+)".*/\1/' target/ui-drive/hold/hold.json)"
 $S elements
-$S input click --id dock:tab:apps
+$S input click --id dock:toggle_settings
 $S input key Mod+K; $S input text term; $S --json tree; $S input key Escape
 kill -INT "$(sed -E 's/.*"driver_pid":([0-9]+).*/\1/' target/ui-drive/hold/hold.json)"   # end it
 ```

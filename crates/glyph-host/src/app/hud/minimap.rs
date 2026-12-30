@@ -85,7 +85,6 @@ impl StageApp {
             if !self.wm.workspaces.contains_key(&ws_id) {
                 return false;
             }
-            self.world_field.set_focused(false);
             if self.wm.seat.active_output != Some(output_id)
                 && self.wm.outputs.contains_key(&output_id)
             {
@@ -104,7 +103,6 @@ impl StageApp {
             if !self.wm.windows.contains_key(&win_id) {
                 return false;
             }
-            self.world_field.set_focused(false);
             self.dispatch_wm_action(WmAction::FocusWindow(win_id));
             self.drain_wm_effects();
             self.screens.mark_redraw_all();
@@ -357,14 +355,14 @@ mod tests {
         let ws1 = app.wm.outputs[&out_id].workspace_grid[0][1];
 
         // Build minimap twice at rest -> Arc cache hit (identical pointer).
-        let built1 = app.build_hud_for_output(out_id, None);
+        let built1 = app.build_hud_for_output(out_id);
         let minimap_lid = app.outputs[&out_id].hud.minimap;
         let dl1 = built1
             .iter()
             .find(|(lid, _, _)| *lid == minimap_lid)
             .map(|(_, _, dl)| std::sync::Arc::clone(dl))
             .expect("minimap built");
-        let built2 = app.build_hud_for_output(out_id, None);
+        let built2 = app.build_hud_for_output(out_id);
         let dl2 = built2
             .iter()
             .find(|(lid, _, _)| *lid == minimap_lid)
@@ -374,7 +372,7 @@ mod tests {
 
         // Setting `minimap_hovered_ws` must invalidate `cached_minimap` and rebuild.
         app.outputs.get_mut(&out_id).unwrap().minimap_hovered_ws = Some(ws1);
-        let built3 = app.build_hud_for_output(out_id, None);
+        let built3 = app.build_hud_for_output(out_id);
         let dl3 = built3
             .iter()
             .find(|(lid, _, _)| *lid == minimap_lid)
@@ -397,7 +395,7 @@ mod tests {
         // `leave_hover` clears `minimap_hovered_ws` back to `None` and rebuilds clean.
         app.leave_hover();
         assert_eq!(app.outputs[&out_id].minimap_hovered_ws, None);
-        let built4 = app.build_hud_for_output(out_id, None);
+        let built4 = app.build_hud_for_output(out_id);
         let dl4 = built4
             .iter()
             .find(|(lid, _, _)| *lid == minimap_lid)

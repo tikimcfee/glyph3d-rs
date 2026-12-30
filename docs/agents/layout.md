@@ -18,7 +18,7 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   implies it, as `egui-ui` and `launcher` imply `windowed`; all four are
   default. `--no-default-features` is the engine's host side alone, no
   wgpu, winit or egui in its tree, for a host that brings its own window
-  and renderer (the makepad port): it builds a scene with
+  and renderer: it builds a scene with
   `SceneLoad::host()`, drives it through `SceneLike` with `scene::SceneKey`
   for keys, draws its `FrameData` (the field's host blocks, the tables, the
   atlas), and rebuilds one for a layout change with
@@ -33,7 +33,7 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   mode-neutral contract (`GlyphField` trait, `GlyphFieldMode`, the shared records and
   binding map); `glyph-field-derived` is the Derived mode
   (20 B `DerivedSlot`, GPU vertex-stage Y/Z derivation, and `glyph_field_derived.wgsl`;
-  its slots live in host blocks that are its chunks, 2026-10-26, so a makepad
+  its slots live in host blocks that are its chunks, 2026-10-26, so any custom
   renderer draws from the same copy the wgpu field uploads from; for a host
   that draws them itself, `GpuContext::host_draws_glyphs`, the field uploads
   nothing).
@@ -41,8 +41,8 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   default; `GlyphFieldMode` stays the seam a next mode lands in). Two others
   were deleted: Visible (`glyph-field-visible`: no slot per glyph, the lines
   in view laid out per frame by a GPU compute kernel;
-  `out/history/VISIBLE-MODE.md`) on 2026-10-26, because the makepad port has
-  no compute; and Instanced (`glyph-field-instanced`: one full 32 B
+  `out/history/VISIBLE-MODE.md`) on 2026-10-26, to keep the default path
+  draw-only without compute; and Instanced (`glyph-field-instanced`: one full 32 B
   `RenderSlot` per glyph, read by the vertex stage as-is) on 2026-10-31, in
   three steps. Step 1 (2026-10-11) made Derived the default: no pixel moved,
   the plain golden frames rendering Derived byte-equal to the baselines they
@@ -65,7 +65,7 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   changed (the library's page faces and regions follow the same way). The
   default (Derived) frame dispatches no compute since 2026-10-26: the
   resolve, the face pass and the region compose were GPU passes until then
-  (the makepad port draws with no compute dispatch). `resolve-bench` (in the crate, run by hand) times the resolve;
+  (keeping draw-only hosts free of compute dispatch). `resolve-bench` (in the crate, run by hand) times the resolve;
   `out/DESIGN-VIEWS-AND-TRANSFORMS-2026-10-10.md` § "Step 1: as built" has
   the GPU form's figures.
   Agent sessions come from rmuxai's `agent` CLI, the one reader of agent
@@ -204,9 +204,8 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
   Its `view` module lays a run out as panels (passage, options, the card
   stack) and says what a tap on each does, for a host to draw through the
   engine's `build_text_scene` (in-memory texts at given offsets,
-  `repo::load_texts`) and `SceneLike::picked_glyph` (a pick's view and byte);
-  the makepad host that drew them was removed on 2026-12-04 (git history keeps it). No golden view
-  renders it. A store's static dictionaries (`<store>/dictionaries/*.json`,
+  `repo::load_texts`) and `SceneLike::picked_glyph` (a pick's view and byte).
+  No golden view renders it. A store's static dictionaries (`<store>/dictionaries/*.json`,
   `{word: text}`, e.g. Webster's 1913 from glyph3d-js, linked in, not
   vendored) answer a selected word at once, before any agent
   (`definition_engine::dictionary`).

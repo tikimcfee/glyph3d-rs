@@ -103,11 +103,11 @@ fn every_scene_passes_the_default_audit_for_every_preset_at_three_sizes() {
             }
         }
     }
-    // 12 presets in each of the 5 row styles, 3 sizes, 9 scenes; 17 layers a (preset, style,
-    // size): 3 dock scenes of one layer, 5 of a dock under one more, and the title bars' dock
+    // 12 presets in each of the 5 row styles, 3 sizes, 8 scenes; 16 layers a (preset, style,
+    // size): 2 dock scenes of one layer, 5 of a dock under one more, and the title bars' dock
     // and three bars.
-    assert_eq!(frames, 12 * DockRowStyle::ALL.len() * 3 * 9);
-    assert_eq!(layers, 12 * DockRowStyle::ALL.len() * 3 * (3 + 5 * 2 + 4));
+    assert_eq!(frames, 12 * DockRowStyle::ALL.len() * 3 * 8);
+    assert_eq!(layers, 12 * DockRowStyle::ALL.len() * 3 * (2 + 5 * 2 + 4));
 }
 
 /// The strict audit adds two checks to the default one: no text is wider than the room it is
@@ -141,24 +141,12 @@ fn every_scene_passes_the_strict_audit_for_every_preset_at_three_sizes() {
 #[test]
 fn text_that_does_not_fit_ends_in_an_ellipsis_inside_its_room() {
     // (scene, layer, what the fixture says, how the text it is shown as starts).
-    let long: [(GalleryScene, &str, &str, &str); 7] = [
+    let long: [(GalleryScene, &str, &str, &str); 5] = [
         (
             GalleryScene::DockWorkspace,
             "dock",
             "cargo watch -x 'nextest run -p glyph-ui'",
             "cargo watch -x",
-        ),
-        (
-            GalleryScene::DockApps,
-            "dock",
-            "· fuel exhausted in on_event after 2000000 steps",
-            "· fuel exhausted",
-        ),
-        (
-            GalleryScene::DockApps,
-            "dock",
-            "sketchbook: line 12: unknown function `stage::pin_window`",
-            "sketchbook: line 12",
         ),
         (
             GalleryScene::TitleBars,
@@ -271,9 +259,7 @@ fn the_dock_is_a_full_height_rail_of_its_default_width_at_the_left_edge() {
             assert_eq!(dock.rect, [0.0, 0.0, DOCK_DEFAULT_WIDTH, viewport.1]);
             let is_dock_scene = matches!(
                 scene,
-                GalleryScene::DockWorkspace
-                    | GalleryScene::DockWorkspaceHover
-                    | GalleryScene::DockApps
+                GalleryScene::DockWorkspace | GalleryScene::DockWorkspaceHover
             );
             assert_eq!(dock.main, is_dock_scene, "{}", scene.name());
             if is_dock_scene {
@@ -580,22 +566,6 @@ fn the_busy_day_is_what_the_fixtures_say_it_is() {
         .collect();
     assert_eq!(keys.len(), dock.hidden_terminals.len());
 
-    let apps = fixtures::dock_apps_model();
-    let state = |a: &crate::dock::DockLiveAppEntry| (a.enabled, a.faulted);
-    let states: Vec<_> = apps.live_apps.iter().map(state).collect();
-    assert_eq!(
-        states,
-        [(true, false), (true, false), (false, false), (true, true)]
-    );
-    assert_eq!(apps.live_summary.total_count, apps.live_apps.len());
-    assert_eq!(
-        apps.live_summary.running_count,
-        apps.live_apps
-            .iter()
-            .filter(|a| a.enabled && !a.faulted)
-            .count()
-    );
-
     let items = |m: &PaletteModel| {
         m.entries
             .iter()
@@ -738,41 +708,15 @@ fn a_caret_sits_on_the_text_it_follows() {
 #[test]
 fn a_label_is_centred_in_its_pill() {
     // (scene, layer, labels that sit alone in a pill, a keycap or a button).
-    let pills: [(GalleryScene, &str, &[&str]); 6] = [
+    let pills: [(GalleryScene, &str, &[&str]); 5] = [
         (
             GalleryScene::DockWorkspace,
             "dock",
             &[
-                "Workspace",
-                "Apps",
-                "main",
-                "build",
-                "review",
-                "scratch",
-                "+ New",
-                "Cmd",
-                "Settings",
-                "Host",
-                "Hidden 7",
-                "APP",
-                "REPO",
-                "@build",
-                "RUN",
-                "WAIT",
-                "ERROR",
-                "DESK",
-                "VIRT",
-                "stop",
-                "+",
-                "×",
-                "->",
-                "<<",
+                "main", "build", "review", "scratch", "+ New", "Cmd", "Settings", "Host",
+                "Hidden 7", "APP", "REPO", "@build", "RUN", "WAIT", "ERROR", "DESK", "VIRT",
+                "stop", "+", "×", "->", "<<",
             ],
-        ),
-        (
-            GalleryScene::DockApps,
-            "dock",
-            &["On", "Off", "Err", "Kept", "Kept*", "Keep", "×"],
         ),
         (
             GalleryScene::PaletteBrowse,

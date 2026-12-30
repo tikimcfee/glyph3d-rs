@@ -10,7 +10,7 @@ use std::time::Instant;
 use glam::Vec2;
 use glyph_port::{SurfaceMeta, SurfacePortResponse};
 use glyph_ui::links::{LinkOrigin, LoadedViewerFile};
-use glyph_ui::{DockSide, DockTab, DocumentMode};
+use glyph_ui::{DockSide, DocumentMode};
 use glyph_wm::{OutputId, SplitPlacement, SurfaceId, WindowId, WmAction};
 use term_session::{NsState, Snapshot, TermInfo};
 use winit::dpi::PhysicalPosition;
@@ -137,7 +137,7 @@ fn per_output_dock_isolation_across_config_tab_group_and_machine_folds() {
     let wa1_before = app.wm.working_area(out1);
     let cfg1_before = app.dock_config_for(out1).clone();
 
-    // Mutate Window 2's dock: flip side, widen, collapse, switch to Apps tab, fold group & machine.
+    // Mutate Window 2's dock: flip side, widen, collapse, fold group & machine.
     let mut cfg2 = app.dock_config_for(out2).clone();
     cfg2.side = DockSide::Right;
     cfg2.width = 340.0;
@@ -146,23 +146,20 @@ fn per_output_dock_isolation_across_config_tab_group_and_machine_folds() {
     {
         let dock2 = app.dock_for_mut(out2).expect("out2 dock");
         dock2.set_config(cfg2.clone());
-        dock2.set_active_tab(DockTab::Apps);
         dock2.toggle_machine_collapsed("local");
     }
     app.sync_dock_layer_for_output(out2);
     app.toggle_group_fold(out2, &local_key);
 
-    // Window 1 must remain 100% isolated in config, working area, active tab, and folds.
+    // Window 1 must remain 100% isolated in config, working area, and folds.
     assert_eq!(app.dock_config_for(out1), &cfg1_before);
     assert_eq!(app.wm.working_area(out1), wa1_before);
-    assert_eq!(app.dock_for(out1).unwrap().active_tab(), DockTab::Workspace);
     assert_eq!(app.dock_for(out1).unwrap().group_fold(&local_key), None);
     assert!(!app.dock_for(out1).unwrap().is_machine_collapsed("local"));
 
     // Window 2 holds every independent customization and its own full working area while collapsed.
     assert_eq!(app.dock_config_for(out2), &cfg2);
     assert!(app.wm.working_area(out2).width > wa1_before.width + 200.0);
-    assert_eq!(app.dock_for(out2).unwrap().active_tab(), DockTab::Apps);
     assert_eq!(
         app.dock_for(out2).unwrap().group_fold(&local_key),
         Some(true)
@@ -622,7 +619,6 @@ fn multi_output_state_round_trip_position_validation_and_index_advancement() {
             logical_size: (1280, 800),
             outer_position: Some((i * 10, 20)),
             dock: None,
-            dock_tab: DockTab::Workspace,
             dock_folds: BTreeMap::new(),
             dock_machine_folds: Default::default(),
         });
@@ -634,7 +630,6 @@ fn multi_output_state_round_trip_position_validation_and_index_advancement() {
             logical_size: (900, 600),
             outer_position: None,
             dock: None,
-            dock_tab: DockTab::Apps,
             dock_folds: BTreeMap::new(),
             dock_machine_folds: Default::default(),
         },
@@ -682,7 +677,7 @@ fn multi_output_state_round_trip_position_validation_and_index_advancement() {
     );
     assert_eq!(app.outputs[&out2].outer_position, Some((1600, 140)));
 
-    // Customize secondary dock/tab/folds and primary fold independently.
+    // Customize secondary dock/folds and primary fold independently.
     let sec_dock = DockConfig {
         side: DockSide::Right,
         width: 330.0,
@@ -692,7 +687,6 @@ fn multi_output_state_round_trip_position_validation_and_index_advancement() {
     {
         let d2 = app.dock_for_mut(out2).unwrap();
         d2.set_config(sec_dock.clone());
-        d2.set_active_tab(DockTab::Apps);
         d2.set_group_fold("agents".to_owned(), true);
         d2.toggle_machine_collapsed("peer-a");
     }
@@ -722,7 +716,6 @@ fn multi_output_state_round_trip_position_validation_and_index_advancement() {
     );
     assert_eq!(json["outputs"][1]["dock"]["side"], "right");
     assert_eq!(json["outputs"][1]["dock"]["width"], 330.0);
-    assert_eq!(json["outputs"][1]["dock_tab"], "apps");
 
     // Restore into a fresh StageApp containing matching outputs "output-1" and "output-4".
     let mut app2 = test_app(&dir.0);
@@ -747,7 +740,6 @@ fn multi_output_state_round_trip_position_validation_and_index_advancement() {
     assert_eq!(app2.dock_for(r_out1).unwrap().group_fold("agents"), None);
 
     assert_eq!(app2.dock_config_for(r_out2), &sec_dock);
-    assert_eq!(app2.dock_for(r_out2).unwrap().active_tab(), DockTab::Apps);
     assert_eq!(
         app2.dock_for(r_out2).unwrap().group_fold("agents"),
         Some(true)

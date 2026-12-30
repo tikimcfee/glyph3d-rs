@@ -94,16 +94,16 @@ fn unpictured(name: &str, size: [u32; 2]) -> Value {
 fn a_gallery_picture_of_another_size_or_font_has_a_name_of_its_own() {
     // The defaults keep the short name the docs give.
     assert_eq!(
-        entry_name("dock-apps", "dark", 2, &plain()),
-        "dock-apps__dark__2x"
+        entry_name("dock-workspace", "dark", 2, &plain()),
+        "dock-workspace__dark__2x"
     );
     let labelled = Variant {
         label: Some("before"),
         ..plain()
     };
     assert_eq!(
-        entry_name("dock-apps", "dark", 1, &labelled),
-        "dock-apps__dark__1x__before"
+        entry_name("dock-workspace", "dark", 1, &labelled),
+        "dock-workspace__dark__1x__before"
     );
     // Every way a run can differ is in the name, so it cannot land on an earlier picture.
     let variants = [
@@ -160,7 +160,7 @@ fn a_gallery_picture_of_another_size_or_font_has_a_name_of_its_own() {
 #[test]
 fn a_gallery_run_that_draws_nothing_leaves_pictured_entries_alone() {
     let mut manifest = Manifest::default();
-    let name = "dock-apps__dark__2x";
+    let name = "dock-workspace__dark__2x";
     assert_eq!(
         manifest.record(name, pictured(name, [1440, 900]), true),
         Recorded::Written
@@ -172,11 +172,14 @@ fn a_gallery_run_that_draws_nothing_leaves_pictured_entries_alone() {
         manifest.record(name, unpictured(name, [1440, 900]), false),
         Recorded::KeptPictured
     );
-    assert_eq!(manifest.entries[name]["file"], "dock-apps__dark__2x.png");
+    assert_eq!(
+        manifest.entries[name]["file"],
+        "dock-workspace__dark__2x.png"
+    );
     assert_eq!(manifest.entries[name]["rendered"], true);
 
     // A name with no picture yet takes the unpictured entry, and a later one replaces that.
-    let other = "dock-apps__dark__1x";
+    let other = "dock-workspace__dark__1x";
     assert_eq!(
         manifest.record(other, unpictured(other, [1440, 900]), false),
         Recorded::Written
@@ -198,7 +201,7 @@ fn a_gallery_run_that_draws_nothing_leaves_pictured_entries_alone() {
 
     // Another size or font is another name, so nothing of the first run is touched at all.
     let small = entry_name(
-        "dock-apps",
+        "dock-workspace",
         "dark",
         2,
         &Variant {

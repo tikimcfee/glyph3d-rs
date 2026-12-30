@@ -1,8 +1,7 @@
 //! Bus-native Fleet Spawn & Roster projection for Stage.
 //!
-//! Shared by the native Spawn Modal (`spawn_modal.rs`), Command Palette, sidebar `+Agent` /
-//! empty-viewport `+ Agent` entry points, and sandboxed live guest `LiveEffect::SpawnAgent`
-//! syscalls. Consumes live `Slice::Roster` data directly from [`crate::fleet_bridge::FleetBridge`]
+//! Shared by the native Spawn Modal (`spawn_modal.rs`), Command Palette, and sidebar `+Agent` /
+//! empty-viewport `+ Agent` entry points. Consumes live `Slice::Roster` data directly from [`crate::fleet_bridge::FleetBridge`]
 //! and builds validated [`fleet_client::SpawnRequest`] payloads for `control.sock` `OP_SPAWN`
 //! with zero subprocesses, zero background threads, and zero sleep loops.
 
@@ -206,43 +205,6 @@ pub fn validate_remote_shell_cwd(raw: &str) -> Result<Option<String>, String> {
     }
 }
 
-/// Strictly validated arguments for [`glyph_live_api::LiveEffect::SpawnAgent`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ValidatedSpawnAgent {
-    pub name: String,
-    pub backend: Option<String>,
-    pub model: Option<String>,
-    pub cwd: Option<PathBuf>,
-}
-
-/// Validate [`glyph_live_api::LiveEffect::SpawnAgent`] inputs strictly before any RPC is built.
-pub fn validate_spawn_agent_args(
-    name: &str,
-    backend: Option<&str>,
-    model: Option<&str>,
-    cwd: Option<&str>,
-) -> Result<ValidatedSpawnAgent, String> {
-    let name = validate_agent_name(name)?;
-    let backend = match backend.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(b) => Some(validate_agent_backend(b)?),
-        None => None,
-    };
-    let model = match model.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(m) => Some(validate_agent_model(m)?),
-        None => None,
-    };
-    let cwd = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(c) => Some(validate_local_cwd(c)?),
-        None => None,
-    };
-    Ok(ValidatedSpawnAgent {
-        name,
-        backend,
-        model,
-        cwd,
-    })
-}
-
 /// Model / backend selection for an `OP_SPAWN` request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentModelSelection {
@@ -257,7 +219,7 @@ pub enum AgentModelSelection {
     },
 }
 
-/// Pending user/guest request to spawn an agent over `control.sock` `OP_SPAWN`.
+/// Pending user request to spawn an agent over `control.sock` `OP_SPAWN`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentSpawnRequest {
     pub name: String,
@@ -288,9 +250,6 @@ pub struct PendingAgentSpawn {
     pub term_id: String,
     pub name: String,
     pub host_label: String,
-    /// True when initiated by a sandboxed live guest (`LiveEffect::SpawnAgent`), counted
-    /// separately from interactive user spawns for the guest in-flight cap.
-    pub is_live_guest: bool,
 }
 
 /// Validate `req` and construct a bus-native [`PreparedAgentSpawn`] (`OP_SPAWN`).
@@ -600,45 +559,6 @@ impl RosterSnapshot {
     ) -> Option<(String, String, Option<String>)> {
         let rv = self.views.get(host)?;
         resolve_auto_pick(rv, kind)
-    }
-
-    /// Resolve a default `(harness, model, effort)` for a guest `LiveEffect::SpawnAgent` on
-    /// `host`: prefers `RosterView.recommended`, falling back to `resolve_auto_pick(host, "")`.
-    /// When `explicit_model` is given without a backend, prefers the harness of a matching entry
-    /// on `host` before falling back to `recommended` / default harness.
-    #[must_use]
-    pub fn resolve_guest_default(
-        &self,
-        host: &str,
-        explicit_model: Option<&str>,
-    ) -> Option<(String, Option<String>, Option<String>)> {
-        let rv = self.views.get(host)?;
-        if let Some(want_model) = explicit_model.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(entry) = self
-                .entries_for_host(host)
-                .iter()
-                .find(|e| e.model.eq_ignore_ascii_case(want_model))
-            {
-                return Some((entry.harness.clone(), Some(want_model.to_owned()), None));
-            }
-            if let Some(rec) = rv.recommended.as_ref().filter(|r| {
-                !r.harness.trim().is_empty() && !r.harness.eq_ignore_ascii_case("shell")
-            }) {
-                return Some((rec.harness.clone(), Some(want_model.to_owned()), None));
-            }
-            let (h, _, _) = resolve_auto_pick(rv, "")?;
-            return Some((h, Some(want_model.to_owned()), None));
-        }
-        if let Some(rec) = rv
-            .recommended
-            .as_ref()
-            .filter(|r| !r.harness.trim().is_empty() && !r.harness.eq_ignore_ascii_case("shell"))
-        {
-            return Some((rec.harness.clone(), rec.model.clone(), rec.effort.clone()));
-        }
-        let (h, m, e) = resolve_auto_pick(rv, "")?;
-        let model = (!m.trim().is_empty()).then_some(m);
-        Some((h, model, e))
     }
 
     /// All projected entries for `host` (usable entries sorted before unavailable ones).
@@ -1020,12 +940,6 @@ mod tests {
         assert!(
             err.contains("no roster available for host 'laptop'"),
             "{err}"
-        );
-
-        // Guest default pairs an explicit model with its matching local harness.
-        assert_eq!(
-            roster.resolve_guest_default("workstation", Some("gemini-4-neon")),
-            Some(("agy".into(), Some("gemini-4-neon".into()), None))
         );
 
         // Remote cwd rules.

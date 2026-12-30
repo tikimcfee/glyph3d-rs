@@ -4,7 +4,7 @@ use crate::artifacts::verify_committed;
 use crate::bounded::{run_within, sh_within};
 use crate::golden::verify_golden;
 use crate::manifest::{Class, Gate, Kind, Manifest};
-use crate::paths::{expand, keep, native, resolve_gpu, root, sh, under_relax};
+use crate::paths::{expand, keep, native, resolve_gpu, root, sh};
 use crate::test_build::{test_build, Unit};
 use std::path::Path;
 use std::process::Command;
@@ -316,9 +316,6 @@ fn unfinished(list: Option<Command>, out: &str) -> Vec<String> {
 /// longer stops the ones after it, and every binary must report a result.
 /// Since 2026-11-01 each is bounded by `[settings] process_timeout_secs`.
 fn gate_cargo_test(m: &Manifest) -> bool {
-    if let Some(jobs) = under_relax() {
-        return gate_cargo_test_under_relax(m, jobs);
-    }
     let gpu_max = match gpu_child_limit_from(&root()) {
         Ok(n) => n,
         Err(e) => {
@@ -505,30 +502,6 @@ fn judge_jobs(m: &Manifest, jobs: Vec<TestJob>, stacks: bool, gpu_max: usize) ->
     (passed, r)
 }
 
-/// cargo-test under `glyph test --relax`: every test target of the
-/// workspace under `relax test`, `jobs` at once, judged by this gate's own
-/// rule (`judge_tests`: every target green, then the floor) (`relax::suite`).
-/// relax runs no doctests.
-fn gate_cargo_test_under_relax(m: &Manifest, jobs: usize) -> bool {
-    let (ok, out) = crate::relax::suite(m, jobs);
-    for l in out.lines().filter(|l| {
-        l.contains("test result")
-            || l.starts_with("PASS ")
-            || l.starts_with("FAIL ")
-            || l.starts_with("NOTE ")
-            || l.contains("FAILED")
-    }) {
-        println!("{l}");
-    }
-    if !ok {
-        println!(
-            "        its whole output kept: {}",
-            keep("cargo-test under relax", &out)
-        );
-    }
-    ok
-}
-
 /// The test count of the latest green cargo-test run in this process (0: none yet), for
 /// `glyph floor --raise`.
 static LAST_GREEN_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -582,43 +555,6 @@ fn above_floor_note(total: u32, floor: u32) -> String {
          raises it after landing (cargo glyph floor --raise)\n",
         total - floor
     )
-}
-
-/// This gate's verdict on the suite as relax ran it (`test --relax`):
-/// every target green, then the floor, by the same rule as the gate's own
-/// run. `good` is whether every target exited green.
-pub(crate) fn judge_tests(m: &Manifest, good: bool, out: &str) -> (bool, String) {
-    let mut s = String::new();
-    for l in out.lines().filter(|l| l.contains("test result")) {
-        s.push_str(&format!("{l}\n"));
-    }
-    if !good {
-        for l in out
-            .lines()
-            .filter(|l| l.contains("FAILED") || l.starts_with("panicked"))
-        {
-            s.push_str(&format!("      {l}\n"));
-        }
-        s.push_str("FAIL  cargo test\n");
-        return (false, s);
-    }
-    let binaries = out
-        .lines()
-        .filter(|l| l.contains("test result: ok"))
-        .count();
-    let (passed, verdict) = floor_verdict(m, binaries, tests_ran(out));
-    s.push_str(&verdict);
-    (passed, s)
-}
-
-/// How many tests a run's libtest summaries say passed, summed.
-pub(crate) fn tests_ran(out: &str) -> u32 {
-    out.split_whitespace()
-        .collect::<Vec<_>>()
-        .windows(2)
-        .filter(|w| w[1].starts_with("passed"))
-        .filter_map(|w| w[0].parse::<u32>().ok())
-        .sum()
 }
 
 /// The source files a dep-info file lists (make syntax: `target: dep dep`,
@@ -931,12 +867,6 @@ fn needs_met(g: &Gate, m: &Manifest) -> bool {
         // runner can satisfy — there is no build path, by design. Let the
         // gate see it.
         if a.class == Class::Golden {
-            continue;
-        }
-        // Under `glyph test --relax` the renderer is relax compiling the
-        // tree (`GLYPH_RENDERER`), not the built product, which may be stale
-        // or absent and is not read.
-        if a.class == Class::Product && under_relax().is_some() {
             continue;
         }
         for o in &a.outputs {

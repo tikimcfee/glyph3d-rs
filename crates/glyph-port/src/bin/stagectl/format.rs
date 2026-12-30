@@ -243,9 +243,6 @@ fn format_inspect_extensions(val: &serde_json::Value, out: &mut String) {
     if let Some(cfg) = str_field(val, "config_path") {
         out.push_str(&format!("  config:     {cfg}\n"));
     }
-    if let Some(live_dir) = str_field(val, "live_dir") {
-        out.push_str(&format!("  live dir:   {live_dir}\n"));
-    }
     if let Some(err) = str_field(val, "plugin_error") {
         out.push_str(&format!("  plugin err: {err}\n"));
     }
@@ -520,10 +517,6 @@ pub(crate) fn format_response_human(cmd: &ControlCommand, resp: &ControlResponse
                 "guide closed".to_owned()
             }
         }
-        ControlCommand::SetDockTab { .. } => match str_field(result, "tab") {
-            Some(tab) => format!("dock tab: {tab}"),
-            None => "dock tab updated".to_owned(),
-        },
         ControlCommand::SetFileViewer { .. } => {
             if result.get("open").and_then(serde_json::Value::as_bool) == Some(true) {
                 match (

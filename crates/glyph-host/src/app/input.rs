@@ -3,7 +3,7 @@
 //! - `commands`: host key command dispatch, WM action/graceful-close, and overlay toggles.
 //! - `zoom`: per-pane content font-size zoom (terminal, File Viewer, Guide) and persistence.
 //! - `clipboard`: host clipboard I/O, UI text-field chords, and terminal selection/OSC 52 drain.
-//! - `keyboard`: keyboard & IME routing into overlays, world field, and focused surfaces.
+//! - `keyboard`: keyboard & IME routing into overlays and focused surfaces.
 //! - `pointer`: cursor motion, mouse buttons, and scroll wheel handling.
 //! - `inject`: synthetic input from the control socket, fed to `handle_window_event_for_output`.
 //! - `route`: pure read-only routing tables for keyboard and pointer events.
@@ -526,9 +526,7 @@ impl StageApp {
             self.perf_hud_pointer_captured = false;
             self.empty_cue_pointer_captured = false;
             self.template_pointer_captured = false;
-            self.live_pointer_captured = false;
             self.spawn_modal_pointer_captured = false;
-            self.world_field.clear_input();
             if self.kill_arm.cancel() {
                 self.screens.mark_redraw_all();
             }

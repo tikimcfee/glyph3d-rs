@@ -1,87 +1,15 @@
-//! Unit tests for live pose overrides, HUD hit-region exclusion, PNG capture path guards,
-//! title-bar draw-list caching, occlusion preflight, swapchain acquire retry/hold recovery,
-//! and deferred frame-latency reconfiguration.
+//! Unit tests for PNG capture path guards, title-bar draw-list caching, occlusion preflight,
+//! swapchain acquire retry/hold recovery, and deferred frame-latency reconfiguration.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use glyph_live_api::PoseOverride;
-use glyph_ui::UiDrawList;
-use glyph_wm::{ClipBox, WindowId};
-
-use super::prepare::apply_live_pose_override;
 use super::*;
 use crate::app::tests::ScratchDir;
 use crate::screens::{AcquireHoldCause, AcquireLogEvent};
-
-#[test]
-fn live_pose_override_updates_transform_opacity_and_oriented_clip_box() {
-    let bounds = glyph_wm::Bounds3D::flat(800.0, 600.0);
-    let initial = glyph_wm::Transform3D::from_translation(glam::Vec3::new(0.0, 600.0, 0.0));
-    let mut pw = PreparedWindow {
-        id: WindowId(7),
-        transform: initial,
-        bounds,
-        clip: Some(ClipBox::from_slab(initial, bounds)),
-        focused: true,
-        urgent: false,
-        floating: false,
-        kill_arm_progress: 0.0,
-        fullscreen: false,
-        opacity: 1.0,
-        title_bar: Arc::new(UiDrawList::default()),
-        screen: None,
-        selection: None,
-        ui_draw_list: None,
-        texture: None,
-        src_rect: None,
-        overlays: Vec::new(),
-        label: "term".to_owned(),
-    };
-
-    let yaw = 0.4_f32;
-    apply_live_pose_override(
-        &mut pw,
-        PoseOverride {
-            translation: [120.0, 580.0, 90.0],
-            euler_ypr: [yaw, 0.05, 0.0],
-            scale: 1.05,
-            opacity: 0.85,
-        },
-    );
-    assert_eq!(
-        pw.transform.translation,
-        glam::Vec3::new(120.0, 580.0, 90.0)
-    );
-    assert!((pw.transform.scale - 1.05).abs() < 1e-6);
-    assert!((pw.opacity - 0.85).abs() < 1e-6);
-    let center_world = pw
-        .transform
-        .transform_point(glam::Vec3::new(400.0, -300.0, 0.0));
-    let clip = pw.clip.expect("recomputed clip box");
-    assert!(
-        clip.contains_world(center_world),
-        "oriented clip box must contain the rotated slab center"
-    );
-    assert!(
-        !clip.contains_world(glam::Vec3::new(5000.0, 5000.0, 0.0)),
-        "oriented clip box must reject far-away points"
-    );
-}
-
-#[test]
-fn live_hud_layers_are_excluded_from_wm_hit_regions() {
-    let dir = ScratchDir::new("live-hit-exclude");
-    let app = crate::app::control::tests::test_app(&dir.0);
-    let live_layer = glyph_wm::LayerSurfaceId(StageApp::LIVE_HUD_LAYER_BASE | 1);
-    let dock_layer = glyph_wm::LayerSurfaceId(1);
-    assert!(
-        !app.is_wm_hud_hit_layer(live_layer),
-        "live guest HUD layers must be excluded from WM hit_regions so guest hit IDs like close:7 cannot reach parse_hud_hit_action"
-    );
-    assert!(app.is_wm_hud_hit_layer(dock_layer));
-}
+use glyph_ui::UiDrawList;
+use glyph_wm::ClipBox;
 
 #[test]
 fn capture_guards_reject_symlinks_and_permissive_parents() {

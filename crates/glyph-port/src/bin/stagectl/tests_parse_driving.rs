@@ -1,4 +1,4 @@
-//! Driving subcommand (`wm`, `dispatch`, `spawn`, `rename`, `viewer`, `zoom`, `live`) parsing
+//! Driving subcommand (`wm`, `dispatch`, `spawn`, `rename`, `viewer`, `zoom`) parsing
 //! tests.
 
 use std::ffi::OsString;
@@ -9,7 +9,6 @@ use glyph_wm::{CameraProjection, Direction, OutputId, Side, WindowId, WmAction, 
 
 use crate::args::parse_cli;
 use crate::materialize::materialize_command;
-use crate::stagectl_live;
 use crate::tests_parse_core::{parse_ok, s};
 use crate::types::{CliOutcome, ParsedAction};
 
@@ -506,64 +505,6 @@ fn rename_parses_label_target_window_and_clear() {
             label: String::new(),
             window: None,
             target: Some("dev/t3".to_owned()),
-        }
-    );
-}
-
-#[test]
-fn live_os_verbs_parse_through_top_level_cli_with_global_flags() {
-    let enable = parse_cli(
-        s(&["live", "enable", "arc_stage", "--hook", "arrange", "--json"]),
-        Some(OsString::from("/tmp/s.sock")),
-    )
-    .expect("live enable with --hook and trailing --json");
-    assert_eq!(
-        enable,
-        CliOutcome::Run {
-            socket: PathBuf::from("/tmp/s.sock"),
-            raw_json: true,
-            action: ParsedAction::Live(stagectl_live::LiveAction::Send(
-                glyph_port::LiveCommand::Enable {
-                    name: "arc_stage".to_owned(),
-                    hook: Some("arrange".to_owned()),
-                },
-            )),
-        }
-    );
-
-    let eval_file = parse_cli(
-        s(&["live", "eval", "--file", "snippet.rs", "--json"]),
-        Some(OsString::from("/tmp/s.sock")),
-    )
-    .expect("live eval --file with trailing --json");
-    assert_eq!(
-        eval_file,
-        CliOutcome::Run {
-            socket: PathBuf::from("/tmp/s.sock"),
-            raw_json: true,
-            action: ParsedAction::Live(stagectl_live::LiveAction::Eval {
-                input: stagectl_live::EvalInput::File("snippet.rs".to_owned()),
-            }),
-        }
-    );
-
-    let send_literal = parse_cli(
-        s(&["live", "send", "os_procman", "ping", "--", "--help"]),
-        Some(OsString::from("/tmp/s.sock")),
-    )
-    .expect("live send with -- escaped payload");
-    assert_eq!(
-        send_literal,
-        CliOutcome::Run {
-            socket: PathBuf::from("/tmp/s.sock"),
-            raw_json: false,
-            action: ParsedAction::Live(stagectl_live::LiveAction::Send(
-                glyph_port::LiveCommand::Send {
-                    name: "os_procman".to_owned(),
-                    topic: "ping".to_owned(),
-                    payload: "--help".to_owned(),
-                },
-            )),
         }
     );
 }

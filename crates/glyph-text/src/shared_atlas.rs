@@ -1,7 +1,7 @@
 //! Single shared GPU glyph + sparse colour-emoji atlas owner (`@group(1)`).
 //!
 //! [`SharedGlyphAtlas`] replaces the legacy per-renderer `AtlasGpu` (361 MiB eager emoji
-//! texture + duplicate curves/glyphmap per `GlyphRenderer` / `WorldFieldHost` /
+//! texture + duplicate curves/glyphmap per `GlyphRenderer` / `Scene3DProvider` /
 //! `StageCompositor`) with ONE reusable GPU owner shared across repos, 3D worlds, agent
 //! sessions, Stage terminals, and UI text:
 //!
@@ -37,7 +37,7 @@ const INITIAL_MAP_ROWS: u32 = 2;
 /// Reusable GPU owner of the unified `@group(1)` glyph + sparse emoji atlas.
 ///
 /// Created once per application / device and shared across `GlyphRenderer`, `StageCompositor`,
-/// `WorldFieldHost`, and `Scene3DProvider`. Call [`Self::sync`] before encoding render passes
+/// and `Scene3DProvider`. Call [`Self::sync`] before encoding render passes
 /// that reference [`Self::bind_group`].
 pub struct SharedGlyphAtlas {
     font_atlas: FontAtlas,

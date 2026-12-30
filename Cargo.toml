@@ -12,7 +12,7 @@
 # dir, the check scripts, and the docs.
 [workspace]
 resolver = "2"
-members = ["native", "glyph", "crates/local-sock", "crates/fleet-client", "crates/glyph-plugin-abi", "crates/glyph-text", "crates/glyph-config", "crates/glyph-gpu", "crates/glyph-scene-data", "crates/glyph-library", "crates/glyph-engine", "crates/agent-scene", "crates/glyph-field", "crates/glyph-field-derived", "crates/glyph-scene-graph", "crates/definition-engine", "crates/term-cells", "crates/termd-client", "crates/glyph-vt", "crates/term-session", "crates/glyph-font", "crates/glyph-layout", "crates/glyph-motion", "crates/glyph-verify", "crates/glyph-sim", "crates/glyph-wm", "crates/glyph-port", "crates/glyph-media", "crates/glyph-desk", "crates/glyph-ui", "crates/glyph-live-api", "crates/glyph-ui-live", "crates/glyph-compose", "crates/glyph-host", "crates/glyph-wayland"]
+members = ["native", "glyph", "crates/local-sock", "crates/fleet-client", "crates/glyph-plugin-abi", "crates/glyph-text", "crates/glyph-config", "crates/glyph-gpu", "crates/glyph-scene-data", "crates/glyph-library", "crates/glyph-engine", "crates/agent-scene", "crates/glyph-field", "crates/glyph-field-derived", "crates/glyph-scene-graph", "crates/definition-engine", "crates/term-cells", "crates/termd-client", "crates/glyph-vt", "crates/term-session", "crates/glyph-font", "crates/glyph-layout", "crates/glyph-motion", "crates/glyph-verify", "crates/glyph-sim", "crates/glyph-wm", "crates/glyph-port", "crates/glyph-media", "crates/glyph-desk", "crates/glyph-ui", "crates/glyph-ui-live", "crates/glyph-compose", "crates/glyph-host", "crates/glyph-wayland"]
 # The Zed-integration experiments are their OWN workspace
 # (experiments/Cargo.toml) where native's deps and Zed's graph unify in one
 # lock seeded from Zed's. `exclude` keeps directory-walking from claiming
@@ -32,7 +32,6 @@ license = "AGPL-3.0-or-later"
 # - agent-wire (zero-I/O fleet wire contract: serde + jiff only)
 # - agent-manager-core (pure UI-free fleet manager model)
 # Stage reaches the bus only through `<bus_dir>/control.sock`, `stream.sock`, and `data.sock`.
-# Note: the first `relax` run after a pin bump compiles git dependencies from source.
 # For local co-development against a sibling rmuxai checkout, add to untracked `.cargo/host.toml`:
 #   [patch."https://github.com/tikimcfee/rmuxai"]
 #   rmux-ipc = { path = "../rmuxai/crates/rmux-ipc" }
@@ -58,7 +57,7 @@ glyph-unicode = { git = "https://github.com/tikimcfee/g3d-termd", branch = "main
 # lint arrives in the same commit as all of its fixes, never as a standing
 # warning. Not the cast lints: they fight the f32/u32 index maths everywhere.
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(relax)", "cfg(glyph_dist)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(glyph_dist)"] }
 
 [workspace.lints.clippy]
 # Every #[allow] says why, in the attribute where rustc carries it (2026-10-11).

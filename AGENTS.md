@@ -162,7 +162,7 @@ The full map, with each crate's history and contracts, is
     `term-session`, `local-sock`, `fleet-client`, `glyph-motion`, `glyph-verify`,
     `glyph-sim`, `glyph-wm`, `glyph-port`, `glyph-media`, `glyph-desk` (`g3d-desk`),
     `glyph-ui`, `glyph-compose`, `glyph-wayland`, `glyph-plugin-abi`,
-    `glyph-ui-live`, `glyph-live-api` and `glyph-host` (`glyph3d-stage`).
+    `glyph-ui-live` and `glyph-host` (`glyph3d-stage`).
     `docs/stage.md` is their one guide: what each owns, the arrows between
     them, and what each must not depend on. None of them depends on `egui`.
 - `tools/`: check scripts and generators (Python and JS; tools of our own are Rust, not
@@ -250,7 +250,7 @@ Open these when the work touches them. Section names cited around the tree
   history and contracts, and the scratch daemons.
 - `docs/agents/build-and-tools.md`: § Build (performance figures, build
   profiles, `build.toml`), § The tool (scopes, parallel gates, kept evidence,
-  process bounds, tiers, `--frozen`, `--relax`, retired mutation testing),
+  process bounds, tiers, `--frozen`, retired mutation testing),
   § Tools (pixi, the LSP, ast-grep, ssr, naga, difft).
 - `docs/agents/checks.md`: § What the checks actually do, every gate with
   what it compares and **what it cannot see**; what the whole battery cannot

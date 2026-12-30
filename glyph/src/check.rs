@@ -3,7 +3,7 @@
 //! Runs every Rust check in order without bailing early so a single run reports every issue:
 //! 1. `fmt` — `cargo fmt --all --check`
 //! 2. `clippy` — `cargo clippy --workspace --all-targets -- -D warnings`
-//! 3. `doc-refs` — `glyph gate doc-refs` (dead doc/pixi/explainer_world/Cargo.toml refs)
+//! 3. `doc-refs` — `glyph gate doc-refs` (dead doc/pixi/Cargo.toml refs)
 //! 4. `nextest` — `cargo nextest run --workspace --no-fail-fast`
 //! 5. `doctest` — `cargo test --workspace --doc`, summed with nextest against `test_floor`
 //! 6. `cargo-doc` — `cargo-doc` gate from `build.toml` (zero rustdoc warnings)

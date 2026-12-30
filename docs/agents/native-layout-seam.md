@@ -51,7 +51,7 @@ caller; the short version:
   4-burst register slot emission. Emits compact 20-byte `DerivedSlot`s in
   `Derived` mode into HOST blocks that are the field's chunks (2026-10-26;
   `[glyph_scene] derived_block_slots`, `glyph_field::HostSlots`): the one host
-  copy a makepad renderer publishes and the wgpu field uploads from, kept current
+  copy the wgpu field uploads from, kept current
   by every slot write. (32-byte `RenderSlot`s for the Instanced mode went
   straight into mapped device memory or staged windows until that mode was
   retired, 2026-10-31.)

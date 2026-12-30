@@ -4,9 +4,8 @@
 //! and regions it changed, the CPU cull's backdrops and glyph ranges, the
 //! selection, the scene meshes — and the probe sync, with no wgpu type in
 //! sight, into a [`FrameData`]. A frame's consumer uploads and draws it:
-//! the wgpu renderer (`render.rs`, `encode_frame`) is one, a host drawing
-//! the same passes with its own renderer (the makepad port's g3_passes) is
-//! the other. Before this split, `render_scene` interleaved the two.
+//! the wgpu renderer (`render.rs`, `encode_frame`) or another host renderer
+//! consuming the same passes. Before this split, `render_scene` interleaved the two.
 //!
 //! **Generations.** Each slow group (the Params uniform, the group rows,
 //! the page faces, the scene meshes) carries a generation that moves only

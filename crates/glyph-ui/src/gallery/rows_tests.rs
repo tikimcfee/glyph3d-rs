@@ -717,7 +717,6 @@ fn cards_pass_strict_audit_across_all_theme_presets_sizes_and_dock_widths() {
             for scene in [
                 GalleryScene::DockWorkspace,
                 GalleryScene::DockWorkspaceHover,
-                GalleryScene::DockApps,
             ] {
                 let frame = build_scene(scene, viewport, &look);
                 let found = audit(&frame, &AuditConfig::strict());

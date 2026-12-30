@@ -15,10 +15,10 @@ use crate::args::parse_cli;
 #[cfg(unix)]
 use crate::format::format_response_human;
 use crate::materialize::materialize_command;
+use crate::stagectl_tour;
 use crate::types::{usage_text, CliOutcome, ParsedAction, EXIT_ERR, EXIT_OK, EXIT_USAGE};
 #[cfg(unix)]
 use crate::{read_bounded_line, CONTROL_IO_TIMEOUT};
-use crate::{stagectl_live, stagectl_tour};
 
 #[cfg(unix)]
 fn execute_unix<W1: Write, W2: Write>(
@@ -210,11 +210,6 @@ pub(crate) fn run_cli<W1: Write, W2: Write>(
             action: ParsedAction::Tour { start_step },
             ..
         } => stagectl_tour::run_tour(&socket, start_step, stdout, stderr),
-        CliOutcome::Run {
-            socket,
-            raw_json,
-            action: ParsedAction::Live(action),
-        } => stagectl_live::run(&socket, action, raw_json, stdout, stderr),
         CliOutcome::Run {
             socket,
             raw_json,

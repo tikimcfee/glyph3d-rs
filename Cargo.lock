@@ -2233,7 +2233,6 @@ dependencies = [
  "glyph-field-derived",
  "glyph-gpu",
  "glyph-layout",
- "glyph-live-api",
  "glyph-media",
  "glyph-motion",
  "glyph-plugin-abi",
@@ -2293,14 +2292,6 @@ dependencies = [
  "glyph-config",
  "glyph-scene-data",
  "glyph-scene-graph",
-]
-
-[[package]]
-name = "glyph-live-api"
-version = "0.1.0"
-dependencies = [
- "glyph-plugin-abi",
- "glyph-ui",
 ]
 
 [[package]]

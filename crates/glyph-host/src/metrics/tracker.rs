@@ -357,7 +357,6 @@ impl StageMetrics {
             log_path: telemetry.log_path,
             isolated: telemetry.isolated,
             config_path: telemetry.config_path,
-            live_dir: telemetry.live_dir,
             last_error: telemetry.last_error,
             recent_events: telemetry.recent_events,
             dt_burst: self.dt_burst_stats(),

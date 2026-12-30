@@ -454,18 +454,6 @@ fn parses_plugin_template_and_probe_subcommands() {
             tab: None
         }
     );
-    assert_eq!(
-        command(&["dock-tab", "apps"]),
-        ControlCommand::SetDockTab {
-            tab: "apps".to_owned()
-        }
-    );
-    assert_eq!(
-        command(&["dock-tab", "WORKSPACE"]),
-        ControlCommand::SetDockTab {
-            tab: "workspace".to_owned()
-        }
-    );
     for (kind, file) in [("template", "-"), ("probe", "p.json")] {
         let kind_of = match kind {
             "template" => PayloadKind::Template,

@@ -4,9 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use glam::Vec2;
 use glyph_port::MouseButton;
-use glyph_ui::{
-    DockListScrollBounds, DockSide, DockSidebarModel, DockTab, DockViewportBounds, ScrollState,
-};
+use glyph_ui::{DockListScrollBounds, DockSide, DockSidebarModel, DockViewportBounds, ScrollState};
 use glyph_wm::OutputId;
 use winit::window::CursorIcon;
 
@@ -17,7 +15,6 @@ use super::config::DockConfig;
 /// Default discrete wheel steps (logical px per notch) for each dock list viewport.
 pub(super) const DOCK_SURFACE_WHEEL_PX: f32 = 46.0;
 const DOCK_HIDDEN_WHEEL_PX: f32 = 40.0;
-const DOCK_APP_WHEEL_PX: f32 = 53.0;
 
 /// Outcome of routing one pointer event through [`DockController`].
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -62,13 +59,12 @@ pub(super) enum DockDragState {
     },
 }
 
-/// Cohesive scroll state bundle for the three independent scrollable dock lists
-/// (`OTHER WINDOWS`, `GROUPS`, and `RESIDENT APPS`).
+/// Cohesive scroll state bundle for the two independent scrollable dock lists
+/// (`OTHER WINDOWS` and `GROUPS`).
 #[derive(Clone, Debug)]
 pub(super) struct DockScrollSet {
     pub(super) surface: ScrollState,
     pub(super) hidden: ScrollState,
-    pub(super) app: ScrollState,
 }
 
 impl DockScrollSet {
@@ -76,26 +72,23 @@ impl DockScrollSet {
         Self {
             surface: ScrollState::with_line_height(DOCK_SURFACE_WHEEL_PX),
             hidden: ScrollState::with_line_height(DOCK_HIDDEN_WHEEL_PX),
-            app: ScrollState::with_line_height(DOCK_APP_WHEEL_PX),
         }
     }
 
     fn is_animating(&self) -> bool {
-        self.surface.is_animating() || self.hidden.is_animating() || self.app.is_animating()
+        self.surface.is_animating() || self.hidden.is_animating()
     }
 
     fn step(&mut self, dt_secs: f32) -> (bool, bool) {
         let (m1, a1) = self.surface.step_with_change(dt_secs);
         let (m2, a2) = self.hidden.step_with_change(dt_secs);
-        let (m3, a3) = self.app.step_with_change(dt_secs);
-        (m1 || m2 || m3, a1 || a2 || a3)
+        (m1 || m2, a1 || a2)
     }
 
     fn snap(&mut self) -> bool {
         let s1 = self.surface.snap();
         let s2 = self.hidden.snap();
-        let s3 = self.app.snap();
-        s1 || s2 || s3
+        s1 || s2
     }
 }
 
@@ -103,7 +96,6 @@ impl DockScrollSet {
 #[derive(Clone, Debug)]
 pub struct DockController {
     pub(super) config: DockConfig,
-    pub(super) active_tab: DockTab,
     pub(super) scroll: DockScrollSet,
     pub(super) anim: DockAnimator,
     group_folds: BTreeMap<String, bool>,
@@ -128,7 +120,6 @@ impl DockController {
         let collapsed = config.collapsed;
         Self {
             config,
-            active_tab: DockTab::Workspace,
             scroll: DockScrollSet::new(),
             anim: DockAnimator::new(collapsed),
             group_folds: BTreeMap::new(),
@@ -257,18 +248,6 @@ impl DockController {
         &self.config
     }
 
-    #[must_use]
-    pub fn active_tab(&self) -> DockTab {
-        self.active_tab
-    }
-
-    pub fn set_active_tab(&mut self, tab: DockTab) {
-        if self.active_tab != tab {
-            self.active_tab = tab;
-            let _ = self.anim.snap_lists();
-        }
-    }
-
     pub fn set_config(&mut self, config: DockConfig) {
         if config != self.config {
             self.drag = DockDragState::Idle;
@@ -302,23 +281,11 @@ impl DockController {
         self.scroll.hidden.offset_px()
     }
 
-    #[must_use]
-    pub fn app_scroll_px(&self) -> f32 {
-        self.scroll.app.offset_px()
-    }
-
-    /// Sync live pixel `(content_height, viewport_height)` bounds for the currently visible dock
-    /// tab so shrinking lists or resizing the output never leave stale scroll overshoot.
+    /// Sync live pixel `(content_height, viewport_height)` bounds for both dock lists so
+    /// shrinking lists or resizing the output never leave stale scroll overshoot.
     pub fn sync_scroll_bounds(&mut self, bounds: DockListScrollBounds) {
-        match self.active_tab {
-            DockTab::Workspace => {
-                self.sync_surface_bounds(bounds.open_surfaces);
-                self.sync_hidden_bounds(bounds.hidden_terminals);
-            }
-            DockTab::Apps => {
-                self.sync_app_bounds(bounds.live_apps);
-            }
-        }
+        self.sync_surface_bounds(bounds.open_surfaces);
+        self.sync_hidden_bounds(bounds.hidden_terminals);
     }
 
     /// Sync pixel scroll bounds for `OTHER WINDOWS`.
@@ -332,13 +299,6 @@ impl DockController {
     pub fn sync_hidden_bounds(&mut self, bounds: DockViewportBounds) {
         self.scroll
             .hidden
-            .set_bounds(bounds.content_height, bounds.viewport_height);
-    }
-
-    /// Sync pixel scroll bounds for `RESIDENT APPS`.
-    pub fn sync_app_bounds(&mut self, bounds: DockViewportBounds) {
-        self.scroll
-            .app
             .set_bounds(bounds.content_height, bounds.viewport_height);
     }
 

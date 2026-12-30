@@ -66,8 +66,8 @@ pub enum SceneKey {
     End,
 }
 
-/// Mode-agnostic scene interface: windowed and offscreen modes, and a host
-/// with its own window and renderer (the makepad port), drive any scene
+/// Mode-agnostic scene interface: windowed and offscreen modes, and any host
+/// with its own window and renderer, drive any scene
 /// (the quad demo, the glyph field, …) through exactly this.
 ///
 /// Since 2026-10-31 a scene holds no device type: its input, picks and

@@ -285,7 +285,6 @@ impl StageApp {
                         term_id,
                         name: agent_name,
                         host_label: prepared.host_label,
-                        is_live_guest: false,
                     },
                 );
             }
@@ -312,7 +311,6 @@ impl StageApp {
             term_id,
             name,
             host_label,
-            is_live_guest: _,
         } = pending;
         if let Some(sid) = surface_id {
             self.terms.pending_agent_spawns.remove(&sid);

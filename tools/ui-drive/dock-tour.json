@@ -1,28 +1,13 @@
 {
   "name": "dock-tour",
-  "description": "Switch the dock's tabs by clicking them, click its new-agent control, type a name into the spawn modal, close it with Escape.",
+  "description": "Inspect the dock, click its new-agent control, type a name into the spawn modal, close it with Escape.",
   "fleet": true,
   "steps": [
     { "wait_still": {} },
     { "expect": {
-        "elements": ["dock:tab:workspace", "dock:tab:apps", "dock:spawn_agent"],
-        "layer_fields": [{ "layer": "dock", "field": "active_tab", "equals": "workspace" }]
+        "elements": ["dock:spawn_agent", "dock:toggle_palette", "dock:toggle_settings"]
     } },
-    { "shot": { "name": "01-workspace-tab" } },
-
-    { "input": { "kind": "click", "id": "dock:tab:apps" } },
-    { "expect": {
-        "elements": ["dock:app_list"],
-        "layer_fields": [{ "layer": "dock", "field": "active_tab", "equals": "apps" }]
-    } },
-    { "shot": { "name": "02-apps-tab", "differs_from": "01-workspace-tab" } },
-
-    { "input": { "kind": "click", "id": "dock:tab:workspace" } },
-    { "expect": {
-        "no_elements": ["dock:app_list"],
-        "layer_fields": [{ "layer": "dock", "field": "active_tab", "equals": "workspace" }]
-    } },
-    { "shot": { "name": "03-workspace-again", "differs_from": "02-apps-tab" } },
+    { "shot": { "name": "01-dock-workspace" } },
 
     { "input": { "kind": "click", "id": "dock:spawn_agent" } },
     { "expect": {
@@ -31,15 +16,15 @@
         "layer_fields": [{ "layer": "spawn_modal", "field": "mode", "equals": "agent" }]
     } },
     { "wait_still": {} },
-    { "shot": { "name": "04-spawn-modal", "differs_from": "03-workspace-again" } },
+    { "shot": { "name": "02-spawn-modal", "differs_from": "01-dock-workspace" } },
 
     { "input": { "kind": "click", "id": "spawn:field:name" } },
     { "input": { "kind": "text", "text": "scout-7" } },
     { "expect": { "labels": [{ "id": "spawn:field:name", "contains": "scout-7" }] } },
-    { "shot": { "name": "05-name-typed", "differs_from": "04-spawn-modal" } },
+    { "shot": { "name": "03-name-typed", "differs_from": "02-spawn-modal" } },
 
     { "input": { "kind": "key", "key": "Escape" } },
     { "expect": { "no_layers": ["spawn_modal"], "elements": ["dock:spawn_agent"] } },
-    { "shot": { "name": "06-closed", "differs_from": "05-name-typed" } }
+    { "shot": { "name": "04-closed", "differs_from": "03-name-typed" } }
   ]
 }

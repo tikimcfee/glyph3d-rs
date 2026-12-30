@@ -4,7 +4,6 @@
 //! [`glyph_port::ControlResponse`] / [`glyph_port::WmEvent`] frames over a Unix domain socket
 //! (`--socket <PATH>` or `GLYPH_STAGE_SOCKET`) while remaining 100% host- and adapter-agnostic.
 
-mod stagectl_live;
 mod stagectl_tour;
 
 #[path = "stagectl/args.rs"]
@@ -45,7 +44,6 @@ use std::process::ExitCode;
 
 #[cfg(unix)]
 pub(crate) use glyph_port::client::{read_bounded_line, send_one_request, CONTROL_IO_TIMEOUT};
-pub(crate) use materialize::read_bounded_utf8;
 pub(crate) use types::{EXIT_ERR, EXIT_OK};
 
 fn main() -> ExitCode {

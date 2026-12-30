@@ -19,8 +19,7 @@
 //!   `(size_of::<T>(), align_of::<T>())`, [`TypeId`], and a 128-bit [`AbiDigest`] before touching
 //!   any payload pointer.
 //! - [`HotTable`] owns boxed payloads across hot-reload generations; [`ScopedHandleTable`] applies
-//!   the exact same generational token & ABI guard to synchronous thread-local `&mut T` scopes
-//!   (such as `glyph_live_api::Host<LiveCtx>`).
+//!   the exact same generational token & ABI guard to synchronous thread-local `&mut T` scopes.
 
 use core::any::TypeId;
 use core::cell::UnsafeCell;
@@ -829,8 +828,8 @@ impl ScopedSlot {
 }
 
 /// Thread-local, O(1), ABA-proof generational handle table for synchronous `&mut T` scopes
-/// (used by native `glyph_live_api::Host<T>` so zero raw pointers escape the scope and stale or
-/// re-entered handles fail deterministically with non-wrapping slot retirement).
+/// so zero raw pointers escape the scope and stale or re-entered handles fail deterministically
+/// with non-wrapping slot retirement.
 pub struct ScopedHandleTable {
     table_tag: u32,
     slots: Vec<ScopedSlot>,

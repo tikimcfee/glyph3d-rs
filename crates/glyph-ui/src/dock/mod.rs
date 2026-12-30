@@ -4,7 +4,6 @@
 //! launch shortcuts, notice banner, and scrollable open-surface list) and the collapsed edge
 //! pull-tab as pure GPU-ready [`UiDrawList`] primitives.
 
-mod apps;
 mod lists;
 mod painter;
 mod rows;
@@ -287,81 +286,6 @@ pub struct DockHiddenTerminalEntry {
     pub reveal: Option<DockRowReveal>,
 }
 
-/// Which sidebar tab is active in the expanded Stage dock.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DockTab {
-    #[default]
-    Workspace,
-    Apps,
-}
-
-impl DockTab {
-    /// Canonical lowercase name (`"workspace"` or `"apps"`).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Workspace => "workspace",
-            Self::Apps => "apps",
-        }
-    }
-
-    /// Parse `"workspace"` or `"apps"` case-insensitively.
-    #[must_use]
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "workspace" => Some(Self::Workspace),
-            "apps" => Some(Self::Apps),
-            _ => None,
-        }
-    }
-}
-
-/// One resident live program shown in the dock sidebar's `Apps` tab.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DockLiveAppEntry {
-    pub name: String,
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub faulted: bool,
-    #[serde(default)]
-    pub kept: bool,
-    #[serde(default)]
-    pub kept_current: bool,
-    #[serde(default)]
-    pub hooks: Vec<String>,
-    #[serde(default)]
-    pub muted_hooks: Vec<String>,
-    #[serde(default)]
-    pub world_owner: bool,
-    #[serde(default)]
-    pub arrange_owner: bool,
-    #[serde(default)]
-    pub fuel: u64,
-    #[serde(default)]
-    pub alloc_bytes: u64,
-    #[serde(default)]
-    pub last_error: Option<String>,
-}
-
-/// Aggregate runtime summary shown in the dock sidebar's `Apps` tab header.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DockLiveSummary {
-    #[serde(default)]
-    pub live_runtime: bool,
-    #[serde(default)]
-    pub running_count: usize,
-    #[serde(default)]
-    pub total_count: usize,
-    #[serde(default)]
-    pub world_owner: Option<String>,
-    #[serde(default)]
-    pub arrange_owner: Option<String>,
-    #[serde(default)]
-    pub boot_errors: Vec<(String, String)>,
-}
-
 /// Pixel `(content_height, viewport_height)` scroll bounds for one scrollable list in the dock.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DockViewportBounds {
@@ -377,12 +301,11 @@ impl DockViewportBounds {
     }
 }
 
-/// Pixel scroll bounds reported by [`build_dock_sidebar_with_bounds`] for all three dock lists.
+/// Pixel scroll bounds reported by [`build_dock_sidebar_with_bounds`] for both dock lists.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DockListScrollBounds {
     pub open_surfaces: DockViewportBounds,
     pub hidden_terminals: DockViewportBounds,
-    pub live_apps: DockViewportBounds,
 }
 
 /// Data model for the expanded Stage dock sidebar surface.
@@ -421,18 +344,6 @@ pub struct DockSidebarModel {
     /// True while dragging the inner resize edge.
     #[serde(default)]
     pub resizing: bool,
-    /// Which sidebar tab is active (`Workspace` by default, or `Apps`).
-    #[serde(default)]
-    pub active_tab: DockTab,
-    /// Aggregate live resident-program summary (runtime availability, counts, owners, boot errors).
-    #[serde(default)]
-    pub live_summary: DockLiveSummary,
-    /// Loaded resident live programs displayed when `active_tab == DockTab::Apps`.
-    #[serde(default)]
-    pub live_apps: Vec<DockLiveAppEntry>,
-    /// Vertical pixel scroll offset in `live_apps` (`0.0..=max_scroll_px`).
-    #[serde(default)]
-    pub live_app_scroll_px: f32,
     /// True when fleet agent spawning is available (`+ New` opens Spawn Modal instead of `+ Term`).
     #[serde(default)]
     pub fleet_enabled: bool,
@@ -481,7 +392,7 @@ pub fn build_dock_sidebar(
 }
 
 /// Build the expanded Stage dock sidebar and return exact pixel `(content_height, viewport_height)`
-/// bounds for each scrollable list (`OTHER WINDOWS`, `GROUPS`, `RESIDENT APPS`) so callers can
+/// bounds for each scrollable list (`OTHER WINDOWS`, `GROUPS`) so callers can
 /// sync [`ScrollState`](crate::scroll::ScrollState) cleanly.
 #[must_use]
 pub fn build_dock_sidebar_with_bounds(
@@ -494,16 +405,10 @@ pub fn build_dock_sidebar_with_bounds(
         return (dock.canvas.finish(), DockListScrollBounds::default());
     }
     dock.header();
-    dock.tab_bar();
     dock.notice();
-    let bounds = match model.active_tab {
-        DockTab::Workspace => {
-            dock.workspaces();
-            dock.controls();
-            dock.lists()
-        }
-        DockTab::Apps => dock.apps_view(),
-    };
+    dock.workspaces();
+    dock.controls();
+    let bounds = dock.lists();
     dock.footer();
     dock.resize_edge();
     (dock.canvas.finish(), bounds)

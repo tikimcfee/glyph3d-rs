@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use glam::Vec2;
 use glyph_port::MouseButton;
-use glyph_ui::{DockListScrollBounds, DockSide, DockTab, UiDrawList};
+use glyph_ui::{DockListScrollBounds, DockSide, UiDrawList};
 use glyph_wm::{OutputId, Rect2D};
 use winit::window::CursorIcon;
 
@@ -255,10 +255,6 @@ impl DockController {
                 self.toggle_machine_collapsed(host);
                 false
             }
-            DockAction::SetTab(tab) => {
-                self.set_active_tab(*tab);
-                false
-            }
             _ => false,
         }
     }
@@ -405,13 +401,9 @@ impl DockController {
         else {
             return (false, false);
         };
-        let over_apps = self.active_tab == DockTab::Apps || surface.hits_region("dock:app_list");
-        let over_hidden = !over_apps && surface.hits_region("dock:hidden_list");
+        let over_hidden = surface.hits_region("dock:hidden_list");
 
-        let moved = if over_apps {
-            self.sync_app_bounds(bounds.live_apps);
-            !self.config.collapsed && wheel.apply(&mut self.scroll.app, now)
-        } else if over_hidden {
+        let moved = if over_hidden {
             self.sync_hidden_bounds(bounds.hidden_terminals);
             !self.config.collapsed && wheel.apply(&mut self.scroll.hidden, now)
         } else {

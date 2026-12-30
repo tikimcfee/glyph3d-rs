@@ -9,17 +9,16 @@ use glyph_port::{default_control_socket, ControlCommand};
 use crate::parse_input::{parse_elements_subcommand, parse_input_subcommand};
 use crate::parse_ops::{
     parse_adapter_subcommand, parse_apps_subcommand, parse_config_subcommand,
-    parse_debug_subcommand, parse_dock_tab_subcommand, parse_frames_subcommand,
-    parse_guide_subcommand, parse_kill_subcommand, parse_palette_subcommand,
-    parse_plugin_subcommand, parse_registry_subcommand, parse_scene_subcommand,
-    parse_settings_subcommand, parse_shader_subcommand, parse_shot_subcommand,
-    parse_stop_group_subcommand, parse_tour_subcommand, parse_viewer_subcommand,
+    parse_debug_subcommand, parse_frames_subcommand, parse_guide_subcommand, parse_kill_subcommand,
+    parse_palette_subcommand, parse_plugin_subcommand, parse_registry_subcommand,
+    parse_scene_subcommand, parse_settings_subcommand, parse_shader_subcommand,
+    parse_shot_subcommand, parse_stop_group_subcommand, parse_tour_subcommand,
+    parse_viewer_subcommand,
 };
 use crate::parse_wm::{
     parse_attach_subcommand, parse_dispatch_subcommand, parse_rename_subcommand,
     parse_spawn_subcommand, parse_wm_subcommand, parse_zoom_subcommand,
 };
-use crate::stagectl_live;
 use crate::types::{CliOutcome, ParsedAction, PayloadKind};
 
 pub(crate) fn parse_u64_arg(flag: &str, raw: &str) -> Result<u64, String> {
@@ -247,9 +246,6 @@ fn is_subcommand_value_flag(arg: &str, subcommand: Option<&str>) -> bool {
     if subcommand == Some("attach") && arg == "--group" {
         return true;
     }
-    if subcommand == Some("live") && matches!(arg, "--hook" | "--file") {
-        return true;
-    }
     matches!(
         arg,
         "--output"
@@ -380,7 +376,6 @@ fn parse_subcommand(
         "attach" => parse_attach_subcommand(args, literal_from),
         "rename" => parse_rename_subcommand(args, literal_from),
         "palette" => parse_palette_subcommand(args, literal_from),
-        "dock-tab" => parse_dock_tab_subcommand(args),
         "guide" => parse_guide_subcommand(args),
         "viewer" => parse_viewer_subcommand(args, literal_from),
         "zoom" => parse_zoom_subcommand(args, literal_from),
@@ -401,7 +396,6 @@ fn parse_subcommand(
         "settings" => parse_settings_subcommand(args),
         "elements" => parse_elements_subcommand(args, literal_from),
         "input" => parse_input_subcommand(args, literal_from),
-        "live" => stagectl_live::parse_with_literal(args, literal_from).map(ParsedAction::Live),
         other => Err(format!("unknown command '{other}' (try --help)")),
     }
 }

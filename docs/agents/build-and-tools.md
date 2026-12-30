@@ -33,7 +33,7 @@ the Instanced field's, was retired with it on 2026-10-31).
   its one discrete-GPU advantage. The measurements and the case are in
   `out/GPU-DIRECTION-2026-10-09.md`; the GPU's next role (laying out only the
   visible lines from resident bytes) shipped as the visible field mode on
-  2026-10-10 and was deleted on 2026-10-26 (the makepad port has no compute).
+  2026-10-10 and was deleted on 2026-10-26 (draw-only hosts need no compute).
 - Colour is byte spans, never guessed: `ByteSpan` and `Paint::ByteSpans` carry
   byte-range colour from AST/LSP analyses (the `--highlight` sidecar, the
   seam's style runs). Every load
@@ -45,8 +45,8 @@ the Instanced field's, was retired with it on 2026-10-31).
   (composite) and `render.rs`; a frame is two halves (2026-10-26): `frame.rs`'s
   `GlyphScene::prepare_frame` computes it on the CPU into a `FrameData` with
   no wgpu type (`SceneLike::prepare_frame` for a host holding a boxed scene),
-  and `render.rs` uploads and draws that; a host with its own renderer (the
-  makepad port) draws the same `FrameData`. The glyph field itself — slot storage, upload, glyph
+  and `render.rs` uploads and draws that; any host with its own renderer draws
+  the same `FrameData`. The glyph field itself — slot storage, upload, glyph
   pipeline, WGSL — lives behind the `GlyphField` trait in `crates/` (one crate per
   render mode, chosen with `--field-mode`; the scene never touches slot bytes).
 
@@ -130,7 +130,7 @@ refuse `g3d-termd` binaries that name this machine, and refuse to go without the
 
 **The dependency graph is declared in `build.toml`** (artifact, input globs,
 build command, class) and executed by `glyph` (`glyph/src/`: `manifest.rs` the
-types, `gates.rs`, `golden.rs`, `relax.rs`, `products.rs`, `main.rs` the CLI). The baseline PNGs are class **golden**: verified,
+types, `gates.rs`, `golden.rs`, `products.rs`, `main.rs` the CLI). The baseline PNGs are class **golden**: verified,
 never built — the runner refuses. Red on any compiler warning, test failure or gate mismatch.
 
 ## The tool
@@ -141,8 +141,6 @@ cargo glyph test           run everything; nonzero if anything is wrong
 cargo glyph test --inner   after each change: every gate but the merge tier
 cargo glyph test rust      only what you changed: rust | render | corpus
 cargo glyph test --frozen  assert currency instead of building it
-cargo glyph test --relax   the inner tier under makepad's relax JIT, nothing
-                           built natively; never a landing run
 cargo glyph run --demo     build if stale, then launch the renderer; arguments
                            pass through, and none prints help (--launcher
                            opens its terminal launcher)
@@ -205,8 +203,8 @@ day.
   FAILED lines), and a diverging pixel-ab frame. A flake seen once can be
   read afterwards; one was lost before this existed.
 - **Every process a gate runs is bounded** (2026-11-01,
-  `glyph/src/bounded.rs`): each test binary, each golden render, each
-  `kind = "cmd"` gate's command (hyper-oracle, the corpus scripts) and each test target `test --relax` runs, by
+  `glyph/src/bounded.rs`): each test binary, each golden render, and each
+  `kind = "cmd"` gate's command (hyper-oracle, the corpus scripts), by
   `build.toml [settings] process_timeout_secs` (600). Past it the process
   is killed with every process under it, the gate goes red naming it
   (`FAIL  <binary> timed out after N s`, then each test it never finished
@@ -248,44 +246,11 @@ day.
 - **`test` builds; `--frozen` refuses to.** Building is the iterating intent.
   `--frozen` is the validating intent: if something is stale, that IS the
   finding, and a check that silently rebuilds could never report it.
-- **`test --relax` runs the tree under relax instead of building it**
-  (2026-11-01). **It expects a relax built in a makepad checkout**
-  (`cargo build --release -p relax-runner --bin relax`, then
-  `target/release/relax`), named by `GLYPH_RELAX`, else the makepad checkout
-  beside this repository's main checkout (`../makepad/target/release/relax`),
-  never `relax` on PATH (2026-12-04). Stock upstream relax does: this runs no overlay and sets no
-  variable, so no patch to makepad is needed for it. The inner tier only, since the
-  merge tier is rustc's, clippy's and rustdoc's diagnostics: cargo-test is
-  every test target under `relax test --release` (the cargo-test gate's
-  profile: upstream relax honours cargo's profiles, and without the flag
-  builds tests under `test`, so every `debug_assert!` ran live under relax
-  and compiled out natively; 2026-11-24), `--jobs` (default 4) at once,
-  judged by the same floor, and the renderer gates run `GLYPH_RENDERER` = the
-  renderer under `relax run`. Its verdict says "under relax — not a landing
-  run": land on the native `glyph test`. What it is for is fidelity and a
-  tree with no native build, NOT speed. Measured on the M2 under sibling load
-  (8-40), after a one-line edit in `native/src`: the native `--inner`
-  420 s (401 s of it the release build, 18 s the gates), `--relax` 836 s,
-  green, every metal-apple frame BYTE-EQUAL and every gate volume the
-  native one's. relax pays a process boot and baseline-JIT speed per
-  renderer launch, and pixel-ab launches many. The fast loop
-  under relax is one target or one test (`relax --allow-c test <pkg> --lib
-  -- <filter>` from the package's directory: 4.5-30 s after an edit), one
-  render (`relax --allow-c run glyph3d-native -- <args>`, 18 s warm).
-  relax runs a test in the directory it was started in, where cargo starts
-  each test binary in its package's: the runner starts `relax test` there
-  (`relax::package_dir`), or a test's relative path means something
-  else under relax (`tests/oblique_repeat.rs` drew an empty repo and failed
-  as if the JIT rendered nothing).
 - **Mutation testing is retired** (2026-11-24). `cargo glyph prove` applied
   each `[[mutation]]` declared in `build.toml` (115 at the end), required its
   gate to redden for the stated reason, restored byte-exact and reported
-  coverage; from 2026-10-26 it proved most of them in parallel under makepad's
-  relax JIT, through a source overlay (`RELAX_OVERLAY`) that only a patched
-  makepad carried. Retired on 2026-11-24 rather than keep a makepad
-  patch for it: the prover, the mutations, the gates' `relax = ` routes and
-  the overlay went together. The record is git history before that date and
-  `out/PROVE-ON-RELAX-2026-10-26.md`. What it taught still holds (§ Earning a
+  coverage; retired on 2026-11-24 (the record is git history before that date).
+  What it taught still holds (§ Earning a
   green): a check is a claim about a counterfactual, and the way to know it
   can fail is to break what it watches and watch it go red, now by hand.
   `GLYPH_RENDERER` (default: the built product) is still the renderer every

@@ -4,7 +4,6 @@ use glyph_wm::{CameraProjection, OutputId, WindowId, WmAction, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
 use crate::input::InputEvent;
-use crate::live::LiveCommand;
 
 /// ControlPort protocol version.
 pub const CONTROL_VERSION: u32 = 1;
@@ -357,10 +356,6 @@ pub enum ControlCommand {
         #[serde(default)]
         tab: Option<String>,
     },
-    /// Switch the active Stage dock sidebar tab (`"workspace"` or `"apps"`).
-    SetDockTab {
-        tab: String,
-    },
     /// Focus an already-open terminal window or attach a hidden terminal from a live group.
     AttachTerminal {
         #[serde(default)]
@@ -416,11 +411,6 @@ pub enum ControlCommand {
         op: ContentZoomOp,
         #[serde(default)]
         target: ContentZoomTarget,
-    },
-    /// A `live` command: guest modules of a Stage that runs as a Relax live session
-    /// ([`crate::live`]). A Stage built by rustc answers that it is not live.
-    Live {
-        command: LiveCommand,
     },
     /// Deliver one synthetic input event ([`crate::input`]) to `output_id` (the active output
     /// when absent) through the entry real window events take. Refused unless Stage was started
@@ -529,36 +519,6 @@ pub enum WmEvent {
         name: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
-    },
-    /// A resident program changed. `what` is `loaded`, `patched`, `reloaded`, `streamed`,
-    /// `refused`, `unloaded`, `kept`, `dropped`, `enabled`, `disabled`, `hook_muted`,
-    /// `hook_unmuted`, or `faulted`; `gen` is the generation now running.
-    LiveChanged {
-        name: String,
-        what: String,
-        gen: u64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
-    /// Relax's verdict on one saved edit of Stage's own source, on a Stage that runs as a live
-    /// session. `rung` is `patch`, `partial`, `unchanged`, `restart`, `refuse` or `unknown`;
-    /// `applied` says the running code is now the saved text; `reasons` carries the compiler's
-    /// lines when it is not. `interim` marks a record Relax wrote while a streamed text still
-    /// held items back: its refusal, with the reasons, follows.
-    LiveTreeEdit {
-        seq: u64,
-        at_ms: u64,
-        rung: String,
-        applied: bool,
-        files: Vec<String>,
-        items: Vec<String>,
-        reasons: Vec<String>,
-        fns: u64,
-        work_ms: f64,
-        total_ms: f64,
-        verified: bool,
-        #[serde(default)]
-        interim: bool,
     },
     TemplateUpdated {
         id: String,
@@ -720,11 +680,6 @@ pub const STAGECTL_VERBS: &[StagectlVerbSpec] = &[
         summary: "Inspect, reload, or reset dev UI plugins",
     },
     StagectlVerbSpec {
-        verb: "live",
-        syntax: "live <load NAME [FILE|-] [--keep] | stream NAME | unload NAME | enable NAME [--hook HOOK] | disable NAME [--hook HOOK] | eval <CODE|FILE|-> | send NAME TOPIC [PAYLOAD] | keep NAME | drop NAME | list | call NAME [PAYLOAD] | patch PATH [FILE|-] [--keep] | revert PATH>",
-        summary: "Resident Rust programs of a live Stage (load, toggle, eval, IPC) and source patches",
-    },
-    StagectlVerbSpec {
         verb: "template",
         syntax: "template <set <FILE|-> | remove <ID> | list>",
         summary: "Manage declarative Tier-3a HUD overlay cards",
@@ -738,11 +693,6 @@ pub const STAGECTL_VERBS: &[StagectlVerbSpec] = &[
         verb: "settings",
         syntax: "settings <open [TAB] | close>",
         summary: "Open or close Stage Settings (keybindings|colors|fonts|geometry|behavior)",
-    },
-    StagectlVerbSpec {
-        verb: "dock-tab",
-        syntax: "dock-tab <workspace|apps>",
-        summary: "Switch the active Stage dock sidebar tab",
     },
     StagectlVerbSpec {
         verb: "guide",
@@ -1152,54 +1102,6 @@ mod tests {
                 },
             },
             ControlRequest {
-                id: 42,
-                command: ControlCommand::Live {
-                    command: LiveCommand::Enable {
-                        name: "arc_stage".to_owned(),
-                        hook: Some("arrange".to_owned()),
-                    },
-                },
-            },
-            ControlRequest {
-                id: 43,
-                command: ControlCommand::Live {
-                    command: LiveCommand::Disable {
-                        name: "arc_stage".to_owned(),
-                        hook: None,
-                    },
-                },
-            },
-            ControlRequest {
-                id: 44,
-                command: ControlCommand::Live {
-                    command: LiveCommand::Eval {
-                        source: "live::reply(h, \"ok\");".to_owned(),
-                    },
-                },
-            },
-            ControlRequest {
-                id: 45,
-                command: ControlCommand::Live {
-                    command: LiveCommand::Send {
-                        name: "os_procman".to_owned(),
-                        topic: "ping".to_owned(),
-                        payload: "from stagectl".to_owned(),
-                    },
-                },
-            },
-            ControlRequest {
-                id: 46,
-                command: ControlCommand::SetDockTab {
-                    tab: "apps".to_owned(),
-                },
-            },
-            ControlRequest {
-                id: 47,
-                command: ControlCommand::SetDockTab {
-                    tab: "workspace".to_owned(),
-                },
-            },
-            ControlRequest {
                 id: 48,
                 command: ControlCommand::ZoomContent {
                     op: ContentZoomOp::In,
@@ -1241,7 +1143,7 @@ mod tests {
             ControlRequest {
                 id: 53,
                 command: ControlCommand::Input {
-                    event: InputEvent::click_id("dock:tab:apps"),
+                    event: InputEvent::click_id("dock:toggle_settings"),
                     output_id: None,
                 },
             },
@@ -1283,10 +1185,10 @@ mod tests {
         let cases = [
             (
                 ControlCommand::Input {
-                    event: InputEvent::click_id("dock:tab:apps"),
+                    event: InputEvent::click_id("dock:toggle_settings"),
                     output_id: None,
                 },
-                r#"{"id":1,"command":{"type":"input","event":{"kind":"click","id":"dock:tab:apps"}}}"#,
+                r#"{"id":1,"command":{"type":"input","event":{"kind":"click","id":"dock:toggle_settings"}}}"#,
             ),
             (
                 ControlCommand::Input {
@@ -1456,59 +1358,6 @@ mod tests {
                     active: true,
                     label: "slow".to_owned(),
                     severity: "warn".to_owned(),
-                },
-            ),
-            (
-                "live_changed",
-                WmEvent::LiveChanged {
-                    name: "clock".to_owned(),
-                    what: "patched".to_owned(),
-                    gen: 3,
-                    error: None,
-                },
-            ),
-            (
-                "live_changed",
-                WmEvent::LiveChanged {
-                    name: "clock".to_owned(),
-                    what: "refused".to_owned(),
-                    gen: 3,
-                    error: Some("memory/clock.rs:1:1: E0308".to_owned()),
-                },
-            ),
-            (
-                "live_changed",
-                WmEvent::LiveChanged {
-                    name: "arc_stage".to_owned(),
-                    what: "disabled".to_owned(),
-                    gen: 2,
-                    error: None,
-                },
-            ),
-            (
-                "live_changed",
-                WmEvent::LiveChanged {
-                    name: "arc_stage".to_owned(),
-                    what: "hook_muted".to_owned(),
-                    gen: 2,
-                    error: None,
-                },
-            ),
-            (
-                "live_tree_edit",
-                WmEvent::LiveTreeEdit {
-                    seq: 12,
-                    at_ms: 1_797_565_729_318,
-                    rung: "patch".to_owned(),
-                    applied: true,
-                    files: vec!["crates/glyph-ui/src/dock/sections.rs".to_owned()],
-                    items: vec!["glyph_ui::dock::sections::heading".to_owned()],
-                    reasons: Vec::new(),
-                    fns: 2,
-                    work_ms: 29.5,
-                    total_ms: 135.25,
-                    verified: true,
-                    interim: false,
                 },
             ),
         ];

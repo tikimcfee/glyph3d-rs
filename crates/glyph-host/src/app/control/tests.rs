@@ -1046,7 +1046,7 @@ fn empty_viewport_cue_shows_on_empty_grid_viewport_and_vanishes_when_populated()
         .wm
         .open_window(WindowSpec::new(SurfaceId(901), "term-1", "term"))
         .expect("open w1");
-    let built_pop = app.build_hud_for_output(out, None);
+    let built_pop = app.build_hud_for_output(out);
     assert!(
         !built_pop
             .iter()
@@ -1066,7 +1066,7 @@ fn empty_viewport_cue_shows_on_empty_grid_viewport_and_vanishes_when_populated()
     // Entry tick arms the fade at opacity 0.0 (ignoring any stale idle dt) and requests polling.
     assert!(app.step_animations(0.1));
     assert_eq!(app.outputs[&out].empty_cue_opacity, 0.0);
-    let built_entry = app.build_hud_for_output(out, None);
+    let built_entry = app.build_hud_for_output(out);
     let (_, _, entry_dl) = built_entry
         .first()
         .expect("empty viewport cue layer present during fade-in");
@@ -1094,7 +1094,7 @@ fn empty_viewport_cue_shows_on_empty_grid_viewport_and_vanishes_when_populated()
         "settled empty-viewport cue must not keep compositor polling"
     );
 
-    let built_empty = app.build_hud_for_output(out, None);
+    let built_empty = app.build_hud_for_output(out);
     let (cue_lid, cue_rect, cue_dl) = built_empty
         .first()
         .expect("empty viewport cue pushed at lowest HUD z-order");
@@ -1134,7 +1134,7 @@ fn empty_viewport_cue_shows_on_empty_grid_viewport_and_vanishes_when_populated()
     app.wm.dispatch(WmAction::ToggleOverview);
     let _ = app.step_animations(0.016);
     assert_eq!(app.outputs[&out].empty_cue_opacity, 0.0);
-    let built_ov = app.build_hud_for_output(out, None);
+    let built_ov = app.build_hud_for_output(out);
     assert!(!built_ov
         .iter()
         .any(|(lid, _, _)| *lid == app.empty_viewport_layer));
@@ -1157,7 +1157,7 @@ fn empty_viewport_cue_shows_on_empty_grid_viewport_and_vanishes_when_populated()
         .expect("open w2");
     let _ = app.step_animations(0.016);
     assert_eq!(app.outputs[&out].empty_cue_opacity, 0.0);
-    let built_after = app.build_hud_for_output(out, None);
+    let built_after = app.build_hud_for_output(out);
     assert!(!built_after
         .iter()
         .any(|(lid, _, _)| *lid == app.empty_viewport_layer));
@@ -1359,7 +1359,7 @@ fn spawn_modal_control_fleet_gating_group_plus_and_waiting_pane_dedup() {
 
     // 1. With fleet disabled (`FleetBridge::disabled`), sidebar & empty viewport gate `+Agent` off.
     let _ = app.step_animations(0.016);
-    let hud_off = app.build_hud_for_output(out, None);
+    let hud_off = app.build_hud_for_output(out);
     let cue_off = hud_off
         .iter()
         .find(|(lid, _, _)| *lid == app.empty_viewport_layer)
@@ -1419,7 +1419,7 @@ fn spawn_modal_control_fleet_gating_group_plus_and_waiting_pane_dedup() {
     app.fleet
         .set_roster_for_test(RosterSnapshot::from_roster_views(views));
 
-    let hud_on = app.build_hud_for_output(out, None);
+    let hud_on = app.build_hud_for_output(out);
     let cue_on = hud_on
         .iter()
         .find(|(lid, _, _)| *lid == app.empty_viewport_layer)
@@ -1589,7 +1589,6 @@ fn spawn_modal_control_fleet_gating_group_plus_and_waiting_pane_dedup() {
         term_id: format!("agent-{name}"),
         name: name.to_owned(),
         host_label: "workstation".to_owned(),
-        is_live_guest: false,
     };
 
     // 4a. Ok(idle) -> clears pending, attaches terminal, updates wait text to "attaching".

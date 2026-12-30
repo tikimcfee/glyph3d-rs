@@ -799,7 +799,7 @@ mod unix_runner {
 }
 
 #[cfg(unix)]
-pub(crate) use unix_runner::{open_event_stream, run_tour};
+pub(crate) use unix_runner::run_tour;
 
 #[cfg(not(unix))]
 pub(crate) fn run_tour<W1: Write, W2: Write>(

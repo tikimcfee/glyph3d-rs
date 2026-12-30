@@ -21,13 +21,12 @@ use crate::providers::HostProvider;
 #[cfg(test)]
 pub(super) use self::effects::coalesce_and_order_wm_effects;
 
-/// Outcome of the pre-provider tick prelude (fleet sync, clipboard, live-tree edits, watchers).
+/// Outcome of the pre-provider tick prelude (fleet sync, clipboard, watchers).
 #[derive(Clone, Copy)]
 struct TickPreludeOutcome {
     fleet_dirty: bool,
     clipboard_reads_dirty: bool,
     watchers_dirty: bool,
-    should_exit: bool,
 }
 
 /// Outcome of pumping all surface providers and syncing terminals during a frame tick.
@@ -51,7 +50,6 @@ struct TickDirtyFlags {
     providers_damaged: bool,
     repo_loads_dirty: bool,
     terminals_dirty: bool,
-    live_phase_dirty: bool,
     offscreen_rendered: bool,
     kill_expired: bool,
     autosave_ran: bool,
@@ -65,7 +63,6 @@ impl TickDirtyFlags {
             || self.fleet_dirty
             || self.watchers_dirty
             || self.terminals_dirty
-            || self.live_phase_dirty
             || self.kill_expired
     }
 
@@ -170,7 +167,6 @@ impl StageApp {
 
         let providers_t0 = Instant::now();
         let pump = self.pump_tick_providers(dt, override_gpu, event_loop);
-        let live_phase_dirty = self.run_tick_live_hooks(dt);
 
         // A glyph atlas that ran out of room is rebuilt at the start of a frame once due and
         // allowed; while waiting on cooldowns, `atlas_rebuild_deadline` sleeps cleanly via
@@ -210,7 +206,6 @@ impl StageApp {
             providers_damaged: pump.providers_damaged,
             repo_loads_dirty: pump.repo_loads_dirty,
             terminals_dirty: pump.terminals_dirty,
-            live_phase_dirty,
             offscreen_rendered,
             kill_expired,
             autosave_ran,
@@ -235,15 +230,12 @@ impl StageApp {
             self.metrics.record_wake(now);
         }
 
-        let will_animate = any_output_animating
-            || atlas_pending
-            || kill_window_animating
-            || self.live_wants_tick();
+        let will_animate = any_output_animating || atlas_pending || kill_window_animating;
         self.prev_control_flow_poll = will_animate;
 
         let wait_deadline = self.compute_tick_wait_deadline(now, atlas_pending);
         let flow = decide_control_flow(now, self.gpu_retirer.in_flight_count(), wait_deadline);
-        (flow, prelude.should_exit)
+        (flow, false)
     }
 
     fn run_tick_prelude(
@@ -282,47 +274,11 @@ impl StageApp {
                 .send(glyph_wayland::WaylandCommand::SetSelection { text });
         }
         let clipboard_reads_dirty = self.drain_clipboard_reads();
-        let live_tree = crate::live::tree::tick();
-        for verdict in &live_tree.verdicts {
-            log::info!(
-                "glyph-host: live edit {} ({} fn(s), {:.0} ms): {}",
-                verdict.rung.as_str(),
-                verdict.fns,
-                verdict.work_ms,
-                verdict
-                    .reasons
-                    .first()
-                    .map_or_else(|| verdict.items.join(", "), Clone::clone)
-            );
-            if let Some(srv) = self.control_server.as_ref() {
-                srv.broadcast_event(&glyph_port::WmEvent::LiveTreeEdit {
-                    seq: verdict.seq,
-                    at_ms: verdict.at_ms,
-                    rung: verdict.rung.as_str().to_owned(),
-                    applied: verdict.applied,
-                    files: verdict.files.clone(),
-                    items: verdict.items.clone(),
-                    reasons: verdict.reasons.clone(),
-                    fns: verdict.fns,
-                    work_ms: verdict.work_ms,
-                    total_ms: verdict.total_ms,
-                    verified: verdict.verified,
-                    interim: verdict.interim,
-                });
-            }
-        }
-        if live_tree.redraw {
-            self.screens.mark_redraw_all();
-        }
-        let should_exit = live_tree.restart_due;
-        // Guests whose frame calls faulted since the last tick: tell event subscribers.
-        let live_faulted = self.flush_live_fault_events();
-        let watchers_dirty = self.drain_watchers() | live_tree.redraw | live_faulted;
+        let watchers_dirty = self.drain_watchers();
         TickPreludeOutcome {
             fleet_dirty,
             clipboard_reads_dirty,
             watchers_dirty,
-            should_exit,
         }
     }
 
@@ -371,31 +327,6 @@ impl StageApp {
         }
     }
 
-    /// Phase 1 & 2: Resident-program `on_tick` + deferred render-phase effects -> immediate
-    /// bounded micro-drain reconcile (cap = 3 passes).
-    fn run_tick_live_hooks(&mut self, dt: f32) -> bool {
-        let mut live_phase_dirty = false;
-        if cfg!(relax) {
-            let mut phase2_batch = std::mem::take(&mut self.deferred_live_effects);
-            if self.live.has_active_hook(glyph_live_api::HookKind::Tick) {
-                let frame_interval = self.screens.min_frame_interval();
-                let tick_dt = dt.min(frame_interval.as_secs_f32());
-                let tick_snap = self.build_live_snapshot(None, tick_dt);
-                let (tick_fx, wants_tick) = self.live.run_ticks(tick_snap);
-                self.live_tick_wants_tick = wants_tick;
-                phase2_batch.extend(tick_fx);
-                live_phase_dirty |= self.flush_live_fault_events();
-            } else {
-                self.live_tick_wants_tick = false;
-            }
-            if !phase2_batch.is_empty() {
-                let summary = self.reconcile_live_effects(phase2_batch);
-                live_phase_dirty |= summary.need_redraw;
-            }
-        }
-        live_phase_dirty
-    }
-
     /// Animation target sync & per-output `OutputSync` scheduling.
     ///
     /// When `anim.enabled == true`, animated visual poses are stepped at render time right
@@ -436,17 +367,13 @@ impl StageApp {
                     out.last_anim_step = None;
                 }
             }
-            // Even with `anim.enabled == false`, provider animations, kill-arm rings, live guests,
-            // or a due atlas rebuild still schedule through `OutputSync`.
+            // Even with `anim.enabled == false`, provider animations, kill-arm rings, or a due
+            // atlas rebuild still schedule through `OutputSync`.
             for &out_id in &tracked_ids {
                 if !self.screens.is_output_renderable(out_id) {
                     continue;
                 }
-                if self.output_has_animating_provider(out_id)
-                    || kill_arm_active
-                    || self.live_wants_tick()
-                    || atlas_pending
-                {
+                if self.output_has_animating_provider(out_id) || kill_arm_active || atlas_pending {
                     self.screens.mark_animating_at(out_id, now);
                     any_output_animating = true;
                 }

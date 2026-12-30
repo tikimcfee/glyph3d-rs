@@ -230,7 +230,7 @@ impl Default for AbiSchemaHasher {
 }
 
 /// 256-bit location-independent export token derived solely from a qualified export path
-/// (`"glyph_live_api::on_event"`).
+/// (e.g. `"glyph_plugin_abi::ui_chrome::title_bar"`).
 ///
 /// Contains no code pointers, symbol indices, or link order: across hot-reload generations,
 /// a preserved export keeps the exact same [`FnToken`], while renamed or removed exports
@@ -327,9 +327,9 @@ mod tests {
 
     #[test]
     fn fn_token_is_stable_and_distinct() {
-        const T1: FnToken = FnToken::of("glyph_live_api::on_event");
-        const T2: FnToken = FnToken::of("glyph_live_api::on_event");
-        const T3: FnToken = FnToken::of("glyph_live_api::on_tick");
+        const T1: FnToken = FnToken::of("glyph_plugin_abi::ui_chrome::title_bar");
+        const T2: FnToken = FnToken::of("glyph_plugin_abi::ui_chrome::title_bar");
+        const T3: FnToken = FnToken::of("glyph_plugin_abi::ui_chrome::minimap");
         assert_eq!(T1, T2);
         assert_ne!(T1, T3);
         assert_eq!(T1.to_hex().len(), 64);

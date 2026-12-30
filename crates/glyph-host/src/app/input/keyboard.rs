@@ -362,19 +362,6 @@ impl StageApp {
                 }
             }
             KeyRoute::Focused => {
-                if self.world_field.is_keyboard_focused() {
-                    if code == Some(KeyCode::Escape) && pressed {
-                        self.world_field.set_focused(false);
-                        self.screens.mark_redraw_all();
-                        return;
-                    }
-                    if let Some(c) = code {
-                        if self.world_field.handle_key(c, pressed) {
-                            self.screens.mark_redraw(output_id);
-                            return;
-                        }
-                    }
-                }
                 // Remember which window got each press so its repeats never follow focus.
                 match (code, pressed, event.repeat) {
                     (Some(c), true, false) => match self.wm.seat.keyboard_focus {

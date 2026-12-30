@@ -6,10 +6,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use glyph_compose::SceneDump;
-use glyph_ui::{DockListScrollBounds, DockSide, DockTab, UiDrawList};
-use glyph_wm::{
-    CameraProjection, LayerSurfaceId, OutputId, Rect2D, WindowId, WmAction, WorkspaceId,
-};
+use glyph_ui::{DockListScrollBounds, DockSide, UiDrawList};
+use glyph_wm::{CameraProjection, OutputId, Rect2D, WindowId, WmAction, WorkspaceId};
 use winit::window::CursorIcon;
 
 use super::hud::OutputHudIds;
@@ -29,12 +27,10 @@ pub(super) struct DockCacheKey {
     pub(super) group_sort: DockGroupSort,
     pub(super) row_style: glyph_ui::DockRowStyle,
     pub(super) hovered: Option<String>,
-    pub(super) active_tab: DockTab,
     pub(super) moving: bool,
     pub(super) resizing: bool,
     pub(super) surface_scroll_bits: u32,
     pub(super) hidden_scroll_bits: u32,
-    pub(super) app_scroll_bits: u32,
     pub(super) settings_open: bool,
     pub(super) overview: bool,
     pub(super) fit_all_overview: bool,
@@ -77,19 +73,10 @@ pub(super) struct CachedMinimapDraw {
     pub(super) draw_list: Arc<UiDrawList>,
 }
 
-/// One rendered live guest HUD card cached on an output for pointer hit-testing.
-#[derive(Clone, Debug)]
-pub(super) struct RenderedLiveHudCard {
-    pub(super) name: String,
-    pub(super) layer_id: LayerSurfaceId,
-    pub(super) rect: Rect2D,
-    pub(super) draw_list: Arc<UiDrawList>,
-}
-
 /// One output's HUD, hit-testing, pacing and camera state.
 pub(super) struct OutputState {
     pub(super) hud: OutputHudIds,
-    /// Per-output dock sidebar controller (config, active tab, smooth scroll, folds, drag).
+    /// Per-output dock sidebar controller (config, smooth scroll, folds, drag).
     pub(super) dock: DockController,
     /// Explicit flag recording whether this output has its own secondary dock override (set only
     /// when a secondary output commits a dock change or restores a saved `dock: Some(...)`
@@ -124,8 +111,6 @@ pub(super) struct OutputState {
     pub(super) empty_cue_workspace: Option<WorkspaceId>,
     /// Template cards drawn last frame.
     pub(super) template_cards: Vec<RenderedTemplate>,
-    /// Live guest HUD cards drawn last frame.
-    pub(super) live_hud_cards: Vec<RenderedLiveHudCard>,
     /// The next frame here was caused by a probe, so it must not schedule another.
     pub(super) probe_redraw_pending: bool,
     pub(super) scene_dump: Option<SceneDump>,
@@ -140,7 +125,7 @@ pub(super) struct OutputState {
     pub(super) custom_cursor_hash: Option<(String, u64)>,
     /// True when the OS cursor is hidden over a remote desktop pane whose remote cursor is hidden.
     pub(super) cursor_hidden: bool,
-    /// Pixel scroll bounds for all three scrollable lists inside the dock sidebar.
+    /// Pixel scroll bounds for both scrollable lists inside the dock sidebar.
     pub(super) dock_scroll_bounds: DockListScrollBounds,
     /// The user turned or zoomed the 3D camera here (`Alt+drag` / `Alt+scroll`), so animation
     /// keeps that angle until `Mod+0` or leaving 3D.
@@ -173,7 +158,6 @@ impl OutputState {
             empty_cue_opacity: 0.0,
             empty_cue_workspace: None,
             template_cards: Vec::new(),
-            live_hud_cards: Vec::new(),
             probe_redraw_pending: false,
             scene_dump: None,
             last_frame_at: None,
@@ -323,7 +307,6 @@ mod tests {
                 rect: Rect2D::new(0.0, 0.0, 10.0, 10.0),
                 draw_list: draws,
             }],
-            live_hud_cards: Vec::new(),
             probe_redraw_pending: true,
             scene_dump: None,
             last_frame_at: Some(Instant::now()),
@@ -340,10 +323,6 @@ mod tests {
                 hidden_terminals: glyph_ui::DockViewportBounds {
                     content_height: 300.0,
                     viewport_height: 100.0,
-                },
-                live_apps: glyph_ui::DockViewportBounds {
-                    content_height: 500.0,
-                    viewport_height: 300.0,
                 },
             },
             user_orbited_3d: true,
@@ -387,7 +366,6 @@ mod tests {
                 && fresh.frame_layers.is_empty()
                 && fresh.frame_title_bars.is_empty()
                 && fresh.template_cards.is_empty()
-                && fresh.live_hud_cards.is_empty()
         );
         assert!(
             fresh.perf_hud.is_none() && fresh.cursor.is_none() && fresh.last_frame_at.is_none()

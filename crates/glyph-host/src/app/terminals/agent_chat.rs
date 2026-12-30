@@ -1021,7 +1021,7 @@ mod tests {
         app.sync_and_snap_camera(out);
 
         let click_tb_hit = |app: &mut StageApp, win_id: WindowId, hit_id: &str| {
-            let (prepared, _, built_huds) = app.run_presentation_forward_pass(out);
+            let (prepared, built_huds) = app.run_presentation_forward_pass(out);
             app.store_frame_tables(out, &prepared, &built_huds);
             let tb = app.window_titlebars[&win_id].clone();
             let hb = tb

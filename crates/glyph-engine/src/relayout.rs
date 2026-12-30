@@ -2,8 +2,8 @@
 //! mode, layout strategy, repo layout mode, z dial, cluster mode, the agent
 //! session and its deck options) applied to the `SceneChoice` the scene was
 //! built from, and the scene built again from it. Moved out of the windowed
-//! app on 2026-10-26 so any host (the egui app today, the makepad widget
-//! next) rebuilds the same way: the host owns the choice and the options,
+//! app on 2026-10-26 so any host (the windowed app, Stage, etc.)
+//! rebuilds the same way: the host owns the choice and the options,
 //! calls [`rebuild_for_relayout`] and swaps in what it returns.
 
 use std::time::Instant;

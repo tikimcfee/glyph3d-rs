@@ -1,13 +1,12 @@
 //! Per-output HUD layer assembly, empty-viewport cue, cached dock/minimap draw lists, and
-//! top-of-stack overlay composition (`PerfHud`, live templates, resident HUD cards, Settings,
+//! top-of-stack overlay composition (`PerfHud`, live templates, Settings,
 //! Guide, File Viewer, Fleet Spawn Modal, Command Palette, and context menu).
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
 
-use glyph_live_api::HostSnapshot;
-use glyph_ui::{DockTab, UiDrawList};
+use glyph_ui::UiDrawList;
 use glyph_wm::{LayerSurfaceId, OutputId, PlacedLayer, SurfaceId, WindowId};
 
 use crate::app::output::{CachedDockDraw, CachedMinimapDraw, MinimapCacheKey};
@@ -63,7 +62,6 @@ impl StageApp {
     pub(in crate::app) fn build_hud_for_output(
         &mut self,
         output_id: OutputId,
-        frame_snapshot: Option<Arc<HostSnapshot>>,
     ) -> Vec<(LayerSurfaceId, Rect2D, Arc<UiDrawList>)> {
         let (working_area, placed_buf, logical_size, active_empty_cue) = {
             let Some(out) = self.wm.outputs.get(&output_id) else {
@@ -73,7 +71,6 @@ impl StageApp {
             let placed_buf = PlacedLayerBuf::from_slice(placed_slice);
             let logical_size = out.logical_size;
             let active_empty_cue = (!self.camera_shows_neighbor_workspaces(output_id)
-                && !self.world_field.is_active()
                 && working_area.width >= 120.0
                 && working_area.height >= 96.0
                 && self
@@ -133,16 +130,10 @@ impl StageApp {
             }
         }
         let dock_cfg = self.dock_config_for(output_id).clone();
-        let dock_active_tab = self
-            .dock_for(output_id)
-            .map_or(DockTab::Workspace, crate::dock::DockController::active_tab);
         let dock_animating_before = self
             .dock_for(output_id)
             .is_some_and(crate::dock::DockController::is_animating);
-        let dock_cache_allowed = !self.kill_arm.is_active(now)
-            && !dock_animating_before
-            && dock_active_tab != DockTab::Apps
-            && self.live.loaded_count() == 0;
+        let dock_cache_allowed = !self.kill_arm.is_active(now) && !dock_animating_before;
 
         for placed in placed_layers {
             if !matches!(placed.layer, LayerZ::Top | LayerZ::Overlay) {
@@ -201,10 +192,8 @@ impl StageApp {
                             (dl, glyph_ui::DockListScrollBounds::default())
                         }
                         crate::dock::DockDrawerFrame::Sidebar { rect, .. } => {
-                            if dock_active_tab == DockTab::Workspace {
-                                if let Some(dock) = self.dock_for_mut(output_id) {
-                                    dock.reconcile_list_animations(&mut dock_model, anim_enabled);
-                                }
+                            if let Some(dock) = self.dock_for_mut(output_id) {
+                                dock.reconcile_list_animations(&mut dock_model, anim_enabled);
                             }
                             let (dl, bounds) = build_dock_sidebar_with_bounds(
                                 &dock_model,
@@ -230,7 +219,6 @@ impl StageApp {
                                     out_state.dock.surface_scroll_px().to_bits();
                                 key.hidden_scroll_bits =
                                     out_state.dock.hidden_scroll_px().to_bits();
-                                key.app_scroll_bits = out_state.dock.app_scroll_px().to_bits();
                                 CachedDockDraw {
                                     key,
                                     draw_list: Arc::clone(&dl),
@@ -277,7 +265,7 @@ impl StageApp {
             built.push((placed.id, layer_rect, dl));
         }
 
-        self.push_overlays(output_id, logical_size, frame_snapshot, &mut built);
+        self.push_overlays(output_id, logical_size, &mut built);
         built
     }
 
@@ -345,7 +333,6 @@ impl StageApp {
         &mut self,
         output_id: OutputId,
         logical_size: (f32, f32),
-        frame_snapshot: Option<Arc<HostSnapshot>>,
         built: &mut Vec<(LayerSurfaceId, Rect2D, Arc<UiDrawList>)>,
     ) {
         let active_output = self.active_overlay_output();
@@ -381,18 +368,6 @@ impl StageApp {
         );
         if let Some(out) = self.outputs.get_mut(&output_id) {
             out.template_cards = cards;
-        }
-
-        // Sandboxed Relax live resident HUD cards (`glyph-live-api`, Phase 3c).
-        let live_cards =
-            self.render_live_hud_cards(active_output == Some(output_id), frame_snapshot);
-        built.extend(
-            live_cards
-                .iter()
-                .map(|c| (c.layer_id, c.rect, Arc::clone(&c.draw_list))),
-        );
-        if let Some(out) = self.outputs.get_mut(&output_id) {
-            out.live_hud_cards = live_cards;
         }
 
         // Native floating two-pane Stage Settings window (`Mod+,`).

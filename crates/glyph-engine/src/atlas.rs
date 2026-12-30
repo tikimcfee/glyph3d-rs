@@ -6,7 +6,7 @@
 //! - Standalone / `--no-default-features` / test callers (owns an [`EngineAtlas`],
 //!   which [`crate::glyph_scene::GlyphRenderer::new`] lazily promotes into a shared
 //!   `Arc<Mutex<glyph_text::SharedGlyphAtlas>>`), and
-//! - Shared GPU hosts (`StageApp`, `WorldFieldHost`, `Scene3DProvider`, and
+//! - Shared GPU hosts (`StageApp`, `Scene3DProvider`, and
 //!   `glyph3d-native`'s windowed `relayout` / `poll_live` loop), which keep ONE
 //!   `Arc<Mutex<glyph_text::SharedGlyphAtlas>>` and lay scenes directly into its
 //!   `FontAtlas` via [`repo_family_id`].

@@ -150,10 +150,6 @@ pub fn validate_restored_window_position(
     None
 }
 
-fn is_default_dock_tab(tab: &glyph_ui::DockTab) -> bool {
-    *tab == glyph_ui::DockTab::Workspace
-}
-
 /// Per-output persisted OS window geometry and dock UI state stored in [`StageStateFile::outputs`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SavedOutputState {
@@ -163,8 +159,6 @@ pub struct SavedOutputState {
     pub outer_position: Option<(i32, i32)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dock: Option<crate::dock::DockConfig>,
-    #[serde(default, skip_serializing_if = "is_default_dock_tab")]
-    pub dock_tab: glyph_ui::DockTab,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dock_folds: BTreeMap<String, bool>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]

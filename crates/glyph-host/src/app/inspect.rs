@@ -37,7 +37,6 @@ impl StageApp {
             "isolated": self.opts.isolated,
             "input_injection": self.opts.allow_input_injection,
             "config_path": self.config_path.as_ref().map(|p| p.display().to_string()),
-            "live_dir": self.live_store.as_ref().map(|s| s.dir().display().to_string()),
             "providers": ProviderCounts::count(self.providers.values()),
         })
     }
@@ -117,10 +116,6 @@ impl StageApp {
             log_path: self.diagnostics.log_path().map(str::to_owned),
             isolated: self.opts.isolated,
             config_path: self.config_path.as_ref().map(|p| p.display().to_string()),
-            live_dir: self
-                .live_store
-                .as_ref()
-                .map(|s| s.dir().display().to_string()),
             last_error: self.diagnostics.last_error().map(str::to_owned),
             recent_events: self.diagnostics.recent_events(),
         };
@@ -252,13 +247,7 @@ impl StageApp {
                     "texts": hr.draw_list.texts.len(),
                     "hit_boxes": hit_boxes,
                 });
-                if kind == "dock" {
-                    let active_tab = self.dock_for(out.id).map_or(
-                        glyph_ui::DockTab::Workspace,
-                        crate::dock::DockController::active_tab,
-                    );
-                    entry["active_tab"] = serde_json::json!(active_tab.as_str());
-                } else if kind == "palette" {
+                if kind == "palette" {
                     let model = self.palette.model();
                     entry["scroll_px"] = serde_json::json!(self.palette.scroll_px());
                     entry["query"] = serde_json::json!(model.query);

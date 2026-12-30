@@ -1,7 +1,6 @@
 //! Per-output provider state reconciliation, remote stream/scene draining, metadata damage
 //! routing, pending latency clearing, and provider polling.
 
-use glyph_ui::DockTab;
 use glyph_wm::{OutputId, SurfaceId, WindowId, WmAction};
 use winit::event_loop::ActiveEventLoop;
 
@@ -437,18 +436,11 @@ impl StageApp {
             .any(|sib| sib != win_id && self.wm.window_shown(sib));
         let tab_title_shown = (title_changed || urgent_changed) && (win_shown || sibling_shown);
         let is_focused = self.wm.seat.keyboard_focus == Some(win_id);
-        let has_live_render = self.has_live_render_work();
-        let active_overlay_out = self.active_overlay_output();
-
         let all_outputs: Vec<OutputId> = self.wm.outputs.keys().copied().collect();
         let mut marked_any = false;
         for out_id in all_outputs {
             let is_owner = owner_out == Some(out_id);
             let expanded_dock = self.output_has_expanded_dock(out_id);
-            let workspace_tab = self
-                .dock_for(out_id)
-                .map_or(DockTab::Workspace, crate::dock::DockController::active_tab)
-                == DockTab::Workspace;
             let term_dock = self.terminal_dock_meta_visibility(out_id, surface);
 
             let shown_on_owner = is_owner
@@ -457,21 +449,13 @@ impl StageApp {
                 is_owner && urgent_changed && self.output_has_visible_minimap(out_id);
             let shown_in_dock_footer = expanded_dock && title_changed && is_focused;
             let shown_in_dock_workspace = expanded_dock
-                && workspace_tab
                 && ((is_owner && urgent_changed)
                     || (is_owner && !term_dock.is_terminal && (title_changed || urgent_changed))
                     || (term_dock.is_terminal
                         && ((title_changed && term_dock.group_row_uses_win_title)
                             || (urgent_changed && term_dock.group_row_shows_urgent))));
-            let shown_in_live_hud = has_live_render
-                && (title_changed || urgent_changed)
-                && (is_owner || active_overlay_out == Some(out_id));
 
-            if shown_on_owner
-                || shown_in_minimap
-                || shown_in_dock_footer
-                || shown_in_dock_workspace
-                || shown_in_live_hud
+            if shown_on_owner || shown_in_minimap || shown_in_dock_footer || shown_in_dock_workspace
             {
                 self.screens.mark_redraw(out_id);
                 marked_any |= self.screens.needs_redraw(out_id);

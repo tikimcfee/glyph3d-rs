@@ -354,8 +354,8 @@ mod tests {
                 r#"{"kind":"pointer_move","x":10.0,"y":20.5}"#,
             ),
             (
-                InputEvent::move_to_id("dock:tab:apps"),
-                r#"{"kind":"pointer_move","id":"dock:tab:apps"}"#,
+                InputEvent::move_to_id("dock:toggle_settings"),
+                r#"{"kind":"pointer_move","id":"dock:toggle_settings"}"#,
             ),
             (
                 InputEvent::PointerDown {
@@ -507,7 +507,7 @@ mod tests {
     fn a_field_an_event_does_not_have_is_refused() {
         for raw in [
             // A misspelt `id` would otherwise click where the pointer is.
-            r#"{"kind":"click","idd":"dock:tab:apps"}"#,
+            r#"{"kind":"click","idd":"dock:toggle_settings"}"#,
             r#"{"kind":"pointer_move","x":1.0,"y":2.0,"z":3.0}"#,
             r#"{"kind":"pointer_down","buton":"right"}"#,
             r#"{"kind":"scroll","dx":0.0,"dy":1.0,"lines":true}"#,

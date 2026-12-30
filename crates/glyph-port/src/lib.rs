@@ -10,7 +10,6 @@ pub mod control;
 pub mod frame_ring;
 pub mod gpu_handle;
 pub mod input;
-pub mod live;
 pub mod remote;
 pub mod surface;
 
@@ -31,11 +30,6 @@ pub use gpu_handle::{
 pub use input::{
     InputAt, InputButton, InputEvent, KeyAction, ScrollUnit, INPUT_INJECTION_FLAG, INPUT_MOD_ALT,
     INPUT_MOD_CTRL, INPUT_MOD_SHIFT, INPUT_MOD_SUPER, MAX_INPUT_CLICK_COUNT, MAX_INPUT_TEXT_BYTES,
-};
-pub use live::{
-    validate_live_hook, validate_live_name, validate_live_path, validate_live_topic, LiveCommand,
-    MAX_LIVE_CALL_BYTES, MAX_LIVE_NAME_BYTES, MAX_LIVE_PATH_BYTES, MAX_LIVE_SOURCE_BYTES,
-    MAX_LIVE_TOPIC_BYTES, VALID_LIVE_HOOKS,
 };
 pub use remote::{
     full_frame_covers_surface, DirtyRect, DirtyRectAccumulator, FrameEncoding, PaceBucket,

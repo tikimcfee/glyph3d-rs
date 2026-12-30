@@ -7,7 +7,7 @@ use glyph_port::{
     ControlCommand, ControlRequest, ControlResponse, InputButton, InputEvent, KeyAction, Modifiers,
     ScrollUnit, INPUT_INJECTION_FLAG, INPUT_MOD_CTRL, INPUT_MOD_SHIFT,
 };
-use glyph_ui::{DockTab, SpawnMode};
+use glyph_ui::{DockSide, SpawnMode};
 use glyph_wm::{OutputId, SplitPlacement};
 use winit::event::ElementState;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
@@ -143,7 +143,7 @@ fn every_input_is_refused_until_stage_is_started_with_the_flag() {
         InputEvent::text("x"),
         InputEvent::move_to(10.0, 10.0),
         InputEvent::click_at(10.0, 10.0),
-        InputEvent::click_id("dock:tab:apps"),
+        InputEvent::click_id("dock:toggle_settings"),
         InputEvent::PointerDown {
             x: None,
             y: None,
@@ -172,15 +172,15 @@ fn every_input_is_refused_until_stage_is_started_with_the_flag() {
         let err = resp.error.expect("a reason");
         assert!(err.contains(INPUT_INJECTION_FLAG), "{kind}: {err}");
     }
-    // Nothing arrived: no palette, no tab change, no pointer.
+    // Nothing arrived: no palette, no settings open, no pointer.
     assert!(!app.palette_open_on(out));
-    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Workspace);
+    assert!(!app.settings_open_on(out));
     assert_eq!(app.pointer_position(out), None);
     assert_eq!(app.modifiers.modifiers(), Modifiers::default());
     // Reading the element table moves nothing, so it needs no opt-in.
     assert!(elements(&mut app)
         .iter()
-        .any(|e| e["id"] == "dock:tab:apps"));
+        .any(|e| e["id"] == "dock:toggle_settings"));
     let ports = app.list_ports();
     assert_eq!(ports["input_injection"], false);
 
@@ -318,9 +318,9 @@ fn a_chord_stage_cannot_type_is_refused_before_anything_is_delivered() {
 #[test]
 fn clicks_by_element_id_reach_the_dock_through_the_pointer_route() {
     let (_dir, mut app, out) = injecting_app("inject-dock");
-    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Workspace);
+    assert_eq!(app.dock_config_for(out).side, DockSide::Left);
 
-    let reply = input(&mut app, InputEvent::click_id("dock:tab:apps")).unwrap();
+    let reply = input(&mut app, InputEvent::click_id("dock:flip_side")).unwrap();
     assert_eq!(reply["kind"], "click");
     assert_eq!(
         delivered(&reply),
@@ -329,22 +329,22 @@ fn clicks_by_element_id_reach_the_dock_through_the_pointer_route() {
     // The reply says what was hit: the layer, the id, where, and what it reads.
     let hit = &reply["hit"];
     assert_eq!(hit["layer"], "dock");
-    assert_eq!(hit["id"], "dock:tab:apps");
+    assert_eq!(hit["id"], "dock:flip_side");
     assert_eq!(hit["layer_id"], app.outputs[&out].hud.dock.0);
-    let label = hit["label"].as_str().expect("the tab has a label");
-    assert!(label.to_lowercase().contains("apps"), "label {label:?}");
+    let label = hit["label"].as_str().expect("the flip button has a label");
+    assert_eq!(label, "->", "label {label:?}");
     let (x, y) = at_of(&reply);
     assert!(contains(rect_of(hit), x, y), "{x},{y} in {hit}");
     assert_eq!(app.pointer_position(out), Some(Vec2::new(x, y)));
     // And the click did what a click there does.
-    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Apps);
+    assert_eq!(app.dock_config_for(out).side, DockSide::Right);
     assert!(
         !app.dock_for(out).unwrap().is_pointer_active(),
         "the release ended the press"
     );
 
-    input(&mut app, InputEvent::click_id("dock:tab:workspace")).unwrap();
-    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Workspace);
+    input(&mut app, InputEvent::click_id("dock:flip_side")).unwrap();
+    assert_eq!(app.dock_config_for(out).side, DockSide::Left);
 }
 
 #[test]
@@ -394,12 +394,12 @@ fn an_element_under_a_modal_is_reported_covered_and_not_clicked() {
     input(&mut app, InputEvent::key("Mod+K")).unwrap();
     assert!(app.palette_open_on(out));
 
-    let err = input(&mut app, InputEvent::click_id("dock:tab:apps")).unwrap_err();
+    let err = input(&mut app, InputEvent::click_id("dock:toggle_settings")).unwrap_err();
     assert!(
-        err.contains("'dock dock:tab:apps' is covered") && err.contains("by palette"),
+        err.contains("'dock dock:toggle_settings' is covered") && err.contains("by palette"),
         "{err}"
     );
-    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Workspace);
+    assert!(!app.settings_open_on(out));
     assert!(app.palette_open_on(out), "nothing was clicked");
 
     let err = input(&mut app, InputEvent::click_id("no:such:thing")).unwrap_err();
@@ -441,24 +441,24 @@ fn points_and_separate_presses_take_the_same_route_as_a_click() {
     let err = input(&mut app, InputEvent::click_at(10.0, -1.0)).unwrap_err();
     assert!(err.contains("outside output"), "{err}");
 
-    // A click at the tab's coordinates, read from the table.
-    let [x, y, w, h] = rect_of(element(&elements(&mut app), "dock:tab:apps"));
+    // A click at the flip button's coordinates, read from the table.
+    let [x, y, w, h] = rect_of(element(&elements(&mut app), "dock:flip_side"));
     let reply = input(&mut app, InputEvent::click_at(x + w * 0.5, y + h * 0.5)).unwrap();
-    assert_eq!(reply["hit"]["id"], "dock:tab:apps");
-    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Apps);
+    assert_eq!(reply["hit"]["id"], "dock:flip_side");
+    assert_eq!(app.dock_config_for(out).side, DockSide::Right);
 
     // Move, press and release as three events: the press is held in between.
-    let reply = input(&mut app, InputEvent::move_to_id("dock:tab:workspace")).unwrap();
+    let reply = input(&mut app, InputEvent::move_to_id("dock:flip_side")).unwrap();
     assert_eq!(delivered(&reply), ["cursor_moved"]);
-    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Apps);
+    assert_eq!(app.dock_config_for(out).side, DockSide::Right);
     let reply = input(&mut app, down(None, None)).unwrap();
     assert_eq!(delivered(&reply), ["mouse_down:left"]);
-    assert_eq!(reply["hit"]["id"], "dock:tab:workspace");
+    assert_eq!(reply["hit"]["id"], "dock:flip_side");
     assert!(app.left_mouse_down);
     let reply = input(&mut app, up).unwrap();
     assert_eq!(delivered(&reply), ["mouse_up:left"]);
     assert!(!app.left_mouse_down);
-    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Workspace);
+    assert_eq!(app.dock_config_for(out).side, DockSide::Left);
 
     // A point on nothing says so.
     let reply = input(&mut app, InputEvent::move_to(900.0, 400.0)).unwrap();
@@ -604,18 +604,18 @@ fn the_table_lists_modal_layers_the_context_menu_and_title_bars_in_output_pixels
         settings.len()
     );
     let tree_dock = layers.iter().find(|l| l["kind"] == "dock").unwrap();
-    let tab = tree_dock["hit_boxes"]
+    let settings_btn = tree_dock["hit_boxes"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|h| h["id"] == "dock:tab:apps")
+        .find(|h| h["id"] == "dock:toggle_settings")
         .unwrap();
     assert_eq!(
-        tab["abs_rect"],
-        element(&table, "dock:tab:apps")["rect"],
-        "tree and elements agree on where the tab is"
+        settings_btn["abs_rect"],
+        element(&table, "dock:toggle_settings")["rect"],
+        "tree and elements agree on where the button is"
     );
-    assert!(tab["label"].is_string());
+    assert!(settings_btn["label"].is_string());
     let tree_win = &tree["outputs"][0]["workspaces"][0]["windows"][0];
     assert_eq!(
         tree_win["title_bar_hit_boxes"].as_array().unwrap().len(),
@@ -712,10 +712,6 @@ fn listing_elements_reads_the_last_frame_and_runs_nothing() {
     let hit_regions = table_identity(&app.outputs[&out].hit_regions);
     let frame_layers = table_identity(&app.outputs[&out].frame_layers);
     let title_bars = app.window_titlebars.len();
-    let arrange_clock = std::time::Instant::now();
-    // The pass that takes a frame's dt (the arrange clock here, the world field's beside it)
-    // rewrites this on every run, guests or none.
-    app.live_last_arrange = Some(arrange_clock);
     let redraws = app.screens.redraw_requests(out);
 
     for _ in 0..3 {
@@ -741,11 +737,6 @@ fn listing_elements_reads_the_last_frame_and_runs_nothing() {
         frame_layers
     );
     assert_eq!(app.window_titlebars.len(), title_bars);
-    assert_eq!(
-        app.live_last_arrange,
-        Some(arrange_clock),
-        "no presentation pass ran: the frame's dt is the frame's"
-    );
     assert_eq!(app.screens.redraw_requests(out), redraws, "no redraw asked");
     assert!(app.screens.needs_redraw(out), "the pending frame still is");
 
@@ -761,50 +752,32 @@ fn listing_elements_reads_the_last_frame_and_runs_nothing() {
 }
 
 #[test]
-fn pointer_input_acts_on_the_state_as_it_is_without_a_frame_or_a_guest_pass() {
+fn pointer_input_acts_on_the_state_as_it_is_without_a_frame() {
     let (_dir, mut app, out) = injecting_app("inject-no-pass");
+    cover_the_dock_header(&mut app, true);
     frame(&mut app);
-    // The palette opens by a command; no frame draws it before the click.
+    let template_layer = app.templates["cover"].0;
+    // The palette opens by a command; no frame draws it before the pointer move.
     let (resp, _) = send(&mut app, ControlCommand::TogglePalette { prefix: None });
     assert!(resp.ok);
-    let arrange_clock = std::time::Instant::now();
-    app.live_last_arrange = Some(arrange_clock);
-    // A guest's card from the last frame: the rebuild must neither drop nor redraw it.
-    let card = std::sync::Arc::new(glyph_ui::UiDrawList::new(40.0, 20.0));
-    let live_layer = glyph_wm::LayerSurfaceId(StageApp::LIVE_HUD_LAYER_BASE | 1);
-    app.outputs.get_mut(&out).unwrap().live_hud_cards =
-        vec![crate::app::output::RenderedLiveHudCard {
-            name: "clock".to_owned(),
-            layer_id: live_layer,
-            rect: glyph_wm::Rect2D::new(900.0, 700.0, 40.0, 20.0),
-            draw_list: std::sync::Arc::clone(&card),
-        }];
-    app.live_hud_wants_tick = true;
 
     let reply = input(&mut app, InputEvent::move_to_id("palette:query")).unwrap();
     assert_eq!(reply["hit"]["id"], "palette:query");
-    assert_eq!(
-        app.live_last_arrange,
-        Some(arrange_clock),
-        "the rebuild for input is not a presentation pass"
-    );
     let state = &app.outputs[&out];
-    assert_eq!(state.live_hud_cards.len(), 1, "the guest's card is kept");
-    assert!(std::sync::Arc::ptr_eq(
-        &state.live_hud_cards[0].draw_list,
-        &card
-    ));
-    assert!(app.live_hud_wants_tick, "and the tick it asked for");
+    assert_eq!(state.template_cards.len(), 1, "the template card is kept");
     // It is in the table, under the palette and over the dock, and not in routing's.
     let order: Vec<u64> = state.frame_layers.iter().map(|l| l.layer_id.0).collect();
     let at = |id: glyph_wm::LayerSurfaceId| order.iter().position(|l| *l == id.0).unwrap();
-    assert!(at(state.hud.dock) < at(live_layer) && at(live_layer) < at(app.palette_layer));
-    assert!(!state.hit_regions.iter().any(|r| r.layer_id == live_layer));
+    assert!(at(state.hud.dock) < at(template_layer) && at(template_layer) < at(app.palette_layer));
+    assert!(!state
+        .hit_regions
+        .iter()
+        .any(|r| r.layer_id == template_layer));
 }
 
 /// A card Stage draws for a template, 400 by 200 in the output's top left corner, over the
-/// dock's tabs: plain, or one hit box all over (`cover:all`).
-fn cover_the_dock_tabs(app: &mut StageApp, with_hit_box: bool) {
+/// dock's header: plain, or one hit box all over (`cover:all`).
+fn cover_the_dock_header(app: &mut StageApp, with_hit_box: bool) {
     let mut root = serde_json::json!({
         "kind": "box",
         "width": { "Fixed": 400.0 },
@@ -826,8 +799,8 @@ fn cover_the_dock_tabs(app: &mut StageApp, with_hit_box: bool) {
 #[test]
 fn a_card_over_a_dock_element_takes_the_press_where_routing_gives_it_one() {
     let (_dir, mut app, out) = injecting_app("inject-card-over-dock");
-    let tab = rect_of(element(&elements(&mut app), "dock:tab:apps"));
-    let (x, y) = (tab[0] + tab[2] * 0.5, tab[1] + tab[3] * 0.5);
+    let btn = rect_of(element(&elements(&mut app), "dock:flip_side"));
+    let (x, y) = (btn[0] + btn[2] * 0.5, btn[1] + btn[3] * 0.5);
     let template_layer = |app: &mut StageApp| {
         frame(app);
         list_elements(app)["layers"]
@@ -839,20 +812,20 @@ fn a_card_over_a_dock_element_takes_the_press_where_routing_gives_it_one() {
             .clone()
     };
 
-    // A template card with no hit box is drawn over the tab and takes no press: routing's
+    // A template card with no hit box is drawn over the button and takes no press: routing's
     // `Template` stage looks for a hit box under the pointer and finds none.
-    cover_the_dock_tabs(&mut app, false);
+    cover_the_dock_header(&mut app, false);
     let card = template_layer(&mut app);
     assert!(contains(rect_of(&card), x, y), "{card} covers {x},{y}");
-    let reply = input(&mut app, InputEvent::click_id("dock:tab:apps")).unwrap();
-    assert_eq!(reply["hit"]["id"], "dock:tab:apps", "{reply}");
-    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Apps);
-    input(&mut app, InputEvent::click_id("dock:tab:workspace")).unwrap();
-    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Workspace);
+    let reply = input(&mut app, InputEvent::click_id("dock:flip_side")).unwrap();
+    assert_eq!(reply["hit"]["id"], "dock:flip_side", "{reply}");
+    assert_eq!(app.dock_config_for(out).side, DockSide::Right);
+    input(&mut app, InputEvent::click_id("dock:flip_side")).unwrap();
+    assert_eq!(app.dock_config_for(out).side, DockSide::Left);
 
-    // With a hit box over the tab the card takes the press, though it is kept out of the
+    // With a hit box over the button the card takes the press, though it is kept out of the
     // table the pointer router reads.
-    cover_the_dock_tabs(&mut app, true);
+    cover_the_dock_header(&mut app, true);
     let card = template_layer(&mut app);
     assert!(
         !app.outputs[&out]
@@ -861,10 +834,10 @@ fn a_card_over_a_dock_element_takes_the_press_where_routing_gives_it_one() {
             .any(|r| r.layer_id.0 == card["layer_id"].as_u64().unwrap()),
         "the card is not in the router's table"
     );
-    // By id: refused, naming what covers the tab.
-    let err = input(&mut app, InputEvent::click_id("dock:tab:apps")).unwrap_err();
+    // By id: refused, naming what covers the button.
+    let err = input(&mut app, InputEvent::click_id("dock:flip_side")).unwrap_err();
     assert!(
-        err.contains("'dock dock:tab:apps' is covered") && err.contains("by template cover:all"),
+        err.contains("'dock dock:flip_side' is covered") && err.contains("by template cover:all"),
         "{err}"
     );
     // By point: delivered, the reply names the card's box, and the dock did not get the press.
@@ -872,8 +845,8 @@ fn a_card_over_a_dock_element_takes_the_press_where_routing_gives_it_one() {
     assert_eq!(reply["hit"]["layer"], "template", "{reply}");
     assert_eq!(reply["hit"]["id"], "cover:all");
     assert_eq!(
-        app.dock_for(out).unwrap().active_tab(),
-        DockTab::Workspace,
+        app.dock_config_for(out).side,
+        DockSide::Left,
         "routing gave the press to the card, as the reply said"
     );
     assert!(
@@ -887,29 +860,6 @@ fn a_card_over_a_dock_element_takes_the_press_where_routing_gives_it_one() {
         },
     );
     assert!(resp.ok);
-
-    // A guest's card takes a press anywhere on it: routing's `Template` stage again.
-    frame(&mut app);
-    app.outputs.get_mut(&out).unwrap().live_hud_cards =
-        vec![crate::app::output::RenderedLiveHudCard {
-            name: "guest".to_owned(),
-            layer_id: glyph_wm::LayerSurfaceId(StageApp::LIVE_HUD_LAYER_BASE | 1),
-            rect: glyph_wm::Rect2D::new(0.0, 0.0, 400.0, 200.0),
-            draw_list: std::sync::Arc::new(glyph_ui::UiDrawList::new(400.0, 200.0)),
-        }];
-    let err = input(&mut app, InputEvent::click_id("dock:tab:apps")).unwrap_err();
-    assert!(err.contains("by live"), "{err}");
-    let reply = input(&mut app, InputEvent::click_at(x, y)).unwrap();
-    assert_eq!(reply["hit"]["layer"], "live", "{reply}");
-    assert!(
-        reply["hit"]["id"].is_null(),
-        "on the card, on none of its boxes"
-    );
-    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Workspace);
-    assert!(
-        !app.live_pointer_captured,
-        "the release ended the guest card's capture"
-    );
 }
 
 #[test]
@@ -955,11 +905,11 @@ fn the_perf_hud_takes_a_press_on_its_card_and_passes_one_beside_it() {
     input(&mut app, up).unwrap();
 
     // The layer spans the output; off the card it takes nothing.
-    let dock_tab = rect_of(element(&elements(&mut app), "dock:tab:apps"));
-    assert!(!contains(card, dock_tab[0] + 4.0, dock_tab[1] + 4.0));
-    let reply = input(&mut app, InputEvent::click_id("dock:tab:apps")).unwrap();
-    assert_eq!(reply["hit"]["id"], "dock:tab:apps");
-    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Apps);
+    let dock_btn = rect_of(element(&elements(&mut app), "dock:flip_side"));
+    assert!(!contains(card, dock_btn[0] + 4.0, dock_btn[1] + 4.0));
+    let reply = input(&mut app, InputEvent::click_id("dock:flip_side")).unwrap();
+    assert_eq!(reply["hit"]["id"], "dock:flip_side");
+    assert_eq!(app.dock_config_for(out).side, DockSide::Right);
     // Its close button is an element like any other.
     let reply = input(&mut app, InputEvent::click_id("close_perf_hud")).unwrap();
     assert_eq!(reply["hit"]["layer"], "perf_hud");
@@ -1014,7 +964,7 @@ fn the_host_checks_an_event_itself_whatever_the_client_did() {
             InputEvent::Click {
                 x: Some(1.0),
                 y: Some(1.0),
-                id: Some("dock:tab:apps".to_owned()),
+                id: Some("dock:flip_side".to_owned()),
                 button: InputButton::Left,
                 count: 1,
             },
@@ -1031,13 +981,13 @@ fn the_host_checks_an_event_itself_whatever_the_client_did() {
     assert!(!app.left_mouse_down);
     assert!(!app.palette_open_on(out));
     assert_eq!(app.modifiers.modifiers(), Modifiers::default());
-    assert_eq!(app.dock_for(out).unwrap().active_tab(), DockTab::Workspace);
+    assert_eq!(app.dock_config_for(out).side, DockSide::Left);
 }
 
 #[test]
 fn cards_stay_out_of_the_table_the_pointer_router_reads_whoever_writes_it() {
     let (_dir, mut app, out) = injecting_app("inject-hit-table-filter");
-    cover_the_dock_tabs(&mut app, true);
+    cover_the_dock_header(&mut app, true);
     let (resp, _) = send(
         &mut app,
         ControlCommand::SetDebugOverlay {
@@ -1050,8 +1000,7 @@ fn cards_stay_out_of_the_table_the_pointer_router_reads_whoever_writes_it() {
     assert!(resp.ok);
     let template_layer = app.templates["cover"].0;
     let perf_layer = app.perf_hud_layer;
-    let live_layer = glyph_wm::LayerSurfaceId(StageApp::LIVE_HUD_LAYER_BASE | 7);
-    let kept_out = [template_layer, perf_layer, live_layer];
+    let kept_out = [template_layer, perf_layer];
     let check = |app: &StageApp, writer: &str, drawn: &[glyph_wm::LayerSurfaceId]| {
         let state = &app.outputs[&out];
         for layer in drawn {
@@ -1081,18 +1030,11 @@ fn cards_stay_out_of_the_table_the_pointer_router_reads_whoever_writes_it() {
     frame(&mut app);
     check(&app, "a frame", &[template_layer, perf_layer]);
 
-    // Writer two: the rebuild a pointer event starts with, here with a guest's card to carry.
-    app.outputs.get_mut(&out).unwrap().live_hud_cards =
-        vec![crate::app::output::RenderedLiveHudCard {
-            name: "guest".to_owned(),
-            layer_id: live_layer,
-            rect: glyph_wm::Rect2D::new(600.0, 600.0, 50.0, 50.0),
-            draw_list: std::sync::Arc::new(glyph_ui::UiDrawList::new(50.0, 50.0)),
-        }];
+    // Writer two: the rebuild a pointer event starts with.
     input(&mut app, InputEvent::move_to(900.0, 500.0)).unwrap();
     check(&app, "the input rebuild", &kept_out);
 
-    // And the one function both go through, given a guest's layer directly.
+    // And the one function both go through directly.
     let dl = std::sync::Arc::new(glyph_ui::UiDrawList::new(10.0, 10.0));
     let rect = glyph_wm::Rect2D::new(0.0, 0.0, 10.0, 10.0);
     let dock = app.outputs[&out].hud.dock;
@@ -1101,7 +1043,6 @@ fn cards_stay_out_of_the_table_the_pointer_router_reads_whoever_writes_it() {
         &[],
         &[
             (dock, rect, std::sync::Arc::clone(&dl)),
-            (live_layer, rect, std::sync::Arc::clone(&dl)),
             (template_layer, rect, std::sync::Arc::clone(&dl)),
             (perf_layer, rect, dl),
         ],
@@ -1445,7 +1386,7 @@ fn the_shipped_dock_tour_holds_against_a_headless_stage() {
         include_str!("../../../../../tools/ui-drive/dock-tour.json"),
         "tour-dock",
     );
-    assert_eq!((inputs, expects), (6, 6));
+    assert_eq!((inputs, expects), (4, 4));
 }
 
 #[test]
@@ -1512,18 +1453,18 @@ fn an_expectation_names_each_condition_that_does_not_hold() {
     let table = list_elements(&mut app);
     let tree = app.build_surface_tree();
     let want: Expect = serde_json::from_value(serde_json::json!({
-        "elements": ["dock:tab:apps", "palette:query"],
-        "no_elements": ["dock:tab:workspace", "no:such"],
+        "elements": ["dock:toggle_settings", "palette:query"],
+        "no_elements": ["dock:flip_side", "no:such"],
         "layers": ["dock", "palette"],
         "no_layers": ["dock", "settings"],
         "labels": [
-            { "id": "dock:tab:apps", "contains": "pps" },
-            { "id": "dock:tab:apps", "contains": "zzz" },
+            { "id": "dock:toggle_settings", "contains": "ett" },
+            { "id": "dock:toggle_settings", "contains": "zzz" },
             { "layer": "palette", "contains": "x" }
         ],
         "layer_fields": [
-            { "layer": "dock", "field": "active_tab", "equals": "workspace" },
-            { "layer": "dock", "field": "active_tab", "equals": "apps" }
+            { "layer": "dock", "field": "kind", "equals": "dock" },
+            { "layer": "dock", "field": "kind", "equals": "other" }
         ]
     }))
     .unwrap();
@@ -1531,12 +1472,14 @@ fn an_expectation_names_each_condition_that_does_not_hold() {
     let has = |needle: &str| unmet.iter().any(|u| u.contains(needle));
     assert_eq!(unmet.len(), 7, "{unmet:#?}");
     assert!(has("no element 'palette:query'"));
-    assert!(has("element 'dock:tab:workspace' is there"));
+    assert!(has("element 'dock:flip_side' is there"));
     assert!(has("no layer 'palette'"));
     assert!(has("layer 'dock' is there"));
-    assert!(has("no label of element 'dock:tab:apps' contains \"zzz\""));
+    assert!(has(
+        "no label of element 'dock:toggle_settings' contains \"zzz\""
+    ));
     assert!(has("no label of layer 'palette' contains \"x\""));
-    assert!(has("layer 'dock' has no active_tab == \"apps\""));
+    assert!(has("layer 'dock' has no kind == \"other\""));
 }
 
 /// What `ui_drive` decides before it starts anything, shared with it by path.

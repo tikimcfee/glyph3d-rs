@@ -1,6 +1,6 @@
 //! `glyph gate doc-refs`: deterministic check that documentation path pointers,
-//! `pixi.toml` script paths, `tools/live-demo/worlds/explainer_world.rs` line mounts,
-//! and `Cargo.toml` cross-repo SHA comments stay true to the repository on disk.
+//! `pixi.toml` script paths, and `Cargo.toml` cross-repo SHA comments stay true to
+//! the repository on disk.
 
 use regex::Regex;
 use std::collections::BTreeMap;
@@ -35,13 +35,12 @@ const GENERATED_PREFIXES: &[&str] = &["target/", "out/", "tmp/", ".pixi/"];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DocRefsSummary {
     pub(crate) doc_paths: usize,
-    pub(crate) explainer_mounts: usize,
     pub(crate) cargo_pins: usize,
 }
 
 impl DocRefsSummary {
     pub(crate) fn total(self) -> usize {
-        self.doc_paths + self.explainer_mounts + self.cargo_pins
+        self.doc_paths + self.cargo_pins
     }
 }
 
@@ -50,7 +49,6 @@ impl DocRefsSummary {
 pub(crate) fn check_doc_refs(repo_root: &Path) -> Result<DocRefsSummary, Vec<String>> {
     let mut errors = Vec::new();
     let mut doc_paths = 0usize;
-    let mut explainer_mounts = 0usize;
     let mut cargo_pins = 0usize;
 
     // 1. Markdown docs (root, docs/, .agents/, assets/atlas/FORMAT.md) + pixi.toml.
@@ -184,19 +182,7 @@ pub(crate) fn check_doc_refs(repo_root: &Path) -> Result<DocRefsSummary, Vec<Str
         }
     }
 
-    // 3. `tools/live-demo/worlds/explainer_world.rs` source-file line mounts.
-    let explainer = repo_root.join("tools/live-demo/worlds/explainer_world.rs");
-    if explainer.is_file() {
-        check_explainer_world(repo_root, &explainer, &mut explainer_mounts, &mut errors);
-        if explainer_mounts == 0 {
-            errors.push(
-                "tools/live-demo/worlds/explainer_world.rs: matched 0 source mounts (parser drifted)"
-                    .to_string(),
-            );
-        }
-    }
-
-    // 4. `Cargo.toml` cross-repo SHA comment consistency (when explicit `rev =` pins are used).
+    // 3. `Cargo.toml` cross-repo SHA comment consistency (when explicit `rev =` pins are used).
     let cargo_toml = repo_root.join("Cargo.toml");
     if cargo_toml.is_file() {
         check_cargo_sha_comments(&cargo_toml, &mut cargo_pins, &mut errors);
@@ -205,7 +191,6 @@ pub(crate) fn check_doc_refs(repo_root: &Path) -> Result<DocRefsSummary, Vec<Str
     if errors.is_empty() {
         Ok(DocRefsSummary {
             doc_paths,
-            explainer_mounts,
             cargo_pins,
         })
     } else {
@@ -314,74 +299,6 @@ fn expand_single_brace(path: &str) -> Vec<String> {
         .collect()
 }
 
-fn check_explainer_world(
-    repo_root: &Path,
-    explainer: &Path,
-    checked: &mut usize,
-    errors: &mut Vec<String>,
-) {
-    let Ok(text) = fs::read_to_string(explainer) else {
-        return;
-    };
-    // Match tuple entries including typed literals like `282u32` or `282usize` (`D5`).
-    let tuple_re = Regex::new(
-        r#"\(\s*"((?:crates|native|glyph|tools)/[^"]+\.rs)"\s*,\s*(\d+)(?:u\d+|usize)?\s*,"#,
-    )
-    .expect("valid regex");
-    for cap in tuple_re.captures_iter(&text) {
-        let m = cap.get(0).expect("match 0");
-        let explainer_line = text[..m.start()].bytes().filter(|&b| b == b'\n').count() + 1;
-        let rel_path = cap.get(1).expect("path").as_str();
-        let start_ln: usize = cap.get(2).expect("line").as_str().parse().unwrap_or(0);
-        *checked += 1;
-        let target = repo_root.join(rel_path);
-        let Ok(src) = fs::read_to_string(&target) else {
-            errors.push(format!(
-                "tools/live-demo/worlds/explainer_world.rs:{explainer_line}: mounted file `{rel_path}` does not exist"
-            ));
-            continue;
-        };
-        let lines: Vec<&str> = src.lines().collect();
-        if start_ln == 0 || start_ln > lines.len() {
-            errors.push(format!(
-                "tools/live-demo/worlds/explainer_world.rs:{explainer_line}: `{rel_path}:{start_ln}` out of bounds (file has {} lines)",
-                lines.len()
-            ));
-            continue;
-        }
-        let line_text = lines[start_ln - 1];
-        if is_mid_block_start(line_text) {
-            errors.push(format!(
-                "tools/live-demo/worlds/explainer_world.rs:{explainer_line}: `{rel_path}:{start_ln}` starts mid-block/mid-expression: {:?}",
-                line_text.trim()
-            ));
-        }
-    }
-}
-
-/// Heuristic guarding `explainer_world.rs` source-code mounts from drifting into the middle of
-/// a function body or struct literal: a valid mount starts on a top-level or impl-level item,
-/// doc/regular comment, attribute, or module header (indent <= 4 spaces and not a body statement
-/// or expression continuation).
-fn is_mid_block_start(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let indent = line.len() - trimmed.len();
-    if indent >= 8 {
-        return true;
-    }
-    if indent == 4 && trimmed.starts_with("let ") {
-        return true;
-    }
-    let bad_starts = ['-', '+', '*', '/', ')', '}', ']', ',', '.'];
-    if trimmed.starts_with(bad_starts) && !trimmed.starts_with("//") {
-        return true;
-    }
-    false
-}
-
 /// Validates `# ... <repo> [main|@] <hex7+>` comments in `Cargo.toml` against the actual
 /// `git = ".../<repo>", rev = "<hex>"` pins (`D5`: accepts `main`, `@`, or direct `<repo> <hex>`).
 fn check_cargo_sha_comments(cargo_toml: &Path, checked: &mut usize, errors: &mut Vec<String>) {
@@ -432,10 +349,9 @@ pub(crate) fn gate_doc_refs() -> bool {
     match check_doc_refs(&repo) {
         Ok(s) => {
             println!(
-                "PASS  doc-refs — {} references verified ({} doc/pixi paths, {} explainer mounts, {} Cargo.toml pin comments)",
+                "PASS  doc-refs — {} references verified ({} doc/pixi paths, {} Cargo.toml pin comments)",
                 s.total(),
                 s.doc_paths,
-                s.explainer_mounts,
                 s.cargo_pins
             );
             true
@@ -468,7 +384,6 @@ mod tests {
             panic!("live repo doc-refs failed:\n{}", errs.join("\n"));
         });
         assert!(summary.doc_paths >= 20, "{summary:?}");
-        assert!(summary.explainer_mounts >= 6, "{summary:?}");
     }
 
     #[test]
@@ -517,49 +432,6 @@ mod tests {
         assert!(
             errs.iter()
                 .any(|e| e.contains("Cargo.toml:1") && e.contains("57ccdad")),
-            "{errs:?}"
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn explainer_world_typed_suffix_mid_block_and_out_of_bounds_line_mounts_fail_loud() {
-        let dir = temp_repo("explainer");
-        fs::create_dir_all(dir.join("crates/demo/src")).unwrap();
-        fs::create_dir_all(dir.join("tools/live-demo/worlds")).unwrap();
-        fs::write(
-            dir.join("crates/demo/src/a.rs"),
-            "pub fn ok() {\n    let x = 1;\n        - broken_expr\n}\n",
-        )
-        .unwrap();
-        fs::write(
-            dir.join("tools/live-demo/worlds/explainer_world.rs"),
-            r#"
-let engine_pages = [
-    ("crates/demo/src/a.rs", 2u32, 10, CYAN),
-    ("crates/demo/src/a.rs", 3, 10, CYAN),
-    ("crates/demo/src/a.rs", 99u32, 10, CYAN),
-];
-"#,
-        )
-        .unwrap();
-        let errs = check_doc_refs(&dir).unwrap_err();
-        assert!(
-            errs.iter().any(|e| e.contains("explainer_world.rs:3")
-                && e.contains("crates/demo/src/a.rs:2")
-                && e.contains("mid-block")),
-            "{errs:?}"
-        );
-        assert!(
-            errs.iter().any(|e| e.contains("explainer_world.rs:4")
-                && e.contains("crates/demo/src/a.rs:3")
-                && e.contains("mid-block")),
-            "{errs:?}"
-        );
-        assert!(
-            errs.iter().any(|e| e.contains("explainer_world.rs:5")
-                && e.contains("crates/demo/src/a.rs:99")
-                && e.contains("out of bounds")),
             "{errs:?}"
         );
         let _ = fs::remove_dir_all(&dir);

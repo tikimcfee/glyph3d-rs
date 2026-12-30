@@ -401,8 +401,7 @@ impl HyperLayout {
             let inputs = plan.emit_inputs(items, &slot_bases, trie);
 
             // Derived slots land directly in host blocks that are the field's
-            // chunks: the one copy the wgpu field uploads from and a makepad
-            // renderer publishes.
+            // chunks: the one host copy the wgpu field uploads from.
             let block_slots = crate::config::settings().glyph_scene.derived_block_slots as usize;
             let (slots, pass2_out, emoji_tint_pairs) = emit_host_blocks_with_opts::<DerivedEmit, T>(
                 &inputs,

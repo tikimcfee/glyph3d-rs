@@ -27,8 +27,6 @@ pub(super) use self::acquire::{
     begin_output_render, handle_acquire_failure, AcquireOutcome, AcquireRecovery,
     MAX_ACQUIRE_RECONFIGURE_RETRIES,
 };
-#[cfg(test)]
-pub(super) use self::atlas::{ATLAS_REBUILD_UNDER_SCENE_EVERY, ATLAS_TICKS_WITHOUT_FRAME};
 pub(super) use self::prepare::{
     apply_terminal_color_overrides, BuiltHudLayer, CachedTitleBar, PreparedWindow,
 };
@@ -71,9 +69,7 @@ pub(super) fn write_png_atomic(
 /// and headless present / acquire-failure test entry points.
 struct PreparedOutputFrame {
     prepared: Vec<PreparedWindow>,
-    world_active: bool,
     built_huds: Vec<BuiltHudLayer>,
-    elapsed: f32,
     hud_build_ms: f64,
     reconfigure_before_acquire: bool,
 }
@@ -151,8 +147,7 @@ impl StageApp {
         #[cfg(not(test))]
         self.sync_text_render_config();
 
-        let (prepared, world_active, built_huds) = self.run_presentation_forward_pass(target_out);
-        let elapsed = self.start_time.elapsed().as_secs_f32();
+        let (prepared, built_huds) = self.run_presentation_forward_pass(target_out);
         let drag_hint = self.drag.drag_hint_for_output(target_out, &self.wm);
         let clear_color = self.live_config.compose.clear_color;
 
@@ -200,16 +195,13 @@ impl StageApp {
         compositor.set_floor_grid_alpha(floor_grid_alpha);
         compositor.set_world_empty_slots(world_empty_slots);
         compositor.set_cursor_trails(cursor_trails);
-        let world_field = &mut self.world_field;
         let rgba = compositor.try_render_to_rgba_scaled_with_bg(
             gpu,
             width,
             height,
             scale_factor,
             &compose_frame,
-            |tex, cv, dv, fmt, w, h| {
-                world_active && world_field.render_into(gpu, tex, cv, dv, fmt, w, h, elapsed)
-            },
+            |_, _, _, _, _, _| false,
         )?;
         let bytes = write_png_atomic(&path, width, height, rgba)?;
         // Clear pending latency stamps for the terminals drawn in this capture without recording
@@ -239,16 +231,13 @@ impl StageApp {
         self.step_animations_for_output(output_id, render_now);
         let hud_t0 = Instant::now();
         self.sync_text_render_config();
-        let (prepared, world_active, built_huds) = self.run_presentation_forward_pass(output_id);
+        let (prepared, built_huds) = self.run_presentation_forward_pass(output_id);
         self.observe_cursor_trail_for_output(output_id, &prepared);
-        let elapsed = self.start_time.elapsed().as_secs_f32();
         self.store_frame_tables(output_id, &prepared, &built_huds);
         let hud_build_ms = hud_t0.elapsed().as_secs_f64() * 1000.0;
         Some(PreparedOutputFrame {
             prepared,
-            world_active,
             built_huds,
-            elapsed,
             hud_build_ms,
             reconfigure_before_acquire: preflight.reconfigure_before_acquire,
         })
@@ -258,9 +247,7 @@ impl StageApp {
         let render_now = Instant::now();
         let Some(PreparedOutputFrame {
             prepared,
-            world_active,
             built_huds,
-            elapsed,
             hud_build_ms,
             reconfigure_before_acquire,
         }) = self.prepare_output_frame(output_id, render_now)
@@ -361,22 +348,7 @@ impl StageApp {
             glyph_mode: None,
         };
 
-        let world_drawn = world_active
-            && self.world_field.render_into(
-                gpu,
-                &frame_tex.texture,
-                &color_view,
-                &screen.depth_view,
-                screen.config.format,
-                width,
-                height,
-                elapsed,
-            );
-        if world_drawn {
-            compositor.render_over_background(gpu, target, &compose_frame);
-        } else {
-            compositor.render(gpu, target, &compose_frame);
-        }
+        compositor.render(gpu, target, &compose_frame);
         let compose_ms = compose_t0.elapsed().as_secs_f64() * 1000.0;
         let dump = compositor.inspect_last_plan();
 

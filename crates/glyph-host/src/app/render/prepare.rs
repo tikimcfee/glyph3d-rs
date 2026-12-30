@@ -1,13 +1,12 @@
 //! Presentation forward pass, per-output window preparation, title-bar draw-list caching,
-//! terminal color overrides, live `arrange` pose overrides, and `WindowDraw` assembly.
+//! terminal color overrides, and `WindowDraw` assembly.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use glyph_compose::{CellSelection, SurfaceOverlay, WindowContent, WindowDraw};
-use glyph_live_api::{HookKind, HostSnapshot, PoseOverride};
 use glyph_ui::{TitleBarModel, TitleBarZLayer, TitleBarZPopout, UiDrawList};
-use glyph_wm::{CameraProjection, ClipBox, OutputId, SurfaceId, WindowId, WorkspaceId};
+use glyph_wm::{CameraProjection, OutputId, SurfaceId, WindowId, WorkspaceId};
 use term_cells::Screen;
 
 use crate::app::links::rgba_f32_to_u32;
@@ -154,69 +153,16 @@ struct WindowProviderContent {
 }
 
 impl StageApp {
-    /// Whether any active/renderable resident program will run in Phase 3 (`arrange`, `world`,
-    /// or `hud`). When `false`, Phase 3 skips building `HostSnapshot` completely (true 0-cost
-    /// suspension) while still executing O(1) automatic teardown paths.
-    pub(in crate::app) fn has_live_render_work(&self) -> bool {
-        cfg!(relax)
-            && (self.live.has_active_hook(HookKind::Arrange)
-                || self.live.has_active_hook(HookKind::World)
-                || self.live.has_renderable_hud())
-    }
-
-    /// Phase 3: Ordered Presentation Forward Pass (`arrange` -> `world` -> `hud`) with
-    /// automatic teardown whenever a resident program is disabled, hook-muted, unloaded, or
-    /// faulted. Re-snapshots once before Phase 3 so every render hook observes consistent
-    /// post-effect truth at 0-frame latency.
+    /// Prepare base windows and HUD layers for one output presentation pass.
     pub(in crate::app) fn run_presentation_forward_pass(
         &mut self,
         output_id: OutputId,
-    ) -> (Vec<PreparedWindow>, bool, Vec<BuiltHudLayer>) {
+    ) -> (Vec<PreparedWindow>, Vec<BuiltHudLayer>) {
         self.sync_ui_char_aspect();
-        let mut prepared = self.prepare_base_windows(output_id);
-        let has_render_live = self.has_live_render_work();
-        let frame_snap = if has_render_live {
-            let arrange_dt = if self.live.has_active_hook(HookKind::Arrange) {
-                let now = Instant::now();
-                self.live_last_arrange
-                    .replace(now)
-                    .map_or(0.0, |prev| prev.elapsed().as_secs_f32().clamp(0.0, 0.1))
-            } else {
-                self.live_last_arrange = None;
-                0.0
-            };
-            Some(self.build_live_snapshot_for_frame(output_id, arrange_dt, &prepared))
-        } else {
-            self.live_last_arrange = None;
-            None
-        };
-
-        // Phase 3a: Arrange (exclusive owner; automatic teardown to WmState poses when inactive).
-        self.apply_live_window_poses(
-            output_id,
-            &mut prepared,
-            frame_snap.as_ref().map(Arc::clone),
-        );
-
-        // Phase 3b: World (exclusive owner; automatic teardown via world_field.clear_active()).
-        let world_active = self.sync_live_world(output_id, frame_snap.as_ref().map(Arc::clone));
-
-        // Phase 3c: Hud (additive in deterministic name order; sees updated world_stats).
-        let hud_snap = match (frame_snap, world_active) {
-            (Some(snap), true) if self.live.has_renderable_hud() => {
-                let mut updated = (*snap).clone();
-                updated.world_stats = self.world_field.stats_snapshot(
-                    u32::try_from(self.live.loaded_count()).unwrap_or(u32::MAX),
-                    self.live.guest_code_revision(),
-                );
-                Some(Arc::new(updated))
-            }
-            (snap, _) => snap,
-        };
-        let built_huds = self.build_hud_for_output(output_id, hud_snap);
-        let _ = self.flush_live_fault_events();
+        let prepared = self.prepare_base_windows(output_id);
+        let built_huds = self.build_hud_for_output(output_id);
         self.flush_plugin_runtime_events();
-        (prepared, world_active, built_huds)
+        (prepared, built_huds)
     }
 
     /// Stamps the advance of the font the compositor draws with onto the theme the chrome is
@@ -556,42 +502,8 @@ impl StageApp {
         }
     }
 
-    /// Phase 3a: run the single active `arrange` owner over prepared windows and recompute
-    /// oriented clip boxes. When no active `arrange` owner exists, windows keep their exact
-    /// baseline `WmState` poses (automatic teardown).
-    fn apply_live_window_poses(
-        &mut self,
-        output_id: OutputId,
-        prepared: &mut [PreparedWindow],
-        frame_snapshot: Option<Arc<HostSnapshot>>,
-    ) {
-        if !cfg!(relax) || prepared.is_empty() || !self.live.has_active_hook(HookKind::Arrange) {
-            if self.active_overlay_output() == Some(output_id)
-                || self.wm.windows.is_empty()
-                || !self.live.has_active_hook(HookKind::Arrange)
-            {
-                self.live_pose_wants_tick = false;
-                self.live_last_arrange = None;
-            }
-            return;
-        }
-        let Some(frame_snapshot) = frame_snapshot else {
-            return;
-        };
-        let pass = self.live.run_arrange(frame_snapshot);
-        self.push_deferred_live_effects(pass.deferred_effects);
-        self.live_pose_wants_tick = pass.wants_tick;
-        for (pw, ov) in prepared.iter_mut().zip(pass.overrides) {
-            if let Some(ov) = ov {
-                apply_live_pose_override(pw, ov);
-            }
-        }
-    }
-
     /// Whether `layer_id` belongs to a host-owned WM HUD layer (dock/minimap/palette) eligible
-    /// for `parse_hud_hit_action`. Excludes modal overlays, `perf_hud_layer`, `UiTemplate`s, and
-    /// sandboxed live guest HUD layers (`LIVE_HUD_LAYER_BASE`) so guest hit IDs like `close:7`
-    /// can never bypass `LiveEffect`'s allowlist.
+    /// for `parse_hud_hit_action`. Excludes modal overlays, `perf_hud_layer`, and `UiTemplate`s.
     pub(in crate::app) fn is_wm_hud_hit_layer(&self, layer_id: glyph_wm::LayerSurfaceId) -> bool {
         layer_id != self.perf_hud_layer
             && layer_id != self.empty_viewport_layer
@@ -599,7 +511,6 @@ impl StageApp {
             && layer_id != self.guide_layer
             && layer_id != self.viewer_layer
             && layer_id != self.spawn_modal_layer
-            && !Self::is_live_hud_layer(layer_id)
             && !self.templates.values().any(|(lid, _)| *lid == layer_id)
     }
 
@@ -730,24 +641,6 @@ impl StageApp {
         }
         draws
     }
-}
-
-/// Apply a guest [`PoseOverride`] onto a prepared window slab and recompute its oriented
-/// [`ClipBox`] so angled 3D slabs never clip against their pre-override flat bounds.
-pub(super) fn apply_live_pose_override(pw: &mut PreparedWindow, ov: PoseOverride) {
-    let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
-    pw.transform.translation = glam::Vec3::new(
-        finite(ov.translation[0], pw.transform.translation.x).clamp(-100_000.0, 100_000.0),
-        finite(ov.translation[1], pw.transform.translation.y).clamp(-100_000.0, 100_000.0),
-        finite(ov.translation[2], pw.transform.translation.z).clamp(-100_000.0, 100_000.0),
-    );
-    let yaw = finite(ov.euler_ypr[0], 0.0);
-    let pitch = finite(ov.euler_ypr[1], 0.0);
-    let roll = finite(ov.euler_ypr[2], 0.0);
-    pw.transform.rotation = glam::Quat::from_euler(glam::EulerRot::YXZ, yaw, pitch, roll);
-    pw.transform.scale = finite(ov.scale, pw.transform.scale).clamp(0.05, 8.0);
-    pw.opacity = finite(ov.opacity, pw.opacity).clamp(0.0, 1.0);
-    pw.clip = Some(ClipBox::from_slab(pw.transform, pw.bounds));
 }
 
 /// Apply optional Stage terminal color overrides to a [`Screen`], remapping only cells whose

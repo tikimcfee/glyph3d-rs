@@ -1,7 +1,7 @@
 //! Dock sidebar action enum, hit-box parsing, context-menu targeting, and resize-edge geometry.
 
 use glam::Vec2;
-use glyph_ui::{DockSide, DockTab, DOCK_RESIZE_EDGE_PX};
+use glyph_ui::{DockSide, DOCK_RESIZE_EDGE_PX};
 use glyph_wm::{Rect2D, WindowId, WmAction};
 
 use crate::context_menu::MenuTarget;
@@ -35,14 +35,6 @@ pub enum DockAction {
     SetSide(DockSide),
     SetWidth(f32),
     ToggleMinimap,
-    /// Switch active sidebar tab (`Workspace` or `Apps`).
-    SetTab(DockTab),
-    /// Toggle Pause/Resume (`enabled`) on a loaded resident live program.
-    ToggleLiveApp(String),
-    /// Toggle Keep/Drop persistence on a loaded resident live program (`live/<name>.rs`).
-    ToggleKeepLiveApp(String),
-    /// Unload a resident live program with immediate teardown.
-    UnloadLiveApp(String),
     /// A right-click on a window or terminal row: the context menu for it.
     ContextMenu(MenuTarget),
 }
@@ -80,8 +72,6 @@ pub fn parse_dock_hit_action(hit_id: &str) -> Option<DockAction> {
         }
         "dock:spawn_repo" => return Some(DockAction::Host(HostKeyCommand::SpawnRepoScene)),
         "dock:toggle_palette" => return Some(DockAction::Host(HostKeyCommand::TogglePalette)),
-        "dock:tab:workspace" => return Some(DockAction::SetTab(DockTab::Workspace)),
-        "dock:tab:apps" => return Some(DockAction::SetTab(DockTab::Apps)),
         _ => {}
     }
     if let Some(rest) = hit_id.strip_prefix("dock:machine:") {
@@ -103,15 +93,6 @@ pub fn parse_dock_hit_action(hit_id: &str) -> Option<DockAction> {
                 "desk://{rest}/virtual"
             )))
         });
-    }
-    if let Some(rest) = hit_id.strip_prefix("dock:app:toggle:") {
-        return (!rest.is_empty()).then(|| DockAction::ToggleLiveApp(rest.to_owned()));
-    }
-    if let Some(rest) = hit_id.strip_prefix("dock:app:keep:") {
-        return (!rest.is_empty()).then(|| DockAction::ToggleKeepLiveApp(rest.to_owned()));
-    }
-    if let Some(rest) = hit_id.strip_prefix("dock:app:unload:") {
-        return (!rest.is_empty()).then(|| DockAction::UnloadLiveApp(rest.to_owned()));
     }
     if let Some(rest) = hit_id.strip_prefix("dock:win:") {
         let id = rest.parse::<u64>().ok()?;

@@ -292,22 +292,6 @@ pub(crate) fn parse_tour_subcommand(
     Ok(ParsedAction::Tour { start_step })
 }
 
-pub(crate) fn parse_dock_tab_subcommand(args: &[String]) -> Result<ParsedAction, String> {
-    let Some((raw, rest)) = args.split_first() else {
-        return Err("usage: stagectl dock-tab <workspace|apps>".to_owned());
-    };
-    reject_extra_args("dock-tab", rest)?;
-    let normalized = raw.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "workspace" | "apps" => Ok(ParsedAction::Command(ControlCommand::SetDockTab {
-            tab: normalized,
-        })),
-        _ => Err(format!(
-            "unknown dock tab '{raw}' (expected 'workspace' or 'apps')"
-        )),
-    }
-}
-
 pub(crate) fn parse_settings_subcommand(args: &[String]) -> Result<ParsedAction, String> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(

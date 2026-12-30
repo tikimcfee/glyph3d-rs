@@ -3,9 +3,12 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
 use glyph_engine::repo::walk_only_prefetched_with_limits;
 use glyph_engine::{RepoWalkError, RepoWalkLimits, SceneCullOptions};
-use glyph_layout::repo::{PrefetchedRepo, RepoLayoutMode, RepoParams};
+#[cfg(test)]
+use glyph_layout::repo::PrefetchedRepo;
+use glyph_layout::repo::{RepoLayoutMode, RepoParams};
 use glyph_text::fold::{ClusterMode, TabWidth, WrapMode};
 
 /// Maximum supported source files accepted by Stage's interactive 3D Repo loader preflight.
@@ -135,17 +138,8 @@ pub fn default_stage_repo_params() -> RepoParams {
 }
 
 /// Single-pass path-policy guard + bounded filesystem walk + parallel UTF-8 file read
-/// using Stage's default [`STAGE_REPO_WALK_LIMITS`] and `$HOME`.
-pub fn walk_stage_repo(
-    dir: &Path,
-    params: RepoParams,
-) -> Result<(PathBuf, PrefetchedRepo), String> {
-    let home = env_home_dir();
-    walk_stage_repo_with_limits(dir, home.as_deref(), params, STAGE_REPO_WALK_LIMITS)
-}
-
-/// Single-pass path-policy guard + bounded filesystem walk + parallel UTF-8 file read
 /// returning `(canonical_dir, PrefetchedRepo)` with zero redundant directory traversal.
+#[cfg(test)]
 pub fn walk_stage_repo_with_limits(
     dir: &Path,
     home: Option<&Path>,

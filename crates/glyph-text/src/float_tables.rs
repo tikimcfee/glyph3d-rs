@@ -1,8 +1,8 @@
 //! The glyph shaders' lookup tables as float texels, for a host whose data
-//! textures are f32 only (2026-10-26). The makepad port's draw shaders
+//! textures are f32 only (2026-10-26). Draw shaders on f32-only backends
 //! sample `VecRGBAf32` and `VecRf32` textures where the wgpu renderer binds
-//! `Rgba32Uint` textures and storage buffers; the makepad host calls this
-//! module and uploads what it returns. The wgpu renderer reads none of it:
+//! `Rgba32Uint` textures and storage buffers; such hosts call this
+//! module and upload what it returns. The wgpu renderer reads none of it:
 //! `atlas.rs` and the field crates upload the same tables in their integer
 //! forms, from the same readers ([`SlugTexels`], [`atlas::slot_advances`]).
 //!
@@ -205,7 +205,7 @@ pub fn write_group_rows(
 
 /// The rectangle that covers group rows `start..end` (half-open, as the
 /// scene graph's dirty ranges are): their exact span when they share a
-/// texture row, else whole texture rows (makepad's dirty-rect idiom,
+/// texture row, else whole texture rows (the standard dirty-rect idiom,
 /// `slug_atlas.rs`'s `appended_dirty_rect`). `None` when the range is empty.
 pub fn group_rows_rect(start: u32, end: u32) -> Option<TexelRect> {
     if end <= start {

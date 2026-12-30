@@ -11,8 +11,7 @@
 use crate::chrome::TitleBarModel;
 use crate::context_menu::{ContextMenuItem, ContextMenuModel};
 use crate::dock::{
-    DockAgent, DockAgentState, DockHiddenTerminalEntry, DockLiveAppEntry, DockLiveSummary,
-    DockSidebarModel, DockSurfaceEntry, DockTab,
+    DockAgent, DockAgentState, DockHiddenTerminalEntry, DockSidebarModel, DockSurfaceEntry,
 };
 use crate::palette::{PaletteEntry, PaletteModel, PaletteScopeChip};
 use crate::spawn_modal::{
@@ -263,10 +262,6 @@ pub fn dock_workspace_model() -> DockSidebarModel {
         window_count: 10,
         surfaces: vec![player.entry(None), repo.entry(None)],
         hidden_terminals,
-        live_summary: DockLiveSummary {
-            live_runtime: true,
-            ..DockLiveSummary::default()
-        },
         fleet_enabled: true,
         hidden_terminal_count: 7,
         group_sort_label: "Host".to_owned(),
@@ -283,75 +278,6 @@ pub const HOVERED_TERMINAL: &str = "agents/6";
 pub fn dock_workspace_hover_model() -> DockSidebarModel {
     DockSidebarModel {
         hovered: Some(format!("dock:attach:{HOVERED_TERMINAL}")),
-        ..dock_workspace_model()
-    }
-}
-
-fn hooks(names: &[&str]) -> Vec<String> {
-    names.iter().map(|s| (*s).to_owned()).collect()
-}
-
-/// The dock's Apps tab: four resident programs (two running, one paused, one faulted) and one
-/// that failed at boot.
-#[must_use]
-pub fn dock_apps_model() -> DockSidebarModel {
-    let live_apps = vec![
-        DockLiveAppEntry {
-            name: "tiler".to_owned(),
-            enabled: true,
-            kept: true,
-            kept_current: true,
-            hooks: hooks(&["arrange", "command"]),
-            arrange_owner: true,
-            fuel: 18_400,
-            alloc_bytes: 96 * 1024,
-            ..DockLiveAppEntry::default()
-        },
-        DockLiveAppEntry {
-            name: "orbit-world".to_owned(),
-            enabled: true,
-            kept: true,
-            hooks: hooks(&["world", "tick"]),
-            muted_hooks: hooks(&["tick"]),
-            world_owner: true,
-            fuel: 1_260_000,
-            alloc_bytes: 2 * 1024 * 1024,
-            ..DockLiveAppEntry::default()
-        },
-        DockLiveAppEntry {
-            name: "clock-hud".to_owned(),
-            hooks: hooks(&["hud", "tick"]),
-            fuel: 420,
-            alloc_bytes: 8 * 1024,
-            ..DockLiveAppEntry::default()
-        },
-        DockLiveAppEntry {
-            name: "fleet-notifier".to_owned(),
-            enabled: true,
-            faulted: true,
-            hooks: hooks(&["event", "hud"]),
-            last_error: Some("fuel exhausted in on_event after 2000000 steps".to_owned()),
-            ..DockLiveAppEntry::default()
-        },
-    ];
-    DockSidebarModel {
-        active_tab: DockTab::Apps,
-        live_summary: DockLiveSummary {
-            live_runtime: true,
-            running_count: 2,
-            total_count: live_apps.len(),
-            world_owner: Some("orbit-world".to_owned()),
-            arrange_owner: Some("tiler".to_owned()),
-            boot_errors: vec![(
-                "sketchbook".to_owned(),
-                "line 12: unknown function `stage::pin_window`".to_owned(),
-            )],
-        },
-        live_apps,
-        // The host fills the lists for the Workspace tab only.
-        surfaces: Vec::new(),
-        hidden_terminals: Vec::new(),
-        hidden_terminal_count: 0,
         ..dock_workspace_model()
     }
 }

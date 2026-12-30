@@ -33,7 +33,7 @@
 //! page faces and regions rebuild from the same nodes (`faces.rs`,
 //! `regions.rs`). Until 2026-10-26 the dirty input rows went up instead and
 //! a compute pass resolved them into the table; the renderer's default path
-//! now dispatches no compute, the shape a draw-only port (makepad) can run.
+//! now dispatches no compute, so any draw-only host can run it.
 //!
 //! **Writers.** A group verb writes ONE table: `move-group` and the `g` drag
 //! a local row (the world delta converted into the parent's frame, which is

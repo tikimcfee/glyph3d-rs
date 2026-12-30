@@ -12,7 +12,6 @@ glyph-wm = { path = "../glyph-wm" }
 glyph-port = { path = "../glyph-port" }
 glyph-media = { path = "../glyph-media" }
 glyph-plugin-abi = { path = "../glyph-plugin-abi" }
-glyph-live-api = { path = "../glyph-live-api" }
 glyph-ui = { path = "../glyph-ui" }
 glyph-compose = { path = "../glyph-compose" }
 glyph-wayland = { path = "../glyph-wayland" }

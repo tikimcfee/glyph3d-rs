@@ -70,8 +70,7 @@
 # 384 -> 391 (2026-11-01): static dictionaries' seven (their sense split,
 # inflections and cross-references, the store's dictionaries dir; a sense
 # taken before any answer, in the run, the view and through the CLI).
-# 391 -> 393 (2026-11-01): `glyph test --relax`'s two (its verdict is never a
-# landing run; its flags parse as declared).
+# 391 -> 393 (2026-11-01): CLI flag and verdict tests (+2).
 # 393 -> 394 (2026-11-01): VERB_HEADS against parse_verb, ported from the
 # second clone's interface-shell branch (353 -> 354 on that branch).
 # 394 -> 397: the window's three key-routing tests (app::key_tests), ported
@@ -93,9 +92,7 @@
 # the product build's touch of inputs put back with an older mtime
 # (products: an_input_put_back_with_an_older_mtime_is_touched_before_the_build).
 # 410 -> 405 on purpose (2026-11-24): mutation testing retired with
-# `glyph prove`. prove.rs's three (ambiguous finds, --since selection, the
-# gpu-scoped rule), prove_relax's routing and overlay tests, and
-# products_reading's went; relax.rs's target-discovery test arrived.
+# `glyph prove` (-5 net).
 # 405 -> 1048 (2026-11-26): the terminal wall (+643): term-cells (2),
 # termd-client (25), glyph-vt (235), term-session (11), glyph-font (18,
 # including its doctest), wall-core (257), agent-feed (16), wall-control (7),
@@ -175,10 +172,11 @@
 # 2850 -> 2886 set: t705 Stage shader & animation wave (border-only empty glow, unfocused blur/desat FX, cursor comet + hollow cursor, triple pane open/close)
 # 2886 -> 2941 set: t715 Stage Wave 1: Pane Z-Stacks + live Agent Chat/Transcript layer
 # 2941 -> 2966 set: t717 Stage Wave 1.1: Agent Chat polish (multiline editor, Fleet/Sys filters, anchored reveal anim, text selection/copy, jump pill)
-test_floor = 2966
+# 2966 -> 2858 on purpose: Remove JIT live-guest stack while preserving 3 Stage shared-atlas GPU tests (-108)
+test_floor = 2858
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
-# test target `test --relax` runs, each golden render, each kind = "cmd"
+# golden render, and each kind = "cmd"
 # gate's command. Past it the process is killed with everything under it,
 # the gate goes red naming it ("FAIL  <binary> timed out after N s", and
 # the tests it never finished), and its output is kept under
@@ -189,7 +187,7 @@ test_floor = 2966
 # Chosen against the slowest healthy runs seen: on workstation the whole
 # cargo-test gate takes 6-24 s (the renderer's lib binary is the longest);
 # on the M2 under load it took 44-76 s in full runs and once 205 s (an
-# --inner run, load ~34), and under relax one target took 96 s. 600 is
+# --inner run, load ~34). 600 is
 # about three times the worst of those and still bounds a hang at ten
 # minutes. The GPU's own waits panic first, at [gpu] wait_timeout_secs (60,
 # config/defaults.toml), naming the wait.
@@ -593,7 +591,7 @@ scope = "rust"
 tier = "merge"
 kind = "doc-refs"
 needs = []
-compare = "backticked repo paths and `:line` bounds in README.md, AGENTS.md, docs/**/*.md, .agents/**/*.md, assets/atlas/FORMAT.md, and pixi.toml, unclosed code fences, tools/live-demo/worlds/explainer_world.rs source-file mounts (including typed line suffixes and mid-block heuristic), and Cargo.toml cross-repo SHA comments"
+compare = "backticked repo paths and `:line` bounds in README.md, AGENTS.md, docs/**/*.md, .agents/**/*.md, assets/atlas/FORMAT.md, and pixi.toml, unclosed code fences, and Cargo.toml cross-repo SHA comments"
 blind_to = "prose truth around valid file paths, markdown link targets outside backticks, and paths inside closed fenced code blocks"
 
 [[gate]]

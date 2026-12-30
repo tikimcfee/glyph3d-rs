@@ -77,9 +77,6 @@ pub(crate) fn materialize_command(action: ParsedAction) -> Result<ControlCommand
         ParsedAction::Tour { .. } => {
             Err("internal error: tour should be dispatched directly".to_owned())
         }
-        ParsedAction::Live(_) => {
-            Err("internal error: live should be dispatched directly".to_owned())
-        }
         ParsedAction::Command(ControlCommand::CaptureOutput { output_id, path }) => {
             Ok(ControlCommand::CaptureOutput {
                 output_id,
