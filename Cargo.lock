@@ -2094,6 +2094,7 @@ dependencies = [
  "glyph-font",
  "glyph-gpu",
  "glyph-port",
+ "glyph-shaper",
  "glyph-text",
  "glyph-ui",
  "glyph-wm",
@@ -2102,6 +2103,7 @@ dependencies = [
  "naga",
  "objc2-io-surface",
  "objc2-metal 0.3.2",
+ "png",
  "pollster",
  "serde",
  "term-cells",
@@ -2358,6 +2360,7 @@ dependencies = [
 name = "glyph-shaper"
 version = "0.1.0"
 dependencies = [
+ "glyph-font",
  "glyph-unicode",
  "harfrust",
  "icu_properties",

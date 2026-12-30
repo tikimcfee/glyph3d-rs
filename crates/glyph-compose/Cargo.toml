@@ -27,6 +27,7 @@ glyph-wm = { path = "../glyph-wm" }
 glyph-port = { path = "../glyph-port" }
 glyph-ui = { path = "../glyph-ui" }
 glyph-font = { path = "../glyph-font" }
+glyph-shaper = { path = "../glyph-shaper" }
 glyph-field = { path = "../glyph-field", default-features = false }
 glyph-field-derived = { path = "../glyph-field-derived", default-features = false }
 glyph-text = { path = "../glyph-text", default-features = false }
@@ -52,6 +53,11 @@ objc2-metal = { version = "0.3", optional = true, features = ["objc2-io-surface"
 
 [dev-dependencies]
 naga = { version = "30", features = ["wgsl-in"] }
+png = "0.18"
+
+[[example]]
+name = "shaped_torture"
+required-features = ["wgpu"]
 
 [lints]
 workspace = true

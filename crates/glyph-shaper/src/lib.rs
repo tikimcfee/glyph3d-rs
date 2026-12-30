@@ -15,6 +15,7 @@
 //!   interactions so cached output matches uncached shaping bit-for-bit.
 
 mod bidi;
+mod font_atlas_bridge;
 mod font_source;
 mod layout;
 mod marks;
@@ -25,6 +26,7 @@ mod space_safety;
 use std::ops::Range;
 
 pub use bidi::{compute_visual_runs, BidiLineAnalysis, VisualBidiRun};
+pub use font_atlas_bridge::face_for_weight_and_italic;
 pub use font_source::{
     DynamicFontSource, FontFaceExtents, FontFaceRecord, FontLoadError, FontVariationSetting,
     LoadedFontSet, ShaperFontSource, VariationCoordinates,

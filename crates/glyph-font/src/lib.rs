@@ -44,13 +44,13 @@ pub mod text_run;
 #[cfg(feature = "term-cells")]
 pub use atlas::ResolvedCell;
 pub use atlas::{
-    Face, FamilyId, FontAtlas, FontError, MissingGlyphPolicy, ResolvedTextGlyph, Slot, SlotInfo,
-    SlotKind,
+    Face, FamilyId, FontAtlas, FontError, FontFaceData, MissingGlyphPolicy, ResolvedTextGlyph,
+    Slot, SlotInfo, SlotKind,
 };
 pub use banded::{
     banded_advance_em, banded_curve_count, banded_mode, encode_banded_glyph_texels,
-    pack_banded_glyphmap_texel, BandedDirty, BandedSlugBuffer, FULL_CELL_BBOX_U32,
-    MAX_BANDED_CURVES,
+    encode_banded_ink_glyph_texels, pack_banded_glyphmap_texel, unpack_banded_ink_header,
+    BandedDirty, BandedSlugBuffer, FULL_CELL_BBOX_U32, MAX_BANDED_CURVES,
 };
 pub use buffer::{
     texel_range_to_rects, DirtyUpdate, SlugBuffer, TexelRect, TextureBacking, TextureDirty,
@@ -60,15 +60,15 @@ pub use cache_atlas::{
     CACHE_GUTTER_PX, CACHE_MAX_GLYPH_H, CACHE_MAX_GLYPH_W,
 };
 pub use constants::{
-    pack_u16, unpack_u16, BLANK_SLOT, CURVE_INITIAL_ROWS, GLYPH_MODE_BITMAP, GLYPH_MODE_OUTLINE,
-    GLYPH_MODE_SPRITE, MAP_INITIAL_ROWS, TEXELS_PER_CURVE, TEXTURE_WIDTH, U32S_PER_CURVE,
-    U32S_PER_TEXEL,
+    pack_u16, unpack_u16, BLANK_SLOT, CURVE_INITIAL_ROWS, GLYPH_MODE_BITMAP, GLYPH_MODE_INK,
+    GLYPH_MODE_OUTLINE, GLYPH_MODE_SPRITE, MAP_INITIAL_ROWS, TEXELS_PER_CURVE, TEXTURE_WIDTH,
+    U32S_PER_CURVE, U32S_PER_TEXEL,
 };
 pub use emoji::{EmojiSheetError, EmojiSheetIndex, EmojiSource, G3esCellEntry};
 pub use encode::{
-    compute_bbox, encode_composite_part_curves, encode_glyph, encode_raw_curves,
-    extract_raw_curves, is_cff_face, reverse_curves, CompositePart, Curve, CurveBBox, EncodedGlyph,
-    OutlineCollector, PackedCurve,
+    compute_bbox, encode_composite_part_curves, encode_glyph, encode_ink_glyph, encode_raw_curves,
+    encode_raw_ink_curves, extract_raw_curves, is_cff_face, reverse_curves, CompositePart, Curve,
+    CurveBBox, EncodedGlyph, EncodedInkGlyph, InkBounds, OutlineCollector, PackedCurve,
 };
 pub use families::{
     bundled_family_spec, cousine_family_spec, default_font_chain, default_font_chain_lazy,

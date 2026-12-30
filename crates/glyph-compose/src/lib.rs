@@ -17,6 +17,8 @@ pub mod frame;
 pub(crate) mod gpu_import;
 #[cfg(feature = "wgpu")]
 pub mod renderer;
+pub mod shaped_emit;
+pub mod shaped_measure;
 
 /// The stage shaders, embedded (validated with `naga` in this crate's tests).
 pub mod shaders {
@@ -255,3 +257,7 @@ pub use renderer::{
     StageBatchPass, StageCompositor, StageTarget, TextureEncoding, ATLAS_MAX_ROWS,
     ATLAS_REBUILD_MIN_INTERVAL, OFFSCREEN_FORMAT, STAGE_DEPTH_FORMAT,
 };
+pub use shaped_emit::{
+    emit_shaped_line_slots, emit_shaped_line_slots_colored, pack_srgb_rgba8, ShapedLineItemSpec,
+};
+pub use shaped_measure::{ShapedFamilyMap, ShapedTextMeasure};

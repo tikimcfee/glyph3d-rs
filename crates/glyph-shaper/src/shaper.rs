@@ -432,6 +432,8 @@ impl TextShaper {
             }
         }
         if discovered_any {
+            self.line_cache.clear();
+            self.chunk_cache.clear();
             self.sync_routing_epoch(font_source.routing_epoch());
             font_source.fallback_chain(family_key, &mut fallback_chain);
         }
