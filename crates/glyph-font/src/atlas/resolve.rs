@@ -73,6 +73,38 @@ impl LookupCaches {
         }
     }
 
+    /// Evict only cached unresolved/blank entries whose codepoint is now covered by a newly
+    /// appended fallback font, keeping every already-resolved glyph and still-uncovered miss
+    /// intact (preserving warm `TrieSnapshot` scalar/cluster seeding).
+    pub(super) fn invalidate_newly_covered_misses(
+        &mut self,
+        covers_codepoint: impl Fn(u32) -> bool,
+        is_miss_slot: impl Fn(u32, Slot) -> bool,
+    ) {
+        self.lookup_cache
+            .retain(|&(_, _, cp), &mut slot| !(is_miss_slot(cp, slot) && covers_codepoint(cp)));
+        for table in &mut self.ascii_cache {
+            for (cp, entry) in table.iter_mut().enumerate() {
+                let codepoint = cp as u32;
+                if *entry != u32::MAX
+                    && is_miss_slot(codepoint, *entry)
+                    && covers_codepoint(codepoint)
+                {
+                    *entry = u32::MAX;
+                }
+            }
+        }
+        for map in &mut self.cluster_cache {
+            map.retain(|cluster, &mut slot| {
+                let covers_any = cluster
+                    .chars()
+                    .any(|scalar| covers_codepoint(scalar as u32));
+                let first_codepoint = cluster.chars().next().map_or(0, u32::from);
+                !(is_miss_slot(first_codepoint, slot) && covers_any)
+            });
+        }
+    }
+
     /// Look up an already-cached scalar slot without encoding or mutating.
     #[inline]
     pub(super) fn get_scalar(&self, fam_idx: usize, face_bits: u8, codepoint: u32) -> Option<Slot> {

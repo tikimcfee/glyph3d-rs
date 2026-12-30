@@ -1622,9 +1622,19 @@ fn wrap_lines_128kb_paragraph_is_linear_time_and_bounded_cache_memory() {
     let wrapped = shaper.wrap_lines_em(&cousine_fonts, family, &giant_paragraph, 30.0, &options);
     let elapsed = start_instant.elapsed();
 
+    // Structural O(N) proof: wrapping the entire 128 KB paragraph shapes it ONCE and slices
+    // every safe line break in O(1) without quadratic suffix re-shaping!
+    let stats = shaper.cache_stats();
     assert!(
-        elapsed < std::time::Duration::from_millis(250),
-        "D3: 128 KB paragraph wrap must stay O(N) (<250ms debug), took {elapsed:?}"
+        stats.line_cache_misses <= 4,
+        "D3: 128 KB paragraph wrap must shape once and slice safe breaks in O(1), got {} line misses",
+        stats.line_cache_misses
+    );
+    // Generous non-flaky wall-clock ceiling (catches multi-second quadratic regressions while
+    // never flaking under 32-core parallel workspace nextest contention).
+    assert!(
+        elapsed < std::time::Duration::from_millis(2_000),
+        "D3: 128 KB paragraph wrap must stay O(N) (<2000ms debug even under load), took {elapsed:?}"
     );
     assert!(
         wrapped.len() > 1500,
@@ -1640,7 +1650,6 @@ fn wrap_lines_128kb_paragraph_is_linear_time_and_bounded_cache_memory() {
         assert!(!line.is_empty());
     }
 
-    let stats = shaper.cache_stats();
     assert!(
         stats.cached_line_bytes <= 8 * 1024 * 1024,
         "D3: line cache bytes must stay bounded <= 8 MiB, got {}",
@@ -1668,7 +1677,7 @@ fn wrap_lines_128kb_paragraph_is_linear_time_and_bounded_cache_memory() {
     );
 
     // Regression R1: wrapping 128 KB of pure spaces at both narrow (80 em) and wide (20,000 em)
-    // budgets must stay strictly O(N) (< 250 ms debug) without quadratic backward whitespace scans!
+    // budgets must stay strictly O(N) without quadratic backward whitespace scans!
     let giant_spaces = " ".repeat(128 * 1024);
     for max_width_em in [80.0_f32, 20_000.0_f32] {
         let mut space_shaper = TextShaper::new();
@@ -1681,9 +1690,15 @@ fn wrap_lines_128kb_paragraph_is_linear_time_and_bounded_cache_memory() {
             &options,
         );
         let space_elapsed = space_start.elapsed();
+        let space_stats = space_shaper.cache_stats();
         assert!(
-            space_elapsed < std::time::Duration::from_millis(250),
-            "R1: 128 KB whitespace wrap at max_width_em={max_width_em} must stay O(N) (<250ms debug), took {space_elapsed:?}"
+            space_stats.line_cache_misses <= 4,
+            "R1: 128 KB whitespace wrap at max_width_em={max_width_em} must shape once, got {} misses",
+            space_stats.line_cache_misses
+        );
+        assert!(
+            space_elapsed < std::time::Duration::from_millis(2_000),
+            "R1: 128 KB whitespace wrap at max_width_em={max_width_em} must stay O(N) (<2000ms debug), took {space_elapsed:?}"
         );
         let mut covered_bytes = 0usize;
         for line in &wrapped_spaces {

@@ -747,15 +747,36 @@ impl FontAtlas {
         .ok()?;
         self.os_fallback_loaded_keys
             .insert((os_font.path, os_font.face_index));
+        let new_cmap = Arc::clone(&loaded.cmap);
         let new_idx = self.fonts.len();
         self.fonts.push(FontEntry::eager(loaded, new_idx));
         self.shared_fallbacks.push(new_idx);
         for fam in &mut self.families {
             fam.route.push(new_idx);
         }
-        // Advance `routing_epoch` and invalidate stale miss caches so all external shapers
-        // (and subsequent glyph lookups) pick up the newly discovered fallback font automatically.
-        self.invalidate_routing_caches();
+        // Advance `routing_epoch` so all external shapers invalidate cached `.notdef`s, while
+        // evicting only cached unresolved misses now covered by the newly appended font so
+        // previously resolved glyphs remain warm in `LookupCaches` (e.g. for `TrieSnapshot`).
+        let mut replacement_slots: Vec<super::types::Slot> = Vec::new();
+        if self.missing_glyph_policy == MissingGlyphPolicy::ReplacementChar {
+            for family_index in 0..self.families.len() {
+                for face_bits in 0..4u8 {
+                    if let Some(slot) = self.caches.get_scalar(family_index, face_bits, 0xFFFD) {
+                        if slot != crate::constants::BLANK_SLOT {
+                            replacement_slots.push(slot);
+                        }
+                    }
+                }
+            }
+        }
+        self.caches.invalidate_newly_covered_misses(
+            |candidate_codepoint| new_cmap.get(candidate_codepoint).is_some(),
+            |candidate_codepoint, slot| {
+                slot == crate::constants::BLANK_SLOT
+                    || (candidate_codepoint != 0xFFFD && replacement_slots.contains(&slot))
+            },
+        );
+        self.routing_epoch = next_routing_epoch();
         Some(new_idx)
     }
 }
