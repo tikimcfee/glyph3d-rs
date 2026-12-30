@@ -17,10 +17,13 @@ pub mod slot;
 pub mod upload;
 
 pub use derive::{
-    derive_yz, glyph_id_of, item_lane, item_of, override_lane, override_of, pack_glyph_and_wrap,
-    pack_row, resolve_group, row_of, span_cols_of, wrap_segment_of, x_page_of, GLYPH_ID_BITS,
-    GLYPH_ID_MAX, ITEM_BITS, ITEM_MAX, OVERRIDE_MAX, ROW_BITS, ROW_MAX, SPAN_MAX, SPAN_MIN,
-    SPAN_SHIFT, WRAP_BITS, WRAP_MAX, WRAP_SHIFT, X_PAGE_MAX,
+    decode_vertical_offset_fp14, derive_yz, encode_vertical_offset_fp14, glyph_id_of, item_lane,
+    item_of, override_lane, override_of, pack_glyph_and_wrap, pack_row,
+    pack_shaped_glyph_and_offset, resolve_group, row_of, span_cols_of, unpack_slot_payload,
+    vertical_offset_em_of, wrap_segment_of, x_page_of, SlotPayload, GLYPH_ID_BITS, GLYPH_ID_MAX,
+    ITEM_BITS, ITEM_MAX, OVERRIDE_MAX, ROW_BITS, ROW_MAX, SPAN_MAX, SPAN_MIN, SPAN_SHIFT,
+    VERTICAL_OFFSET_BITS, VERTICAL_OFFSET_MASK, VERTICAL_OFFSET_MAX_EM, VERTICAL_OFFSET_SHIFT,
+    WRAP_BITS, WRAP_MAX, WRAP_SHIFT, X_PAGE_MAX,
 };
 pub use field::DerivedField;
 #[cfg(feature = "wgpu")]

@@ -20,6 +20,13 @@ pub const GLYPH_MODE_BITMAP: u32 = 1;
 pub const GLYPH_MODE_BLANK: u32 = 2;
 /// `glyphmap` mode tag: full-cell procedural sprite (box drawing, blocks, braille, powerline).
 pub const GLYPH_MODE_SPRITE: u32 = 3;
+/// `glyphmap` mode tag: ink-hull-normalized 4×4 banded quadratic Bézier Slug outline for shaped text.
+///
+/// Curves are normalized tightly to `[0, 1]^2` over the glyph's control-point hull, with 1 inline
+/// header texel at `curves[band_start + 0]` carrying
+/// `[ink_origin_x_em, ink_origin_y_em, ink_width_em, ink_height_em]` in shared em units
+/// (`font_units / upem`) relative to `(pen_x, baseline)`.
+pub const GLYPH_MODE_INK: u32 = 4;
 
 /// Sentinel in `glyphmap.w` for a bitmap slot that has no cell in the emoji sheet.
 pub const EMOJI_NO_CELL: u32 = 0xFFFF_FFFF;
@@ -198,6 +205,33 @@ pub const ITEM_FLAG_TOP_ANCHORED: u32 = 1 << 1;
 /// [`ItemParamsGpu::flags`]: fit `MODE_BITMAP` color emoji aspect-true and centered inside
 /// the cell box using `EmojiAtlasParams::cell_size` instead of a square `glyph_h × glyph_h` quad.
 pub const ITEM_FLAG_ASPECT_EMOJI: u32 = 1 << 2;
+/// [`ItemParamsGpu::flags`]: shaped text layout (`MODE_INK` / shaped `DerivedSlot` payload).
+///
+/// When set:
+/// - `DerivedSlot::glyph_and_wrap` upper 14 bits (`bits 18..32`) carry a `fp14`
+///   `vertical_offset_em` instead of `(wrap_segment, span_cols)`.
+/// - `ItemParamsGpu::glyph_h` is the shared `em_size` in item-local units (e.g. `font_size_px`,
+///   where `1.0 em = units_per_em`, matching OpenType / HarfBuzz).
+/// - `ItemParamsGpu::glyph_y_off` is `baseline_offset` in item-local units measured downward
+///   from the row's top edge `row_y` (`baseline_y = row_y - baseline_offset` in `+Y` up space).
+pub const ITEM_FLAG_SHAPED: u32 = 1 << 3;
+
+/// Typed semantic layout mode of an [`ItemParamsGpu`] row.
+///
+/// Encapsulates the raw [`ItemParamsGpu::flags`] bitmask so callers and slot decoders
+/// dispatch on a typed enum rather than inspecting raw flag bits directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ItemLayout {
+    /// Paginated 3D repository layout (`ITEM_FLAG_HAS_PAGE` set, `ITEM_FLAG_SHAPED` clear).
+    PagedRepo,
+    /// Non-paginated cell-grid or legacy monospace layout (`ITEM_FLAG_HAS_PAGE` and
+    /// `ITEM_FLAG_SHAPED` clear; covers terminals, unpaginated code, and legacy `UiText`).
+    CellGrid,
+    /// Shaped text layout (`ITEM_FLAG_SHAPED` set): slots carry `fp14` `vertical_offset_em`
+    /// in the upper 14 bits of `w2` and position `MODE_INK` glyphs in shared em units
+    /// (`font_units / upem`) scaled by `em_size` relative to `(origin_x + slot.x, baseline_y)`.
+    Shaped,
+}
 
 /// Layout parameters per item (file, terminal grid, or UI text block) on the GPU —
 /// flat 80 B (`5 × vec4`, align 4, zero aliased fields).
@@ -226,22 +260,25 @@ pub struct ItemParamsGpu {
     pub pages_wide: i32,
     pub page_cols: i32,
     pub scroll_rows: i32,
-    /// Bitmask of [`ITEM_FLAG_HAS_PAGE`], [`ITEM_FLAG_TOP_ANCHORED`], [`ITEM_FLAG_ASPECT_EMOJI`].
+    /// Bitmask of [`ITEM_FLAG_HAS_PAGE`], [`ITEM_FLAG_TOP_ANCHORED`], [`ITEM_FLAG_ASPECT_EMOJI`],
+    /// and [`ITEM_FLAG_SHAPED`].
     pub flags: u32,
     pub line_height_lo: f32,
     /// The item's group row: what a Derived slot's lane resolves to when it
     /// carries no override.
     pub group: u32,
     /// Unconditional horizontal origin added to every slot's `x` (0.0 for repos,
-    /// `content.x` for terminals, `pos[0]` for `UiText`).
+    /// `content.x` for terminals, `pos[0]` for `UiText` and shaped text).
     pub origin_x: f32,
     /// Fixed cell column width (`> 0.0` snaps quad width to `span_cols * cell_w`;
-    /// `0.0` uses `advance * glyph_h`).
+    /// `0.0` uses `advance * glyph_h` for cell outlines or `ink_width_em * em_size` for `MODE_INK`).
     pub cell_w: f32,
     /// Outline quad height in local units (`1.0` for repos, fitted `nat_h` for
-    /// terminals, `font_px` for `UiText`).
+    /// terminals, `font_px` for `UiText`, or `em_size` where `1.0 em = upem` for shaped text).
     pub glyph_h: f32,
-    /// Top vertical inset inside `line_height` for fitted outlines (0.0 for repos/`UiText`).
+    /// Top vertical inset inside `line_height` for fitted outlines (0.0 for repos/`UiText`),
+    /// or downward `baseline_offset` from row top to typographic baseline in local units
+    /// when [`ITEM_FLAG_SHAPED`] is set (`baseline_y = row_y - baseline_offset`).
     pub glyph_y_off: f32,
     pub _pad0: u32,
 }
@@ -274,6 +311,18 @@ impl Default for ItemParamsGpu {
 }
 
 impl ItemParamsGpu {
+    /// Typed semantic layout mode of this item (`PagedRepo`, `CellGrid`, or `Shaped`).
+    #[inline]
+    pub const fn layout(&self) -> ItemLayout {
+        if (self.flags & ITEM_FLAG_SHAPED) != 0 {
+            ItemLayout::Shaped
+        } else if (self.flags & ITEM_FLAG_HAS_PAGE) != 0 {
+            ItemLayout::PagedRepo
+        } else {
+            ItemLayout::CellGrid
+        }
+    }
+
     /// True if this item uses paginated 3D band/column folding ([`ITEM_FLAG_HAS_PAGE`]).
     #[inline]
     pub const fn has_page(&self) -> bool {
@@ -290,6 +339,27 @@ impl ItemParamsGpu {
     #[inline]
     pub const fn aspect_emoji(&self) -> bool {
         (self.flags & ITEM_FLAG_ASPECT_EMOJI) != 0
+    }
+
+    /// True if this item uses shaped text layout ([`ITEM_FLAG_SHAPED`]).
+    #[inline]
+    pub const fn is_shaped(&self) -> bool {
+        matches!(self.layout(), ItemLayout::Shaped)
+    }
+
+    /// Font em size in item-local units (`1.0 em = units_per_em` for [`ItemLayout::Shaped`],
+    /// or cell outline quad height for grid/repo items).
+    #[inline]
+    pub const fn em_size(&self) -> f32 {
+        self.glyph_h
+    }
+
+    /// Downward vertical distance in item-local units from the row top edge (`row_y`) to the
+    /// typographic baseline for [`ItemLayout::Shaped`] (`baseline_y = row_y - baseline_offset`),
+    /// or top vertical inset inside `line_height` for top-anchored grid items.
+    #[inline]
+    pub const fn baseline_offset(&self) -> f32 {
+        self.glyph_y_off
     }
 
     /// Construct an item for a fixed cell-grid terminal (top-anchored, aspect-true emoji).
@@ -334,6 +404,47 @@ impl ItemParamsGpu {
             cell_w: 0.0,
             glyph_h: font_px,
             glyph_y_off: 0.0,
+            ..Self::default()
+        }
+    }
+
+    /// Construct an item for shaped text ([`ItemLayout::Shaped`], `MODE_INK` outlines and
+    /// inline `MODE_BITMAP` color emoji).
+    ///
+    /// ## Coordinate and Unit Contract
+    /// All geometric arguments are in item-local units (typically pixels), with `+Y` pointing up:
+    /// - `origin_x`: horizontal origin added unconditionally to every slot's `x` pen position.
+    /// - `origin_y`: top edge Y of row 0 (`row_y = origin_y - row * line_height`).
+    /// - `origin_z`: constant depth Z for the shaped text block.
+    /// - `em_size`: size of `1.0` OpenType em (`units_per_em`) in item-local units (stored in
+    ///   `glyph_h`). Every `MODE_INK` outline's `(ink_origin_x_em, ink_origin_y_em, ink_width_em,
+    ///   ink_height_em)` and slot `vertical_offset_em` scale by `em_size`.
+    /// - `line_height`: vertical distance between consecutive rows in item-local units.
+    /// - `baseline_offset`: downward distance from `row_y` to the typographic baseline in
+    ///   item-local units (stored in `glyph_y_off`, so `baseline_y = row_y - baseline_offset`).
+    ///   For example, a standard top-anchored run passes `ascender_em * em_size` (plus half any
+    ///   extra leading); passing a monospace `MODE_OUTLINE` run's `ascender / (ascender - descender)
+    ///   * cell_height` aligns proportional Sans and Monospace runs optically on the exact same
+    ///   baseline. Passing `baseline_offset = 0.0` places `origin_y` directly on the baseline.
+    pub fn shaped_text(
+        group: u32,
+        origin_x: f32,
+        origin_y: f32,
+        origin_z: f32,
+        em_size: f32,
+        line_height: f32,
+        baseline_offset: f32,
+    ) -> Self {
+        Self {
+            line_height,
+            origin_y,
+            origin_z,
+            flags: ITEM_FLAG_TOP_ANCHORED | ITEM_FLAG_ASPECT_EMOJI | ITEM_FLAG_SHAPED,
+            group,
+            origin_x,
+            cell_w: 0.0,
+            glyph_h: em_size,
+            glyph_y_off: baseline_offset,
             ..Self::default()
         }
     }
@@ -798,5 +909,46 @@ mod layout_tests {
         assert_eq!(t[3], bbox);
         assert!((bbox & 0xFF) as f32 / 255.0 <= 0.1);
         assert!(((bbox >> 16) & 0xFF) as f32 / 255.0 >= 0.85);
+
+        let ink_texel = pack_glyphmap_texel(512, 18, GLYPH_MODE_INK, 0.55, 0xFFFF_0000);
+        assert_eq!(ink_texel[0], 512);
+        assert_eq!(ink_texel[1] & 0xFFFF, 18);
+        assert_eq!((ink_texel[1] >> 16) & 0xFF, GLYPH_MODE_INK);
+        assert_eq!(f32::from_bits(ink_texel[2]), 0.55);
+        assert_eq!(ink_texel[3], 0xFFFF_0000);
+    }
+
+    #[test]
+    fn item_layout_and_shaped_text_constructor_preserve_invariants() {
+        let paged = ItemParamsGpu {
+            flags: ITEM_FLAG_HAS_PAGE,
+            ..ItemParamsGpu::default()
+        };
+        assert_eq!(paged.layout(), ItemLayout::PagedRepo);
+        assert!(!paged.is_shaped());
+
+        let terminal = ItemParamsGpu::terminal(1, 10.0, -20.0, 0.0, 8.0, 16.0, 14.0, 1.0);
+        assert_eq!(terminal.layout(), ItemLayout::CellGrid);
+        assert!(!terminal.is_shaped());
+
+        let ui = ItemParamsGpu::ui_text(2, 4.0, -8.0, 0.25, 14.0);
+        assert_eq!(ui.layout(), ItemLayout::CellGrid);
+        assert!(!ui.is_shaped());
+
+        let shaped = ItemParamsGpu::shaped_text(3, 12.5, -30.0, 0.5, 14.0, 18.0, 11.2);
+        assert_eq!(shaped.layout(), ItemLayout::Shaped);
+        assert!(shaped.is_shaped());
+        assert!(shaped.top_anchored());
+        assert!(shaped.aspect_emoji());
+        assert!(!shaped.has_page());
+        assert_eq!(shaped.group, 3);
+        assert_eq!(shaped.origin_x, 12.5);
+        assert_eq!(shaped.origin_y, -30.0);
+        assert_eq!(shaped.origin_z, 0.5);
+        assert_eq!(shaped.cell_w, 0.0);
+        assert_eq!(shaped.em_size(), 14.0);
+        assert_eq!(shaped.line_height, 18.0);
+        assert_eq!(shaped.baseline_offset(), 11.2);
+        assert_eq!(shaped._pad0, 0);
     }
 }

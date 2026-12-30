@@ -44,13 +44,13 @@ pub fn analytic_source(src: &str) -> String {
     let edits = [
         Edit {
             what: "three flat varyings for the quad's projective map in pixel units",
-            from: "    @location(7) @interpolate(flat) bg_color: vec4<f32>,\n};",
-            to: "    @location(7) @interpolate(flat) bg_color: vec4<f32>,\n    @location(8) @interpolate(flat) foot_p0: vec3<f32>,\n    @location(9) @interpolate(flat) foot_pu: vec3<f32>,\n    @location(10) @interpolate(flat) foot_pv: vec3<f32>,\n};",
+            from: "    @location(8) @interpolate(flat) ink_scale_em: vec2<f32>,\n};",
+            to: "    @location(8) @interpolate(flat) ink_scale_em: vec2<f32>,\n    @location(9) @interpolate(flat) foot_p0: vec3<f32>,\n    @location(10) @interpolate(flat) foot_pu: vec3<f32>,\n    @location(11) @interpolate(flat) foot_pv: vec3<f32>,\n};",
         },
         Edit {
             what: "the vertex stage writes the projective map over uncropped glyph UV",
-            from: "    out.bg_color = bg_out;\n    return out;\n}",
-            to: "    out.bg_color = bg_out;\n    // Analytic footprint (glyph-field footprint.rs): d(world)/du and d(world)/dv are\n    // the uncropped glyph cell's edges through group scale and rotation; C0 is exact\n    // even when VS crops the quad to a tight outline bounding box.\n    var foot_cu: vec4<f32>;\n    var foot_cv: vec4<f32>;\n    if is_ident_quat {\n        foot_cu = camera.view_proj[0] * sx;\n        foot_cv = camera.view_proj[1] * sy;\n    } else {\n        let foot_ru = rotate_quat(gquat, vec3<f32>(sx, 0.0, 0.0));\n        let foot_rv = rotate_quat(gquat, vec3<f32>(0.0, sy, 0.0));\n        foot_cu = camera.view_proj * vec4<f32>(foot_ru, 0.0);\n        foot_cv = camera.view_proj * vec4<f32>(foot_rv, 0.0);\n    }\n    let foot_c0 = clip - uv.x * foot_cu - uv.y * foot_cv;\n    // NDC to pixels: x' = x * w/2, y' = -y * h/2 (offsets drop out of a derivative).\n    let foot_s = vec3<f32>(camera.viewport.x * 0.5, -camera.viewport.y * 0.5, 1.0);\n    out.foot_p0 = foot_c0.xyw * foot_s;\n    out.foot_pu = foot_cu.xyw * foot_s;\n    out.foot_pv = foot_cv.xyw * foot_s;\n    return out;\n}",
+            from: "    out.ink_scale_em = ink_scale_em;\n    return out;\n}",
+            to: "    out.ink_scale_em = ink_scale_em;\n    // Analytic footprint (glyph-field footprint.rs): d(world)/du and d(world)/dv are\n    // the uncropped glyph cell's (or un-dilated MODE_INK hull's) edges through group scale\n    // and rotation; C0 is exact both when VS crops inside [0, 1] and when MODE_INK dilates\n    // UV outside [0, 1].\n    var foot_cu: vec4<f32>;\n    var foot_cv: vec4<f32>;\n    if is_ident_quat {\n        foot_cu = camera.view_proj[0] * sx;\n        foot_cv = camera.view_proj[1] * sy;\n    } else {\n        let foot_ru = rotate_quat(gquat, vec3<f32>(sx, 0.0, 0.0));\n        let foot_rv = rotate_quat(gquat, vec3<f32>(0.0, sy, 0.0));\n        foot_cu = camera.view_proj * vec4<f32>(foot_ru, 0.0);\n        foot_cv = camera.view_proj * vec4<f32>(foot_rv, 0.0);\n    }\n    let foot_c0 = clip - uv.x * foot_cu - uv.y * foot_cv;\n    // NDC to pixels: x' = x * w/2, y' = -y * h/2 (offsets drop out of a derivative).\n    let foot_s = vec3<f32>(camera.viewport.x * 0.5, -camera.viewport.y * 0.5, 1.0);\n    out.foot_p0 = foot_c0.xyw * foot_s;\n    out.foot_pu = foot_cu.xyw * foot_s;\n    out.foot_pv = foot_cv.xyw * foot_s;\n    return out;\n}",
         },
         Edit {
             what: "the isotropic Euclidean coverage footprint",
@@ -127,9 +127,9 @@ mod tests {
     use super::*;
 
     const SRC: &str = concat!(
-        "    @location(7) @interpolate(flat) bg_color: vec4<f32>,\n",
+        "    @location(8) @interpolate(flat) ink_scale_em: vec2<f32>,\n",
         "};\n",
-        "    out.bg_color = bg_out;\n",
+        "    out.ink_scale_em = ink_scale_em;\n",
         "    return out;\n",
         "}\n",
         "    let dux = dpdx(in.glyph_uv);\n",

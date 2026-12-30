@@ -11,7 +11,7 @@
 //!   - `3`: `clip_boxes` (`mat4x4<f32>[]` 64 B/box, storage read, `FRAGMENT`)
 //! - `@group(1)` **Shared Rebindable Atlas** (**0 storage buffers**, rebuilt only on atlas growth):
 //!   - `0`: `glyphmap` (`texture_2d<u32>`, `VERTEX`)
-//!   - `1`: `curves` (4×4 banded `texture_2d<u32>`, `FRAGMENT`)
+//!   - `1`: `curves` (4×4 banded `texture_2d<u32>`, `VERTEX | FRAGMENT` — `VERTEX` reads inline `MODE_INK` bounds header)
 //!   - `2`: `emoji_tex` (`texture_2d_array<f32>`, `FRAGMENT`)
 //!   - `3`: `emoji_samp` (filtering sampler, `FRAGMENT`)
 //!   - `4`: `atlas_params` (`EmojiAtlasParams` 32 B, uniform, `VERTEX | FRAGMENT`)
@@ -259,7 +259,10 @@ pub fn frame_layout_entries() -> [wgpu::BindGroupLayoutEntry; 4] {
 pub fn atlas_layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
     [
         uint_texture_entry(BINDING_ATLAS_GLYPHMAP, wgpu::ShaderStages::VERTEX),
-        uint_texture_entry(BINDING_ATLAS_CURVES, wgpu::ShaderStages::FRAGMENT),
+        uint_texture_entry(
+            BINDING_ATLAS_CURVES,
+            wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+        ),
         wgpu::BindGroupLayoutEntry {
             binding: BINDING_ATLAS_EMOJI_TEX,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -586,6 +589,12 @@ mod tests {
         let entries = atlas_layout_entries();
         let bindings: Vec<u32> = entries.iter().map(|e| e.binding).collect();
         assert_eq!(bindings, [0, 1, 2, 3, 4]);
+        assert!(
+            entries[1]
+                .visibility
+                .contains(wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT),
+            "@group(1) binding 1 (curves) must be visible to VERTEX (MODE_INK header) and FRAGMENT"
+        );
         for e in &entries {
             assert!(
                 !matches!(

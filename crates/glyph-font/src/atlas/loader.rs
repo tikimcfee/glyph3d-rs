@@ -17,7 +17,9 @@ use crate::text_run::is_non_printing_or_zero_width;
 
 use super::resolve::{FontAtlas, LookupCaches};
 use super::slots::SlotTable;
-use super::types::{next_routing_epoch, CmapCache, Face, FamilyId, FontError, MissingGlyphPolicy};
+use super::types::{
+    next_routing_epoch, CmapCache, Face, FamilyId, FontError, FontFaceData, MissingGlyphPolicy,
+};
 
 const FACE_SUFFIXES: [(Face, &str); 3] = [
     (Face::Bold, " Bold"),
@@ -31,6 +33,8 @@ pub(super) struct LoadedFont {
     pub(super) face_index: u32,
     /// Pre-validated normalized variation location (empty for default/static fonts).
     location: Location,
+    /// User-space variation settings configured for this face (empty for static/default faces).
+    variations: Vec<Variation>,
     /// Cached Unicode `cmap` lookup table (shared via `Arc` across variable instances of one file).
     cmap: Arc<CmapCache>,
     pub(super) upem: u16,
@@ -60,6 +64,16 @@ impl LoadedFont {
     #[inline]
     pub(super) fn location(&self) -> LocationRef<'_> {
         LocationRef::from(&self.location)
+    }
+
+    #[inline]
+    pub(super) fn normalized_coords(&self) -> &[skrifa::instance::NormalizedCoord] {
+        self.location.coords()
+    }
+
+    #[inline]
+    pub(super) fn variations(&self) -> &[Variation] {
+        &self.variations
     }
 }
 
@@ -141,6 +155,7 @@ impl FontLoadRequest<'_> {
             bytes: self.bytes,
             face_index: self.face_index,
             location,
+            variations: self.variations.to_vec(),
             cmap,
             upem,
             extents,
@@ -391,6 +406,66 @@ impl FontAtlas {
     /// Sprite geometry (cell aspect and light/heavy box-drawing weights) for `family`.
     pub fn sprite_metrics(&self, family: FamilyId) -> SpriteMetrics {
         self.family_metrics(family).sprites
+    }
+
+    /// Borrow read-only font bytes, face index, variation coordinates, and extents for
+    /// `font_index` (initializing lazy fonts on demand via `OnceLock`).
+    ///
+    /// Designed for zero-copy external shaping (`ShaperFontSource::font_face`).
+    pub fn font_face_data(&self, font_index: usize) -> Option<FontFaceData<'_>> {
+        let font = self.ensure_font(font_index)?;
+        Some(FontFaceData {
+            font_index,
+            name: font.name.as_str(),
+            font_bytes: &font.bytes,
+            face_index: font.face_index,
+            normalized_coords: font.normalized_coords(),
+            variations: font.variations(),
+            units_per_em: font.upem,
+            extents: font.extents,
+        })
+    }
+
+    /// Ordered upright font indices for `family` (primary first, followed by shared fallbacks).
+    pub fn family_route(&self, family: FamilyId) -> Option<&[usize]> {
+        self.families
+            .get(family.0)
+            .map(|entry| entry.route.as_slice())
+    }
+
+    /// Populate `out_font_indices` with the ordered font fallback chain for `(family, face)`.
+    ///
+    /// For each upright font in `family`'s route, prefers its matching `face` font (e.g. Bold,
+    /// Italic, BoldItalic) ahead of the upright font itself, deduplicating indices in order.
+    pub fn family_fallback_route(
+        &self,
+        family: FamilyId,
+        face: Face,
+        out_font_indices: &mut Vec<usize>,
+    ) {
+        out_font_indices.clear();
+        let Some(entry) = self.families.get(family.0) else {
+            return;
+        };
+        for &upright_font_index in &entry.route {
+            if face != Face::Regular {
+                if let Some(styled_font_index) = self.face_font(upright_font_index, face) {
+                    if !out_font_indices.contains(&styled_font_index) {
+                        out_font_indices.push(styled_font_index);
+                    }
+                }
+            }
+            if !out_font_indices.contains(&upright_font_index) {
+                out_font_indices.push(upright_font_index);
+            }
+        }
+    }
+
+    /// Probe the host OS once for a fallback font covering `codepoint` (when
+    /// [`Self::os_script_fallback`] is enabled), appending any newly discovered font to every
+    /// family's fallback route and returning its font index.
+    pub fn discover_os_fallback_font(&mut self, codepoint: char) -> Option<usize> {
+        self.try_discover_os_fallback(codepoint as u32)
     }
 
     pub(super) fn try_discover_os_fallback(&mut self, codepoint: u32) -> Option<usize> {

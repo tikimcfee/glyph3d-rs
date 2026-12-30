@@ -156,6 +156,62 @@ pub struct CurveBBox {
     pub max_y: f64,
 }
 
+/// Tight control-point-hull ink bounds of a `GLYPH_MODE_INK` glyph in shared em units
+/// (`font_units / units_per_em`), relative to `(pen_x, baseline)` with `+Y` up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InkBounds {
+    /// Left edge of the control-point hull relative to `pen_x`, in em units.
+    pub ink_origin_x_em: f32,
+    /// Bottom edge of the control-point hull relative to `baseline`, in em units.
+    pub ink_origin_y_em: f32,
+    /// Width of the control-point hull in em units (`> 0.0`).
+    pub ink_width_em: f32,
+    /// Height of the control-point hull in em units (`> 0.0`).
+    pub ink_height_em: f32,
+}
+
+impl InkBounds {
+    /// Pack the 4 `f32` em-space bounds into one `RGBA32Uint` inline header texel
+    /// stored at `curves[band_start + 0]` for `GLYPH_MODE_INK`.
+    #[inline]
+    #[must_use]
+    pub const fn to_header_texel(self) -> [u32; 4] {
+        [
+            self.ink_origin_x_em.to_bits(),
+            self.ink_origin_y_em.to_bits(),
+            self.ink_width_em.to_bits(),
+            self.ink_height_em.to_bits(),
+        ]
+    }
+
+    /// Unpack one `RGBA32Uint` inline header texel back into [`InkBounds`].
+    #[inline]
+    #[must_use]
+    pub const fn from_header_texel(texel: [u32; 4]) -> Self {
+        Self {
+            ink_origin_x_em: f32::from_bits(texel[0]),
+            ink_origin_y_em: f32::from_bits(texel[1]),
+            ink_width_em: f32::from_bits(texel[2]),
+            ink_height_em: f32::from_bits(texel[3]),
+        }
+    }
+}
+
+/// Result of encoding a single glyph tightly to its control-point hull (`GLYPH_MODE_INK`).
+#[derive(Clone, Debug)]
+pub struct EncodedInkGlyph {
+    /// Packed curves normalized to `[0, 1]^2` over `ink_bounds` at full `u16` precision.
+    /// Empty for whitespace / zero-area glyphs.
+    pub curves: Vec<PackedCurve>,
+    /// Horizontal advance in shared em units (`advance_font_units / units_per_em`).
+    pub advance_em: f32,
+    /// Tight control-point-hull bounds in em units relative to `(pen_x, baseline)`,
+    /// or `None` when `curves` is empty.
+    pub ink_bounds: Option<InkBounds>,
+    /// True if any cubic Bézier curves were converted (e.g. from a CFF outline).
+    pub had_cubics: bool,
+}
+
 /// Result of encoding a single glyph.
 #[derive(Clone, Debug)]
 pub struct EncodedGlyph {
@@ -513,6 +569,116 @@ pub fn encode_raw_curves(
     }
 }
 
+/// Encode a single glyph from a `skrifa::FontRef` into packed Slug curves normalized tightly
+/// to its own control-point hull (`GLYPH_MODE_INK`) at full `u16` precision.
+///
+/// Unlike [`encode_glyph`] (cell-normalized `GLYPH_MODE_OUTLINE`), no coordinate is ever clamped
+/// on italic overhangs, negative left sidebearings, wide multi-character ligatures, or
+/// zero-advance combining marks. Returned [`InkBounds`] and `advance_em` are in shared OpenType
+/// em units (`font_units / units_per_em`) relative to `(pen_x, baseline)` with `+Y` up.
+pub fn encode_ink_glyph(
+    face: &FontRef<'_>,
+    location: LocationRef<'_>,
+    glyph_id: GlyphId,
+    units_per_em: u16,
+    extents: FontExtents,
+) -> EncodedInkGlyph {
+    let advance_font_units = face
+        .glyph_metrics(Size::unscaled(), location)
+        .advance_width(glyph_id)
+        .unwrap_or(0.0);
+    let (raw_curves, _rect, had_cubics) = extract_raw_curves(face, location, glyph_id, extents);
+    encode_raw_ink_curves(
+        &raw_curves,
+        advance_font_units,
+        units_per_em,
+        extents,
+        had_cubics,
+    )
+}
+
+/// Normalize and pack raw font-unit curves tightly to their control-point hull (`GLYPH_MODE_INK`)
+/// in shared em units (`font_units / units_per_em`).
+pub fn encode_raw_ink_curves(
+    raw_curves: &[Curve],
+    advance_font_units: f32,
+    units_per_em: u16,
+    extents: FontExtents,
+    had_cubics: bool,
+) -> EncodedInkGlyph {
+    let em_denominator = if units_per_em > 0 {
+        f64::from(units_per_em)
+    } else {
+        extents.em_height().abs().max(1.0)
+    };
+    let inverse_em = 1.0 / em_denominator;
+    let advance_em = (f64::from(advance_font_units) * inverse_em) as f32;
+
+    if raw_curves.is_empty() {
+        return EncodedInkGlyph {
+            curves: Vec::new(),
+            advance_em,
+            ink_bounds: None,
+            had_cubics,
+        };
+    }
+
+    let hull = compute_bbox(raw_curves);
+    let hull_width_font_units = hull.max_x - hull.min_x;
+    let hull_height_font_units = hull.max_y - hull.min_y;
+    if !hull_width_font_units.is_finite()
+        || !hull_height_font_units.is_finite()
+        || hull_width_font_units <= 1e-6
+        || hull_height_font_units <= 1e-6
+    {
+        return EncodedInkGlyph {
+            curves: Vec::new(),
+            advance_em,
+            ink_bounds: None,
+            had_cubics,
+        };
+    }
+
+    let ink_bounds = InkBounds {
+        ink_origin_x_em: (hull.min_x * inverse_em) as f32,
+        ink_origin_y_em: (hull.min_y * inverse_em) as f32,
+        ink_width_em: (hull_width_font_units * inverse_em) as f32,
+        ink_height_em: (hull_height_font_units * inverse_em) as f32,
+    };
+    if ink_bounds.ink_width_em <= 0.0 || ink_bounds.ink_height_em <= 0.0 {
+        return EncodedInkGlyph {
+            curves: Vec::new(),
+            advance_em,
+            ink_bounds: None,
+            had_cubics,
+        };
+    }
+
+    let inverse_width = 1.0 / hull_width_font_units;
+    let inverse_height = 1.0 / hull_height_font_units;
+    let origin_x = hull.min_x;
+    let origin_y = hull.min_y;
+
+    let mut packed_curves = Vec::with_capacity(raw_curves.len());
+    for curve in raw_curves {
+        packed_curves.push(PackedCurve::pack(Curve {
+            p0x: (curve.p0x - origin_x) * inverse_width,
+            p0y: (curve.p0y - origin_y) * inverse_height,
+            p1x: (curve.p1x - origin_x) * inverse_width,
+            p1y: (curve.p1y - origin_y) * inverse_height,
+            p2x: (curve.p2x - origin_x) * inverse_width,
+            p2y: (curve.p2y - origin_y) * inverse_height,
+        }));
+    }
+
+    EncodedInkGlyph {
+        curves: packed_curves,
+        advance_em,
+        ink_bounds: Some(ink_bounds),
+        had_cubics,
+    }
+}
+
 /// Reverse the orientation of every curve (`P0 <-> P2`), flipping contour winding.
 pub fn reverse_curves(curves: &mut [Curve]) {
     for c in curves {
@@ -538,5 +704,117 @@ pub fn compute_bbox(curves: &[Curve]) -> CurveBBox {
         min_y,
         max_x,
         max_y,
+    }
+}
+
+#[cfg(test)]
+mod ink_tests {
+    use super::*;
+    use crate::constants::unpack_u16;
+
+    const TEST_EXTENTS: FontExtents = FontExtents {
+        ascender: 1600.0,
+        descender: -448.0,
+        line_gap: 0.0,
+    };
+
+    #[test]
+    fn ink_encoding_never_clamps_overhangs_negative_lsb_ligatures_or_zero_advance_marks() {
+        // Synthetic italic overhang + negative left sidebearing + tall ascender + deep descender
+        // on a 2048-upem font with advance_font_units = 0 (combining mark / extreme overhang).
+        let raw_curves = vec![
+            Curve {
+                p0x: -420.0,
+                p0y: -700.0,
+                p1x: 1200.0,
+                p1y: 2500.0,
+                p2x: 3680.0,
+                p2y: 1800.0,
+            },
+            Curve {
+                p0x: 3680.0,
+                p0y: 1800.0,
+                p1x: 1630.0,
+                p1y: 550.0,
+                p2x: -420.0,
+                p2y: -700.0,
+            },
+        ];
+
+        let encoded = encode_raw_ink_curves(&raw_curves, 0.0, 2048, TEST_EXTENTS, false);
+        assert_eq!(encoded.advance_em, 0.0);
+        assert_eq!(encoded.curves.len(), 2);
+
+        let bounds = encoded.ink_bounds.expect("non-empty hull must have bounds");
+        assert!((bounds.ink_origin_x_em - (-420.0 / 2048.0)).abs() < 1e-6);
+        assert!((bounds.ink_origin_y_em - (-700.0 / 2048.0)).abs() < 1e-6);
+        assert!((bounds.ink_width_em - (4100.0 / 2048.0)).abs() < 1e-6);
+        assert!((bounds.ink_height_em - (3200.0 / 2048.0)).abs() < 1e-6);
+
+        // Full u16 dynamic range: min reaches 0, max reaches 65535 on both axes.
+        let mut min_u = u32::MAX;
+        let mut max_u = 0u32;
+        let mut min_v = u32::MAX;
+        let mut max_v = 0u32;
+        for curve in &encoded.curves {
+            for x in [curve.p0x, curve.p1x, curve.p2x] {
+                min_u = min_u.min(x);
+                max_u = max_u.max(x);
+            }
+            for y in [curve.p0y, curve.p1y, curve.p2y] {
+                min_v = min_v.min(y);
+                max_v = max_v.max(y);
+            }
+        }
+        assert_eq!(min_u, 0);
+        assert_eq!(max_u, 65535);
+        assert_eq!(min_v, 0);
+        assert_eq!(max_v, 65535);
+
+        // Reconstructing every control point from (ink_origin + u * ink_width) recovers the
+        // original em-space coordinates to within 1 u16 step (~1/65535 of hull span).
+        for (raw, packed) in raw_curves.iter().zip(&encoded.curves) {
+            let check = |raw_x: f64, raw_y: f64, packed_x: u32, packed_y: u32| {
+                let reconstructed_x_em =
+                    bounds.ink_origin_x_em + unpack_u16(packed_x) * bounds.ink_width_em;
+                let reconstructed_y_em =
+                    bounds.ink_origin_y_em + unpack_u16(packed_y) * bounds.ink_height_em;
+                assert!(
+                    (reconstructed_x_em - (raw_x / 2048.0) as f32).abs()
+                        <= bounds.ink_width_em / 65535.0 + 1e-5
+                );
+                assert!(
+                    (reconstructed_y_em - (raw_y / 2048.0) as f32).abs()
+                        <= bounds.ink_height_em / 65535.0 + 1e-5
+                );
+            };
+            check(raw.p0x, raw.p0y, packed.p0x, packed.p0y);
+            check(raw.p1x, raw.p1y, packed.p1x, packed.p1y);
+            check(raw.p2x, raw.p2y, packed.p2x, packed.p2y);
+        }
+
+        // Inline header texel round-trips bit-exact.
+        let header = bounds.to_header_texel();
+        assert_eq!(InkBounds::from_header_texel(header), bounds);
+    }
+
+    #[test]
+    fn ink_encoding_empty_and_zero_area_outlines_return_none_bounds() {
+        let empty = encode_raw_ink_curves(&[], 512.0, 2048, TEST_EXTENTS, false);
+        assert!(empty.curves.is_empty());
+        assert!(empty.ink_bounds.is_none());
+        assert_eq!(empty.advance_em, 0.25);
+
+        let flat_line = vec![Curve {
+            p0x: 0.0,
+            p0y: 100.0,
+            p1x: 200.0,
+            p1y: 100.0,
+            p2x: 400.0,
+            p2y: 100.0,
+        }];
+        let degenerate = encode_raw_ink_curves(&flat_line, 400.0, 1000, TEST_EXTENTS, false);
+        assert!(degenerate.curves.is_empty());
+        assert!(degenerate.ink_bounds.is_none());
     }
 }

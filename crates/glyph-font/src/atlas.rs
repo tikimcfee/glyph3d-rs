@@ -24,5 +24,6 @@ pub(crate) use types::CmapCache;
 #[cfg(feature = "term-cells")]
 pub use types::ResolvedCell;
 pub use types::{
-    Face, FamilyId, FontError, MissingGlyphPolicy, ResolvedTextGlyph, Slot, SlotInfo, SlotKind,
+    Face, FamilyId, FontError, FontFaceData, MissingGlyphPolicy, ResolvedTextGlyph, Slot, SlotInfo,
+    SlotKind,
 };

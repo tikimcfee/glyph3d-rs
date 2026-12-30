@@ -8,10 +8,12 @@
 //                `emoji_samp`, `atlas_params`) — ZERO storage buffers (GLES 3.1 safe)
 //   - @group(2): Per-Field / Per-Chunk (`instances`, `item_table`, `group_overrides`)
 //
-// DerivedSlot (20 B, zero dual-meaning bits):
+// DerivedSlot (20 B):
 //   w0    x: f32               pen origin X (`item.origin_x` adds unconditionally)
 //   w1    row: u32             `row:24 | x_page:8`
-//   w2    glyph_and_wrap: u32  `glyph_id:18 | wrap_segment:12 | span_cols_minus_1:2`
+//   w2    glyph_and_wrap: u32  `glyph_id:18 | payload:14`
+//                              - grid/repo: `wrap_segment:12 | span_cols_minus_1:2`
+//                              - shaped (`ITEM_FLAG_SHAPED`): `vertical_offset_fp14:14`
 //   w3    color: u32           packed sRGB RGBA8 (alpha scales `group_alpha`)
 //   w4    item_and_group: u32  `item:20 | override:12`
 //
@@ -20,13 +22,19 @@
 //   .y = `(curve_count & 0xFFFF) | ((mode & 0xFF) << 16)`
 //   .z = `bitcast<u32>(advance_em)` (exact f32 advance in em units)
 //   .w = packed u8 tight bbox `[bx0, by0, bx1, by1]` (outlines),
-//        `sparse_emoji_idx` / `NO_CELL` (bitmaps), or `sprite_arg` (sprites)
+//        `sparse_emoji_idx` / `NO_CELL` (bitmaps), `sprite_arg` (sprites),
+//        or `0xFFFF0000` full hull bbox (ink outlines)
 //
 // `curves` (`Rgba32Uint` 2D, 1024 wide, 4x4 banded):
-//   at `band_start`:
+//   for MODE_OUTLINE (0) / MODE_SPRITE (3) at `band_start`:
 //     +0: 4 H-band headers, +1: 4 V-band headers (`(offset & 0xFFFF) | (count << 16)`)
 //     +(2 + i): 1 curve per texel (`[p0x|p0y<<16, p1x|p1y<<16, p2x|p2y<<16, max_x|max_y<<16]`)
 //               normalized to [0, 1] (Y UP), sorted by descending max_x / max_y.
+//   for MODE_INK (4) at `band_start`:
+//     +0: inline ink bounds `[ink_origin_x_em, ink_origin_y_em, ink_width_em, ink_height_em]`
+//         as `bitcast<u32>(f32)` in shared em units (`font_units / upem`) relative to `(pen_x, baseline)`
+//     +1: 4 H-band headers, +2: 4 V-band headers
+//     +(3 + i): 1 curve per texel normalized tightly to the glyph's control-point hull `[0, 1]^2`.
 //
 // Color emoji alpha contract: `emoji_tex` is `Rgba8UnormSrgb` of STRAIGHT-alpha
 // cells box-filtered in premultiplied space. Output is PREMULTIPLIED into
@@ -40,6 +48,7 @@ const GROUP_STRIDE: u32 = 6u;
 const ITEM_FLAG_HAS_PAGE: u32 = 1u;
 const ITEM_FLAG_TOP_ANCHORED: u32 = 2u;
 const ITEM_FLAG_ASPECT_EMOJI: u32 = 4u;
+const ITEM_FLAG_SHAPED: u32 = 8u;
 
 const FIELD_FLAG_TARGET_SRGB: u32 = 1u;
 const FIELD_FLAG_DEBUG_OVERDRAW: u32 = 2u;
@@ -49,6 +58,7 @@ const MODE_OUTLINE: u32 = 0u;
 const MODE_BITMAP: u32 = 1u;
 const MODE_BLANK: u32 = 2u;
 const MODE_SPRITE: u32 = 3u;
+const MODE_INK: u32 = 4u;
 
 const NO_CELL: u32 = 0xFFFFFFFFu;
 const OVERDRAW_HEAT: vec4<f32> = vec4<f32>(0.10, 0.035, 0.012, 0.10);
@@ -147,7 +157,48 @@ struct VsOut {
     @location(6) @interpolate(flat) group_rgb_gamma: vec4<f32>,
     // rgb = output-space background color (0 if bg.a <= 0), a = bg alpha
     @location(7) @interpolate(flat) bg_color: vec4<f32>,
+    // (ink_width_em, ink_height_em) for MODE_INK so fragment em-space footprint is uniform; (1, 1) otherwise
+    @location(8) @interpolate(flat) ink_scale_em: vec2<f32>,
 };
+
+struct UnpackedSlotWord {
+    glyph_id: u32,
+    wrap_segment: u32,
+    span_cols: u32,
+    vertical_offset_em: f32,
+};
+
+// Decode a finite IEEE-754 binary16 bit pattern packed in bits 18..31 (`fp14`: 1 sign,
+// 5 exp, 8 mantissa; equivalent to `unpack2x16float((w2 & 0xFFFC0000u) >> 16u).x`) using
+// pure u32/bitcast arithmetic so strict `naga::valid::Capabilities::empty()` (GLES 3.1 and
+// Mesa llvmpipe without `SHADER_F16`) validates with zero optional shader capabilities.
+fn decode_fp14_to_f32(glyph_and_wrap: u32) -> f32 {
+    let half_bits = (glyph_and_wrap & 0xFFFC0000u) >> 16u;
+    let sign_bit = (half_bits & 0x8000u) << 16u;
+    let exponent = (half_bits >> 10u) & 0x1Fu;
+    let mantissa = half_bits & 0x03FFu;
+    if exponent == 0u {
+        // Zero or binary16 subnormal: (-1)^sign * mantissa * 2^-24 (exact normal f32).
+        let magnitude = f32(mantissa) * bitcast<f32>(0x33800000u);
+        return select(magnitude, -magnitude, sign_bit != 0u);
+    }
+    if exponent == 31u {
+        return 0.0;
+    }
+    // Normal IEEE-754 binary16 -> binary32: exponent bias 15 -> 127 (+112), mantissa << 13.
+    return bitcast<f32>(sign_bit | ((exponent + 112u) << 23u) | (mantissa << 13u));
+}
+
+fn unpack_slot_w2(glyph_and_wrap: u32, is_shaped: bool) -> UnpackedSlotWord {
+    let glyph_id = glyph_and_wrap & 0x3FFFFu;
+    if is_shaped {
+        let vertical_offset_em = decode_fp14_to_f32(glyph_and_wrap);
+        return UnpackedSlotWord(glyph_id, 0u, 1u, vertical_offset_em);
+    }
+    let wrap_segment = (glyph_and_wrap >> 18u) & 0xFFFu;
+    let span_cols = ((glyph_and_wrap >> 30u) & 0x3u) + 1u;
+    return UnpackedSlotWord(glyph_id, wrap_segment, span_cols, 0.0);
+}
 
 fn srgb_channel_to_linear(c: f32) -> f32 {
     if c <= 0.04045 {
@@ -245,7 +296,9 @@ fn vs_glyph_core(
     gbg: vec4<f32>,
     group_valid: bool,
 ) -> VsOut {
-    let glyph_id = inst.glyph_and_wrap & 0x3FFFFu;
+    let is_shaped = (item.flags & ITEM_FLAG_SHAPED) != 0u;
+    let unpacked_slot = unpack_slot_w2(inst.glyph_and_wrap, is_shaped);
+    let glyph_id = unpacked_slot.glyph_id;
     let color_a_u8 = (inst.color >> 24u) & 0xFFu;
     if glyph_id == 0u || !group_valid || gcolor.a <= 0.01 || color_a_u8 == 0u {
         return empty_vs_out();
@@ -262,20 +315,24 @@ fn vs_glyph_core(
     let is_outline = mode == MODE_OUTLINE;
     let is_bitmap = mode == MODE_BITMAP;
     let is_sprite = mode == MODE_SPRITE;
+    let is_ink = mode == MODE_INK;
     let total_emoji_slots = atlas_params.cols * atlas_params.rows * atlas_params.layers;
 
     // Early cull for blank glyphs, empty-outline spaces (when no cell background is active),
-    // empty sprites, and unbacked bitmap cells: skips derive_yz, transforms, and color math.
+    // empty ink outlines, empty sprites, and unbacked bitmap cells: skips derive_yz, transforms,
+    // and color math.
     if mode == MODE_BLANK
         || (is_outline && curve_count == 0u && gbg.a <= 0.0)
+        || (is_ink && curve_count == 0u)
         || (is_sprite && curve_count == 0u)
         || (is_bitmap && (extra == NO_CELL || extra >= total_emoji_slots))
     {
         return empty_vs_out();
     }
 
-    let wrap_segment = (inst.glyph_and_wrap >> 18u) & 0xFFFu;
-    let span_cols = ((inst.glyph_and_wrap >> 30u) & 0x3u) + 1u;
+    let wrap_segment = unpacked_slot.wrap_segment;
+    let span_cols = unpacked_slot.span_cols;
+    let vertical_offset_em = unpacked_slot.vertical_offset_em;
 
     let yz = derive_yz(inst.row, wrap_segment, item);
     let inst_pos = vec3<f32>(item.origin_x + inst.x, yz.x, yz.y);
@@ -295,8 +352,29 @@ fn vs_glyph_core(
     );
     var quad_w = select(advance * item.glyph_h, f32(span_cols) * item.cell_w, item.cell_w > 0.0);
     var quad_h = item.glyph_h;
+    var band_start_for_fragment = band_start;
+    var ink_scale_em = vec2<f32>(1.0, 1.0);
 
-    if is_sprite {
+    if is_ink {
+        // Strictly behind `if is_ink` so MODE_OUTLINE/MODE_SPRITE/MODE_BITMAP take zero extra fetches.
+        let ink_header = textureLoad(
+            curves,
+            vec2<i32>(i32(band_start % TEX_W), i32(band_start / TEX_W)),
+            0,
+        );
+        let ink_origin_x_em = bitcast<f32>(ink_header.x);
+        let ink_origin_y_em = bitcast<f32>(ink_header.y);
+        let ink_width_em = bitcast<f32>(ink_header.z);
+        let ink_height_em = bitcast<f32>(ink_header.w);
+        let em_size = item.glyph_h;
+        let baseline_y = inst_pos.y - item.glyph_y_off;
+        x_left = inst_pos.x + ink_origin_x_em * em_size;
+        y_bottom = baseline_y + (vertical_offset_em + ink_origin_y_em) * em_size;
+        quad_w = ink_width_em * em_size;
+        quad_h = ink_height_em * em_size;
+        band_start_for_fragment = band_start + 1u;
+        ink_scale_em = vec2<f32>(ink_width_em, ink_height_em);
+    } else if is_sprite {
         quad_h = item.line_height;
         y_bottom = select(
             inst_pos.y - 0.5 * item.line_height,
@@ -326,6 +404,9 @@ fn vs_glyph_core(
             quad_w = item.glyph_h;
             quad_h = item.glyph_h;
             y_bottom = select(inst_pos.y - 0.5 * quad_h, inst_pos.y - quad_h, top_anchored);
+        }
+        if is_shaped {
+            y_bottom += vertical_offset_em * item.glyph_h;
         }
     }
 
@@ -408,6 +489,60 @@ fn vs_glyph_core(
                 v1 = clamp(by1 + pad.y, v0, 1.0);
             }
         }
+    } else if is_ink {
+        // Dilate the ink-hull quad outward by screen-space AA + minification margin while
+        // extending `uv` outside [0, 1] to match, so AA ramps and minification stroke widening
+        // never clip at the control-point hull boundary. `quad_w` and `quad_h` remain un-dilated
+        // so `Footprint::Analytic`'s projective Jacobian stays exact across the dilated apron.
+        let softness = select(1.0, params.text_softness, params.text_softness > 0.0);
+        let max_soften = select(0.0, max(params.soften, 0.0), params.min_hi > params.min_lo);
+        let max_dilate = select(0.0, max(params.dilate_px, 0.0), params.min_hi > params.min_lo);
+        let dilation_margin_px = 0.5 * softness * (1.0 + max_soften) * (1.0 + max_dilate) + 1.0;
+        var dilation_uv = vec2<f32>(0.125, 0.125);
+        if camera.viewport.x > 0.0 && camera.viewport.y > 0.0 {
+            let center_local = vec3<f32>(
+                x_left + 0.5 * quad_w,
+                y_bottom + 0.5 * quad_h,
+                inst_pos.z,
+            ) * gscale.xyz;
+            let center_world = select(
+                rotate_quat(gquat, center_local),
+                center_local,
+                is_ident_quat,
+            ) + gpos.xyz;
+            let center_clip = camera.view_proj * vec4<f32>(center_world, 1.0);
+            let center_w = abs(center_clip.w);
+            if center_w > 1e-4 {
+                let inverse_center_w = 1.0 / center_w;
+                let center_ndc = center_clip.xy / center_clip.w;
+                var clip_derivative_u: vec4<f32>;
+                var clip_derivative_v: vec4<f32>;
+                if is_ident_quat {
+                    clip_derivative_u = camera.view_proj[0] * sx;
+                    clip_derivative_v = camera.view_proj[1] * sy;
+                } else {
+                    let rotated_u = rotate_quat(gquat, vec3<f32>(sx, 0.0, 0.0));
+                    let rotated_v = rotate_quat(gquat, vec3<f32>(0.0, sy, 0.0));
+                    clip_derivative_u = camera.view_proj * vec4<f32>(rotated_u, 0.0);
+                    clip_derivative_v = camera.view_proj * vec4<f32>(rotated_v, 0.0);
+                }
+                let ndc_derivative_u = (clip_derivative_u.xy - center_ndc * clip_derivative_u.w) * inverse_center_w;
+                let ndc_derivative_v = (clip_derivative_v.xy - center_ndc * clip_derivative_v.w) * inverse_center_w;
+                let ink_pixels = vec2<f32>(
+                    length(ndc_derivative_u * camera.viewport * 0.5),
+                    length(ndc_derivative_v * camera.viewport * 0.5),
+                );
+                dilation_uv = clamp(
+                    vec2<f32>(dilation_margin_px) / max(ink_pixels, vec2<f32>(0.25)),
+                    vec2<f32>(1e-4),
+                    vec2<f32>(16.0),
+                );
+            }
+        }
+        u0 = -dilation_uv.x;
+        u1 = 1.0 + dilation_uv.x;
+        v0 = -dilation_uv.y;
+        v1 = 1.0 + dilation_uv.y;
     }
 
     var corners = array<vec2<f32>, 4>(
@@ -474,11 +609,12 @@ fn vs_glyph_core(
     out.color_alpha = vec4<f32>(fg_out, group_alpha);
     out.glyph_uv = uv;
     out.world = world;
-    out.glyph_meta = vec4<u32>(band_start, curve_count, mode, extra);
+    out.glyph_meta = vec4<u32>(band_start_for_fragment, curve_count, mode, extra);
     out.emoji_uv = emoji_uv;
     out.emoji_layer_clip = vec2<u32>(emoji_layer, clip_box_id);
     out.group_rgb_gamma = vec4<f32>(group_rgb_out, eff_gamma);
     out.bg_color = bg_out;
+    out.ink_scale_em = ink_scale_em;
     return out;
 }
 
@@ -663,7 +799,14 @@ fn fs_glyph_core(in: VsOut, fw: vec2<f32>, clip_discard: bool) -> vec4<f32> {
     }
 
     let is_sprite = mode == MODE_SPRITE;
-    let em_px = 1.0 / max(fw.y, 1e-4);
+    let is_ink = mode == MODE_INK;
+    // Uniform em-space pixel footprint so Greeking and minification behave identically
+    // across narrow glyphs (`.`) and wide glyphs (`W`). Skipped on MODE_OUTLINE/MODE_SPRITE.
+    var footprint_em = fw;
+    if is_ink {
+        footprint_em = fw * in.ink_scale_em;
+    }
+    let em_px = 1.0 / max(footprint_em.y, 1e-4);
     var greek = 0.0;
     if !is_sprite && curve_count > 0u && params.greek_mode != 0u {
         if params.greek_mode == 1u {
@@ -683,7 +826,7 @@ fn fs_glyph_core(in: VsOut, fw: vec2<f32>, clip_discard: bool) -> vec4<f32> {
         let softness = select(1.0, params.text_softness, params.text_softness > 0.0);
         var min_m = 0.0;
         if !is_sprite && params.min_hi > params.min_lo {
-            let fw_max = max(fw.x, fw.y);
+            let fw_max = max(footprint_em.x, footprint_em.y);
             min_m = clamp((fw_max - params.min_lo) / (params.min_hi - params.min_lo), 0.0, 1.0);
             min_m = min_m * min_m * (3.0 - 2.0 * min_m);
         }
@@ -703,7 +846,7 @@ fn fs_glyph_core(in: VsOut, fw: vec2<f32>, clip_discard: bool) -> vec4<f32> {
         let early_hi = hi + dilate * sub_w;
 
         // 4x4 banded Slug (16 B / 1 texel per curve, descending max_x/max_y early-out).
-        let bbox_packed = select(extra, 0xFFFF0000u, is_sprite || extra == 0u);
+        let bbox_packed = select(extra, 0xFFFF0000u, is_sprite || is_ink || extra == 0u);
         let bx0 = f32(bbox_packed & 0xFFu) / 255.0;
         let by0 = f32((bbox_packed >> 8u) & 0xFFu) / 255.0;
         let bx1 = f32((bbox_packed >> 16u) & 0xFFu) / 255.0;
@@ -1015,9 +1158,11 @@ fn fs_glyph_core(in: VsOut, fw: vec2<f32>, clip_discard: bool) -> vec4<f32> {
     }
 
     if greek > 0.0 && !is_sprite && curve_count > 0u {
+        let greek_min_y = select(0.20, 0.0, is_ink);
+        let greek_max_y = select(0.75, 1.0, is_ink);
         let dy = max(fw.y, 1e-4);
-        let y_cov = clamp((in.glyph_uv.y - 0.20) / dy + 0.5, 0.0, 1.0)
-                  - clamp((in.glyph_uv.y - 0.75) / dy + 0.5, 0.0, 1.0);
+        let y_cov = clamp((in.glyph_uv.y - greek_min_y) / dy + 0.5, 0.0, 1.0)
+                  - clamp((in.glyph_uv.y - greek_max_y) / dy + 0.5, 0.0, 1.0);
         let dx = max(fw.x, 1e-4);
         let x_cov = clamp((in.glyph_uv.x - 0.0) / dx + 0.5, 0.0, 1.0)
                   - clamp((in.glyph_uv.x - 1.0) / dx + 0.5, 0.0, 1.0);

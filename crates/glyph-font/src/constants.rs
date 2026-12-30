@@ -34,6 +34,15 @@ pub const GLYPH_MODE_BITMAP: u32 = 1;
 /// Glyph-map mode lane for a cell-generated sprite outline (arg = ink alpha 0..=255).
 pub const GLYPH_MODE_SPRITE: u32 = 3;
 
+/// Glyph-map mode lane for an ink-hull-normalized Slug outline used by shaped text.
+///
+/// Curves are normalized tightly to `[0, 1]^2` over the glyph's control-point hull at full `u16`
+/// precision. In `BandedSlugBuffer`, `curves[band_start + 0]` stores an inline 1-texel bounds
+/// header `[ink_origin_x_em, ink_origin_y_em, ink_width_em, ink_height_em]` in shared em units
+/// (`font_units / units_per_em`) relative to `(pen_x, baseline)`, followed by H-band (`+1`),
+/// V-band (`+2`), and 4×4 banded curve texels (`+3..`).
+pub const GLYPH_MODE_INK: u32 = 4;
+
 /// Pack a `[0, 1]` normalised coordinate into a `u16` (stored in a `u32` channel).
 ///
 /// Matches `packUint16` in `slug-constants.js`: `Math.round(Math.max(0, Math.min(1, v)) * 65535)`.

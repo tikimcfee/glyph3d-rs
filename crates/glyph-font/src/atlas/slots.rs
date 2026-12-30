@@ -6,22 +6,29 @@ use std::sync::Arc;
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 
 use crate::buffer::{DirtyUpdate, TextureBacking};
-use crate::constants::{BLANK_SLOT, GLYPH_MODE_BITMAP, GLYPH_MODE_OUTLINE, GLYPH_MODE_SPRITE};
-use crate::encode::{encode_glyph, CompositePart, PackedCurve};
+use crate::constants::{
+    BLANK_SLOT, GLYPH_MODE_BITMAP, GLYPH_MODE_INK, GLYPH_MODE_OUTLINE, GLYPH_MODE_SPRITE,
+};
+use crate::encode::{encode_glyph, encode_ink_glyph, CompositePart, InkBounds, PackedCurve};
 use crate::fast_hash::FxHashMap;
 use crate::sprites::encode_sprite;
 
 use super::resolve::FontAtlas;
 use super::types::{
-    Face, FamilyId, Slot, SlotInfo, SlotKind, SLOT_MODE_BITMAP, SLOT_MODE_OTHER, SLOT_MODE_SPRITE,
-    SPRITE_LUT_BASE, SPRITE_LUT_LEN,
+    Face, FamilyId, Slot, SlotInfo, SlotKind, SLOT_MODE_BITMAP, SLOT_MODE_INK, SLOT_MODE_OTHER,
+    SLOT_MODE_SPRITE, SPRITE_LUT_BASE, SPRITE_LUT_LEN,
 };
 
 /// Dense slot numbering, advances, kind tags, deduplication maps, and provenance tables.
 pub(super) struct SlotTable {
     pub(super) next_slot: Slot,
-    /// `(font_index, gid) -> Slot` for font-backed outline slots.
+    /// `(font_index, glyph_id) -> Slot` for cell-normalized outline slots (`GLYPH_MODE_OUTLINE`).
     pub(super) slot_by_glyph: FxHashMap<(usize, u16), Slot>,
+    /// `(font_index, glyph_id) -> Slot` for ink-hull-normalized outline slots (`GLYPH_MODE_INK`),
+    /// kept strictly separate from `slot_by_glyph` so cell-normalized and shaped outlines never collide.
+    pub(super) ink_slot_by_glyph: FxHashMap<(usize, u16), Slot>,
+    /// Em-space control-point-hull bounds for every non-blank `GLYPH_MODE_INK` slot.
+    pub(super) ink_bounds_by_slot: FxHashMap<Slot, InkBounds>,
     /// `(family_idx, codepoint) -> Slot` for generated cell sprite slots (mode 3).
     pub(super) sprite_by_key: FxHashMap<(usize, u32), Slot>,
     /// `emoji_cell -> Slot` deduplication for colour-emoji bitmap slots (mode 1).
@@ -31,7 +38,7 @@ pub(super) struct SlotTable {
     /// Per-slot advance in em units (`advance_fu / em_height`), indexed by [`Slot`].
     /// Slot 0 (`BLANK_SLOT`) is `0.0`.
     pub(super) advances: Vec<f32>,
-    /// Dense per-slot kind tag (`SLOT_MODE_OTHER / BITMAP / SPRITE`), indexed by [`Slot`].
+    /// Dense per-slot kind tag (`SLOT_MODE_OTHER / BITMAP / SPRITE / INK`), indexed by [`Slot`].
     pub(super) modes: Vec<u8>,
     /// Per-slot provenance tables.
     pub(super) slot_sources: FxHashMap<Slot, (usize, u16)>,
@@ -45,6 +52,8 @@ impl SlotTable {
         Self {
             next_slot: 1,
             slot_by_glyph: FxHashMap::default(),
+            ink_slot_by_glyph: FxHashMap::default(),
+            ink_bounds_by_slot: FxHashMap::default(),
             sprite_by_key: FxHashMap::default(),
             bitmap_by_cell: FxHashMap::default(),
             composite_by_parts: FxHashMap::default(),
@@ -155,6 +164,73 @@ impl FontAtlas {
         self.slots.slot_by_glyph.insert((font_idx, gid), slot);
         self.slots.slot_sources.insert(slot, (font_idx, gid));
         slot
+    }
+
+    /// Resolve (and encode on first use) an ink-hull-normalized [`GLYPH_MODE_INK`] [`Slot`]
+    /// for `(font_index, glyph_id)` produced by an OpenType shaper.
+    ///
+    /// - Deduplicated in `ink_slot_by_glyph`, completely separate from cell-normalized
+    ///   `GLYPH_MODE_OUTLINE` slots so both representations can coexist in one atlas.
+    /// - Curves are normalized tightly to the glyph's control-point hull at full `u16` precision
+    ///   with zero clamping on overhangs, negative sidebearings, wide ligatures, or combining marks.
+    /// - Returns [`BLANK_SLOT`] (`0`) if `font_index` is invalid, the glyph has an empty/zero-area
+    ///   outline (e.g. space), or the atlas is frozen ([`Self::freeze`]) and the slot was not
+    ///   previously materialized below the freeze mark.
+    pub fn resolve_shaped_glyph(&mut self, font_index: usize, glyph_id: u16) -> Slot {
+        if let Some(&slot) = self.slots.ink_slot_by_glyph.get(&(font_index, glyph_id)) {
+            return if self.handed_out(slot) {
+                slot
+            } else {
+                BLANK_SLOT
+            };
+        }
+        if self.frozen_from.is_some() {
+            return BLANK_SLOT;
+        }
+        let Some(font) = self.ensure_font(font_index) else {
+            return BLANK_SLOT;
+        };
+        let Some(face) = font.parse_face() else {
+            return BLANK_SLOT;
+        };
+        let encoded = encode_ink_glyph(
+            &face,
+            font.location(),
+            GlyphId::new(u32::from(glyph_id)),
+            font.upem,
+            font.extents,
+        );
+        let Some(ink_bounds) = encoded.ink_bounds else {
+            self.slots
+                .ink_slot_by_glyph
+                .insert((font_index, glyph_id), BLANK_SLOT);
+            return BLANK_SLOT;
+        };
+
+        let slot = self.allocate_slot();
+        self.set_slot_advance(slot, encoded.advance_em);
+        self.buffer
+            .write_outline_slot(slot, &encoded.curves, GLYPH_MODE_INK, 0);
+        self.slots
+            .ink_slot_by_glyph
+            .insert((font_index, glyph_id), slot);
+        self.slots.ink_bounds_by_slot.insert(slot, ink_bounds);
+        self.slots.slot_sources.insert(slot, (font_index, glyph_id));
+        self.slots.modes[slot as usize] = SLOT_MODE_INK;
+        slot
+    }
+
+    /// Returns true if `slot` is an ink-hull-normalized shaped outline (`GLYPH_MODE_INK`).
+    #[inline]
+    pub fn is_ink_slot(&self, slot: Slot) -> bool {
+        self.slots.modes.get(slot as usize).copied() == Some(SLOT_MODE_INK)
+    }
+
+    /// Tight control-point-hull [`InkBounds`] in shared em units (`font_units / units_per_em`)
+    /// for a [`GLYPH_MODE_INK`] slot, or `None` for other slot modes.
+    #[inline]
+    pub fn slot_ink_bounds(&self, slot: Slot) -> Option<InkBounds> {
+        self.slots.ink_bounds_by_slot.get(&slot).copied()
     }
 
     // ── Extensibility for external glyph sources ────────────────────────────
@@ -351,6 +427,9 @@ impl FontAtlas {
             return SlotKind::Blank;
         }
         if let Some(info) = self.describe_slot(slot) {
+            if self.is_ink_slot(slot) {
+                return SlotKind::InkOutline(info);
+            }
             return SlotKind::Font(info);
         }
         if let Some(&cell) = self.slots.bitmap_sources.get(&slot) {
@@ -406,5 +485,176 @@ impl FontAtlas {
     /// or `None` if it owns its own file.
     pub fn instance_of(&self, font_index: usize) -> Option<usize> {
         self.ensure_font(font_index).and_then(|f| f.instance_of)
+    }
+}
+
+#[cfg(test)]
+mod shaped_slot_tests {
+    use std::path::Path;
+
+    use skrifa::MetadataProvider;
+
+    use super::*;
+    use crate::constants::{GLYPH_MODE_INK, GLYPH_MODE_OUTLINE};
+    use crate::{default_font_chain_lazy, MONASPACE_NEON_FAMILY};
+
+    fn load_bundled_atlas() -> FontAtlas {
+        let fonts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let specs = default_font_chain_lazy(&fonts_dir, MONASPACE_NEON_FAMILY);
+        FontAtlas::load(&specs).expect("load bundled font chain")
+    }
+
+    #[test]
+    fn resolve_shaped_glyph_coexists_with_cell_outline_and_exposes_face_data() {
+        let mut atlas = load_bundled_atlas();
+        let family = atlas
+            .family_id(MONASPACE_NEON_FAMILY)
+            .expect("monaspace-neon family");
+
+        let mut bold_route = Vec::new();
+        atlas.family_fallback_route(family, Face::Bold, &mut bold_route);
+        assert!(!bold_route.is_empty());
+        let primary_bold_index = bold_route[0];
+        let (glyph_id_a, glyph_id_b, glyph_id_space) = {
+            let face_data = atlas
+                .font_face_data(primary_bold_index)
+                .expect("bold face data must load via &self");
+            assert_eq!(face_data.font_index, primary_bold_index);
+            assert!(!face_data.font_bytes.is_empty());
+            assert!(face_data.units_per_em > 0);
+            assert!(face_data.extents.em_height() > 0.0);
+
+            let parsed = FontRef::from_index(face_data.font_bytes, face_data.face_index)
+                .expect("borrowed font_bytes must parse");
+            let glyph_id_a = parsed.charmap().map('A').expect("'A' glyph id").to_u32() as u16;
+            let glyph_id_b = parsed.charmap().map('B').expect("'B' glyph id").to_u32() as u16;
+            let glyph_id_space = parsed.charmap().map(' ').expect("space glyph id").to_u32() as u16;
+            (glyph_id_a, glyph_id_b, glyph_id_space)
+        };
+
+        // Cell-normalized MODE_OUTLINE and hull-normalized MODE_INK must get distinct slots.
+        let cell_slot = atlas.glyph(family, Face::Bold, 'A');
+        let ink_slot = atlas.resolve_shaped_glyph(primary_bold_index, glyph_id_a);
+        assert_ne!(cell_slot, BLANK_SLOT);
+        assert_ne!(ink_slot, BLANK_SLOT);
+        assert_ne!(cell_slot, ink_slot);
+        assert_eq!(
+            atlas.resolve_shaped_glyph(primary_bold_index, glyph_id_a),
+            ink_slot
+        );
+
+        assert!(!atlas.is_ink_slot(cell_slot));
+        assert!(atlas.is_ink_slot(ink_slot));
+        assert_eq!(atlas.map_entry(cell_slot)[2], GLYPH_MODE_OUTLINE);
+        assert_eq!(atlas.map_entry(ink_slot)[2], GLYPH_MODE_INK);
+        assert!(matches!(atlas.slot_kind(cell_slot), SlotKind::Font(_)));
+        assert!(matches!(atlas.slot_kind(ink_slot), SlotKind::InkOutline(_)));
+
+        let bounds = atlas
+            .slot_ink_bounds(ink_slot)
+            .expect("MODE_INK slot must record InkBounds");
+        assert!(bounds.ink_width_em > 0.0 && bounds.ink_height_em > 0.0);
+        assert!(atlas.slot_ink_bounds(cell_slot).is_none());
+
+        // Empty outline (space) resolves cleanly to BLANK_SLOT without allocating.
+        let count_before_space = atlas.slot_count();
+        assert_eq!(
+            atlas.resolve_shaped_glyph(primary_bold_index, glyph_id_space),
+            BLANK_SLOT
+        );
+        assert_eq!(atlas.slot_count(), count_before_space);
+
+        // Out-of-range font index resolves cleanly to BLANK_SLOT.
+        assert_eq!(atlas.resolve_shaped_glyph(999_999, glyph_id_a), BLANK_SLOT);
+
+        // Freeze withdraws new shaped slots while preserving earlier ones.
+        let mark = atlas.slot_count();
+        atlas.freeze(mark);
+        assert_eq!(
+            atlas.resolve_shaped_glyph(primary_bold_index, glyph_id_a),
+            ink_slot
+        );
+        assert_eq!(
+            atlas.resolve_shaped_glyph(primary_bold_index, glyph_id_b),
+            BLANK_SLOT
+        );
+        assert_eq!(atlas.slot_count(), mark);
+    }
+
+    #[test]
+    fn shaper_accessors_cover_variable_coords_combining_marks_and_emoji_clusters() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let specs = default_font_chain_lazy(&root.join("assets/fonts"), MONASPACE_NEON_FAMILY);
+        let emoji = crate::EmojiSheetIndex::load(&root.join("assets/atlas/emoji-sheet.bin"))
+            .expect("load emoji-sheet.bin");
+        let mut atlas = FontAtlas::load(&specs)
+            .expect("load bundled chain")
+            .with_emoji_source(emoji);
+        let family = atlas
+            .family_id(MONASPACE_NEON_FAMILY)
+            .expect("monaspace-neon family");
+
+        // Variable font face (Bold) must expose non-empty normalized_coords and variations
+        // while borrowing the exact same underlying bytes as Regular.
+        let upright_route = atlas
+            .family_route(family)
+            .expect("default family route")
+            .to_vec();
+        let upright_index = upright_route[0];
+        let bold_index = atlas
+            .face_font_index(upright_index, Face::Bold)
+            .expect("Monaspace Neon Bold face index");
+        let regular_face = atlas
+            .font_face_data(upright_index)
+            .expect("Regular face data");
+        let bold_face = atlas.font_face_data(bold_index).expect("Bold face data");
+        assert!(std::ptr::eq(
+            regular_face.font_bytes.as_ptr(),
+            bold_face.font_bytes.as_ptr()
+        ));
+        assert!(
+            !bold_face.normalized_coords.is_empty(),
+            "variable Bold face must expose normalized_coords"
+        );
+        assert!(
+            !bold_face.variations.is_empty(),
+            "variable Bold face must expose user-space variations"
+        );
+
+        // Zero-advance combining mark (U+0301 COMBINING ACUTE ACCENT) encodes with non-zero
+        // InkBounds and full u16 range without clamping even when advance_em == 0.
+        let mut regular_route = Vec::new();
+        atlas.family_fallback_route(family, Face::Regular, &mut regular_route);
+        let mark_font_and_glyph = regular_route.iter().copied().find_map(|font_index| {
+            let face_data = atlas.font_face_data(font_index)?;
+            let parsed = FontRef::from_index(face_data.font_bytes, face_data.face_index).ok()?;
+            let glyph_id = parsed.charmap().map('\u{0301}')?.to_u32() as u16;
+            Some((font_index, glyph_id))
+        });
+        let (mark_font_index, mark_glyph_id) =
+            mark_font_and_glyph.expect("bundled chain must cover U+0301 combining acute");
+        let mark_slot = atlas.resolve_shaped_glyph(mark_font_index, mark_glyph_id);
+        assert_ne!(mark_slot, BLANK_SLOT);
+        let mark_bounds = atlas
+            .slot_ink_bounds(mark_slot)
+            .expect("combining mark must produce InkBounds");
+        assert!(mark_bounds.ink_width_em > 0.0 && mark_bounds.ink_height_em > 0.0);
+
+        // Emoji cluster query & resolution + freeze check.
+        assert!(atlas.has_emoji_cluster("🚀"));
+        assert!(!atlas.has_emoji_cluster("plain"));
+        let rocket_cell = atlas
+            .emoji_cell_for_cluster("🚀")
+            .expect("rocket emoji cell");
+        let rocket_slot = atlas
+            .resolve_emoji_cluster("🚀")
+            .expect("rocket emoji slot");
+        assert!(atlas.is_bitmap_slot(rocket_slot));
+        assert_eq!(atlas.bitmap_cell(rocket_slot), Some(rocket_cell));
+
+        let mark = atlas.slot_count();
+        atlas.freeze(mark);
+        assert_eq!(atlas.resolve_emoji_cluster("🚀"), Some(rocket_slot));
+        assert_eq!(atlas.resolve_emoji_cluster("🔥"), None);
     }
 }

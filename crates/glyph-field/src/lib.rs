@@ -32,10 +32,11 @@ pub use host_slots::{BlockUploadPlan, HostSlots, ReleasedPatch};
 pub use mode::{GlyphFieldMode, ParseGlyphFieldModeError};
 pub use records::{
     pack_bbox_u8, pack_glyphmap_texel, EmojiAtlasParams, FieldParams, GlesDrawUniform,
-    GlyphInstance, GlyphPlacement, GroupRow, ItemParamsGpu, LineRecord, CLIP_BOX_ID_MAX,
-    EMOJI_NO_CELL, FIELD_FLAG_BAKE_SQRT, FIELD_FLAG_DEBUG_OVERDRAW, FIELD_FLAG_TARGET_SRGB,
-    GLYPH_MODE_BITMAP, GLYPH_MODE_BLANK, GLYPH_MODE_OUTLINE, GLYPH_MODE_SPRITE, GLYPH_TEX_WIDTH,
-    ITEM_FLAG_ASPECT_EMOJI, ITEM_FLAG_HAS_PAGE, ITEM_FLAG_TOP_ANCHORED, NO_ITEM,
+    GlyphInstance, GlyphPlacement, GroupRow, ItemLayout, ItemParamsGpu, LineRecord,
+    CLIP_BOX_ID_MAX, EMOJI_NO_CELL, FIELD_FLAG_BAKE_SQRT, FIELD_FLAG_DEBUG_OVERDRAW,
+    FIELD_FLAG_TARGET_SRGB, GLYPH_MODE_BITMAP, GLYPH_MODE_BLANK, GLYPH_MODE_INK,
+    GLYPH_MODE_OUTLINE, GLYPH_MODE_SPRITE, GLYPH_TEX_WIDTH, ITEM_FLAG_ASPECT_EMOJI,
+    ITEM_FLAG_HAS_PAGE, ITEM_FLAG_SHAPED, ITEM_FLAG_TOP_ANCHORED, NO_ITEM,
 };
 #[cfg(feature = "wgpu")]
 pub use resources::{

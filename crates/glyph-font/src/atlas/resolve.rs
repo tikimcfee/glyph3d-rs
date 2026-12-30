@@ -616,6 +616,44 @@ impl FontAtlas {
         source.cell_for(ch.encode_utf8(&mut buf))
     }
 
+    /// Whether the attached colour-emoji source has a cell for `cluster_text`.
+    #[inline]
+    pub fn has_emoji_cluster(&self, cluster_text: &str) -> bool {
+        self.emoji_cell_for_str(cluster_text).is_some()
+    }
+
+    /// Look up the emoji-sheet cell index for `cluster_text` without allocating an atlas slot.
+    #[inline]
+    pub fn emoji_cell_for_cluster(&self, cluster_text: &str) -> Option<u32> {
+        self.emoji_cell_for_str(cluster_text)
+    }
+
+    /// Resolve `cluster_text` to a `GLYPH_MODE_BITMAP` colour-emoji [`Slot`], respecting
+    /// [`Self::freeze`] semantics. Returns `None` if no emoji source covers `cluster_text` or
+    /// the atlas is frozen and the cell was not already allocated.
+    pub fn resolve_emoji_cluster(&mut self, cluster_text: &str) -> Option<Slot> {
+        let cell = self.emoji_cell_for_str(cluster_text)?;
+        if self.frozen_from.is_some() {
+            return self
+                .slots
+                .bitmap_by_cell
+                .get(&cell)
+                .copied()
+                .filter(|&slot| self.handed_out(slot));
+        }
+        Some(self.ensure_bitmap_slot(cell))
+    }
+
+    /// Resolve the styled face font index (`Bold`, `Italic`, `BoldItalic`) for `upright_font_index`,
+    /// or `None` if out of range or no face font is registered for `face`.
+    #[inline]
+    pub fn face_font_index(&self, upright_font_index: usize, face: Face) -> Option<usize> {
+        if upright_font_index >= self.fonts.len() {
+            return None;
+        }
+        self.face_font(upright_font_index, face)
+    }
+
     pub(super) fn emoji_cell_for_str(&self, text: &str) -> Option<u32> {
         self.emoji_source.as_ref()?.cell_for(text)
     }

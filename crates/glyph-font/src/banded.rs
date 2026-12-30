@@ -16,23 +16,34 @@
 //!     `[bx0, by0, bx1, by1]` (`bx0 * 257 <= min_u16`, `bx1 * 257 >= max_u16`), or `0` if empty
 //!   - `GLYPH_MODE_BITMAP (1)`: `sparse_emoji_idx` (or `0xFFFF_FFFF` `NO_CELL`)
 //!   - `GLYPH_MODE_SPRITE (3)`: sprite alpha argument (`0..=255`) in the low byte (bands span `[0, 1]^2`)
+//!   - `GLYPH_MODE_INK (4)`: [`FULL_CELL_BBOX_U32`] (`0xFFFF_0000`, bands span the full `[0, 1]^2` hull)
 //!
 //! ## `curves` (`Rgba32Uint` 2D, 1024 wide) Layout
+//! For `GLYPH_MODE_OUTLINE (0)` and `GLYPH_MODE_SPRITE (3)`:
 //! - `curves[band_start + 0]`: 4 horizontal band headers `(offset_u16 | (count_u16 << 16))`
 //!   relative to `band_start + 2`, sorted descending by `max_x` (purely horizontal curves omitted).
 //! - `curves[band_start + 1]`: 4 vertical band headers `(offset_u16 | (count_u16 << 16))`
 //!   relative to `band_start + 2`, sorted descending by `max_y` (purely vertical curves omitted).
 //! - `curves[band_start + 2 + i]`: 1 texel (4 × `u32`) per band-curve entry:
 //!   `[p0x | (p0y << 16), p1x | (p1y << 16), p2x | (p2y << 16), max_x | (max_y << 16)]`.
+//!
+//! For `GLYPH_MODE_INK (4)`:
+//! - `curves[band_start + 0]`: 1 inline ink-bounds header texel
+//!   `[ink_origin_x_em.to_bits(), ink_origin_y_em.to_bits(), ink_width_em.to_bits(), ink_height_em.to_bits()]`.
+//! - `curves[band_start + 1]`: 4 horizontal band headers relative to `band_start + 3`.
+//! - `curves[band_start + 2]`: 4 vertical band headers relative to `band_start + 3`.
+//! - `curves[band_start + 3 + i]`: 1 texel (4 × `u32`) per band-curve entry normalized tightly
+//!   to the glyph's control-point hull `[0, 1]^2`.
 
 use std::ops::Range;
 
 use crate::atlas::FontAtlas;
 use crate::buffer::{TextureBacking, TextureDirty};
 use crate::constants::{
-    BLANK_SLOT, GLYPH_MODE_BITMAP, GLYPH_MODE_OUTLINE, GLYPH_MODE_SPRITE, TEXTURE_WIDTH,
-    U32S_PER_CURVE, U32S_PER_TEXEL,
+    BLANK_SLOT, GLYPH_MODE_BITMAP, GLYPH_MODE_INK, GLYPH_MODE_OUTLINE, GLYPH_MODE_SPRITE,
+    TEXTURE_WIDTH, U32S_PER_CURVE, U32S_PER_TEXEL,
 };
+use crate::encode::InkBounds;
 
 /// Maximum curves encoded per glyph, matching the fragment shaders' `MAX_CURVES` safety bound.
 pub const MAX_BANDED_CURVES: u32 = 512;
@@ -454,50 +465,67 @@ impl BandedSlugBuffer {
                     advance_em = default_bitmap_adv;
                 }
             }
-            let mapped =
-                if (mode == GLYPH_MODE_OUTLINE || mode == GLYPH_MODE_SPRITE) && curve_count > 0 {
-                    let (bbox_u32, n_texels_usize) = self.scratch.prepare(
-                        raw_curves,
-                        curve_start,
-                        curve_count,
-                        mode == GLYPH_MODE_SPRITE,
-                    );
-                    let n_words = n_texels_usize * (U32S_PER_TEXEL as usize);
-                    let base_texel = self.curve_texels;
-                    let end_texel = u64::from(base_texel) + n_texels_usize as u64;
-                    if end_texel > cap_texels {
-                        stop = slot;
-                        break;
-                    }
-                    let end_texel = end_texel as u32;
-                    let curve_rows = grown(self.curve_rows, u64::from(end_texel));
-                    if curve_rows > self.curve_rows {
-                        self.curve_rows = curve_rows;
-                        self.curve_data.resize(
-                            (TEXTURE_WIDTH as usize)
-                                * (curve_rows as usize)
-                                * (U32S_PER_TEXEL as usize),
-                            0,
-                        );
-                        self.curve_gen += 1;
-                        curve_grew = true;
-                    }
-                    let dst_word = (base_texel as usize) * (U32S_PER_TEXEL as usize);
+            let is_ink_mode = mode == GLYPH_MODE_INK;
+            let ink_bounds = if is_ink_mode {
+                atlas.slot_ink_bounds(slot)
+            } else {
+                None
+            };
+            let is_banded_curve_slot = curve_count > 0
+                && (mode == GLYPH_MODE_OUTLINE
+                    || mode == GLYPH_MODE_SPRITE
+                    || (is_ink_mode && ink_bounds.is_some()));
+            let mapped = if is_banded_curve_slot {
+                let full_domain = mode == GLYPH_MODE_SPRITE || is_ink_mode;
+                let (bbox_u32, band_texels_count) =
                     self.scratch
-                        .write_into(&mut self.curve_data[dst_word..dst_word + n_words]);
-                    self.curve_texels = end_texel;
-                    let capped_count = curve_count.min(MAX_BANDED_CURVES);
-                    let extra = if mode == GLYPH_MODE_OUTLINE {
-                        bbox_u32
-                    } else {
-                        arg
-                    };
-                    pack_banded_glyphmap_texel(base_texel, capped_count, mode, advance_em, extra)
-                } else if slot == BLANK_SLOT {
-                    [0, 0, 0, 0]
+                        .prepare(raw_curves, curve_start, curve_count, full_domain);
+                let header_texels = usize::from(is_ink_mode);
+                let total_texels = header_texels + band_texels_count;
+                let header_words = header_texels * (U32S_PER_TEXEL as usize);
+                let total_words = total_texels * (U32S_PER_TEXEL as usize);
+                let base_texel = self.curve_texels;
+                let end_texel = u64::from(base_texel) + total_texels as u64;
+                if end_texel > cap_texels {
+                    stop = slot;
+                    break;
+                }
+                let end_texel = end_texel as u32;
+                let curve_rows = grown(self.curve_rows, u64::from(end_texel));
+                if curve_rows > self.curve_rows {
+                    self.curve_rows = curve_rows;
+                    self.curve_data.resize(
+                        (TEXTURE_WIDTH as usize)
+                            * (curve_rows as usize)
+                            * (U32S_PER_TEXEL as usize),
+                        0,
+                    );
+                    self.curve_gen += 1;
+                    curve_grew = true;
+                }
+                let dst_word = (base_texel as usize) * (U32S_PER_TEXEL as usize);
+                if let Some(bounds) = ink_bounds {
+                    self.curve_data[dst_word..dst_word + 4]
+                        .copy_from_slice(&bounds.to_header_texel());
+                }
+                self.scratch.write_into(
+                    &mut self.curve_data[dst_word + header_words..dst_word + total_words],
+                );
+                self.curve_texels = end_texel;
+                let capped_count = curve_count.min(MAX_BANDED_CURVES);
+                let extra = if mode == GLYPH_MODE_OUTLINE {
+                    bbox_u32
+                } else if is_ink_mode {
+                    FULL_CELL_BBOX_U32
                 } else {
-                    pack_banded_glyphmap_texel(0, 0, mode, advance_em, arg)
+                    arg
                 };
+                pack_banded_glyphmap_texel(base_texel, capped_count, mode, advance_em, extra)
+            } else if slot == BLANK_SLOT {
+                [0, 0, 0, 0]
+            } else {
+                pack_banded_glyphmap_texel(0, 0, mode, advance_em, arg)
+            };
             let dst = (slot as usize) * (U32S_PER_TEXEL as usize);
             self.map_data[dst..dst + 4].copy_from_slice(&mapped);
         }
@@ -537,6 +565,37 @@ pub fn encode_banded_glyph_texels(
     let mut out = vec![0u32; total_texels * (U32S_PER_TEXEL as usize)];
     scratch.write_into(&mut out);
     (bbox_u32, out)
+}
+
+/// Encode one `GLYPH_MODE_INK` glyph's un-banded curves (`raw_curves`) plus its inline
+/// 1-texel [`InkBounds`] header into flat `RGBA32Uint` texel words:
+/// - texel `0`: inline ink-bounds header `[ink_origin_x_em, ink_origin_y_em, ink_width_em, ink_height_em]`
+/// - texel `1`: 4 H-band headers (offsets relative to texel `3`)
+/// - texel `2`: 4 V-band headers (offsets relative to texel `3`)
+/// - texels `3..`: 1 texel (16 B) per band-curve entry
+#[must_use]
+pub fn encode_banded_ink_glyph_texels(
+    raw_curves: &[u32],
+    curve_start: u32,
+    curve_count: u32,
+    ink_bounds: InkBounds,
+) -> Vec<u32> {
+    let mut scratch = BandScratch::default();
+    let (_bbox_u32, band_texels_count) =
+        scratch.prepare(raw_curves, curve_start, curve_count, true);
+    let total_words = (1 + band_texels_count) * (U32S_PER_TEXEL as usize);
+    let mut out = vec![0u32; total_words];
+    out[0..4].copy_from_slice(&ink_bounds.to_header_texel());
+    scratch.write_into(&mut out[4..]);
+    out
+}
+
+/// Unpack the inline [`InkBounds`] header texel stored at `curves[band_start + 0]` for a
+/// `GLYPH_MODE_INK` slot.
+#[inline]
+#[must_use]
+pub const fn unpack_banded_ink_header(texel: [u32; 4]) -> InkBounds {
+    InkBounds::from_header_texel(texel)
 }
 
 #[cfg(test)]
@@ -930,6 +989,158 @@ mod tests {
         for i in 0..4 {
             assert_eq!(banded.scratch.h_bands[i].as_ptr() as usize, h_ptrs[i]);
             assert_eq!(banded.scratch.v_bands[i].as_ptr() as usize, v_ptrs[i]);
+        }
+    }
+
+    #[test]
+    fn banded_buffer_packs_mode_ink_inline_header_and_offset_bands() {
+        use skrifa::{FontRef, MetadataProvider};
+
+        let fonts_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let specs = crate::default_font_chain_lazy(&fonts_dir, crate::MONASPACE_NEON_FAMILY);
+        let mut atlas = FontAtlas::load(&specs).expect("load bundled font chain");
+        let family = atlas.default_family();
+
+        // Populate a cell-normalized MODE_OUTLINE slot first so MODE_OUTLINE and MODE_INK coexist.
+        let cell_slot = atlas.glyph(family, crate::Face::Regular, 'A');
+        let mut route = Vec::new();
+        atlas.family_fallback_route(family, crate::Face::Regular, &mut route);
+        let primary_font_index = route[0];
+        let glyph_ids: Vec<(char, u16)> = {
+            let face_data = atlas
+                .font_face_data(primary_font_index)
+                .expect("primary face data");
+            let parsed = FontRef::from_index(face_data.font_bytes, face_data.face_index)
+                .expect("parse primary face");
+            ['A', 'g', '.', 'W']
+                .into_iter()
+                .map(|character| {
+                    let glyph_id = parsed
+                        .charmap()
+                        .map(character)
+                        .expect("mapped char")
+                        .to_u32() as u16;
+                    (character, glyph_id)
+                })
+                .collect()
+        };
+
+        let mut ink_slots = Vec::new();
+        for (character, glyph_id) in glyph_ids {
+            let slot = atlas.resolve_shaped_glyph(primary_font_index, glyph_id);
+            assert_ne!(slot, BLANK_SLOT);
+            ink_slots.push((character, slot));
+        }
+
+        let slot_count = atlas.slot_count();
+        let mut banded = BandedSlugBuffer::new(4, 1);
+        let dirty = banded.sync_slots(&atlas, 0..slot_count);
+        assert!(dirty.is_dirty());
+
+        // Existing MODE_OUTLINE slot must keep mode 0 and non-full tight bbox unchanged.
+        let cell_entry = banded.map_entry(cell_slot);
+        assert_eq!(banded_mode(cell_entry), GLYPH_MODE_OUTLINE);
+        assert_ne!(cell_entry[3], FULL_CELL_BBOX_U32);
+
+        let raw_curves = atlas.curve_texture().data;
+        let banded_curves = banded.curve_texture().data;
+        for &(character, slot) in &ink_slots {
+            let expected_bounds = atlas
+                .slot_ink_bounds(slot)
+                .expect("ink slot must carry InkBounds");
+            let entry = banded.map_entry(slot);
+            assert_eq!(banded_mode(entry), GLYPH_MODE_INK, "char {character:?}");
+            assert!(banded_curve_count(entry) > 0, "char {character:?}");
+            assert_eq!(
+                entry[3], FULL_CELL_BBOX_U32,
+                "char {character:?} extra bbox"
+            );
+            assert_eq!(
+                banded_advance_em(entry).to_bits(),
+                atlas.slot_advance_em(slot).to_bits(),
+                "char {character:?} advance_em"
+            );
+
+            // Texel at band_start + 0 must hold the exact inline InkBounds header.
+            let band_start = entry[0] as usize;
+            let header_word = band_start * (U32S_PER_TEXEL as usize);
+            let header_texel = [
+                banded_curves[header_word],
+                banded_curves[header_word + 1],
+                banded_curves[header_word + 2],
+                banded_curves[header_word + 3],
+            ];
+            assert_eq!(
+                unpack_banded_ink_header(header_texel),
+                expected_bounds,
+                "char {character:?} inline header mismatch"
+            );
+
+            // Full texel layout (inline header + H-band header + V-band header + curves) must match
+            // encode_banded_ink_glyph_texels word-for-word.
+            let [raw_start, raw_count, _, _] = atlas.map_entry(slot);
+            let reference_words =
+                encode_banded_ink_glyph_texels(raw_curves, raw_start, raw_count, expected_bounds);
+            assert_eq!(
+                &banded_curves[header_word..header_word + reference_words.len()],
+                reference_words.as_slice(),
+                "char {character:?} banded ink texels mismatch"
+            );
+        }
+
+        // Verify narrow `.` vs wide `W` carry distinct em-space ink widths so the shader's
+        // uniform em-space footprint scaling keeps them identical in em units.
+        let dot_bounds = atlas.slot_ink_bounds(ink_slots[2].1).expect("'.' bounds");
+        let wide_bounds = atlas.slot_ink_bounds(ink_slots[3].1).expect("'W' bounds");
+        assert!(
+            dot_bounds.ink_width_em < wide_bounds.ink_width_em * 0.5,
+            "narrow '.' ({}) must have smaller ink_width_em than wide 'W' ({})",
+            dot_bounds.ink_width_em,
+            wide_bounds.ink_width_em
+        );
+
+        // Bounded sync (`sync_slots_within`) must account for the +1 inline header texel
+        // per MODE_INK slot and stop cleanly before exceeding max_rows.
+        let mut many_atlas = FontAtlas::load(&specs).expect("load bundled font chain");
+        let many_family = many_atlas.default_family();
+        let mut many_route = Vec::new();
+        many_atlas.family_fallback_route(many_family, crate::Face::Regular, &mut many_route);
+        let many_font_index = many_route[0];
+        let many_glyph_ids: Vec<u16> = {
+            let face_data = many_atlas
+                .font_face_data(many_font_index)
+                .expect("face data");
+            let parsed_face =
+                FontRef::from_index(face_data.font_bytes, face_data.face_index).expect("parse");
+            ('!'..='~')
+                .filter_map(|character| {
+                    parsed_face
+                        .charmap()
+                        .map(character)
+                        .map(|glyph_id| glyph_id.to_u32() as u16)
+                })
+                .collect()
+        };
+        for glyph_id in many_glyph_ids {
+            let _ = many_atlas.resolve_shaped_glyph(many_font_index, glyph_id);
+        }
+        let total_slots = many_atlas.slot_count();
+        let mut whole_ink = BandedSlugBuffer::new(1, 1);
+        let _ = whole_ink.sync_slots(&many_atlas, 0..total_slots);
+        assert!(whole_ink.curve_texture().height >= 2);
+
+        let mut bounded_ink = BandedSlugBuffer::new(1, 1);
+        let (bounded_dirty, stop_slot) =
+            bounded_ink.sync_slots_within(&many_atlas, 0..total_slots, 1);
+        assert!(stop_slot > 1 && stop_slot < total_slots);
+        assert_eq!(bounded_ink.curve_texture().height, 1);
+        assert!(bounded_ink.curve_texel_count() <= TEXTURE_WIDTH);
+        assert_eq!(bounded_dirty.glyphmap.texel_range, Some(0..stop_slot));
+        for slot in 0..stop_slot {
+            assert_eq!(bounded_ink.map_entry(slot), whole_ink.map_entry(slot));
+        }
+        for slot in stop_slot..total_slots {
+            assert_eq!(bounded_ink.map_entry(slot), [0; 4]);
         }
     }
 }

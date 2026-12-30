@@ -4,20 +4,24 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use skrifa::instance::NormalizedCoord;
 use skrifa::raw::ReadError;
 use skrifa::{FontRef, MetadataProvider};
 
 use crate::encode::CompositePart;
+use crate::families::Variation;
+use crate::metrics::FontExtents;
 
 /// Vertical gap between a base glyph's ink and a mark placed above or below it, in ems
 /// (matches `MARK_GAP = 1 / 16` in `FontChain.js` and HarfBuzz's fallback mark positioning).
 pub(super) const MARK_GAP_EM: f64 = 1.0 / 16.0;
 
-/// Dense per-slot kind tag stored in [`super::slots::SlotTable::modes`] for O(1) bitmap/sprite
+/// Dense per-slot kind tag stored in [`super::slots::SlotTable::modes`] for O(1) bitmap/sprite/ink
 /// checks.
 pub(super) const SLOT_MODE_OTHER: u8 = 0;
 pub(super) const SLOT_MODE_BITMAP: u8 = 1;
 pub(super) const SLOT_MODE_SPRITE: u8 = 2;
+pub(super) const SLOT_MODE_INK: u8 = 3;
 
 /// First codepoint of the direct-indexed box-drawing + block-elements sprite LUT
 /// (`U+2500..=U+259F`).
@@ -219,13 +223,38 @@ pub struct SlotInfo {
     pub glyph_name: Option<String>,
 }
 
+/// Read-only view of a loaded font face inside [`super::FontAtlas`], borrowing directly from
+/// the atlas's `OnceLock`-cached backing bytes and variation coordinates for zero-copy external
+/// shaping (`ShaperFontSource`).
+#[derive(Clone, Copy, Debug)]
+pub struct FontFaceData<'a> {
+    /// Stable font index inside the owning [`super::FontAtlas`].
+    pub font_index: usize,
+    /// Human-readable font name (e.g. `"Monaspace Neon Bold"`).
+    pub name: &'a str,
+    /// Borrowed raw TrueType / OpenType file bytes.
+    pub font_bytes: &'a [u8],
+    /// Face index inside a `.ttc` / `.otc` collection (`0` for standalone fonts).
+    pub face_index: u32,
+    /// Pre-validated normalized OpenType variation coordinates (`F2Dot14`; empty for static fonts).
+    pub normalized_coords: &'a [NormalizedCoord],
+    /// User-space variation settings `(tag, value)` configured on this face.
+    pub variations: &'a [Variation],
+    /// Font units per em (`head.unitsPerEm`).
+    pub units_per_em: u16,
+    /// Vertical font extents in font units (`+Y` up from baseline).
+    pub extents: FontExtents,
+}
+
 /// Classification of any allocated [`Slot`] in a [`super::FontAtlas`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlotKind<'a> {
     /// Slot 0 (blank / missing cell).
     Blank,
-    /// Single font glyph outline (mode 0).
+    /// Single cell-normalized font glyph outline (`GLYPH_MODE_OUTLINE`, mode 0).
     Font(SlotInfo),
+    /// Single ink-hull-normalized font glyph outline for shaped text (`GLYPH_MODE_INK`, mode 4).
+    InkOutline(SlotInfo),
     /// Colour-emoji bitmap slot (mode 1) referencing a cell in the host's emoji sheet.
     Bitmap { cell: u32 },
     /// Generated cell sprite (mode 3), owned by `family`.
