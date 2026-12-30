@@ -1165,7 +1165,48 @@ fn layout_helpers_caret_ligature_subdivision_hit_test_wrap_and_ellipsis() {
 
     let borrowed =
         shaper.truncate_with_ellipsis_em(&fonts, family, label, full_width + 0.1, &options);
-    assert!(matches!(borrowed, Cow::Borrowed(s) if s == label));
+    assert!(matches!(borrowed, Cow::Borrowed(slice) if slice == label));
+
+    // Infinity budget never truncates and never wraps; zero / negative / NaN budgets truncate to
+    // "" and wrap to 1 grapheme cluster per line (matching `glyph-ui::TextMeasure`).
+    let inf_truncated =
+        shaper.truncate_with_ellipsis_em(&fonts, family, label, f32::INFINITY, &options);
+    assert!(matches!(inf_truncated, Cow::Borrowed(slice) if slice == label));
+    let nan_truncated = shaper.truncate_with_ellipsis_em(&fonts, family, label, f32::NAN, &options);
+    assert_eq!(nan_truncated.as_ref(), "");
+    let neg_truncated = shaper.truncate_with_ellipsis_em(&fonts, family, label, -1.0, &options);
+    assert_eq!(neg_truncated.as_ref(), "");
+
+    let inf_wrapped = shaper.wrap_lines_em(&fonts, family, "hello world", f32::INFINITY, &options);
+    assert_eq!(inf_wrapped.len(), 1);
+    assert_eq!(inf_wrapped[0].slice("hello world"), "hello world");
+
+    for degenerate_budget in [0.0_f32, -2.0, f32::NAN] {
+        let single_graphemes =
+            shaper.wrap_lines_em(&fonts, family, "aé!", degenerate_budget, &options);
+        let slices: Vec<&str> = single_graphemes
+            .iter()
+            .map(|line| line.slice("aé!"))
+            .collect();
+        assert_eq!(
+            slices,
+            vec!["a", "é", "!"],
+            "degenerate wrap budget {degenerate_budget:?} must emit 1 grapheme cluster per line"
+        );
+    }
+
+    // Trailing whitespace before the truncation cut is trimmed before appending `…`.
+    let spaced = "alpha     beta";
+    let alpha_plus_ellipsis = shaper
+        .shape_line(&fonts, family, "alpha   \u{2026}", &options)
+        .total_advance_em;
+    let trimmed_truncated =
+        shaper.truncate_with_ellipsis_em(&fonts, family, spaced, alpha_plus_ellipsis, &options);
+    assert_eq!(
+        trimmed_truncated.as_ref(),
+        "alpha\u{2026}",
+        "trailing whitespace before ellipsis must be trimmed"
+    );
 
     let zero_budget = shaper.truncate_with_ellipsis_em(&fonts, family, label, 0.0, &options);
     assert_eq!(zero_budget.as_ref(), "");
@@ -1187,6 +1228,56 @@ fn layout_helpers_caret_ligature_subdivision_hit_test_wrap_and_ellipsis() {
             "truncated {truncated:?} ({measured} em) exceeded budget {budget} em"
         );
     }
+}
+
+#[test]
+fn long_space_neutral_line_with_cross_font_zalgo_matches_uncached_bit_for_bit() {
+    // MesloLGS-NF-Mono (primary) and Cousine-Regular (fallback) are BOTH space-neutral, so a
+    // >128-byte line enters `try_shape_long_line_via_chunks`. MesloLGS misses U+0350 (CCC 230),
+    // which falls back to Cousine and triggers cross-font synthetic positioning
+    // (`!exact_font_unit_origin`). Cached output must still match uncached bit-for-bit!
+    let dir = assets_fonts_dir();
+    let mut fonts = LoadedFontSet::new();
+    let primary_index = fonts
+        .add_font_file(dir.join("MesloLGS-NF-Mono.ttf"), 0, Vec::new())
+        .expect("MesloLGS-NF-Mono");
+    let fallback_index = fonts
+        .add_font_file(dir.join("Cousine-Regular.ttf"), 0, Vec::new())
+        .expect("Cousine-Regular");
+
+    let primary_face =
+        FontRef::from_index(fonts.font_face(primary_index).unwrap().font_bytes, 0).unwrap();
+    let fallback_face =
+        FontRef::from_index(fonts.font_face(fallback_index).unwrap().font_bytes, 0).unwrap();
+    assert!(font_space_is_shaping_neutral(&primary_face));
+    assert!(font_space_is_shaping_neutral(&fallback_face));
+
+    let zalgo_word = format!("A{}", "\u{0350}".repeat(15));
+    let long_line = format!(
+        "prefix words to force long line caching beyond one hundred twenty eight bytes before the tower {zalgo_word} and repeated trailing words prefix words to force long line caching {zalgo_word}"
+    );
+    assert!(long_line.len() > 128);
+
+    let mut shaper = TextShaper::new();
+    let family = ShapingFamilyKey::regular(0);
+    let options = ShapingOptions::new();
+
+    let uncached = shaper.shape_line_uncached(&fonts, family, &long_line, &options);
+    let cached_first = shaper.shape_line(&fonts, family, &long_line, &options);
+    let cached_second = shaper.shape_line(&fonts, family, &long_line, &options);
+
+    assert!(
+        cached_first.bit_equals(&uncached),
+        "long space-neutral line with cross-font Zalgo must match uncached bit-for-bit"
+    );
+    assert!(cached_second.bit_equals(&uncached));
+    assert!(
+        cached_first
+            .glyphs
+            .iter()
+            .any(|glyph| matches!(glyph.kind, ShapedGlyphKind::Outline { font_index, .. } if font_index == fallback_index)),
+        "precondition: cross-font fallback mark must have been emitted"
+    );
 }
 
 #[test]

@@ -67,7 +67,25 @@ struct LineCacheKey {
 struct ChunkCacheKey {
     family_key: ShapingFamilyKey,
     open_type_features: Vec<OpenTypeFeature>,
+    is_line_start: bool,
+    is_line_end: bool,
     chunk_text: String,
+}
+
+/// Whether a slice being shaped sits at the true start and/or end of the full logical line
+/// (controls HarfBuzz `BEGINNING_OF_TEXT` / `END_OF_TEXT` flags so chunked shaping matches
+/// unsplit shaping identically).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LineBoundaryContext {
+    is_line_start: bool,
+    is_line_end: bool,
+}
+
+impl LineBoundaryContext {
+    const FULL_LINE: Self = Self {
+        is_line_start: true,
+        is_line_end: true,
+    };
 }
 
 /// Exact integer font-unit position payload stored for one glyph inside a cached word chunk so
@@ -75,12 +93,10 @@ struct ChunkCacheKey {
 #[derive(Clone, Debug)]
 struct CachedChunkGlyph {
     glyph: ShapedGlyph,
-    /// Integer font-unit pen position relative to the start of the chunk (when `homogeneous_units_per_em`).
+    /// Integer font-unit pen position relative to the start of the chunk.
     local_pen_x_font_units: i64,
-    /// Integer font-unit X offset (when `homogeneous_units_per_em`).
+    /// Integer font-unit X offset.
     x_offset_font_units: i32,
-    /// True if `x_position_em` and `pen_x_em` can be reconstructed from integer font units.
-    exact_font_unit_origin: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -349,8 +365,14 @@ impl TextShaper {
         self.sync_routing_epoch(font_source.routing_epoch());
         let mut fallback_chain = Vec::new();
         font_source.fallback_chain(family_key, &mut fallback_chain);
-        let (shaped_line, _) =
-            self.shape_line_internal(font_source, &mut fallback_chain, text, options, None);
+        let (shaped_line, _) = self.shape_line_internal(
+            font_source,
+            &mut fallback_chain,
+            text,
+            options,
+            LineBoundaryContext::FULL_LINE,
+            None,
+        );
         shaped_line
     }
 
@@ -414,8 +436,14 @@ impl TextShaper {
             font_source.fallback_chain(family_key, &mut fallback_chain);
         }
 
-        let (shaped, _) =
-            self.shape_line_internal(font_source, &mut fallback_chain, text, options, None);
+        let (shaped, _) = self.shape_line_internal(
+            font_source,
+            &mut fallback_chain,
+            text,
+            options,
+            LineBoundaryContext::FULL_LINE,
+            None,
+        );
         let arc_line = Arc::new(shaped);
         self.line_cache.insert(line_key, Arc::clone(&arc_line));
         arc_line
@@ -571,11 +599,18 @@ impl TextShaper {
             open_type_features: options.open_type_features.clone(),
         };
 
+        let chunk_count = chunk_ranges.len();
         for (chunk_index, range) in chunk_ranges.iter().enumerate() {
             let chunk_slice = &text[range.clone()];
+            let boundary_context = LineBoundaryContext {
+                is_line_start: chunk_index == 0,
+                is_line_end: chunk_index + 1 == chunk_count,
+            };
             let chunk_key = ChunkCacheKey {
                 family_key,
                 open_type_features: options.open_type_features.clone(),
+                is_line_start: boundary_context.is_line_start,
+                is_line_end: boundary_context.is_line_end,
                 chunk_text: chunk_slice.to_owned(),
             };
 
@@ -590,6 +625,7 @@ impl TextShaper {
                     &mut local_chain,
                     chunk_slice,
                     &chunk_options,
+                    boundary_context,
                     Some(CaptureChunkMode),
                 );
                 let built = chunk_data?;
@@ -603,9 +639,9 @@ impl TextShaper {
                 return None;
             }
 
-            // Rebase every glyph in the chunk using exact integer font-unit accumulation when
-            // homogeneous; bail to whole-line shaping for mixed-`units_per_em` chunks so no ULP
-            // drift occurs.
+            // Rebase every glyph in the chunk strictly via exact integer font-unit accumulation;
+            // bail to whole-line shaping for any mixed-`units_per_em` or synthetically-repositioned
+            // chunk so zero ULP drift can occur.
             let chunk_byte_offset = range.start;
             let chunk_units_per_em = cached_chunk.homogeneous_units_per_em?;
             pen.switch_to_units_per_em(chunk_units_per_em);
@@ -617,20 +653,13 @@ impl TextShaper {
                 let mut rebased = entry.glyph.clone();
                 rebased.cluster_byte_start += chunk_byte_offset;
                 rebased.cluster_byte_end += chunk_byte_offset;
-                if entry.exact_font_unit_origin {
-                    let glyph_pen_font_units = base_pen_font_units + entry.local_pen_x_font_units;
-                    let glyph_position_font_units =
-                        glyph_pen_font_units + i64::from(entry.x_offset_font_units);
-                    rebased.pen_x_em =
-                        (base_origin_em + (glyph_pen_font_units as f64) / units_per_em_f64) as f32;
-                    rebased.x_position_em = (base_origin_em
-                        + (glyph_position_font_units as f64) / units_per_em_f64)
-                        as f32;
-                } else {
-                    let shift_em = base_origin_em + (base_pen_font_units as f64) / units_per_em_f64;
-                    rebased.pen_x_em = (shift_em + f64::from(rebased.pen_x_em)) as f32;
-                    rebased.x_position_em = (shift_em + f64::from(rebased.x_position_em)) as f32;
-                }
+                let glyph_pen_font_units = base_pen_font_units + entry.local_pen_x_font_units;
+                let glyph_position_font_units =
+                    glyph_pen_font_units + i64::from(entry.x_offset_font_units);
+                rebased.pen_x_em =
+                    (base_origin_em + (glyph_pen_font_units as f64) / units_per_em_f64) as f32;
+                rebased.x_position_em =
+                    (base_origin_em + (glyph_position_font_units as f64) / units_per_em_f64) as f32;
                 assembled_glyphs.push(rebased);
             }
             pen.span_pen_x_font_units += cached_chunk.total_advance_font_units;
@@ -652,6 +681,7 @@ impl TextShaper {
         fallback_chain: &mut Vec<usize>,
         text: &str,
         options: &ShapingOptions,
+        boundary_context: LineBoundaryContext,
         capture_chunk: Option<CaptureChunkMode>,
     ) -> (ShapedLine, Option<CachedChunk>) {
         let (ascender_em, descender_em, line_height_em) =
@@ -746,6 +776,7 @@ impl TextShaper {
                             script,
                             visual_run.is_rtl,
                             &harfbuzz_features,
+                            boundary_context,
                             &mut pen,
                             &mut all_emitted,
                         );
@@ -776,18 +807,21 @@ impl TextShaper {
             let starts_unsafe_to_break = all_emitted
                 .first()
                 .is_some_and(|first| first.draft.glyph.is_unsafe_to_break);
-            let homogeneous_units_per_em = if pen.is_homogeneous_font_units {
-                pen.active_units_per_em
-            } else {
-                None
-            };
+            let all_exact_font_unit_origins = all_emitted
+                .iter()
+                .all(|record| record.exact_font_unit_origin);
+            let homogeneous_units_per_em =
+                if pen.is_homogeneous_font_units && all_exact_font_unit_origins {
+                    pen.active_units_per_em
+                } else {
+                    None
+                };
             let chunk_glyphs = all_emitted
                 .iter()
                 .map(|record| CachedChunkGlyph {
                     glyph: record.draft.glyph.clone(),
                     local_pen_x_font_units: record.local_pen_x_font_units,
                     x_offset_font_units: record.x_offset_font_units,
-                    exact_font_unit_origin: record.exact_font_unit_origin,
                 })
                 .collect();
             CachedChunk {
@@ -818,7 +852,7 @@ impl TextShaper {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "recursive fallback shaping carries text slice, script, BiDi direction, features, pen, and output"
+        reason = "recursive fallback shaping carries text slice, script, BiDi direction, features, boundaries, pen, and output"
     )]
     fn shape_text_run_with_fallback(
         &mut self,
@@ -830,6 +864,7 @@ impl TextShaper {
         script: harfrust::Script,
         is_rtl: bool,
         harfbuzz_features: &[Feature],
+        boundary_context: LineBoundaryContext,
         pen: &mut PenAccumulator,
         out_records: &mut Vec<EmittedGlyphRecord>,
     ) {
@@ -848,6 +883,7 @@ impl TextShaper {
             script,
             is_rtl,
             harfbuzz_features,
+            boundary_context,
         ) else {
             // Unparseable/missing face record: advance down fallback chain.
             if chain_offset + 1 < fallback_chain.len() {
@@ -860,6 +896,7 @@ impl TextShaper {
                     script,
                     is_rtl,
                     harfbuzz_features,
+                    boundary_context,
                     pen,
                     out_records,
                 );
@@ -1018,6 +1055,7 @@ impl TextShaper {
                     script,
                     is_rtl,
                     harfbuzz_features,
+                    boundary_context,
                     pen,
                     out_records,
                 );
@@ -1248,7 +1286,7 @@ impl TextShaper {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "HarfBuzz buffer setup requires font source, line context, range, script, direction, and features"
+        reason = "HarfBuzz buffer setup requires font source, line context, range, script, direction, features, and boundaries"
     )]
     fn run_harfbuzz_on_slice(
         &mut self,
@@ -1259,6 +1297,7 @@ impl TextShaper {
         script: harfrust::Script,
         is_rtl: bool,
         harfbuzz_features: &[Feature],
+        boundary_context: LineBoundaryContext,
     ) -> Option<(GlyphBuffer, u16, bool)> {
         let _ = self.ensure_font_state(font_source, font_index)?;
         let record = font_source.font_face(font_index)?;
@@ -1276,10 +1315,10 @@ impl TextShaper {
         buffer.set_script(script);
 
         let mut flags = BufferFlags::empty();
-        if byte_range.start == 0 {
+        if boundary_context.is_line_start && byte_range.start == 0 {
             flags |= BufferFlags::BEGINNING_OF_TEXT;
         }
-        if byte_range.end == full_line.len() {
+        if boundary_context.is_line_end && byte_range.end == full_line.len() {
             flags |= BufferFlags::END_OF_TEXT;
         }
         buffer.set_flags(flags);

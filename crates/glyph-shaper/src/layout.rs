@@ -369,9 +369,8 @@ fn wrap_single_paragraph_em(
     }
 
     let full_shaped = shaper.shape_line(font_source, family_key, paragraph_text, options);
-    if !max_width_em.is_finite()
-        || max_width_em <= 0.0
-        || full_shaped.total_advance_em <= max_width_em
+    if max_width_em == f32::INFINITY
+        || (max_width_em > 0.0 && full_shaped.total_advance_em <= max_width_em)
     {
         out_lines.push(WrappedTextLineEm {
             byte_range: paragraph_range,
@@ -386,6 +385,29 @@ fn wrap_single_paragraph_em(
     for grapheme in text_grapheme_clusters(paragraph_text) {
         cursor += grapheme.len();
         grapheme_boundaries.push(cursor);
+    }
+
+    // Zero, negative, or NaN budgets emit one grapheme cluster per line with guaranteed forward
+    // progress, matching `glyph-ui::TextMeasure::wrap_lines`.
+    if max_width_em.is_nan() || max_width_em <= 0.0 {
+        for pair in grapheme_boundaries.windows(2) {
+            let cluster_start = pair[0];
+            let cluster_end = pair[1];
+            let cluster_width_em = shaper
+                .shape_line(
+                    font_source,
+                    family_key,
+                    &paragraph_text[cluster_start..cluster_end],
+                    options,
+                )
+                .total_advance_em;
+            out_lines.push(WrappedTextLineEm {
+                byte_range: (paragraph_range.start + cluster_start)
+                    ..(paragraph_range.start + cluster_end),
+                width_em: cluster_width_em,
+            });
+        }
+        return;
     }
 
     let paragraph_spans = full_shaped.cluster_spans();
@@ -673,10 +695,10 @@ pub(crate) fn truncate_with_ellipsis_em<'a>(
     max_width_em: f32,
     options: &ShapingOptions,
 ) -> Cow<'a, str> {
-    if text.is_empty() {
+    if text.is_empty() || max_width_em == f32::INFINITY {
         return Cow::Borrowed(text);
     }
-    if !max_width_em.is_finite() || max_width_em <= 0.0 {
+    if max_width_em.is_nan() || max_width_em <= 0.0 {
         return Cow::Borrowed("");
     }
 
@@ -729,11 +751,29 @@ pub(crate) fn truncate_with_ellipsis_em<'a>(
     }
 
     if best_prefix_bytes == 0 {
-        Cow::Borrowed(ellipsis)
-    } else {
-        let mut truncated = String::with_capacity(best_prefix_bytes + ellipsis.len());
-        truncated.push_str(&text[..best_prefix_bytes]);
-        truncated.push_str(ellipsis);
-        Cow::Owned(truncated)
+        return Cow::Borrowed(ellipsis);
     }
+
+    let raw_prefix = &text[..best_prefix_bytes];
+    let trimmed_prefix = raw_prefix.trim_end();
+    let final_prefix = if !trimmed_prefix.is_empty() && trimmed_prefix.len() < raw_prefix.len() {
+        scratch.clear();
+        scratch.push_str(trimmed_prefix);
+        scratch.push_str(ellipsis);
+        let trimmed_width_em = shaper
+            .shape_line(font_source, family_key, &scratch, options)
+            .total_advance_em;
+        if trimmed_width_em <= max_width_em {
+            trimmed_prefix
+        } else {
+            raw_prefix
+        }
+    } else {
+        raw_prefix
+    };
+
+    let mut truncated = String::with_capacity(final_prefix.len() + ellipsis.len());
+    truncated.push_str(final_prefix);
+    truncated.push_str(ellipsis);
+    Cow::Owned(truncated)
 }
