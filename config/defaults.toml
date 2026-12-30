@@ -249,6 +249,10 @@ harness_claude = [230, 140, 70]
 harness_agy = [100, 180, 240]
 harness_kimi = [160, 120, 240]
 project_name = [180, 200, 120]
+# Optional proportional UI sans-serif font overrides (unset = bundled Noto Sans
+# Variable with automatic OS system sans fallback when unbundled):
+# ui_font_family = "noto-sans"        # e.g. "noto-sans", "SF Pro Text", "Inter", "DejaVu Sans"
+# ui_font_weight = 400.0              # OpenType `wght` axis in 100.0..=900.0 (400 regular, 500 medium)
 
 [environment]
 # The ground/sky environment behind the glyph scene. Off by default; turn it on

@@ -28,6 +28,7 @@ pub mod settings;
 pub mod spawn_modal;
 pub mod template;
 pub mod text_input;
+pub mod text_measure;
 pub mod theme;
 
 pub use audit::{audit_draw_list, AuditConfig, AuditKind, AuditWarning};
@@ -125,6 +126,10 @@ pub use template::{
     TemplateAnchor, TemplateNode, UiTemplate,
 };
 pub use text_input::TextInputState;
+pub use text_measure::{
+    FontRole, FontWeight, MonospaceMeasure, TextMeasure, TextStyle, WrappedTextLine,
+    DEFAULT_TEXT_STYLE_FONT_SIZE_PX, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT,
+};
 pub use theme::{
     theme_preset_by_name, Color, ThemePresetSpec, ThemeTokens, DEFAULT_UI_CHAR_ASPECT,
     THEME_PRESETS,

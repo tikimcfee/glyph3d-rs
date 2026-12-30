@@ -7,10 +7,16 @@ use std::sync::Arc;
 use crate::atlas::{FamilyId, FontAtlas, FontError, MissingGlyphPolicy};
 use crate::constants::{CURVE_INITIAL_ROWS, MAP_INITIAL_ROWS};
 use crate::emoji::EmojiSource;
-use crate::system::resolve_family_spec;
+use crate::system::{normalize_family_key, resolve_family_spec, resolve_ui_sans_family_spec};
 
 /// File whose presence marks a directory as holding the bundled wall/Stage fonts.
 const BUNDLED_FONT_MARKER: &str = "Cousine-Regular.ttf";
+
+/// Bundled Noto Sans Variable upright font filename in `assets/fonts/`.
+const NOTO_SANS_VARIABLE_FILE: &str = "NotoSans-Variable.ttf";
+
+/// Bundled Noto Sans Variable italic font filename in `assets/fonts/`.
+const NOTO_SANS_ITALIC_VARIABLE_FILE: &str = "NotoSans-Italic-Variable.ttf";
 
 /// System monospace families tried in order when bundled fonts are unavailable.
 pub const DEFAULT_SYSTEM_MONOSPACE_FAMILIES: &[&str] = &[
@@ -23,6 +29,20 @@ pub const DEFAULT_SYSTEM_MONOSPACE_FAMILIES: &[&str] = &[
     "Cousine",
 ];
 
+/// System proportional sans-serif families tried in order when bundled Noto Sans Variable
+/// is unavailable or when resolving an unconfigured OS UI sans fallback.
+pub const DEFAULT_SYSTEM_SANS_FAMILIES: &[&str] = &[
+    "SF Pro Text",
+    "SF Pro",
+    "SF NS",
+    "Noto Sans",
+    "Inter",
+    "DejaVu Sans",
+    "Liberation Sans",
+    "Helvetica Neue",
+    "Arial",
+];
+
 /// Default family identifier (index 0 of [`default_font_chain`]).
 pub const DEFAULT_FONT_FAMILY: &str = "cousine";
 
@@ -31,6 +51,9 @@ pub const MONASPACE_NEON_FAMILY: &str = "monaspace-neon";
 
 /// Monaspace Argon family identifier.
 pub const MONASPACE_ARGON_FAMILY: &str = "monaspace-argon";
+
+/// Bundled proportional UI sans-serif family identifier (`NotoSans-Variable.ttf`).
+pub const NOTO_SANS_FAMILY: &str = "noto-sans";
 
 /// One variable-font axis coordinate (`tag` is a 4-byte OpenType axis tag like `*b"wght"`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -313,6 +336,59 @@ pub fn monaspace_family_spec(
         )
 }
 
+/// Build the bundled Noto Sans Variable proportional sans-serif family spec (`wght` 400/700,
+/// `wdth` 100, `line_gap: false`) from `NotoSans-Variable.ttf` and
+/// `NotoSans-Italic-Variable.ttf` in `fonts_dir`.
+///
+/// Both variable files expose the full OpenType `wght` axis (`100..=900`), allowing
+/// [`FontSpec::apply_weight_override`] and optical weight selection (Regular 400, Medium 500,
+/// SemiBold 600, Bold 700) on upright and italic faces.
+pub fn noto_sans_family_spec(fonts_dir: &Path) -> FontSpec {
+    const REGULAR_WEIGHT: f32 = 400.0;
+    const BOLD_WEIGHT: f32 = 700.0;
+    const NORMAL_WIDTH: f32 = 100.0;
+
+    let italic_path = fonts_dir.join(NOTO_SANS_ITALIC_VARIABLE_FILE);
+    FontSpec::new(
+        "Noto Sans",
+        FontSource::path(fonts_dir.join(NOTO_SANS_VARIABLE_FILE)),
+    )
+    .with_family(NOTO_SANS_FAMILY)
+    .with_variations(vec![
+        Variation::new(*b"wght", REGULAR_WEIGHT),
+        Variation::new(*b"wdth", NORMAL_WIDTH),
+    ])
+    .with_line_gap(false)
+    .with_faces(
+        Some(FaceSpec::instance(vec![
+            Variation::new(*b"wght", BOLD_WEIGHT),
+            Variation::new(*b"wdth", NORMAL_WIDTH),
+        ])),
+        Some(FaceSpec::file(&italic_path).with_variations(vec![
+            Variation::new(*b"wght", REGULAR_WEIGHT),
+            Variation::new(*b"wdth", NORMAL_WIDTH),
+        ])),
+        Some(FaceSpec::file(&italic_path).with_variations(vec![
+            Variation::new(*b"wght", BOLD_WEIGHT),
+            Variation::new(*b"wdth", NORMAL_WIDTH),
+        ])),
+    )
+}
+
+/// Return [`noto_sans_family_spec`] when `NotoSans-Variable.ttf` exists inside `fonts_dir`,
+/// clearing italic faces cleanly if `NotoSans-Italic-Variable.ttf` is absent.
+pub(crate) fn bundled_noto_sans_spec_if_present(fonts_dir: &Path) -> Option<FontSpec> {
+    if !fonts_dir.join(NOTO_SANS_VARIABLE_FILE).is_file() {
+        return None;
+    }
+    let mut spec = noto_sans_family_spec(fonts_dir);
+    if !fonts_dir.join(NOTO_SANS_ITALIC_VARIABLE_FILE).is_file() {
+        spec.italic = None;
+        spec.bold_italic = None;
+    }
+    Some(spec)
+}
+
 /// Build the Cousine family spec (four static TrueType files in `fonts_dir`).
 pub fn cousine_family_spec(fonts_dir: &Path) -> FontSpec {
     FontSpec::new(
@@ -341,8 +417,9 @@ pub fn fallback_font_chain(fonts_dir: &Path) -> Vec<FontSpec> {
     ]
 }
 
-/// Match one of the three bundled wall font families (`"cousine"`, `"monaspace-neon"`,
-/// `"monaspace-argon"`, or their spaced/title-cased names) from `fonts_dir`.
+/// Match one of the bundled font families (`"cousine"`, `"monaspace-neon"`, `"monaspace-argon"`,
+/// or `"noto-sans"` when `NotoSans-Variable.ttf` is present, or their spaced/title-cased names)
+/// from `fonts_dir`.
 pub fn bundled_family_spec(fonts_dir: &Path, name: &str) -> Option<FontSpec> {
     let key: String = name
         .chars()
@@ -361,6 +438,7 @@ pub fn bundled_family_spec(fonts_dir: &Path, name: &str) -> Option<FontSpec> {
             "Monaspace Argon",
             fonts_dir.join("MonaspaceArgonVar.ttf"),
         )),
+        "notosans" => bundled_noto_sans_spec_if_present(fonts_dir),
         _ => None,
     }
 }
@@ -423,6 +501,9 @@ pub struct FontChainBuilder {
     weight_override: Option<f32>,
     line_height_scale: f64,
     include_bundled_siblings: bool,
+    include_ui_sans: bool,
+    ui_sans_family: Option<String>,
+    ui_sans_weight_override: Option<f32>,
     emoji_source: Option<Arc<dyn EmojiSource>>,
     os_script_fallback: bool,
     missing_glyph_policy: MissingGlyphPolicy,
@@ -436,6 +517,8 @@ impl Default for FontChainBuilder {
     }
 }
 
+type BuiltFontChainResult = Result<(FontAtlas, FamilyId, Option<FamilyId>), FontError>;
+
 impl FontChainBuilder {
     /// Start a builder with canonical Stage/engine defaults:
     /// `monaspace-neon` primary, lazy siblings + symbol fallbacks, on-miss OS script fallback on,
@@ -447,6 +530,9 @@ impl FontChainBuilder {
             weight_override: None,
             line_height_scale: 1.0,
             include_bundled_siblings: true,
+            include_ui_sans: false,
+            ui_sans_family: None,
+            ui_sans_weight_override: None,
             emoji_source: None,
             os_script_fallback: true,
             missing_glyph_policy: MissingGlyphPolicy::ReplacementChar,
@@ -494,6 +580,49 @@ impl FontChainBuilder {
         self
     }
 
+    /// Whether to lazily register a proportional UI sans-serif family alongside the primary
+    /// monospace chain without altering any existing monospace or fallback font indices
+    /// (default: `false`).
+    ///
+    /// When enabled with no [`Self::ui_sans_family`] override, defaults to bundled Noto Sans
+    /// Variable (`assets/fonts/NotoSans-Variable.ttf`) and falls back to
+    /// [`DEFAULT_SYSTEM_SANS_FAMILIES`] when bundled assets are absent.
+    pub fn include_ui_sans(mut self, include: bool) -> Self {
+        self.include_ui_sans = include;
+        self
+    }
+
+    /// Configure a proportional UI sans-serif family (e.g. `"noto-sans"`, `"SF Pro Text"`,
+    /// `"Inter"`, `"DejaVu Sans"`) and enable lazy UI sans registration in the atlas.
+    ///
+    /// A blank string enables UI sans using the default bundled Noto Sans Variable / OS system
+    /// sans chain.
+    pub fn ui_sans_family(mut self, family: impl Into<String>) -> Self {
+        let family = family.into();
+        let trimmed = family.trim();
+        self.include_ui_sans = true;
+        self.ui_sans_family = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
+    }
+
+    /// Configure an optional proportional UI sans-serif family override (typically from config)
+    /// and enable lazy UI sans registration in the atlas.
+    pub fn optional_ui_sans_family(mut self, family: Option<&str>) -> Self {
+        self.include_ui_sans = true;
+        self.ui_sans_family = family
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        self
+    }
+
+    /// Optional variable-font `wght` axis override applied to the registered UI sans-serif family
+    /// (e.g. `Some(500.0)` for Medium). Static system sans fonts ignore this cleanly.
+    pub fn ui_sans_weight_override(mut self, weight: Option<f32>) -> Self {
+        self.ui_sans_weight_override = weight;
+        self
+    }
+
     /// Attach a shared colour-emoji source (`Arc<SparseEmojiSource>` coerces directly).
     pub fn emoji_source(mut self, source: Arc<dyn EmojiSource>) -> Self {
         self.emoji_source = Some(source);
@@ -528,6 +657,15 @@ impl FontChainBuilder {
 
     /// Build the [`FontAtlas`] and return `(atlas, active_family_id)`.
     pub fn build(self) -> Result<(FontAtlas, FamilyId), FontError> {
+        let (atlas, active_family, _) = self.build_with_ui_sans()?;
+        Ok((atlas, active_family))
+    }
+
+    /// Build the [`FontAtlas`] and return `(atlas, active_family_id, ui_sans_family_id)`.
+    ///
+    /// `ui_sans_family_id` is `None` unless [`Self::include_ui_sans`], [`Self::ui_sans_family`],
+    /// or [`Self::optional_ui_sans_family`] was enabled.
+    pub fn build_with_ui_sans(self) -> Result<(FontAtlas, FamilyId, Option<FamilyId>), FontError> {
         let bundled_dir = self
             .fonts_dir
             .as_deref()
@@ -539,8 +677,8 @@ impl FontChainBuilder {
             None
         };
 
-        let (mut atlas, active_family) = match loaded {
-            Some(Ok(pair)) => pair,
+        let (mut atlas, active_family, ui_sans_family) = match loaded {
+            Some(Ok(triple)) => triple,
             Some(Err(first_err)) => self.build_system_fallback(Some(first_err))?,
             None => self.build_system_fallback(None)?,
         };
@@ -551,19 +689,56 @@ impl FontChainBuilder {
         atlas.set_os_script_fallback(self.os_script_fallback);
         atlas.set_missing_glyph_policy(self.missing_glyph_policy);
 
-        Ok((atlas, active_family))
+        Ok((atlas, active_family, ui_sans_family))
     }
 
-    fn try_build_with_bundled_dir(
+    fn append_optional_ui_sans_spec(
         &self,
-        dir: &Path,
-    ) -> Option<Result<(FontAtlas, FamilyId), FontError>> {
+        probe_directory: &Path,
+        font_specs: &mut Vec<FontSpec>,
+    ) -> Option<String> {
+        if !self.include_ui_sans {
+            return None;
+        }
+        let mut ui_sans_spec =
+            resolve_ui_sans_family_spec(probe_directory, self.ui_sans_family.as_deref())
+                .or_else(|_| resolve_ui_sans_family_spec(probe_directory, None))
+                .ok()?;
+        ui_sans_spec.line_height_scale = self.line_height_scale;
+        if let Some(weight) = self.ui_sans_weight_override {
+            ui_sans_spec.apply_weight_override(weight);
+        }
+        ui_sans_spec = ui_sans_spec.with_lazy(true);
+
+        let requested_family_name = ui_sans_spec
+            .family
+            .clone()
+            .unwrap_or_else(|| NOTO_SANS_FAMILY.to_owned());
+        let requested_key = normalize_family_key(&requested_family_name);
+        if let Some(existing_family_name) = font_specs.iter().find_map(|spec| {
+            spec.family
+                .as_deref()
+                .filter(|family| normalize_family_key(family) == requested_key)
+                .map(str::to_owned)
+        }) {
+            return Some(existing_family_name);
+        }
+
+        font_specs.push(ui_sans_spec);
+        Some(requested_family_name)
+    }
+
+    fn try_build_with_bundled_dir(&self, dir: &Path) -> Option<BuiltFontChainResult> {
         if let Some(matched) = bundled_family_spec(dir, &self.primary_family) {
             let active_id = matched
                 .family
                 .clone()
                 .unwrap_or_else(|| DEFAULT_FONT_FAMILY.to_owned());
-            let mut specs = if self.include_bundled_siblings {
+            let in_default_monospace_chain = matches!(
+                active_id.as_str(),
+                DEFAULT_FONT_FAMILY | MONASPACE_NEON_FAMILY | MONASPACE_ARGON_FAMILY
+            );
+            let mut specs = if self.include_bundled_siblings && in_default_monospace_chain {
                 default_font_chain_lazy(dir, &active_id)
             } else {
                 let mut chain = vec![matched];
@@ -572,22 +747,35 @@ impl FontChainBuilder {
                         .into_iter()
                         .map(|s| s.with_lazy(true)),
                 );
+                if self.include_bundled_siblings {
+                    for sibling in default_font_chain(dir) {
+                        if sibling.family.is_some()
+                            && sibling.family.as_deref() != Some(active_id.as_str())
+                        {
+                            chain.push(sibling.with_lazy(true));
+                        }
+                    }
+                }
                 chain
             };
             for spec in &mut specs {
                 spec.line_height_scale = self.line_height_scale;
                 if spec.family.as_deref() == Some(active_id.as_str()) {
-                    if let Some(wght) = self.weight_override {
-                        spec.apply_weight_override(wght);
+                    if let Some(weight) = self.weight_override {
+                        spec.apply_weight_override(weight);
                     }
                 }
             }
+            let ui_sans_name = self.append_optional_ui_sans_spec(dir, &mut specs);
             let res = FontAtlas::load_with_initial_rows(&specs, self.curve_rows, self.map_rows)
                 .map(|atlas| {
-                    let fam = atlas
+                    let active_family = atlas
                         .family_id(&active_id)
                         .unwrap_or_else(|| atlas.default_family());
-                    (atlas, fam)
+                    let ui_sans_family = ui_sans_name
+                        .as_deref()
+                        .and_then(|name| atlas.family_id(name));
+                    (atlas, active_family, ui_sans_family)
                 });
             return Some(res);
         }
@@ -595,8 +783,8 @@ impl FontChainBuilder {
         // System primary family requested alongside bundled fallbacks & lazy sibling families.
         if let Ok(mut primary) = resolve_family_spec(dir, &self.primary_family) {
             primary.line_height_scale = self.line_height_scale;
-            if let Some(wght) = self.weight_override {
-                primary.apply_weight_override(wght);
+            if let Some(weight) = self.weight_override {
+                primary.apply_weight_override(weight);
             }
             let primary_id = primary.family.clone();
             let mut specs = vec![primary];
@@ -616,10 +804,14 @@ impl FontChainBuilder {
                     }
                 }
             }
+            let ui_sans_name = self.append_optional_ui_sans_spec(dir, &mut specs);
             let res = FontAtlas::load_with_initial_rows(&specs, self.curve_rows, self.map_rows)
                 .map(|atlas| {
-                    let fam = atlas.default_family();
-                    (atlas, fam)
+                    let active_family = atlas.default_family();
+                    let ui_sans_family = ui_sans_name
+                        .as_deref()
+                        .and_then(|name| atlas.family_id(name));
+                    (atlas, active_family, ui_sans_family)
                 });
             return Some(res);
         }
@@ -630,7 +822,7 @@ impl FontChainBuilder {
     fn build_system_fallback(
         &self,
         initial_err: Option<FontError>,
-    ) -> Result<(FontAtlas, FamilyId), FontError> {
+    ) -> Result<(FontAtlas, FamilyId, Option<FamilyId>), FontError> {
         let probe_dir = self.fonts_dir.as_deref().unwrap_or_else(|| Path::new("."));
         let mut last_err = initial_err;
         let candidates = std::iter::once(self.primary_family.as_str())
@@ -638,20 +830,23 @@ impl FontChainBuilder {
         for name in candidates {
             let loaded = resolve_family_spec(probe_dir, name).and_then(|mut spec| {
                 spec.line_height_scale = self.line_height_scale;
-                if let Some(wght) = self.weight_override {
-                    spec.apply_weight_override(wght);
+                if let Some(weight) = self.weight_override {
+                    spec.apply_weight_override(weight);
                 }
-                FontAtlas::load_with_initial_rows(
-                    std::slice::from_ref(&spec),
-                    self.curve_rows,
-                    self.map_rows,
+                let mut specs = vec![spec];
+                let ui_sans_name = self.append_optional_ui_sans_spec(probe_dir, &mut specs);
+                FontAtlas::load_with_initial_rows(&specs, self.curve_rows, self.map_rows).map(
+                    |atlas| {
+                        let active_family = atlas.default_family();
+                        let ui_sans_family = ui_sans_name
+                            .as_deref()
+                            .and_then(|family| atlas.family_id(family));
+                        (atlas, active_family, ui_sans_family)
+                    },
                 )
             });
             match loaded {
-                Ok(atlas) => {
-                    let fam = atlas.default_family();
-                    return Ok((atlas, fam));
-                }
+                Ok(triple) => return Ok(triple),
                 Err(e) => last_err = Some(e),
             }
         }

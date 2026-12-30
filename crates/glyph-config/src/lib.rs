@@ -263,7 +263,14 @@ pub struct AgentKindAccents {
     pub noise: [u8; 3],
 }
 
-/// egui overlay label colours, sRGB 0-255.
+/// Minimum supported OpenType `wght` optical weight for `[ui] ui_font_weight`.
+pub const MIN_UI_FONT_WEIGHT: f32 = 100.0;
+/// Maximum supported OpenType `wght` optical weight for `[ui] ui_font_weight`.
+pub const MAX_UI_FONT_WEIGHT: f32 = 900.0;
+/// Default OpenType `wght` optical weight (`Regular`) when `[ui] ui_font_weight` is unset.
+pub const DEFAULT_UI_FONT_WEIGHT: f32 = 400.0;
+
+/// UI overlay label colours (sRGB 0-255) and optional UI proportional font configuration.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UiSettings {
@@ -276,6 +283,44 @@ pub struct UiSettings {
     pub harness_agy: [u8; 3],
     pub harness_kimi: [u8; 3],
     pub project_name: [u8; 3],
+    /// Optional UI proportional sans-serif font family override (e.g. `"noto-sans"`,
+    /// `"SF Pro Text"`, `"Inter"`, `"DejaVu Sans"`). Omitted or blank uses the bundled
+    /// Noto Sans Variable default (falling back to OS system sans when unbundled).
+    #[serde(default)]
+    pub ui_font_family: Option<String>,
+    /// Optional UI proportional sans-serif OpenType `wght` optical weight override
+    /// (`100.0..=900.0`; e.g. `400.0` regular, `500.0` medium, `600.0` semibold, `700.0` bold).
+    #[serde(default)]
+    pub ui_font_weight: Option<f32>,
+}
+
+impl UiSettings {
+    /// Trimmed non-empty UI proportional sans-serif family override, or `None` to use the
+    /// default bundled Noto Sans Variable / OS system sans chain.
+    #[must_use]
+    pub fn effective_ui_font_family(&self) -> Option<&str> {
+        self.ui_font_family
+            .as_deref()
+            .map(str::trim)
+            .filter(|family| !family.is_empty())
+    }
+
+    /// Validated UI proportional sans-serif OpenType `wght` override clamped to
+    /// [`MIN_UI_FONT_WEIGHT`]..=[`MAX_UI_FONT_WEIGHT`] (`100.0..=900.0`), or `None` when unset.
+    #[must_use]
+    pub fn effective_ui_font_weight(&self) -> Option<f32> {
+        self.ui_font_weight
+            .filter(|weight| weight.is_finite())
+            .map(|weight| weight.clamp(MIN_UI_FONT_WEIGHT, MAX_UI_FONT_WEIGHT))
+    }
+
+    /// Effective UI proportional sans-serif OpenType `wght` value, defaulting to
+    /// [`DEFAULT_UI_FONT_WEIGHT`] (`400.0`) when unset.
+    #[must_use]
+    pub fn resolved_ui_font_weight(&self) -> f32 {
+        self.effective_ui_font_weight()
+            .unwrap_or(DEFAULT_UI_FONT_WEIGHT)
+    }
 }
 
 /// Default colours of the recolor verbs (sRGB 0-255), when none is given.
@@ -574,6 +619,13 @@ impl Settings {
                 "[agent_cards] deck_window_limit, desk_revision_limit and max_file_stacks must be >= 1"
                     .into(),
             );
+        }
+        if let Some(weight) = s.ui.ui_font_weight {
+            if !weight.is_finite() || !(MIN_UI_FONT_WEIGHT..=MAX_UI_FONT_WEIGHT).contains(&weight) {
+                return Err(format!(
+                    "[ui] ui_font_weight must be a finite number in {MIN_UI_FONT_WEIGHT}..={MAX_UI_FONT_WEIGHT} (got {weight})"
+                ));
+            }
         }
         Ok(s)
     }
@@ -954,5 +1006,72 @@ mod tests {
             err.contains("glyph_scen"),
             "error should name the section: {err}"
         );
+    }
+
+    #[test]
+    fn ui_font_settings_default_override_validate_and_clamp() {
+        let defaults = Settings::defaults().unwrap();
+        assert_eq!(defaults.ui.ui_font_family, None);
+        assert_eq!(defaults.ui.ui_font_weight, None);
+        assert_eq!(defaults.ui.effective_ui_font_family(), None);
+        assert_eq!(defaults.ui.effective_ui_font_weight(), None);
+        assert_eq!(
+            defaults.ui.resolved_ui_font_weight(),
+            DEFAULT_UI_FONT_WEIGHT
+        );
+
+        let overrides: toml::Table =
+            toml::from_str("[ui]\nui_font_family = \"  Inter  \"\nui_font_weight = 520.0\n")
+                .unwrap();
+        let configured = Settings::with_overrides(overrides).unwrap();
+        assert_eq!(configured.ui.effective_ui_font_family(), Some("Inter"));
+        assert_eq!(configured.ui.effective_ui_font_weight(), Some(520.0));
+        assert_eq!(configured.ui.resolved_ui_font_weight(), 520.0);
+
+        // Blank family string clears the override cleanly back to default bundled/OS sans.
+        let blank_family: toml::Table = toml::from_str("[ui]\nui_font_family = \"   \"\n").unwrap();
+        assert_eq!(
+            Settings::with_overrides(blank_family)
+                .unwrap()
+                .ui
+                .effective_ui_font_family(),
+            None
+        );
+
+        // Boundary optical weights are accepted.
+        for valid_weight in [
+            MIN_UI_FONT_WEIGHT,
+            DEFAULT_UI_FONT_WEIGHT,
+            MAX_UI_FONT_WEIGHT,
+        ] {
+            let table: toml::Table =
+                toml::from_str(&format!("[ui]\nui_font_weight = {valid_weight}\n")).unwrap();
+            assert_eq!(
+                Settings::with_overrides(table)
+                    .unwrap()
+                    .ui
+                    .effective_ui_font_weight(),
+                Some(valid_weight)
+            );
+        }
+
+        // Out-of-range or non-finite weights are refused at load, naming the key.
+        for invalid_weight in ["0.0", "99.9", "900.1", "-400.0", "nan", "inf"] {
+            let table: toml::Table =
+                toml::from_str(&format!("[ui]\nui_font_weight = {invalid_weight}\n")).unwrap();
+            let err = Settings::with_overrides(table)
+                .expect_err("out-of-range or non-finite ui_font_weight must be refused");
+            assert!(err.contains("ui_font_weight"), "{err}");
+        }
+
+        // Programmatic clamping defends against direct field mutation.
+        let mut mutated = defaults.ui;
+        mutated.ui_font_weight = Some(50.0);
+        assert_eq!(mutated.effective_ui_font_weight(), Some(MIN_UI_FONT_WEIGHT));
+        mutated.ui_font_weight = Some(1200.0);
+        assert_eq!(mutated.effective_ui_font_weight(), Some(MAX_UI_FONT_WEIGHT));
+        mutated.ui_font_weight = Some(f32::NAN);
+        assert_eq!(mutated.effective_ui_font_weight(), None);
+        assert_eq!(mutated.resolved_ui_font_weight(), DEFAULT_UI_FONT_WEIGHT);
     }
 }

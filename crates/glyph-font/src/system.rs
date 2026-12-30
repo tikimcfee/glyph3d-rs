@@ -36,7 +36,8 @@ use skrifa::{FontRef, MetadataProvider, Tag};
 
 use crate::atlas::{CmapCache, FontError};
 use crate::families::{
-    bundled_family_spec, fallback_font_chain, FaceSpec, FontSource, FontSpec, Variation,
+    bundled_family_spec, bundled_noto_sans_spec_if_present, fallback_font_chain, FaceSpec,
+    FontSource, FontSpec, Variation, DEFAULT_SYSTEM_SANS_FAMILIES, NOTO_SANS_FAMILY,
 };
 use crate::text_run::is_non_printing_or_zero_width;
 
@@ -1220,6 +1221,36 @@ fn build_spec_from_faces(requested_id: &str, faces: &[ScannedFace]) -> Option<Fo
     )
 }
 
+fn resolve_system_family_spec(family_name: &str) -> Option<FontSpec> {
+    let trimmed = family_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let key = normalize_family_key(trimmed);
+    let lookup_keys: &[&str] = match key.as_str() {
+        // On macOS, Apple's system sans font stores `.SF NS` / `.SF NS Text` in its `name` table.
+        "sfprotext" | "sfpro" => &[key.as_str(), "sfnstext", "sfns"],
+        _ => &[key.as_str()],
+    };
+    for candidate_key in lookup_keys {
+        if let Some(faces) = system_index().by_key.get(*candidate_key) {
+            if let Some(spec) = build_spec_from_faces(trimmed, faces) {
+                return Some(spec);
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
+    {
+        let fc_faces = fc_list_candidates(trimmed);
+        if !fc_faces.is_empty() {
+            if let Some(spec) = build_spec_from_faces(trimmed, &fc_faces) {
+                return Some(spec);
+            }
+        }
+    }
+    None
+}
+
 /// Resolve `family_name` from bundled wall fonts in `fonts_dir` first, then from installed
 /// system fonts (macOS Font directories / Linux XDG + system font directories + `fc-list`).
 ///
@@ -1232,20 +1263,8 @@ pub fn resolve_family_spec(fonts_dir: &Path, family_name: &str) -> Result<FontSp
     if let Some(bundled) = bundled_family_spec(fonts_dir, trimmed) {
         return Ok(bundled);
     }
-    let key = normalize_family_key(trimmed);
-    if let Some(faces) = system_index().by_key.get(&key) {
-        if let Some(spec) = build_spec_from_faces(trimmed, faces) {
-            return Ok(spec);
-        }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "android")))]
-    {
-        let fc_faces = fc_list_candidates(trimmed);
-        if !fc_faces.is_empty() {
-            if let Some(spec) = build_spec_from_faces(trimmed, &fc_faces) {
-                return Ok(spec);
-            }
-        }
+    if let Some(spec) = resolve_system_family_spec(trimmed) {
+        return Ok(spec);
     }
     Err(FontError::FamilyNotFound(trimmed.to_owned()))
 }
@@ -1265,6 +1284,66 @@ pub fn resolve_family_chain(
     let mut chain = vec![primary];
     for fb in fallback_font_chain(fonts_dir) {
         chain.push(fb.with_line_height_scale(line_height_scale).with_lazy(true));
+    }
+    Ok(chain)
+}
+
+/// Resolve a configurable proportional UI sans-serif font family specification.
+///
+/// - When `requested_family` is `Some(name)` and non-empty after trimming: resolves `name`
+///   from bundled Noto Sans Variable (when matching `"noto-sans"` / `"Noto Sans"` and present in
+///   `fonts_dir`) or from installed OS system fonts (`system_font_dirs` and Linux `fc-list`).
+///   Returns [`FontError::FamilyNotFound`] when an explicitly requested family is unavailable.
+/// - When `requested_family` is `None` or blank: prefers bundled Noto Sans Variable in
+///   `fonts_dir` when present, otherwise walks [`DEFAULT_SYSTEM_SANS_FAMILIES`] against installed
+///   OS system fonts so unbundled setups work without hardcoded paths or families.
+pub fn resolve_ui_sans_family_spec(
+    fonts_dir: &Path,
+    requested_family: Option<&str>,
+) -> Result<FontSpec, FontError> {
+    if let Some(name) = requested_family.map(str::trim).filter(|s| !s.is_empty()) {
+        return resolve_family_spec(fonts_dir, name);
+    }
+    if let Some(bundled) = bundled_noto_sans_spec_if_present(fonts_dir) {
+        return Ok(bundled);
+    }
+    for candidate_family in DEFAULT_SYSTEM_SANS_FAMILIES {
+        if let Some(spec) = resolve_system_family_spec(candidate_family) {
+            return Ok(spec);
+        }
+    }
+    Err(FontError::FamilyNotFound(NOTO_SANS_FAMILY.to_owned()))
+}
+
+/// Build a single-family proportional UI sans-serif font chain (`[ui_sans, lazy bundled symbol
+/// fallbacks...]`), applying optional variable-font `weight_override` and `line_height_scale`.
+///
+/// Bundled fallback fonts are appended only when their files exist in `fonts_dir`, so system-only
+/// invocations work without bundled assets.
+pub fn resolve_ui_sans_family_chain(
+    fonts_dir: &Path,
+    requested_family: Option<&str>,
+    weight_override: Option<f32>,
+    line_height_scale: f64,
+) -> Result<Vec<FontSpec>, FontError> {
+    let mut primary = resolve_ui_sans_family_spec(fonts_dir, requested_family)?
+        .with_line_height_scale(line_height_scale);
+    if let Some(weight) = weight_override {
+        primary.apply_weight_override(weight);
+    }
+    let mut chain = vec![primary];
+    for fallback_spec in fallback_font_chain(fonts_dir) {
+        let present = match &fallback_spec.source {
+            FontSource::Path(path) => path.is_file(),
+            FontSource::Bytes(_) => true,
+        };
+        if present {
+            chain.push(
+                fallback_spec
+                    .with_line_height_scale(line_height_scale)
+                    .with_lazy(true),
+            );
+        }
     }
     Ok(chain)
 }
@@ -1539,5 +1618,236 @@ mod tests {
             next[0],
             (Path::new("/usr/share/fonts/test/TestSerif-Regular.ttf"), 0)
         );
+    }
+
+    #[test]
+    fn bundled_noto_sans_variable_parses_with_skrifa_and_supports_weight_instances() {
+        let fonts_dir = assets_fonts_dir();
+        for filename in ["NotoSans-Variable.ttf", "NotoSans-Italic-Variable.ttf"] {
+            let path = fonts_dir.join(filename);
+            let bytes = std::fs::read(&path)
+                .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+            let face = FontRef::from_index(&bytes, 0)
+                .unwrap_or_else(|err| panic!("skrifa failed to parse {filename}: {err}"));
+
+            let weight_axis = face
+                .axes()
+                .iter()
+                .find(|axis| axis.tag() == Tag::new(b"wght"))
+                .unwrap_or_else(|| panic!("{filename} must expose a wght variation axis"));
+            assert!(
+                weight_axis.min_value() <= 100.0 && weight_axis.max_value() >= 900.0,
+                "{filename} wght range should cover 100..=900, got {}..={}",
+                weight_axis.min_value(),
+                weight_axis.max_value()
+            );
+            assert!(
+                face.table_data(Tag::new(b"GSUB")).is_some(),
+                "{filename} must carry GSUB table"
+            );
+            assert!(
+                face.table_data(Tag::new(b"GPOS")).is_some(),
+                "{filename} must carry GPOS table"
+            );
+        }
+
+        // Load Regular (400), Medium (500), SemiBold (600), and Bold (700) instances through
+        // FontAtlas and verify distinct Slug curve geometry across weights and upright vs italic.
+        let mut curves_by_weight = Vec::new();
+        for optical_weight in [400.0f32, 500.0, 600.0, 700.0] {
+            let spec =
+                crate::noto_sans_family_spec(&fonts_dir).with_weight_override(optical_weight);
+            let mut atlas =
+                FontAtlas::load(std::slice::from_ref(&spec)).expect("load Noto Sans Variable");
+            let family = atlas
+                .family_id(NOTO_SANS_FAMILY)
+                .expect("noto-sans family registered");
+            let regular_slot = atlas.glyph(family, Face::Regular, 'A');
+            let italic_slot = atlas.glyph(family, Face::Italic, 'A');
+            let bold_slot = atlas.glyph(family, Face::Bold, 'A');
+            let bold_italic_slot = atlas.glyph(family, Face::BoldItalic, 'A');
+            assert_ne!(regular_slot, 0);
+            assert_ne!(italic_slot, 0);
+            assert_ne!(bold_slot, 0);
+            assert_ne!(bold_italic_slot, 0);
+
+            let regular_curves = atlas.slot_curves(regular_slot).to_vec();
+            let italic_curves = atlas.slot_curves(italic_slot).to_vec();
+            assert!(!regular_curves.is_empty());
+            assert_ne!(
+                regular_curves, italic_curves,
+                "upright and italic Noto Sans Variable must differ at wght={optical_weight}"
+            );
+            curves_by_weight.push((optical_weight, regular_curves));
+        }
+
+        for pair in curves_by_weight.windows(2) {
+            let (weight_a, curves_a) = &pair[0];
+            let (weight_b, curves_b) = &pair[1];
+            assert_ne!(
+                curves_a, curves_b,
+                "Noto Sans Variable outlines must vary between wght={weight_a} and wght={weight_b}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_ui_sans_supports_bundled_default_system_fallback_and_custom_override() {
+        let fonts_dir = assets_fonts_dir();
+
+        // Default (`None` or blank) resolves bundled Noto Sans Variable with all four faces.
+        for default_request in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("noto-sans"),
+            Some("Noto Sans"),
+        ] {
+            let spec = resolve_ui_sans_family_spec(&fonts_dir, default_request)
+                .unwrap_or_else(|err| panic!("request {default_request:?} failed: {err}"));
+            assert_eq!(spec.family.as_deref(), Some(NOTO_SANS_FAMILY));
+            assert!(spec.bold.is_some());
+            assert!(spec.italic.is_some());
+            assert!(spec.bold_italic.is_some());
+        }
+
+        // Explicit missing family returns FamilyNotFound.
+        let err =
+            resolve_ui_sans_family_spec(&fonts_dir, Some("NoSuchUiSansFamilyXYZ999")).unwrap_err();
+        assert!(matches!(err, FontError::FamilyNotFound(_)), "got {err}");
+
+        // Without bundled fonts in the target directory, resolution falls back cleanly to
+        // installed OS system sans fonts from DEFAULT_SYSTEM_SANS_FAMILIES (if any are present).
+        let empty_directory = std::env::temp_dir().join(format!(
+            "glyph_font_empty_ui_sans_probe_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&empty_directory);
+        if let Ok(system_sans) = resolve_ui_sans_family_spec(&empty_directory, None) {
+            let mut atlas = FontAtlas::load(std::slice::from_ref(&system_sans))
+                .expect("load OS system sans fallback");
+            let family = atlas.default_family();
+            assert_ne!(atlas.glyph(family, Face::Regular, 'A'), 0);
+
+            // Also verify resolve_ui_sans_family_chain works against an unbundled directory
+            // (omitting missing bundled fallback files rather than failing to load).
+            let system_chain =
+                resolve_ui_sans_family_chain(&empty_directory, None, Some(500.0), 1.0)
+                    .expect("resolve_ui_sans_family_chain without bundled assets");
+            assert_eq!(system_chain.len(), 1);
+            let mut chain_atlas = FontAtlas::load(&system_chain).expect("load system sans chain");
+            assert_ne!(
+                chain_atlas.glyph(chain_atlas.default_family(), Face::Regular, 'A'),
+                0
+            );
+        }
+        let _ = std::fs::remove_dir(&empty_directory);
+
+        // Requesting an installed non-Noto OS sans family explicitly against `assets/fonts`
+        // overrides the bundled Noto Sans Variable default with the OS font.
+        for candidate in [
+            "DejaVu Sans",
+            "Liberation Sans",
+            "Inter",
+            "SF Pro Text",
+            "Arial",
+        ] {
+            if let Ok(override_spec) = resolve_ui_sans_family_spec(&fonts_dir, Some(candidate)) {
+                assert_eq!(
+                    normalize_family_key(override_spec.family.as_deref().unwrap_or("")),
+                    normalize_family_key(candidate)
+                );
+                let mut atlas = FontAtlas::load(std::slice::from_ref(&override_spec))
+                    .expect("load explicit OS sans override");
+                assert_ne!(atlas.glyph(atlas.default_family(), Face::Regular, 'A'), 0);
+                break;
+            }
+        }
+
+        // Bundled chain includes bundled fallbacks lazily alongside Noto Sans Variable.
+        let bundled_chain = resolve_ui_sans_family_chain(&fonts_dir, None, Some(500.0), 1.1)
+            .expect("resolve bundled UI sans chain");
+        assert_eq!(bundled_chain.len(), 3);
+        assert_eq!(bundled_chain[0].family.as_deref(), Some(NOTO_SANS_FAMILY));
+        assert!(bundled_chain[1].lazy);
+        assert!(bundled_chain[2].lazy);
+        let mut bundled_atlas = FontAtlas::load(&bundled_chain).expect("load bundled UI sans");
+        let noto_family = bundled_atlas
+            .family_id(NOTO_SANS_FAMILY)
+            .expect("noto-sans family");
+        assert_ne!(bundled_atlas.glyph(noto_family, Face::Regular, 'g'), 0);
+    }
+
+    #[test]
+    fn font_chain_builder_preserves_default_monospace_chain_and_adds_optional_lazy_ui_sans() {
+        let fonts_dir = assets_fonts_dir();
+
+        // Default builder (UI sans not enabled) keeps the exact default monospace chain untouched.
+        let (baseline_atlas, baseline_family, baseline_ui_sans) = crate::FontChainBuilder::new()
+            .fonts_dir(&fonts_dir)
+            .build_with_ui_sans()
+            .expect("baseline FontChainBuilder");
+        assert_eq!(baseline_atlas.font_count(), 14);
+        assert_eq!(baseline_atlas.loaded_font_count(), 4);
+        assert_eq!(
+            baseline_family,
+            baseline_atlas
+                .family_id(crate::MONASPACE_NEON_FAMILY)
+                .expect("monaspace-neon")
+        );
+        assert_eq!(baseline_ui_sans, None);
+
+        // Enabling UI sans appends Noto Sans Variable lazily without loading extra fonts at boot
+        // or shifting any existing monospace/fallback indices.
+        let (mut regular_atlas, regular_monospace_family, regular_ui_sans_family) =
+            crate::FontChainBuilder::new()
+                .fonts_dir(&fonts_dir)
+                .include_ui_sans(true)
+                .build_with_ui_sans()
+                .expect("FontChainBuilder with default UI sans");
+        assert_eq!(regular_monospace_family, baseline_family);
+        assert_eq!(
+            regular_atlas.loaded_font_count(),
+            4,
+            "UI sans must stay lazy at startup"
+        );
+        let regular_ui_sans_family = regular_ui_sans_family.expect("UI sans family registered");
+        assert_ne!(regular_ui_sans_family, regular_monospace_family);
+        let regular_slot = regular_atlas.glyph(regular_ui_sans_family, Face::Regular, 'A');
+        assert_ne!(regular_slot, 0);
+        assert_ne!(
+            regular_atlas.glyph(regular_ui_sans_family, Face::Italic, 'A'),
+            0
+        );
+        assert_ne!(
+            regular_atlas.glyph(regular_ui_sans_family, Face::Bold, 'A'),
+            0
+        );
+
+        // Optical weight override actually alters the resolved Noto Sans Variable curves.
+        let (mut medium_atlas, medium_monospace_family, medium_ui_sans_family) =
+            crate::FontChainBuilder::new()
+                .fonts_dir(&fonts_dir)
+                .optional_ui_sans_family(None)
+                .ui_sans_weight_override(Some(500.0))
+                .build_with_ui_sans()
+                .expect("FontChainBuilder with medium UI sans");
+        assert_eq!(medium_monospace_family, baseline_family);
+        let medium_ui_sans_family = medium_ui_sans_family.expect("UI sans family registered");
+        let medium_slot = medium_atlas.glyph(medium_ui_sans_family, Face::Regular, 'A');
+        assert_ne!(medium_slot, 0);
+        assert_ne!(
+            regular_atlas.slot_curves(regular_slot),
+            medium_atlas.slot_curves(medium_slot),
+            "ui_sans_weight_override(500.0) must produce distinct curves from default weight 400.0"
+        );
+
+        // Unknown custom UI sans family degrades gracefully to bundled Noto Sans Variable.
+        let (fallback_atlas, _, fallback_ui_sans) = crate::FontChainBuilder::new()
+            .fonts_dir(&fonts_dir)
+            .ui_sans_family("NoSuchUiSansFamilyXYZ999")
+            .build_with_ui_sans()
+            .expect("unknown custom UI sans should degrade gracefully");
+        assert_eq!(fallback_ui_sans, fallback_atlas.family_id(NOTO_SANS_FAMILY));
     }
 }

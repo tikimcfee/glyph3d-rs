@@ -6,6 +6,7 @@ use std::borrow::Cow;
 
 use crate::display_width::{display_width, truncate_with_ellipsis};
 use crate::layout::clean_non_neg;
+use crate::text_measure::TextStyle;
 use crate::theme::{Color, ThemeTokens, DEFAULT_UI_CHAR_ASPECT};
 
 /// Instanced rounded/bordered rectangle emitted by `glyph-ui`.
@@ -54,6 +55,16 @@ pub struct UiText {
     pub font_px: f32,
     pub max_width: Option<f32>,
     pub z: f32,
+}
+
+impl UiText {
+    /// Return the [`TextStyle`] represented by this text run (default upright regular monospace at
+    /// [`Self::font_px`]).
+    #[inline]
+    #[must_use]
+    pub const fn text_style(&self) -> TextStyle {
+        TextStyle::monospace(self.font_px)
+    }
 }
 
 /// Named hit region inside a UI surface (buttons, tabs, minimap workspaces, palette items).

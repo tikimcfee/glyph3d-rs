@@ -72,9 +72,9 @@ pub use encode::{
 };
 pub use families::{
     bundled_family_spec, cousine_family_spec, default_font_chain, default_font_chain_lazy,
-    fallback_font_chain, monaspace_family_spec, FaceSpec, FontChainBuilder, FontSource, FontSpec,
-    Variation, DEFAULT_FONT_FAMILY, DEFAULT_SYSTEM_MONOSPACE_FAMILIES, MONASPACE_ARGON_FAMILY,
-    MONASPACE_NEON_FAMILY,
+    fallback_font_chain, monaspace_family_spec, noto_sans_family_spec, FaceSpec, FontChainBuilder,
+    FontSource, FontSpec, Variation, DEFAULT_FONT_FAMILY, DEFAULT_SYSTEM_MONOSPACE_FAMILIES,
+    DEFAULT_SYSTEM_SANS_FAMILIES, MONASPACE_ARGON_FAMILY, MONASPACE_NEON_FAMILY, NOTO_SANS_FAMILY,
 };
 pub use metrics::{
     compute_cell_metrics, compute_sprite_metrics, derive_char_size, snap_cell_dimension, CharSize,
@@ -87,8 +87,8 @@ pub use sprites::{
 };
 pub use system::{
     find_os_fallback_font_for_codepoint, find_os_fallback_fonts_for_codepoints,
-    normalize_family_key, resolve_family_chain, resolve_family_spec, system_font_dirs,
-    OsFallbackFont,
+    normalize_family_key, resolve_family_chain, resolve_family_spec, resolve_ui_sans_family_chain,
+    resolve_ui_sans_family_spec, system_font_dirs, OsFallbackFont,
 };
 pub use text_run::{
     char_display_width, cluster_display_width, grapheme_clusters, is_blank_cluster,
