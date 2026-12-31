@@ -346,12 +346,25 @@ fn profile_dir(profile: &str) -> &str {
 }
 
 /// Builds [`crate::dist::DIST_BINS`] in `profile` and returns the directory they are in; with
-/// `build` false, what that profile last built. `dist` goes through [`crate::dist::build`], so
-/// an install and a release share what `target/dist` holds.
-pub fn stage_binaries(repo: &Path, profile: &str, build: bool) -> Result<PathBuf, String> {
+/// `build` false, what that profile last built. `dist` goes through [`crate::dist::build`] (or
+/// [`crate::dist::build_with_pgo`] when `pgo` is true), so an install and a release share what
+/// `target/dist` holds.
+pub fn stage_binaries(
+    repo: &Path,
+    profile: &str,
+    build: bool,
+    pgo: bool,
+) -> Result<PathBuf, String> {
+    if pgo && (!build || profile != "dist") {
+        return Err("--pgo requires building the dist profile".to_owned());
+    }
     let bins = crate::dist::DIST_BINS.map(str::to_owned);
     if build && profile == "dist" {
-        crate::dist::build(repo, &bins)?;
+        if pgo {
+            crate::dist::build_with_pgo(repo, &bins)?;
+        } else {
+            crate::dist::build(repo, &bins)?;
+        }
     } else if build {
         run(Command::new("cargo")
             .current_dir(repo)

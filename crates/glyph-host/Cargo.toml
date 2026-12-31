@@ -24,6 +24,7 @@ glyph-gpu = { path = "../glyph-gpu" }
 glyph-field-derived = { path = "../glyph-field-derived" }
 glyph-layout = { path = "../glyph-layout" }
 glyph-text = { path = "../glyph-text" }
+glyph-vt = { path = "../glyph-vt" }
 glyph-engine = { path = "../glyph-engine" }
 term-cells = { path = "../term-cells" }
 termd-client = { path = "../termd-client" }

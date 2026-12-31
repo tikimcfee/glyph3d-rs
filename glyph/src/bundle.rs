@@ -32,6 +32,9 @@ pub struct BundleArgs {
     /// slower to run).
     #[arg(long, default_value = "dist", value_name = "NAME")]
     pub profile: String,
+    /// Build Stage with 2-stage LLVM Profile-Guided Optimization (requires `--profile dist`).
+    #[arg(long, conflicts_with = "no_build")]
+    pub pgo: bool,
     /// Bundle what that profile last built.
     #[arg(long)]
     pub no_build: bool,
@@ -461,6 +464,9 @@ impl Drop for Work {
 
 /// Makes the bundle `args` asks for and returns the application's path.
 pub fn bundle(repo: &Path, args: &BundleArgs) -> Result<PathBuf, String> {
+    if args.pgo && args.profile != "dist" {
+        return Err("--pgo requires --profile dist".to_owned());
+    }
     if std::env::consts::OS != "macos" {
         return Err(
             "a bundle is a macOS application, made on a Mac (sips, iconutil, codesign)".to_owned(),
@@ -500,8 +506,13 @@ pub fn bundle(repo: &Path, args: &BundleArgs) -> Result<PathBuf, String> {
         None => stage_version(repo)?,
     };
 
-    println!("==> Building the {} profile", args.profile);
-    let built = payload::stage_binaries(repo, &args.profile, !args.no_build)?;
+    let stamp_profile = if args.pgo {
+        "dist+pgo"
+    } else {
+        args.profile.as_str()
+    };
+    println!("==> Building the {stamp_profile} profile");
+    let built = payload::stage_binaries(repo, &args.profile, !args.no_build, args.pgo)?;
     let programs = crate::dist::DIST_BINS.map(|bin| built.join(bin));
     for (name, bin) in crate::dist::DIST_BINS.iter().zip(&programs) {
         check_program(name, bin, arch)?;
@@ -543,7 +554,7 @@ pub fn bundle(repo: &Path, args: &BundleArgs) -> Result<PathBuf, String> {
     let stamp = payload::build_stamp(
         &payload::checkout_stamp(repo),
         (!args.portable).then_some(repo),
-        &args.profile,
+        stamp_profile,
         termd.as_ref().and_then(Termd::version).as_deref(),
     );
     install_text(&stamp, &resources.join("BUILD"), 0o644)?;
@@ -740,5 +751,28 @@ mod tests {
         assert!(swap_dir(&new, &dst).is_err(), "nothing to move in");
         assert!(dst.join("second").exists(), "the old one is put back");
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn bundle_rejects_pgo_with_non_dist_profile() {
+        let err = bundle(
+            &workspace_root(),
+            &BundleArgs {
+                profile: "release".to_owned(),
+                pgo: true,
+                no_build: false,
+                termd_bin: None,
+                without_termd: true,
+                icon: None,
+                out: None,
+                sign: "-".to_owned(),
+                dmg: None,
+                notarize: None,
+                portable: false,
+                version: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("--pgo requires --profile dist"), "{err}");
     }
 }

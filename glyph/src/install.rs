@@ -31,11 +31,14 @@ pub struct InstallArgs {
     /// Stage that is only being tried.
     #[arg(long)]
     pub fast: bool,
+    /// Build Stage with 2-stage LLVM Profile-Guided Optimization on top of the `dist` profile.
+    #[arg(long, conflicts_with_all = ["fast", "no_build", "uninstall"])]
+    pub pgo: bool,
     /// Install what the chosen profile last built.
     #[arg(long)]
     pub no_build: bool,
     /// Remove what an install put here. Saved state and running daemons are left alone.
-    #[arg(long, conflicts_with_all = ["fast", "no_build", "sign", "termd_bin", "without_termd"])]
+    #[arg(long, conflicts_with_all = ["fast", "pgo", "no_build", "sign", "termd_bin", "without_termd"])]
     pub uninstall: bool,
     /// Where the programs (and on Linux the assets) go (default: ~/.local).
     #[arg(long, value_name = "DIR")]
@@ -236,6 +239,7 @@ fn install_macos(
         repo,
         &BundleArgs {
             profile: profile.to_owned(),
+            pgo: args.pgo,
             no_build: args.no_build,
             termd_bin: args.termd_bin.clone(),
             without_termd: args.without_termd,
@@ -329,12 +333,13 @@ fn install(repo: &Path, args: &InstallArgs) -> Result<(), String> {
         return uninstall(&to, macos);
     }
     let profile = if args.fast { "release" } else { "dist" };
+    let stamp_profile = if args.pgo { "dist+pgo" } else { profile };
     if macos {
         install_macos(repo, args, profile, &to)?;
         println!("==> Installed {}", to.app.display());
     } else {
-        let built = payload::stage_binaries(repo, profile, !args.no_build)?;
-        install_linux(repo, &built, profile, &to)?;
+        let built = payload::stage_binaries(repo, profile, !args.no_build, args.pgo)?;
+        install_linux(repo, &built, stamp_profile, &to)?;
         sync_desk_systemd_unit(&to);
         if let Some(dir) = to.desktop.parent() {
             // Optional: a desktop without it reads the entry itself.

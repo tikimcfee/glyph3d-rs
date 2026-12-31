@@ -839,17 +839,29 @@ mod tests {
         let Ok(Cmd::Dist(build)) = parse(&["glyph", "dist"]) else {
             panic!("`glyph dist` alone builds");
         };
-        assert!(build.bins.is_empty() && build.check.is_empty());
-        let Ok(Cmd::Dist(one)) = parse(&["glyph", "dist", "--bin=stagectl"]) else {
-            panic!("`--bin` names a binary");
+        assert!(build.bins.is_empty() && build.check.is_empty() && !build.pgo);
+        let Ok(Cmd::Dist(pgo)) = parse(&["glyph", "dist", "--pgo"]) else {
+            panic!("`--pgo` builds with PGO");
+        };
+        assert!(pgo.pgo && pgo.bins.is_empty());
+        let Ok(Cmd::Dist(one)) = parse(&["glyph", "dist", "--bin=stagectl", "--pgo"]) else {
+            panic!("`--bin` names a binary with `--pgo`");
         };
         assert_eq!(one.bins, ["stagectl"]);
+        assert!(one.pgo);
         let Ok(Cmd::Dist(check)) = parse(&["glyph", "dist", "--check", "a", "b c"]) else {
             panic!("`--check` takes files");
         };
         assert_eq!(check.check, [PathBuf::from("a"), PathBuf::from("b c")]);
         assert!(parse(&["glyph", "dist", "--check"]).is_err());
         assert!(parse(&["glyph", "dist", "--bin", "stagectl", "--check", "a"]).is_err());
+        assert!(parse(&["glyph", "dist", "--pgo", "--check", "a"]).is_err());
+        assert!(parse(&["glyph", "install", "--pgo"]).is_ok());
+        assert!(parse(&["glyph", "install", "--pgo", "--fast"]).is_err());
+        assert!(parse(&["glyph", "install", "--pgo", "--no-build"]).is_err());
+        assert!(parse(&["glyph", "install", "--pgo", "--uninstall"]).is_err());
+        assert!(parse(&["glyph", "bundle", "--pgo"]).is_ok());
+        assert!(parse(&["glyph", "bundle", "--pgo", "--no-build"]).is_err());
     }
 
     #[test]

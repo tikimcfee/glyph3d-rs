@@ -40,12 +40,19 @@ use std::process::{Command, ExitCode};
 /// and its zero-idle desktop KVM daemon.
 pub const DIST_BINS: [&str; 4] = ["glyph3d-stage", "stagectl", "g3d-stage", "g3d-desk"];
 
+/// Headless CPU training binary built in Stage 1 of `cargo glyph dist --pgo` (never installed).
+pub const PGO_TRAIN_BIN: &str = "glyph-pgo-train";
+
 /// CLI flags for `cargo glyph dist`.
 #[derive(Args, Debug, Clone)]
 pub struct DistArgs {
     /// Binary to build; repeat for several (default: glyph3d-stage, stagectl, g3d-stage and g3d-desk).
     #[arg(long = "bin", value_name = "NAME", conflicts_with = "check")]
     pub bins: Vec<String>,
+    /// Build with 2-stage LLVM Profile-Guided Optimization (instrument -> headless CPU train ->
+    /// llvm-profdata merge -> profile-use dist build).
+    #[arg(long, conflicts_with = "check")]
+    pub pgo: bool,
     /// Build nothing: read these files and exit 1 if one names this machine's home
     /// directory or this checkout.
     #[arg(long, value_name = "FILE", num_args = 1..)]
@@ -88,6 +95,116 @@ pub fn dist_rustflags(
         }
     }
     flags
+}
+
+/// Rustflags for Stage 1 (instrumented PGO training build): preserves [`dist_rustflags`] so crate
+/// disambiguators and symbol names match Stage 2 identically.
+pub fn pgo_generate_rustflags(base: &[String], pgo_data_dir: &Path) -> Vec<String> {
+    pgo_rustflags(base, "profile-generate", pgo_data_dir)
+}
+
+/// Rustflags for Stage 2 (PGO-optimized `dist` build) consuming `merged_profdata`.
+pub fn pgo_use_rustflags(base: &[String], merged_profdata: &Path) -> Vec<String> {
+    pgo_rustflags(base, "profile-use", merged_profdata)
+}
+
+/// Rustflags for a PGO stage: preserves `base`, then adds `-C <profile_flag>=<path>`.
+fn pgo_rustflags(base: &[String], profile_flag: &str, path: &Path) -> Vec<String> {
+    let mut flags = base.to_vec();
+    flags.push("-C".to_owned());
+    flags.push(format!("{profile_flag}={}", path.display()));
+    flags
+}
+
+/// Expected location of rustup's `llvm-tools` `llvm-profdata` inside `sysroot` for `host`.
+pub fn sysroot_llvm_profdata(sysroot: &Path, host: &str) -> PathBuf {
+    sysroot
+        .join("lib/rustlib")
+        .join(host)
+        .join("bin")
+        .join("llvm-profdata")
+}
+
+fn find_executable_in_path(name: &str, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    path_env.and_then(|paths| {
+        std::env::split_paths(paths)
+            .map(|dir| dir.join(name))
+            .find(|candidate| crate::payload::is_executable(candidate))
+    })
+}
+
+/// Locate an `llvm-profdata` binary compatible with `repo`'s `rustc`, preferring rustup's own
+/// `llvm-tools` component (exact LLVM match), then `PATH`, then `xcrun` on macOS.
+pub fn find_llvm_profdata(repo: &Path) -> Result<PathBuf, String> {
+    if let (Some(sysroot), Some(verbose)) = (
+        rustc_says(repo, &["--print", "sysroot"]),
+        rustc_verbose(repo),
+    ) {
+        if let Some(host) = rustc_field(&verbose, "host") {
+            let candidate = sysroot_llvm_profdata(Path::new(sysroot.trim()), host);
+            if crate::payload::is_executable(&candidate) {
+                return Ok(candidate);
+            }
+        }
+    }
+    if let Some(found) =
+        find_executable_in_path("llvm-profdata", std::env::var_os("PATH").as_deref())
+    {
+        return Ok(found);
+    }
+    if cfg!(target_os = "macos") {
+        if let Ok(out) = Command::new("xcrun")
+            .args(["--find", "llvm-profdata"])
+            .output()
+        {
+            if out.status.success() {
+                let candidate = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+                if crate::payload::is_executable(&candidate) {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    Err(
+        "llvm-profdata not found (checked rustc sysroot llvm-tools, PATH, and xcrun). \
+         Install with `rustup component add llvm-tools` or your system LLVM package."
+            .to_owned(),
+    )
+}
+
+/// Pattern passed via `LLVM_PROFILE_FILE` during PGO Stage 2, escaping any literal `%`
+/// in `pgo_data_dir` so LLVM does not treat it as a format specifier.
+pub fn llvm_profile_file_pattern(pgo_data_dir: &Path) -> String {
+    let escaped = pgo_data_dir.display().to_string().replace('%', "%%");
+    format!("{escaped}/%p-%m.profraw")
+}
+
+/// Removes a scratch directory on drop so raw PGO profiles never linger after a failed build.
+struct CleanupDir(PathBuf);
+
+impl Drop for CleanupDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Collect sorted `.profraw` profile outputs from `dir`; fails if none were produced.
+pub fn collect_profraw_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|ext| ext.to_str()) == Some("profraw"))
+        .collect();
+    files.sort();
+    if files.is_empty() {
+        return Err(format!(
+            "PGO training produced no .profraw files in {}",
+            dir.display()
+        ));
+    }
+    Ok(files)
 }
 
 /// One `name: value` line of `rustc -vV`'s output (`release`, `host`).
@@ -233,13 +350,12 @@ pub fn host_machine_paths(repo: &Path) -> Vec<PathBuf> {
     )
 }
 
-/// Builds `bins` in the dist profile with [`dist_rustflags`], then checks each against
-/// [`machine_paths`]. Returns where they are.
-pub fn build(repo: &Path, bins: &[String]) -> Result<Vec<PathBuf>, String> {
-    let home = home_dir();
-    let cargo_home = env_path("CARGO_HOME");
-    let tc = toolchain(repo);
-    let flags = dist_rustflags(home.as_deref(), cargo_home.as_deref(), tc.as_ref(), repo);
+fn run_dist_cargo_build(
+    repo: &Path,
+    bins: &[String],
+    flags: &[String],
+    target_dir: Option<&Path>,
+) -> Result<(), String> {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(repo)
         .env_remove("CARGO_TARGET_DIR")
@@ -255,12 +371,15 @@ pub fn build(repo: &Path, bins: &[String]) -> Result<Vec<PathBuf>, String> {
             "glyph-port",
             "-p",
             "glyph-desk",
-        ])
-        .args(bins.iter().map(|bin| format!("--bin={bin}")))
+        ]);
+    if let Some(dir) = target_dir {
+        cmd.arg("--target-dir").arg(dir);
+    }
+    cmd.args(bins.iter().map(|bin| format!("--bin={bin}")))
         .arg("--config")
         .arg(format!(
             "target.'cfg(all())'.rustflags={}",
-            toml_string_array(&flags)
+            toml_string_array(flags)
         ));
     let status = cmd
         .status()
@@ -271,21 +390,149 @@ pub fn build(repo: &Path, bins: &[String]) -> Result<Vec<PathBuf>, String> {
             bins.join(", ")
         ));
     }
+    Ok(())
+}
+
+fn verify_dist_outputs(
+    repo: &Path,
+    bins: &[String],
+    home: Option<&Path>,
+    cargo_home: Option<&Path>,
+    tc: Option<&Toolchain>,
+) -> Result<Vec<PathBuf>, String> {
     let built: Vec<PathBuf> = bins
         .iter()
         .map(|bin| repo.join("target/dist").join(bin))
         .collect();
-    check_files(
-        &built,
-        &machine_paths(home.as_deref(), cargo_home.as_deref(), tc.as_ref(), repo),
-    )
-    .map_err(|found| {
+    check_files(&built, &machine_paths(home, cargo_home, tc, repo)).map_err(|found| {
         format!(
             "{found}\na dist build must not name the machine that made it: something displaced \
              this build's rustc flags (a `target.*.rustflags` of this host's that contradicts \
              them?), or a new compile-time path wants `glyph_text::checkout_root`"
         )
     })?;
+    Ok(built)
+}
+
+/// The host facts and the dist rustflags for `repo`, computed once so `build` and
+/// `build_with_pgo` share one source of truth.
+fn dist_env(
+    repo: &Path,
+) -> (
+    Option<PathBuf>,
+    Option<PathBuf>,
+    Option<Toolchain>,
+    Vec<String>,
+) {
+    let home = home_dir();
+    let cargo_home = env_path("CARGO_HOME");
+    let tc = toolchain(repo);
+    let flags = dist_rustflags(home.as_deref(), cargo_home.as_deref(), tc.as_ref(), repo);
+    (home, cargo_home, tc, flags)
+}
+
+/// Builds `bins` in the dist profile with [`dist_rustflags`], then checks each against
+/// [`machine_paths`]. Returns where they are.
+pub fn build(repo: &Path, bins: &[String]) -> Result<Vec<PathBuf>, String> {
+    let (home, cargo_home, tc, flags) = dist_env(repo);
+    run_dist_cargo_build(repo, bins, &flags, None)?;
+    verify_dist_outputs(
+        repo,
+        bins,
+        home.as_deref(),
+        cargo_home.as_deref(),
+        tc.as_ref(),
+    )
+}
+
+/// Builds `bins` in the dist profile with 2-stage LLVM Profile-Guided Optimization:
+/// 1. Instrumented Stage-1 build of [`PGO_TRAIN_BIN`] in isolated `target/pgo-gen`
+/// 2. Deterministic headless CPU training run into fresh `target/pgo-data`
+/// 3. `llvm-profdata merge` into `target/pgo-data/merged.profdata`
+/// 4. Profile-guided Stage-2 build of `bins` into `target/dist`, followed by [`check_files`]
+///    and cleanup of `target/pgo-data`.
+pub fn build_with_pgo(repo: &Path, bins: &[String]) -> Result<Vec<PathBuf>, String> {
+    let profdata_tool = find_llvm_profdata(repo)?;
+    let (home, cargo_home, tc, base_flags) = dist_env(repo);
+
+    let pgo_gen_dir = repo.join("target/pgo-gen");
+    let pgo_data_dir = repo.join("target/pgo-data");
+    if pgo_data_dir.exists() {
+        fs::remove_dir_all(&pgo_data_dir)
+            .map_err(|e| format!("failed to clear {}: {e}", pgo_data_dir.display()))?;
+    }
+    fs::create_dir_all(&pgo_data_dir)
+        .map_err(|e| format!("failed to create {}: {e}", pgo_data_dir.display()))?;
+    let _cleanup_pgo_data = CleanupDir(pgo_data_dir.clone());
+
+    println!("==> PGO stage 1/3: building instrumented {PGO_TRAIN_BIN}");
+    let gen_flags = pgo_generate_rustflags(&base_flags, &pgo_data_dir);
+    run_dist_cargo_build(
+        repo,
+        &[PGO_TRAIN_BIN.to_owned()],
+        &gen_flags,
+        Some(&pgo_gen_dir),
+    )?;
+
+    let trainer = pgo_gen_dir.join("dist").join(PGO_TRAIN_BIN);
+    println!("==> PGO stage 2/3: running headless training workload");
+    let status = Command::new(&trainer)
+        .current_dir(repo)
+        .arg("--repo")
+        .arg(repo)
+        .env(
+            "LLVM_PROFILE_FILE",
+            llvm_profile_file_pattern(&pgo_data_dir),
+        )
+        .status()
+        .map_err(|e| format!("failed to run {}: {e}", trainer.display()))?;
+    if !status.success() {
+        return Err(format!("{PGO_TRAIN_BIN} failed ({status})"));
+    }
+
+    let profraws = collect_profraw_files(&pgo_data_dir)?;
+    let merged = pgo_data_dir.join("merged.profdata");
+    let merge_out = Command::new(&profdata_tool)
+        .arg("merge")
+        .arg("-o")
+        .arg(&merged)
+        .args(&profraws)
+        .output()
+        .map_err(|e| format!("failed to run {}: {e}", profdata_tool.display()))?;
+    if !merge_out.status.success() {
+        let stderr = String::from_utf8_lossy(&merge_out.stderr);
+        return Err(format!(
+            "{} merge failed ({}): {}\n\
+             hint: if llvm-profdata's LLVM version lags rustc's, run `rustup component add llvm-tools`",
+            profdata_tool.display(),
+            merge_out.status,
+            stderr.trim()
+        ));
+    }
+    let merged_len = fs::metadata(&merged)
+        .map_err(|e| format!("missing merged profile {}: {e}", merged.display()))?
+        .len();
+    if merged_len == 0 {
+        return Err(format!("merged profile {} is empty", merged.display()));
+    }
+    println!(
+        "ok    merged {} .profraw file(s) -> {:.1} MiB ({})",
+        profraws.len(),
+        merged_len as f64 / (1024.0 * 1024.0),
+        profdata_tool.display()
+    );
+
+    println!("==> PGO stage 3/3: building profile-guided dist binaries");
+    let use_flags = pgo_use_rustflags(&base_flags, &merged);
+    run_dist_cargo_build(repo, bins, &use_flags, None)?;
+    let built = verify_dist_outputs(
+        repo,
+        bins,
+        home.as_deref(),
+        cargo_home.as_deref(),
+        tc.as_ref(),
+    )?;
+
     Ok(built)
 }
 
@@ -298,7 +545,12 @@ pub fn run_dist(args: DistArgs) -> ExitCode {
         } else {
             args.bins
         };
-        build(&repo, &bins).map(|built| {
+        let built = if args.pgo {
+            build_with_pgo(&repo, &bins)
+        } else {
+            build(&repo, &bins)
+        };
+        built.map(|built| {
             for bin in built {
                 println!("ok    {} names no path into this machine", bin.display());
             }
@@ -444,5 +696,59 @@ mod tests {
         assert!(check_files(&[clean_file], &[]).is_err());
         assert!(check_files(&[dir.join("absent")], &paths).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pgo_rustflags_preserve_dist_remaps_and_sysroot_lookup() {
+        let base = dist_rustflags(
+            Some(Path::new("/home/user")),
+            None,
+            None,
+            Path::new("/home/user/src/glyph3d"),
+        );
+        let gen = pgo_generate_rustflags(&base, Path::new("/srv/repo/target/pgo-data"));
+        assert_eq!(&gen[..base.len()], base.as_slice());
+        assert_eq!(
+            &gen[base.len()..],
+            ["-C", "profile-generate=/srv/repo/target/pgo-data"]
+        );
+
+        let use_flags = pgo_use_rustflags(
+            &base,
+            Path::new("/srv/repo/target/pgo-data/merged.profdata"),
+        );
+        assert_eq!(&use_flags[..base.len()], base.as_slice());
+        assert_eq!(
+            &use_flags[base.len()..],
+            [
+                "-C",
+                "profile-use=/srv/repo/target/pgo-data/merged.profdata"
+            ]
+        );
+
+        assert_eq!(
+            sysroot_llvm_profdata(Path::new("/opt/rust"), "x86_64-unknown-linux-gnu"),
+            PathBuf::from("/opt/rust/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata")
+        );
+        assert_eq!(
+            llvm_profile_file_pattern(Path::new("/srv/100%/target/pgo-data")),
+            "/srv/100%%/target/pgo-data/%p-%m.profraw"
+        );
+    }
+
+    #[test]
+    fn collect_profraw_files_sorts_and_rejects_empty_dir() {
+        let dir = crate::payload::Scratch::new("dist-profraw");
+        assert!(collect_profraw_files(&dir.0).is_err());
+        fs::write(dir.0.join("notes.txt"), "ignore").unwrap();
+        assert!(collect_profraw_files(&dir.0).is_err());
+        fs::write(dir.0.join("200-b.profraw"), b"b").unwrap();
+        fs::write(dir.0.join("100-a.profraw"), b"a").unwrap();
+        let found = collect_profraw_files(&dir.0).expect("profraw files");
+        let names: Vec<&str> = found
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(names, ["100-a.profraw", "200-b.profraw"]);
     }
 }

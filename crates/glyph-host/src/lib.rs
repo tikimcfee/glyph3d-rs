@@ -43,6 +43,8 @@ pub use guide::docs::{
 pub use logging::init_stage_logging;
 mod metrics;
 mod palette;
+#[doc(hidden)]
+pub mod pgo_train;
 mod plugin;
 mod providers;
 pub mod remote_scene;

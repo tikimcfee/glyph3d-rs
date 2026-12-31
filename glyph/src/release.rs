@@ -388,7 +388,7 @@ fn stage_linux_tarball(
     if let Some(termd) = termd {
         termd.check_portable(repo)?;
     }
-    let built = payload::stage_binaries(repo, "dist", true)?;
+    let built = payload::stage_binaries(repo, "dist", true, false)?;
 
     let stage_root = plan.out_dir.join(".stage-linux");
     if stage_root.exists() {
@@ -462,6 +462,7 @@ fn prepare_macos_dmg(
                 repo,
                 &crate::bundle::BundleArgs {
                     profile: "dist".to_owned(),
+                    pgo: false,
                     no_build: false,
                     termd_bin: args.termd_bin.clone(),
                     without_termd: args.without_termd,

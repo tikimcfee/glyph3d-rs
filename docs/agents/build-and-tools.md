@@ -105,6 +105,20 @@ looks for the home directory, and for the checkout only when that is not under t
 home then finds it); its count is occurrences, 910 in the binary that had the 610 `strings`
 lines above.
 
+**Opt-in LLVM PGO (`--pgo`, 2026-12-31).** `cargo glyph dist --pgo`, `cargo glyph install --pgo`,
+and `cargo glyph bundle --pgo` run a 2-stage profile-guided build on top of `[profile.dist]`:
+Stage 1 compiles `glyph-pgo-train` (`crates/glyph-host/src/pgo_train.rs`) into isolated
+`target/pgo-gen` with the exact same `-p glyph-host -p glyph-port -p glyph-desk` feature set and
+`dist_rustflags` plus `-C profile-generate`, Stage 2 runs the deterministic headless CPU workload
+(~1 s: `HyperLayout`, `walk_repo`, `glyph-vt`, `UiSlab`/chrome, `FuzzyScratch`, `WmState`,
+`StageCamera`, PNG and `ControlPort` codecs) and merges `.profraw` via `llvm-profdata` (probing
+rustc sysroot `llvm-tools`, `PATH`, then `xcrun`), and Stage 3 builds `target/dist` with
+`-C profile-use` before checking `0` machine-path leaks and removing `target/pgo-data`. Measured on
+the Linux workstation (`nightly-2026-12-31`, `Wild 0.11.0`): `glyph3d-stage` shrunk `31.3` to
+`27.6 MiB` (`-11.9%`), Stage 3 compiled in `57.5 s` (`135.9 s` full cold vs `73.4 s` plain `dist`),
+and the Stage CPU suite ran `-10.8%` faster at the uncontended floor (`-25.2%` median wall /
+`-8.0%` retired instructions on `hyper-oracle`). Installed `BUILD` stamps record `profile dist+pgo`.
+
 **What a release owes its dependencies** (2026-12-21, `glyph/src/thirdparty.rs`). Two tools,
 both built by `pixi run setup`. `cargo glyph notices` runs cargo-about (`about.toml`,
 `about.hbs`) and writes `THIRD-PARTY-NOTICES.txt`: each crate linked into `glyph3d-stage`
@@ -145,7 +159,8 @@ cargo glyph run --demo     build if stale, then launch the renderer; arguments
                            pass through, and none prints help (--launcher
                            opens its terminal launcher)
 cargo glyph dist           build Stage as an install and a release run it, with
-                           no path into this machine left in it (§ Build)
+                           no path into this machine left in it (§ Build; add
+                           --pgo for 2-stage LLVM PGO)
 cargo glyph release        build, checksum, tag and publish a signed GitHub
                            Release; a dry run until --apply
 cargo glyph notices        write the third-party notices of the Stage built

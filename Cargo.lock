@@ -2103,6 +2103,7 @@ dependencies = [
  "glyph-text",
  "glyph-ui",
  "glyph-verify",
+ "glyph-vt",
  "glyph-wayland",
  "glyph-wm",
  "jiff",
