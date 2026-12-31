@@ -17,6 +17,7 @@ pub mod fixtures;
 pub mod gallery;
 pub mod guide;
 pub mod inspect;
+pub mod kit;
 pub mod layout;
 pub mod links;
 pub mod markdown;
