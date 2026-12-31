@@ -176,7 +176,8 @@
 # 2907 -> 2908 set: t729: Cargo 1.100+ Build Dir Layout v2 dep-info unit test (glyph3d-rs-check job 3030: 2908 passed)
 # 2908 -> 2953 set: t733: Track C Blood Wave 3A (SoA UiSlab + 0-alloc HUD), 3B (0-alloc fzf Gotoh), 3D (.gitignore walker) (glyph3d-rs-check job 3038: 2953 passed)
 # 2953 -> 3011 set: PROTOCOL.md Stage 1+2 (glyph_ui::surface, glyph_ui::kit, crates/glyph-app, hello_app): +58 tests, 10/10 golden render byte-equal
-test_floor = 3011
+# 3011 -> 3014 set: t741: Track B crate diet (png_io, trimmed wgpu/winit, zero-wgpu foundation, codecs; 10/10 golden PNGs byte-equal, 3014 passed)
+test_floor = 3014
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # golden render, and each kind = "cmd"
