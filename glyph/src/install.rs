@@ -333,13 +333,13 @@ fn install(repo: &Path, args: &InstallArgs) -> Result<(), String> {
         return uninstall(&to, macos);
     }
     let profile = if args.fast { "release" } else { "dist" };
-    let stamp_profile = if args.pgo { "dist+pgo" } else { profile };
     if macos {
         install_macos(repo, args, profile, &to)?;
         println!("==> Installed {}", to.app.display());
     } else {
         let built = payload::stage_binaries(repo, profile, !args.no_build, args.pgo)?;
-        install_linux(repo, &built, stamp_profile, &to)?;
+        let stamp_profile = crate::dist::dist_profile_label(repo, profile);
+        install_linux(repo, &built, &stamp_profile, &to)?;
         sync_desk_systemd_unit(&to);
         if let Some(dir) = to.desktop.parent() {
             // Optional: a desktop without it reads the entry itself.

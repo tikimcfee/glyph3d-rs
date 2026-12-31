@@ -506,12 +506,12 @@ pub fn bundle(repo: &Path, args: &BundleArgs) -> Result<PathBuf, String> {
         None => stage_version(repo)?,
     };
 
-    let stamp_profile = if args.pgo {
+    let build_label = if args.pgo {
         "dist+pgo"
     } else {
         args.profile.as_str()
     };
-    println!("==> Building the {stamp_profile} profile");
+    println!("==> Building the {build_label} profile");
     let built = payload::stage_binaries(repo, &args.profile, !args.no_build, args.pgo)?;
     let programs = crate::dist::DIST_BINS.map(|bin| built.join(bin));
     for (name, bin) in crate::dist::DIST_BINS.iter().zip(&programs) {
@@ -551,10 +551,11 @@ pub fn bundle(repo: &Path, args: &BundleArgs) -> Result<PathBuf, String> {
             crate::thirdparty::NOTICES_FILE
         );
     }
+    let stamp_profile = crate::dist::dist_profile_label(repo, &args.profile);
     let stamp = payload::build_stamp(
         &payload::checkout_stamp(repo),
         (!args.portable).then_some(repo),
-        stamp_profile,
+        &stamp_profile,
         termd.as_ref().and_then(Termd::version).as_deref(),
     );
     install_text(&stamp, &resources.join("BUILD"), 0o644)?;

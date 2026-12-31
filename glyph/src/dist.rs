@@ -97,13 +97,13 @@ pub fn dist_rustflags(
     flags
 }
 
-/// Rustflags for Stage 1 (instrumented PGO training build): preserves [`dist_rustflags`] so crate
-/// disambiguators and symbol names match Stage 2 identically.
-pub fn pgo_generate_rustflags(base: &[String], pgo_data_dir: &Path) -> Vec<String> {
-    pgo_rustflags(base, "profile-generate", pgo_data_dir)
+/// Rustflags for Stage 1/3 (instrumented PGO training build): preserves [`dist_rustflags`] so
+/// crate disambiguators and symbol names match Stage 3/3 identically.
+pub fn pgo_generate_rustflags(base: &[String], pgo_build_dir: &Path) -> Vec<String> {
+    pgo_rustflags(base, "profile-generate", pgo_build_dir)
 }
 
-/// Rustflags for Stage 2 (PGO-optimized `dist` build) consuming `merged_profdata`.
+/// Rustflags for Stage 3/3 (PGO-optimized `dist` build) consuming `merged_profdata`.
 pub fn pgo_use_rustflags(base: &[String], merged_profdata: &Path) -> Vec<String> {
     pgo_rustflags(base, "profile-use", merged_profdata)
 }
@@ -172,11 +172,25 @@ pub fn find_llvm_profdata(repo: &Path) -> Result<PathBuf, String> {
     )
 }
 
-/// Pattern passed via `LLVM_PROFILE_FILE` during PGO Stage 2, escaping any literal `%`
-/// in `pgo_data_dir` so LLVM does not treat it as a format specifier.
-pub fn llvm_profile_file_pattern(pgo_data_dir: &Path) -> String {
-    let escaped = pgo_data_dir.display().to_string().replace('%', "%%");
-    format!("{escaped}/%p-%m.profraw")
+/// Marker written beside `target/dist` binaries when built with `--pgo` and cleared by plain
+/// `dist`, so `--no-build` installs stamp the true profile.
+pub const PGO_STAMP_MARKER: &str = ".pgo";
+
+/// Effective `BUILD` stamp profile label for `target/<profile>` (`"dist+pgo"` when `profile` is
+/// `"dist"` and [`PGO_STAMP_MARKER`] sits beside the binaries).
+pub fn dist_profile_label(repo: &Path, profile: &str) -> String {
+    if profile == "dist" && repo.join("target/dist").join(PGO_STAMP_MARKER).is_file() {
+        "dist+pgo".to_owned()
+    } else {
+        profile.to_owned()
+    }
+}
+
+/// Pattern passed via `LLVM_PROFILE_FILE` during PGO Stage 2/3, escaping any literal `%`
+/// in `pgo_train_dir` so LLVM does not treat it as a format specifier.
+pub fn llvm_profile_file_pattern(pgo_train_dir: &Path) -> String {
+    let escaped = pgo_train_dir.display().to_string().replace('%', "%%");
+    format!("{escaped}/train-%p-%m.profraw")
 }
 
 /// Removes a scratch directory on drop so raw PGO profiles never linger after a failed build.
@@ -188,19 +202,25 @@ impl Drop for CleanupDir {
     }
 }
 
-/// Collect sorted `.profraw` profile outputs from `dir`; fails if none were produced.
+/// Collect sorted trainer `train-*.profraw` profile outputs from `dir`, ignoring any stray
+/// `default_*.profraw` files; fails if none were produced.
 pub fn collect_profraw_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let entries =
         fs::read_dir(dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
     let mut files: Vec<PathBuf> = entries
         .filter_map(Result::ok)
         .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().and_then(|ext| ext.to_str()) == Some("profraw"))
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("train-") && name.ends_with(".profraw"))
+        })
         .collect();
     files.sort();
     if files.is_empty() {
         return Err(format!(
-            "PGO training produced no .profraw files in {}",
+            "PGO training produced no train-*.profraw files in {}",
             dir.display()
         ));
     }
@@ -436,6 +456,7 @@ fn dist_env(
 pub fn build(repo: &Path, bins: &[String]) -> Result<Vec<PathBuf>, String> {
     let (home, cargo_home, tc, flags) = dist_env(repo);
     run_dist_cargo_build(repo, bins, &flags, None)?;
+    let _ = fs::remove_file(repo.join("target/dist").join(PGO_STAMP_MARKER));
     verify_dist_outputs(
         repo,
         bins,
@@ -445,28 +466,33 @@ pub fn build(repo: &Path, bins: &[String]) -> Result<Vec<PathBuf>, String> {
     )
 }
 
-/// Builds `bins` in the dist profile with 2-stage LLVM Profile-Guided Optimization:
-/// 1. Instrumented Stage-1 build of [`PGO_TRAIN_BIN`] in isolated `target/pgo-gen`
-/// 2. Deterministic headless CPU training run into fresh `target/pgo-data`
-/// 3. `llvm-profdata merge` into `target/pgo-data/merged.profdata`
-/// 4. Profile-guided Stage-2 build of `bins` into `target/dist`, followed by [`check_files`]
-///    and cleanup of `target/pgo-data`.
+/// Builds `bins` in the dist profile with 3-stage LLVM Profile-Guided Optimization:
+/// 1. Stage 1/3: instrumented build of [`PGO_TRAIN_BIN`] in isolated `target/pgo-gen`
+///    (build-script/proc-macro profiles land in `target/pgo-data/build` and are discarded)
+/// 2. Stage 2/3: headless CPU training run into isolated `target/pgo-data/train` and
+///    `llvm-profdata merge` into `target/pgo-data/merged.profdata`
+/// 3. Stage 3/3: profile-guided build of `bins` into `target/dist`, [`check_files`] verification,
+///    `.pgo` marker write, and cleanup of `target/pgo-data`.
 pub fn build_with_pgo(repo: &Path, bins: &[String]) -> Result<Vec<PathBuf>, String> {
     let profdata_tool = find_llvm_profdata(repo)?;
     let (home, cargo_home, tc, base_flags) = dist_env(repo);
 
     let pgo_gen_dir = repo.join("target/pgo-gen");
     let pgo_data_dir = repo.join("target/pgo-data");
+    let pgo_build_dir = pgo_data_dir.join("build");
+    let pgo_train_dir = pgo_data_dir.join("train");
     if pgo_data_dir.exists() {
         fs::remove_dir_all(&pgo_data_dir)
             .map_err(|e| format!("failed to clear {}: {e}", pgo_data_dir.display()))?;
     }
-    fs::create_dir_all(&pgo_data_dir)
-        .map_err(|e| format!("failed to create {}: {e}", pgo_data_dir.display()))?;
+    fs::create_dir_all(&pgo_build_dir)
+        .map_err(|e| format!("failed to create {}: {e}", pgo_build_dir.display()))?;
+    fs::create_dir_all(&pgo_train_dir)
+        .map_err(|e| format!("failed to create {}: {e}", pgo_train_dir.display()))?;
     let _cleanup_pgo_data = CleanupDir(pgo_data_dir.clone());
 
     println!("==> PGO stage 1/3: building instrumented {PGO_TRAIN_BIN}");
-    let gen_flags = pgo_generate_rustflags(&base_flags, &pgo_data_dir);
+    let gen_flags = pgo_generate_rustflags(&base_flags, &pgo_build_dir);
     run_dist_cargo_build(
         repo,
         &[PGO_TRAIN_BIN.to_owned()],
@@ -482,7 +508,7 @@ pub fn build_with_pgo(repo: &Path, bins: &[String]) -> Result<Vec<PathBuf>, Stri
         .arg(repo)
         .env(
             "LLVM_PROFILE_FILE",
-            llvm_profile_file_pattern(&pgo_data_dir),
+            llvm_profile_file_pattern(&pgo_train_dir),
         )
         .status()
         .map_err(|e| format!("failed to run {}: {e}", trainer.display()))?;
@@ -490,7 +516,7 @@ pub fn build_with_pgo(repo: &Path, bins: &[String]) -> Result<Vec<PathBuf>, Stri
         return Err(format!("{PGO_TRAIN_BIN} failed ({status})"));
     }
 
-    let profraws = collect_profraw_files(&pgo_data_dir)?;
+    let profraws = collect_profraw_files(&pgo_train_dir)?;
     let merged = pgo_data_dir.join("merged.profdata");
     let merge_out = Command::new(&profdata_tool)
         .arg("merge")
@@ -532,6 +558,8 @@ pub fn build_with_pgo(repo: &Path, bins: &[String]) -> Result<Vec<PathBuf>, Stri
         cargo_home.as_deref(),
         tc.as_ref(),
     )?;
+    fs::write(repo.join("target/dist").join(PGO_STAMP_MARKER), "pgo\n")
+        .map_err(|e| format!("failed to write {}: {e}", PGO_STAMP_MARKER))?;
 
     Ok(built)
 }
@@ -731,24 +759,42 @@ mod tests {
             PathBuf::from("/opt/rust/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata")
         );
         assert_eq!(
-            llvm_profile_file_pattern(Path::new("/srv/100%/target/pgo-data")),
-            "/srv/100%%/target/pgo-data/%p-%m.profraw"
+            llvm_profile_file_pattern(Path::new("/srv/100%/target/pgo-data/train")),
+            "/srv/100%%/target/pgo-data/train/train-%p-%m.profraw"
         );
     }
 
     #[test]
-    fn collect_profraw_files_sorts_and_rejects_empty_dir() {
+    fn collect_profraw_files_keeps_only_trainer_profiles_and_ignores_default_ones() {
         let dir = crate::payload::Scratch::new("dist-profraw");
         assert!(collect_profraw_files(&dir.0).is_err());
         fs::write(dir.0.join("notes.txt"), "ignore").unwrap();
-        assert!(collect_profraw_files(&dir.0).is_err());
-        fs::write(dir.0.join("200-b.profraw"), b"b").unwrap();
-        fs::write(dir.0.join("100-a.profraw"), b"a").unwrap();
-        let found = collect_profraw_files(&dir.0).expect("profraw files");
+        fs::write(dir.0.join("default_12345_0.profraw"), b"build-script").unwrap();
+        assert!(
+            collect_profraw_files(&dir.0).is_err(),
+            "stray build-script/proc-macro default_*.profraw must not be merged"
+        );
+        fs::write(dir.0.join("train-200-b.profraw"), b"b").unwrap();
+        fs::write(dir.0.join("train-100-a.profraw"), b"a").unwrap();
+        let found = collect_profraw_files(&dir.0).expect("trainer profraw files");
         let names: Vec<&str> = found
             .iter()
             .map(|p| p.file_name().unwrap().to_str().unwrap())
             .collect();
-        assert_eq!(names, ["100-a.profraw", "200-b.profraw"]);
+        assert_eq!(names, ["train-100-a.profraw", "train-200-b.profraw"]);
+    }
+
+    #[test]
+    fn dist_profile_label_reflects_pgo_marker_for_no_build_installs() {
+        let dir = crate::payload::Scratch::new("dist-pgo-label");
+        assert_eq!(dist_profile_label(&dir.0, "dist"), "dist");
+        assert_eq!(dist_profile_label(&dir.0, "release"), "release");
+        let dist_dir = dir.0.join("target/dist");
+        fs::create_dir_all(&dist_dir).unwrap();
+        fs::write(dist_dir.join(PGO_STAMP_MARKER), "pgo\n").unwrap();
+        assert_eq!(dist_profile_label(&dir.0, "dist"), "dist+pgo");
+        assert_eq!(dist_profile_label(&dir.0, "release"), "release");
+        fs::remove_file(dist_dir.join(PGO_STAMP_MARKER)).unwrap();
+        assert_eq!(dist_profile_label(&dir.0, "dist"), "dist");
     }
 }

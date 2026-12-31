@@ -106,18 +106,25 @@ home then finds it); its count is occurrences, 910 in the binary that had the 61
 lines above.
 
 **Opt-in LLVM PGO (`--pgo`, 2026-12-31).** `cargo glyph dist --pgo`, `cargo glyph install --pgo`,
-and `cargo glyph bundle --pgo` run a 2-stage profile-guided build on top of `[profile.dist]`:
-Stage 1 compiles `glyph-pgo-train` (`crates/glyph-host/src/pgo_train.rs`) into isolated
-`target/pgo-gen` with the exact same `-p glyph-host -p glyph-port -p glyph-desk` feature set and
-`dist_rustflags` plus `-C profile-generate`, Stage 2 runs the deterministic headless CPU workload
-(~1 s: `HyperLayout`, `walk_repo`, `glyph-vt`, `UiSlab`/chrome, `FuzzyScratch`, `WmState`,
-`StageCamera`, PNG and `ControlPort` codecs) and merges `.profraw` via `llvm-profdata` (probing
-rustc sysroot `llvm-tools`, `PATH`, then `xcrun`), and Stage 3 builds `target/dist` with
-`-C profile-use` before checking `0` machine-path leaks and removing `target/pgo-data`. Measured on
-the Linux workstation (`nightly-2026-12-31`, `Wild 0.11.0`): `glyph3d-stage` shrunk `31.3` to
-`27.6 MiB` (`-11.9%`), Stage 3 compiled in `57.5 s` (`135.9 s` full cold vs `73.4 s` plain `dist`),
-and the Stage CPU suite ran `-10.8%` faster at the uncontended floor (`-25.2%` median wall /
-`-8.0%` retired instructions on `hyper-oracle`). Installed `BUILD` stamps record `profile dist+pgo`.
+and `cargo glyph bundle --pgo` run a 3-stage profile-guided build on top of `[profile.dist]`:
+Stage 1/3 compiles the non-shipped trainer (`crates/glyph-host/src/bin/glyph-pgo-train.rs`) into
+isolated `target/pgo-gen` (~1.2 GiB, kept under `target/` for warm Stage-1 reuse and removed by
+`cargo clean`) with the exact same `-p glyph-host -p glyph-port -p glyph-desk` feature set and
+`dist_rustflags` plus `-C profile-generate=target/pgo-data/build` (keeping build-script and
+proc-macro `.profraw` files out of the trainer directory); Stage 2/3 runs the deterministic
+headless CPU workload (~1 s: `HyperLayout`, `walk_repo`, `glyph-vt`, `UiSlab`/chrome,
+`FuzzyScratch`, `WmState`, `StageCamera`, PNG and `ControlPort` codecs) into
+`target/pgo-data/train/train-*.profraw` and merges only those via `llvm-profdata` (probing
+rustc sysroot `llvm-tools`, `PATH`, then `xcrun` — Linux uses system `/usr/bin/llvm-profdata` when
+LLVM majors match, while macOS needs `rustup component add llvm-tools` because Apple LLVM lags
+nightly rustc); Stage 3/3 builds `target/dist` with `-C profile-use`, checks `0` machine-path
+leaks, writes `target/dist/.pgo` (cleared by plain `dist`), and removes `target/pgo-data`.
+Installed `BUILD` stamps read `target/dist/.pgo` so both `install --pgo` and `dist --pgo &&
+install --no-build` stamp `profile dist+pgo`. Measured on Linux x86_64 (`nightly-2026-12-31`,
+`Wild 0.11.0`, clean trainer-only profile): `glyph3d-stage` shrinks `31.3` to `27.5 MiB`
+(`-12.2%`), cold and warm runs produce identical `1`-file merged profiles (`21.7 MiB`), and the
+Stage CPU suite runs `-10.8%` faster at the uncontended floor (`-25.2%` median wall / `-8.0%`
+retired instructions on `hyper-oracle`).
 
 **What a release owes its dependencies** (2026-12-21, `glyph/src/thirdparty.rs`). Two tools,
 both built by `pixi run setup`. `cargo glyph notices` runs cargo-about (`about.toml`,
