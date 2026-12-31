@@ -37,7 +37,7 @@ glyph-field = { path = "../crates/glyph-field", default-features = false, featur
 glyph-field-derived = { path = "../crates/glyph-field-derived", default-features = false }
 # The window (`windowed/`), behind the `windowed` feature (2026-10-26): a
 # host that brings its own window links the library without it.
-winit = { version = "0.30", optional = true }
+winit = { workspace = true, optional = true }
 pollster = { version = "0.4", optional = true }
 log = "0.4"
 # Stage H: real CLI (generated --help/errors/completions) replacing the
@@ -57,10 +57,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # offscreen never touches it). egui-wgpu WITHOUT its `winit` feature — that
 # pulls in Painter, which owns the surface and clears the frame; we own the
 # surface/event loop/present and drive egui_wgpu::Renderer directly.
-# Disable egui-wgpu's default features (`wgpu/default`, `wgpu/webgl`) so our
-# workspace wgpu entry keeps sole control of backend selection.
+# Disable egui-wgpu / egui-winit default features (`wgpu/default`, `wgpu/webgl`,
+# `winit/default`) so our workspace wgpu & winit entries keep sole control of
+# backend/CSD feature selection.
 egui = { version = "0.36", optional = true }
-egui-winit = { version = "0.36", optional = true }
+egui-winit = { version = "0.36", default-features = false, features = ["clipboard", "links", "wayland", "x11"], optional = true }
 egui-wgpu = { version = "0.36", default-features = false, features = ["macos-window-resize-jitter-fix"], optional = true }
 # C27 (2026-10-10): the terminal launcher (`--launcher`, `src/launcher/`),
 # moved here from the build tool. Same versions the tool used, so the

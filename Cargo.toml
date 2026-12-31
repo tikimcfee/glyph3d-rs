@@ -56,6 +56,9 @@ png = "0.18"
 # (naga wgsl-out); GLES 3.1 (Adreno/Freedreno Linux ARM64) is opt-in via the
 # `gles` feature on GPU crates.
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "metal", "vulkan", "wgsl"] }
+# Trimmed winit features: switch wayland-csd-adwaita -> wayland-csd-adwaita-notitle
+# to drop duplicate ttf-parser + ab_glyph font rasterizer while preserving GNOME Mutter CSD frames.
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
 
 # The one place lint levels are set (2026-10-11); every member opts in with
 # `[lints] workspace = true`. cargo-build and cargo-clippy are zero-warning
