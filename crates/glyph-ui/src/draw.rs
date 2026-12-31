@@ -581,6 +581,638 @@ impl UiCanvas {
     }
 }
 
+enum FitAction {
+    Keep,
+    Clear,
+    TruncateEllipsis(usize),
+}
+
+fn compute_fit_action(text: &str, max_width: f32, font_px: f32, char_aspect: f32) -> FitAction {
+    let advance = cols_width(1, font_px, char_aspect);
+    if advance <= 0.0 || !max_width.is_finite() {
+        return FitAction::Keep;
+    }
+    let cols = ((max_width.max(0.0) + 0.01) / advance) as usize;
+    let keep_end_byte = if text.bytes().all(|b| (0x20..0x7F).contains(&b)) {
+        if text.len() <= cols {
+            return FitAction::Keep;
+        }
+        if cols == 0 {
+            return FitAction::Clear;
+        }
+        cols - 1
+    } else {
+        let base_ptr = text.as_ptr() as usize;
+        let keep_budget = cols.saturating_sub(1);
+        let mut used = 0usize;
+        let mut keep_end = 0usize;
+        let mut overflowed = false;
+        for (cluster, width) in crate::display_width::grapheme_clusters(text) {
+            if used + width > cols {
+                overflowed = true;
+                break;
+            }
+            used += width;
+            if used <= keep_budget {
+                keep_end = (cluster.as_ptr() as usize - base_ptr) + cluster.len();
+            }
+        }
+        if !overflowed {
+            return FitAction::Keep;
+        }
+        if cols == 0 {
+            return FitAction::Clear;
+        }
+        keep_end
+    };
+    let prefix = &text[..keep_end_byte];
+    let kept = prefix.trim_end_matches('…');
+    let trimmed = kept.trim_end();
+    let final_len = if trimmed.len() == kept.len() || trimmed.is_empty() {
+        prefix.len()
+    } else {
+        trimmed.len()
+    };
+    FitAction::TruncateEllipsis(final_len)
+}
+
+/// Write `text` fitted to `max_width` into `out` (clearing `out` first), producing byte-identical
+/// output to [`fit_text`] without allocating when `out` already has sufficient capacity.
+pub(crate) fn fit_text_into(
+    text: &str,
+    max_width: f32,
+    font_px: f32,
+    char_aspect: f32,
+    out: &mut String,
+) {
+    out.clear();
+    match compute_fit_action(text, max_width, font_px, char_aspect) {
+        FitAction::Keep => out.push_str(text),
+        FitAction::Clear => {}
+        FitAction::TruncateEllipsis(len) => {
+            out.push_str(&text[..len]);
+            out.push('…');
+        }
+    }
+}
+
+/// Fit `buf` to `max_width` in place (truncating and appending `'…'` when needed), matching
+/// [`fit_text`] without allocating when `buf` already has sufficient capacity.
+pub(crate) fn fit_text_in_place(buf: &mut String, max_width: f32, font_px: f32, char_aspect: f32) {
+    match compute_fit_action(buf.as_str(), max_width, font_px, char_aspect) {
+        FitAction::Keep => {}
+        FitAction::Clear => buf.clear(),
+        FitAction::TruncateEllipsis(len) => {
+            buf.truncate(len);
+            buf.push('…');
+        }
+    }
+}
+
+impl UiDrawList {
+    /// Clear all emitted primitives while retaining outer `Vec` capacities for zero-allocation
+    /// frame reuse.
+    ///
+    /// To also recycle per-item [`UiText::text`] and [`UiHitBox::id`] `String` buffers and inner
+    /// [`UiClipRegion`] storage across frames, emit through [`Self::reuse_writer`].
+    pub fn reset_for_reuse(&mut self, width: f32, height: f32) {
+        self.size = (width, height);
+        self.rects.clear();
+        self.texts.clear();
+        self.hit_boxes.clear();
+        self.clips.clear();
+        self.shadows.clear();
+    }
+
+    /// Begin an in-place reuse pass that overwrites existing slots in `self` (recycling existing
+    /// `Vec` and `String` capacities across warm frames) and truncates any surplus tail on finish.
+    #[must_use]
+    pub fn reuse_writer(&mut self, width: f32, height: f32) -> UiDrawListWriter<'_> {
+        UiDrawListWriter::new(self, width, height)
+    }
+}
+
+/// Cursor-based in-place writer for a single [`UiClipRegion`] inside [`UiDrawListWriter`],
+/// recycling inner `rects`, `texts`, and `UiText::text` `String` capacities across warm frames.
+pub struct UiClipWriter<'a> {
+    clip: &'a mut UiClipRegion,
+    text_len: usize,
+    finished: bool,
+}
+
+impl<'a> UiClipWriter<'a> {
+    fn new(clip: &'a mut UiClipRegion, rect: [f32; 4]) -> Self {
+        clip.rect = rect;
+        clip.rects.clear();
+        Self {
+            clip,
+            text_len: 0,
+            finished: false,
+        }
+    }
+
+    /// Ensure at least `rects` and `texts` capacity without shrinking existing reservations.
+    pub fn reserve(&mut self, rects: usize, texts: usize) {
+        if self.clip.rects.capacity() < rects {
+            self.clip
+                .rects
+                .reserve(rects.saturating_sub(self.clip.rects.len()));
+        }
+        if self.clip.texts.capacity() < texts {
+            self.clip
+                .texts
+                .reserve(texts.saturating_sub(self.clip.texts.len()));
+        }
+    }
+
+    /// Append a [`UiRect`] into this clip region.
+    #[inline]
+    pub fn push_rect(&mut self, rect: UiRect) {
+        self.clip.rects.push(rect);
+    }
+
+    /// Emit a [`UiText`] run by writing into a recycled `String` buffer in place.
+    pub fn push_text_with(
+        &mut self,
+        pos: [f32; 2],
+        color: [f32; 4],
+        font_px: f32,
+        max_width: Option<f32>,
+        z: f32,
+        write_text: impl FnOnce(&mut String),
+    ) {
+        if self.text_len < self.clip.texts.len() {
+            let slot = &mut self.clip.texts[self.text_len];
+            slot.pos = pos;
+            slot.text.clear();
+            write_text(&mut slot.text);
+            slot.color = color;
+            slot.font_px = font_px;
+            slot.max_width = max_width;
+            slot.z = z;
+        } else {
+            let mut text = String::with_capacity(48);
+            write_text(&mut text);
+            if text.capacity().saturating_sub(text.len()) < 12 {
+                text.reserve(12);
+            }
+            self.clip.texts.push(UiText {
+                pos,
+                text,
+                color,
+                font_px,
+                max_width,
+                z,
+            });
+        }
+        self.text_len += 1;
+    }
+
+    /// Emit a [`UiText`] run copied from `text` into a recycled `String` buffer.
+    #[inline]
+    pub fn push_text_str(
+        &mut self,
+        pos: [f32; 2],
+        text: &str,
+        color: [f32; 4],
+        font_px: f32,
+        max_width: Option<f32>,
+        z: f32,
+    ) {
+        if self.text_len < self.clip.texts.len() {
+            let slot = &mut self.clip.texts[self.text_len];
+            slot.pos = pos;
+            slot.text.clear();
+            slot.text.push_str(text);
+            slot.color = color;
+            slot.font_px = font_px;
+            slot.max_width = max_width;
+            slot.z = z;
+        } else {
+            self.clip.texts.push(UiText {
+                pos,
+                text: text.to_owned(),
+                color,
+                font_px,
+                max_width,
+                z,
+            });
+        }
+        self.text_len += 1;
+    }
+
+    /// Emit a formatted [`UiText`] run directly into a recycled `String` buffer.
+    #[inline]
+    pub fn push_text_fmt(
+        &mut self,
+        pos: [f32; 2],
+        color: [f32; 4],
+        font_px: f32,
+        max_width: Option<f32>,
+        z: f32,
+        args: std::fmt::Arguments<'_>,
+    ) {
+        self.push_text_with(pos, color, font_px, max_width, z, |buf| {
+            let _ = std::fmt::Write::write_fmt(buf, args);
+        });
+    }
+
+    /// Finalize this clip region, truncating any unused text tail slots.
+    pub fn finish(mut self) {
+        self.finalize();
+    }
+
+    fn finalize(&mut self) {
+        if !self.finished {
+            self.clip.texts.truncate(self.text_len);
+            self.finished = true;
+        }
+    }
+}
+
+impl Drop for UiClipWriter<'_> {
+    fn drop(&mut self) {
+        self.finalize();
+    }
+}
+
+/// Cursor-based in-place writer over a [`UiDrawList`] that recycles existing `Vec`,
+/// [`UiClipRegion`], [`UiText::text`], and [`UiHitBox::id`] `String` allocations across warm
+/// frames for strictly zero-allocation steady-state rebuilds.
+pub struct UiDrawListWriter<'a> {
+    dl: &'a mut UiDrawList,
+    text_len: usize,
+    hit_len: usize,
+    clip_len: usize,
+    finished: bool,
+}
+
+impl<'a> UiDrawListWriter<'a> {
+    /// Start overwriting `dl` in place for a `(width, height)` logical-pixel surface.
+    #[must_use]
+    pub fn new(dl: &'a mut UiDrawList, width: f32, height: f32) -> Self {
+        dl.size = (width, height);
+        dl.rects.clear();
+        dl.shadows.clear();
+        Self {
+            dl,
+            text_len: 0,
+            hit_len: 0,
+            clip_len: 0,
+            finished: false,
+        }
+    }
+
+    /// Ensure minimum backing capacities for rects, texts, and hit boxes without reallocating when
+    /// capacities already suffice.
+    pub fn reserve(&mut self, rects: usize, texts: usize, hit_boxes: usize) {
+        if self.dl.rects.capacity() < rects {
+            self.dl
+                .rects
+                .reserve(rects.saturating_sub(self.dl.rects.len()));
+        }
+        if self.dl.texts.capacity() < texts {
+            self.dl
+                .texts
+                .reserve(texts.saturating_sub(self.dl.texts.len()));
+        }
+        if self.dl.hit_boxes.capacity() < hit_boxes {
+            self.dl
+                .hit_boxes
+                .reserve(hit_boxes.saturating_sub(self.dl.hit_boxes.len()));
+        }
+    }
+
+    /// Append a [`UiRect`].
+    #[inline]
+    pub fn push_rect(&mut self, rect: UiRect) {
+        self.dl.rects.push(rect);
+    }
+
+    /// Append a sanitized [`UiShadow`] (identical filtering to [`UiDrawList::push_shadow`]).
+    #[inline]
+    pub fn push_shadow(&mut self, rect: [f32; 4], color: [f32; 4], radius: f32, blur: f32, z: f32) {
+        self.dl.push_shadow(rect, color, radius, blur, z);
+    }
+
+    /// Emit a [`UiText`] run by writing directly into a recycled `String` slot.
+    pub fn push_text_with(
+        &mut self,
+        pos: [f32; 2],
+        color: [f32; 4],
+        font_px: f32,
+        max_width: Option<f32>,
+        z: f32,
+        write_text: impl FnOnce(&mut String),
+    ) {
+        if self.text_len < self.dl.texts.len() {
+            let slot = &mut self.dl.texts[self.text_len];
+            slot.pos = pos;
+            slot.text.clear();
+            write_text(&mut slot.text);
+            slot.color = color;
+            slot.font_px = font_px;
+            slot.max_width = max_width;
+            slot.z = z;
+        } else {
+            let mut text = String::with_capacity(48);
+            write_text(&mut text);
+            if text.capacity().saturating_sub(text.len()) < 12 {
+                text.reserve(12);
+            }
+            self.dl.texts.push(UiText {
+                pos,
+                text,
+                color,
+                font_px,
+                max_width,
+                z,
+            });
+        }
+        self.text_len += 1;
+    }
+
+    /// Emit a [`UiText`] run copied from `text` into a recycled `String` slot.
+    #[inline]
+    pub fn push_text_str(
+        &mut self,
+        pos: [f32; 2],
+        text: &str,
+        color: [f32; 4],
+        font_px: f32,
+        max_width: Option<f32>,
+        z: f32,
+    ) {
+        if self.text_len < self.dl.texts.len() {
+            let slot = &mut self.dl.texts[self.text_len];
+            slot.pos = pos;
+            slot.text.clear();
+            slot.text.push_str(text);
+            slot.color = color;
+            slot.font_px = font_px;
+            slot.max_width = max_width;
+            slot.z = z;
+        } else {
+            self.dl.texts.push(UiText {
+                pos,
+                text: text.to_owned(),
+                color,
+                font_px,
+                max_width,
+                z,
+            });
+        }
+        self.text_len += 1;
+    }
+
+    /// Emit a formatted [`UiText`] run directly into a recycled `String` slot.
+    #[inline]
+    pub fn push_text_fmt(
+        &mut self,
+        pos: [f32; 2],
+        color: [f32; 4],
+        font_px: f32,
+        max_width: Option<f32>,
+        z: f32,
+        args: std::fmt::Arguments<'_>,
+    ) {
+        self.push_text_with(pos, color, font_px, max_width, z, |buf| {
+            let _ = std::fmt::Write::write_fmt(buf, args);
+        });
+    }
+
+    /// Fit `text` to `max_width` into a recycled `String` slot and emit it at `pos`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors UiText fields plus fitting parameters directly"
+    )]
+    pub(crate) fn push_fitted_text(
+        &mut self,
+        pos: [f32; 2],
+        text: &str,
+        max_width: f32,
+        font_px: f32,
+        char_aspect: f32,
+        color: [f32; 4],
+        z: f32,
+    ) {
+        self.push_text_with(pos, color, font_px, Some(max_width), z, |buf| {
+            fit_text_into(text, max_width, font_px, char_aspect, buf);
+        });
+    }
+
+    /// Fit `text` to `max_width` into a recycled `String` slot, compute its anchor position from
+    /// the fitted string via `place`, and optionally omit the run if the fitted result is empty.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries text, fitting parameters, styling, and placement callback"
+    )]
+    pub(crate) fn push_fitted_text_aligned(
+        &mut self,
+        text: &str,
+        max_width: f32,
+        font_px: f32,
+        char_aspect: f32,
+        color: [f32; 4],
+        z: f32,
+        skip_if_empty: bool,
+        place: impl FnOnce(&str) -> [f32; 2],
+    ) {
+        if self.text_len < self.dl.texts.len() {
+            let slot = &mut self.dl.texts[self.text_len];
+            fit_text_into(text, max_width, font_px, char_aspect, &mut slot.text);
+            if skip_if_empty && slot.text.is_empty() {
+                return;
+            }
+            slot.pos = place(slot.text.as_str());
+            slot.color = color;
+            slot.font_px = font_px;
+            slot.max_width = Some(max_width);
+            slot.z = z;
+        } else {
+            let mut buf = String::new();
+            fit_text_into(text, max_width, font_px, char_aspect, &mut buf);
+            if skip_if_empty && buf.is_empty() {
+                return;
+            }
+            let pos = place(buf.as_str());
+            self.dl.texts.push(UiText {
+                pos,
+                text: buf,
+                color,
+                font_px,
+                max_width: Some(max_width),
+                z,
+            });
+        }
+        self.text_len += 1;
+    }
+
+    /// Compose a raw string via `write_raw` directly into a recycled `String` slot, fit it in
+    /// place to `max_width`, compute its anchor via `place`, and emit it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries fitting parameters, styling, writer callback, and placement callback"
+    )]
+    pub(crate) fn push_composed_fitted_text_aligned(
+        &mut self,
+        max_width: f32,
+        font_px: f32,
+        char_aspect: f32,
+        color: [f32; 4],
+        z: f32,
+        skip_if_empty: bool,
+        write_raw: impl FnOnce(&mut String),
+        place: impl FnOnce(&str) -> [f32; 2],
+    ) {
+        if self.text_len < self.dl.texts.len() {
+            let slot = &mut self.dl.texts[self.text_len];
+            slot.text.clear();
+            write_raw(&mut slot.text);
+            fit_text_in_place(&mut slot.text, max_width, font_px, char_aspect);
+            if skip_if_empty && slot.text.is_empty() {
+                return;
+            }
+            slot.pos = place(slot.text.as_str());
+            slot.color = color;
+            slot.font_px = font_px;
+            slot.max_width = Some(max_width);
+            slot.z = z;
+        } else {
+            let mut buf = String::new();
+            write_raw(&mut buf);
+            fit_text_in_place(&mut buf, max_width, font_px, char_aspect);
+            if skip_if_empty && buf.is_empty() {
+                return;
+            }
+            let pos = place(buf.as_str());
+            self.dl.texts.push(UiText {
+                pos,
+                text: buf,
+                color,
+                font_px,
+                max_width: Some(max_width),
+                z,
+            });
+        }
+        self.text_len += 1;
+    }
+
+    /// Emit a [`UiHitBox`] by writing its id directly into a recycled `String` slot.
+    pub fn push_hit_with(&mut self, rect: [f32; 4], write_id: impl FnOnce(&mut String)) {
+        if self.hit_len < self.dl.hit_boxes.len() {
+            let slot = &mut self.dl.hit_boxes[self.hit_len];
+            slot.id.clear();
+            write_id(&mut slot.id);
+            slot.rect = rect;
+        } else {
+            let mut id = String::with_capacity(32);
+            write_id(&mut id);
+            self.dl.hit_boxes.push(UiHitBox { id, rect });
+        }
+        self.hit_len += 1;
+    }
+
+    /// Emit a [`UiHitBox`] copied from `id` into a recycled `String` slot.
+    #[inline]
+    pub fn push_hit_str(&mut self, id: &str, rect: [f32; 4]) {
+        if self.hit_len < self.dl.hit_boxes.len() {
+            let slot = &mut self.dl.hit_boxes[self.hit_len];
+            slot.id.clear();
+            slot.id.push_str(id);
+            slot.rect = rect;
+        } else {
+            self.dl.hit_boxes.push(UiHitBox {
+                id: id.to_owned(),
+                rect,
+            });
+        }
+        self.hit_len += 1;
+    }
+
+    /// Emit a [`UiHitBox`] with id `"{prefix}{value}"` directly into a recycled `String` slot,
+    /// reserving enough digits on cold push so growing `u64` ids never reallocate on warm frames.
+    pub fn push_hit_prefix_u64(&mut self, prefix: &str, value: u64, rect: [f32; 4]) {
+        let mut digits_buf = [0u8; 20];
+        let digits = fmt_u64_buf(value, &mut digits_buf);
+        if self.hit_len < self.dl.hit_boxes.len() {
+            let slot = &mut self.dl.hit_boxes[self.hit_len];
+            slot.id.clear();
+            slot.id.push_str(prefix);
+            slot.id.push_str(digits);
+            slot.rect = rect;
+        } else {
+            let mut id = String::with_capacity(prefix.len() + 20);
+            id.push_str(prefix);
+            id.push_str(digits);
+            self.dl.hit_boxes.push(UiHitBox { id, rect });
+        }
+        self.hit_len += 1;
+    }
+
+    /// Intersect `rect` with `clip` and surface bounds before emitting a recycled [`UiHitBox`].
+    pub fn push_clipped_hit_str(&mut self, id: &str, rect: [f32; 4], clip: [f32; 4]) {
+        if let Some(inter) = intersect_rects(rect, clip) {
+            if let Some(bounded) = clip_to_bounds(inter, self.dl.size) {
+                self.push_hit_str(id, bounded);
+            }
+        }
+    }
+
+    /// Populate a hardware-clipped [`UiClipRegion`] in place (recycling existing `Vec` and
+    /// `String` capacities), retaining the clip region only when non-empty.
+    pub fn push_clip_with(&mut self, rect: [f32; 4], fill: impl FnOnce(&mut UiClipWriter<'_>)) {
+        if self.clip_len < self.dl.clips.len() {
+            let clip = &mut self.dl.clips[self.clip_len];
+            {
+                let mut writer = UiClipWriter::new(clip, rect);
+                fill(&mut writer);
+                writer.finish();
+            }
+            if !clip.rects.is_empty() || !clip.texts.is_empty() {
+                self.clip_len += 1;
+            }
+        } else {
+            self.dl.clips.push(UiClipRegion {
+                rect,
+                rects: Vec::new(),
+                texts: Vec::new(),
+            });
+            let idx = self.dl.clips.len() - 1;
+            {
+                let mut writer = UiClipWriter::new(&mut self.dl.clips[idx], rect);
+                fill(&mut writer);
+                writer.finish();
+            }
+            if self.dl.clips[idx].rects.is_empty() && self.dl.clips[idx].texts.is_empty() {
+                self.dl.clips.pop();
+            } else {
+                self.clip_len += 1;
+            }
+        }
+    }
+
+    /// Finalize the draw list, truncating any surplus tail slots from a larger previous frame.
+    pub fn finish(mut self) {
+        self.finalize();
+    }
+
+    fn finalize(&mut self) {
+        if !self.finished {
+            self.dl.texts.truncate(self.text_len);
+            self.dl.hit_boxes.truncate(self.hit_len);
+            self.dl.clips.truncate(self.clip_len);
+            self.finished = true;
+        }
+    }
+}
+
+impl Drop for UiDrawListWriter<'_> {
+    fn drop(&mut self) {
+        self.finalize();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

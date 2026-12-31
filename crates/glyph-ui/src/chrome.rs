@@ -18,9 +18,12 @@ pub use empty_cue::{
     build_empty_viewport_cue, EmptyViewportCueModel, EMPTY_VIEWPORT_SPAWN_AGENT_HIT_ID,
     EMPTY_VIEWPORT_SPAWN_HIT_ID,
 };
-pub use minimap::{build_minimap, MinimapModel, MinimapWindow, MinimapWorkspace};
-pub use perf_hud::{build_perf_hud, PerfHudModel, PERF_HUD_WIDTH};
+pub use minimap::{
+    build_minimap, build_minimap_into, MinimapModel, MinimapWindow, MinimapWorkspace,
+};
+pub use perf_hud::{build_perf_hud, build_perf_hud_into, PerfHudModel, PERF_HUD_WIDTH};
 pub use title_bar::{
-    build_title_bar, TitleBarModel, TitleBarZLayer, TitleBarZPopout, TITLEBAR_ZCHAT_HIT_PREFIX,
-    TITLEBAR_ZLAYER_HIT_PREFIX, TITLEBAR_ZPOP_HIT_PREFIX, TITLEBAR_ZRESTACK_HIT_PREFIX,
+    build_title_bar, build_title_bar_into, TitleBarModel, TitleBarZLayer, TitleBarZPopout,
+    TITLEBAR_ZCHAT_HIT_PREFIX, TITLEBAR_ZLAYER_HIT_PREFIX, TITLEBAR_ZPOP_HIT_PREFIX,
+    TITLEBAR_ZRESTACK_HIT_PREFIX,
 };

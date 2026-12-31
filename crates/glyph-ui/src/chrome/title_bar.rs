@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::draw::{
-    clean_finite, clip_to_bounds, join_prefix_str, join_prefix_u64, safe_border, safe_radius,
-    text_y_centered, UiDrawList, UiHitBox, UiRect, UiText,
+    clean_finite, clip_to_bounds, safe_border, safe_radius, text_y_centered, UiDrawList,
+    UiDrawListWriter, UiRect,
 };
 use crate::layout::clean_non_neg;
 use crate::theme::ThemeTokens;
@@ -79,6 +79,7 @@ pub struct TitleBarModel {
 }
 
 /// One laid-out Z-stack layer pill in the titlebar.
+#[derive(Clone, Copy)]
 struct ZLayerChip<'a> {
     window_id: u64,
     label: &'a str,
@@ -87,14 +88,83 @@ struct ZLayerChip<'a> {
     width: f32,
 }
 
-/// Laid-out pop-out or linked-companion affordance chip in the titlebar.
-enum ZPopoutChip {
-    None,
-    CanPopOut { width: f32 },
-    PoppedOut { label: String, width: f32 },
+impl ZLayerChip<'_> {
+    const EMPTY: ZLayerChip<'static> = ZLayerChip {
+        window_id: 0,
+        label: "",
+        active: false,
+        urgent: false,
+        width: 0.0,
+    };
 }
 
-impl ZPopoutChip {
+/// Inline stack-backed list of Z-stack layer pills avoiding heap allocations for `<= 16` layers
+/// while transparently spilling to `Vec` if a titlebar carries more.
+struct SmallZLayers<'a> {
+    inline: [ZLayerChip<'a>; 16],
+    inline_len: usize,
+    overflow: Vec<ZLayerChip<'a>>,
+}
+
+impl<'a> SmallZLayers<'a> {
+    fn new() -> Self {
+        Self {
+            inline: [ZLayerChip::EMPTY; 16],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn len(&self) -> usize {
+        if self.overflow.is_empty() {
+            self.inline_len
+        } else {
+            self.overflow.len()
+        }
+    }
+
+    fn as_slice(&self) -> &[ZLayerChip<'a>] {
+        if self.overflow.is_empty() {
+            &self.inline[..self.inline_len]
+        } else {
+            &self.overflow
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [ZLayerChip<'a>] {
+        if self.overflow.is_empty() {
+            &mut self.inline[..self.inline_len]
+        } else {
+            &mut self.overflow
+        }
+    }
+
+    fn push(&mut self, item: ZLayerChip<'a>) {
+        if self.overflow.is_empty() {
+            if self.inline_len < self.inline.len() {
+                self.inline[self.inline_len] = item;
+                self.inline_len += 1;
+                return;
+            }
+            self.overflow.reserve(self.inline.len() + 1);
+            self.overflow.extend_from_slice(&self.inline);
+        }
+        self.overflow.push(item);
+    }
+}
+
+/// Laid-out pop-out or linked-companion affordance chip in the titlebar.
+enum ZPopoutChip<'a> {
+    None,
+    CanPopOut { width: f32 },
+    PoppedOut { home: &'a str, width: f32 },
+}
+
+impl ZPopoutChip<'_> {
     fn width(&self) -> f32 {
         match self {
             Self::None => 0.0,
@@ -110,9 +180,9 @@ impl ZPopoutChip {
 /// Complete laid-out Z-stack pill cluster (either `>= 2` layer pills OR lazy chat chip, plus
 /// optional pop-out / linked-companion badge).
 struct ZChipPlan<'a> {
-    layers: Vec<ZLayerChip<'a>>,
+    layers: SmallZLayers<'a>,
     chat_action: Option<(&'a str, f32)>,
-    popout: ZPopoutChip,
+    popout: ZPopoutChip<'a>,
     pill_gap: f32,
     total_w: f32,
 }
@@ -120,7 +190,7 @@ struct ZChipPlan<'a> {
 impl<'a> ZChipPlan<'a> {
     fn empty() -> Self {
         Self {
-            layers: Vec::new(),
+            layers: SmallZLayers::new(),
             chat_action: None,
             popout: ZPopoutChip::None,
             pill_gap: 3.0,
@@ -159,23 +229,27 @@ impl<'a> ZChipPlan<'a> {
             },
             TitleBarZPopout::PoppedOut { home_label } => {
                 let home = home_label.trim();
-                let label = if home.is_empty() {
-                    "↩".to_owned()
+                let est = if home.is_empty() {
+                    theme.text_width("↩", badge_font_px)
                 } else {
-                    join_prefix_str("↩ ", home)
+                    theme.cols_width(2 + crate::display_width::display_width(home), badge_font_px)
                 };
-                let est = theme.text_width(&label, badge_font_px);
                 let width = (est + 10.0).clamp(26.0, 112.0);
-                ZPopoutChip::PoppedOut { label, width }
+                ZPopoutChip::PoppedOut { home, width }
             }
         };
 
         // Deduplicate non-empty layer pills by `window_id` so malformed models never produce
         // duplicate `zlayer:<id>` hit boxes.
-        let mut raw_layers: Vec<ZLayerChip<'a>> = Vec::new();
+        let mut raw_layers: SmallZLayers<'a> = SmallZLayers::new();
         for layer in &model.z_layers {
             let label = layer.label.trim();
-            if label.is_empty() || raw_layers.iter().any(|l| l.window_id == layer.window_id) {
+            if label.is_empty()
+                || raw_layers
+                    .as_slice()
+                    .iter()
+                    .any(|l| l.window_id == layer.window_id)
+            {
                 continue;
             }
             let dot_w = if !layer.active && layer.urgent {
@@ -194,13 +268,13 @@ impl<'a> ZChipPlan<'a> {
             });
         }
 
-        let mut layers: Vec<ZLayerChip<'a>> = Vec::new();
+        let mut layers: SmallZLayers<'a> = SmallZLayers::new();
         let mut chat_action: Option<(&'a str, f32)> = None;
 
         if raw_layers.len() >= 2 {
             let n = raw_layers.len();
             let layer_gaps = pill_gap * (n - 1) as f32;
-            let raw_sum: f32 = raw_layers.iter().map(|l| l.width).sum();
+            let raw_sum: f32 = raw_layers.as_slice().iter().map(|l| l.width).sum();
             let pop_extra = if popout.is_some() {
                 popout.width() + pill_gap
             } else {
@@ -213,7 +287,7 @@ impl<'a> ZChipPlan<'a> {
                 let avail_with_pop = budget - pop_extra - layer_gaps;
                 let cap_with_pop = (avail_with_pop / n as f32).floor();
                 if popout.is_some() && cap_with_pop >= 26.0 {
-                    for l in &mut raw_layers {
+                    for l in raw_layers.as_mut_slice() {
                         l.width = l.width.min(cap_with_pop);
                     }
                     layers = raw_layers;
@@ -232,7 +306,7 @@ impl<'a> ZChipPlan<'a> {
                     if raw_sum + layer_gaps + rem_pop <= budget {
                         layers = raw_layers;
                     } else if cap_no_pop >= 26.0 {
-                        for l in &mut raw_layers {
+                        for l in raw_layers.as_mut_slice() {
                             l.width = l.width.min(cap_no_pop);
                         }
                         layers = raw_layers;
@@ -304,7 +378,7 @@ impl<'a> ZChipPlan<'a> {
 
         let mut total_w = 0.0_f32;
         let mut count = 0usize;
-        for l in &layers {
+        for l in layers.as_slice() {
             total_w += l.width;
             count += 1;
         }
@@ -495,13 +569,13 @@ impl<'a> TitleBarMetrics<'a> {
 }
 
 /// Focused emitter for titlebar background, pills, tab chips, and close control.
-struct TitleBarPainter<'a> {
-    dl: UiDrawList,
+struct TitleBarPainter<'a, 'b> {
+    writer: UiDrawListWriter<'b>,
     theme: &'a ThemeTokens,
     m: TitleBarMetrics<'a>,
 }
 
-impl TitleBarPainter<'_> {
+impl TitleBarPainter<'_, '_> {
     fn bounds(&self) -> (f32, f32) {
         (self.m.w, self.m.h)
     }
@@ -525,7 +599,7 @@ impl TitleBarPainter<'_> {
             theme.bg_bar.with_alpha(0.96).0
         };
 
-        self.dl.rects.push(UiRect {
+        self.writer.push_rect(UiRect {
             rect: bar_rect,
             fill,
             border: [0.0; 4],
@@ -547,7 +621,7 @@ impl TitleBarPainter<'_> {
             if let Some(sep_rect) =
                 clip_to_bounds([0.0, self.m.h - 1.0, self.m.w, 1.0], self.bounds())
             {
-                self.dl.rects.push(UiRect {
+                self.writer.push_rect(UiRect {
                     rect: sep_rect,
                     fill: sep_color,
                     border: [0.0; 4],
@@ -572,7 +646,7 @@ impl TitleBarPainter<'_> {
                 [4.0 + self.m.leading, inset_y, 2.0, stripe_h],
                 self.bounds(),
             ) {
-                self.dl.rects.push(UiRect {
+                self.writer.push_rect(UiRect {
                     rect: stripe_rect,
                     fill: stripe_color,
                     border: [0.0; 4],
@@ -592,10 +666,8 @@ impl TitleBarPainter<'_> {
         if let Some(drag_rect) =
             clip_to_bounds([self.m.leading, 0.0, drag_w, self.m.h], self.bounds())
         {
-            self.dl.hit_boxes.push(UiHitBox {
-                id: join_prefix_u64("titlebar:", model.window_id),
-                rect: drag_rect,
-            });
+            self.writer
+                .push_hit_prefix_u64("titlebar:", model.window_id, drag_rect);
         }
     }
 
@@ -603,7 +675,7 @@ impl TitleBarPainter<'_> {
         let theme = self.theme;
         let raw_rect = [x, self.m.inner_y, self.m.app_badge_w, self.m.inner_h];
         if let Some(rect) = clip_to_bounds(raw_rect, self.bounds()) {
-            self.dl.rects.push(UiRect {
+            self.writer.push_rect(UiRect {
                 rect,
                 fill: if model.focused {
                     theme.bg_selected.with_alpha(0.55).0
@@ -618,24 +690,21 @@ impl TitleBarPainter<'_> {
             });
             if rect[2] > 6.0 {
                 let tx = rect[0] + ((rect[2] - self.m.app_est_w).max(0.0) * 0.5).min(6.0);
-                self.dl.texts.push(UiText {
-                    pos: [tx, text_y_centered(rect, self.m.badge_font_px)],
-                    text: theme
-                        .fit(
-                            &model.app_id,
-                            (rect[2] - 8.0).max(0.0),
-                            self.m.badge_font_px,
-                        )
-                        .into_owned(),
-                    color: if model.focused {
-                        theme.accent.with_alpha(0.95).0
-                    } else {
-                        theme.text_muted.with_alpha(0.75).0
-                    },
-                    font_px: self.m.badge_font_px,
-                    max_width: Some((rect[2] - 8.0).max(0.0)),
-                    z: 0.2,
-                });
+                let max_w = (rect[2] - 8.0).max(0.0);
+                let color = if model.focused {
+                    theme.accent.with_alpha(0.95).0
+                } else {
+                    theme.text_muted.with_alpha(0.75).0
+                };
+                self.writer.push_fitted_text(
+                    [tx, text_y_centered(rect, self.m.badge_font_px)],
+                    &model.app_id,
+                    max_w,
+                    self.m.badge_font_px,
+                    theme.effective_char_aspect(),
+                    color,
+                    0.2,
+                );
             }
         }
     }
@@ -646,6 +715,7 @@ impl TitleBarPainter<'_> {
         let tab_count = model.tabs.len();
         let tab_total_gaps = tab_gap * (tab_count - 1) as f32;
         let tab_w = ((self.m.center_w - tab_total_gaps).max(0.0) / tab_count as f32).min(180.0);
+        let char_aspect = theme.effective_char_aspect();
         let mut tx = center_x;
         for (tab_id, tab_label, tab_active) in &model.tabs {
             let raw_tab = [tx, self.m.inner_y, tab_w, self.m.inner_h];
@@ -666,7 +736,7 @@ impl TitleBarPainter<'_> {
                         theme.text_muted.0,
                     )
                 };
-                self.dl.rects.push(UiRect {
+                self.writer.push_rect(UiRect {
                     rect,
                     fill: tab_fill,
                     border: tab_border,
@@ -676,21 +746,18 @@ impl TitleBarPainter<'_> {
                     z: 0.12,
                 });
                 if rect[2] > 8.0 && !tab_label.is_empty() {
-                    self.dl.texts.push(UiText {
-                        pos: [rect[0] + 6.0, text_y_centered(rect, self.m.tab_font_px)],
-                        text: theme
-                            .fit(tab_label, (rect[2] - 12.0).max(0.0), self.m.tab_font_px)
-                            .into_owned(),
-                        color: tab_text,
-                        font_px: self.m.tab_font_px,
-                        max_width: Some((rect[2] - 12.0).max(0.0)),
-                        z: 0.2,
-                    });
+                    let max_w = (rect[2] - 12.0).max(0.0);
+                    self.writer.push_fitted_text(
+                        [rect[0] + 6.0, text_y_centered(rect, self.m.tab_font_px)],
+                        tab_label,
+                        max_w,
+                        self.m.tab_font_px,
+                        char_aspect,
+                        tab_text,
+                        0.2,
+                    );
                 }
-                self.dl.hit_boxes.push(UiHitBox {
-                    id: join_prefix_u64("tab:", *tab_id),
-                    rect,
-                });
+                self.writer.push_hit_prefix_u64("tab:", *tab_id, rect);
             }
         }
     }
@@ -702,20 +769,21 @@ impl TitleBarPainter<'_> {
             self.bounds(),
         ) {
             if rect[2] > 4.0 {
-                self.dl.texts.push(UiText {
-                    pos: [rect[0] + 2.0, text_y_centered(rect, self.m.font_px)],
-                    text: theme
-                        .fit(&model.title, (rect[2] - 4.0).max(0.0), self.m.font_px)
-                        .into_owned(),
-                    color: if model.focused {
-                        theme.text_primary.0
-                    } else {
-                        theme.text_muted.0
-                    },
-                    font_px: self.m.font_px,
-                    max_width: Some((rect[2] - 4.0).max(0.0)),
-                    z: 0.2,
-                });
+                let max_w = (rect[2] - 4.0).max(0.0);
+                let color = if model.focused {
+                    theme.text_primary.0
+                } else {
+                    theme.text_muted.0
+                };
+                self.writer.push_fitted_text(
+                    [rect[0] + 2.0, text_y_centered(rect, self.m.font_px)],
+                    &model.title,
+                    max_w,
+                    self.m.font_px,
+                    theme.effective_char_aspect(),
+                    color,
+                    0.2,
+                );
             }
         }
     }
@@ -724,10 +792,11 @@ impl TitleBarPainter<'_> {
         let theme = self.theme;
         let pill_gap = self.m.z_chips.pill_gap;
         let badge_px = self.m.badge_font_px;
+        let char_aspect = theme.effective_char_aspect();
 
         for i in 0..self.m.z_chips.layers.len() {
             let (window_id, label, active, urgent, width) = {
-                let l = &self.m.z_chips.layers[i];
+                let l = &self.m.z_chips.layers.as_slice()[i];
                 (l.window_id, l.label, l.active, l.urgent, l.width)
             };
             let raw_rect = [x, self.m.inner_y, width, self.m.inner_h];
@@ -763,7 +832,7 @@ impl TitleBarPainter<'_> {
                     theme.text_muted.with_alpha(0.84).0,
                 )
             };
-            self.dl.rects.push(UiRect {
+            self.writer.push_rect(UiRect {
                 rect,
                 fill,
                 border,
@@ -782,7 +851,7 @@ impl TitleBarPainter<'_> {
                     dot_sz,
                 ];
                 if let Some(dr) = clip_to_bounds(dot_rect, self.bounds()) {
-                    self.dl.rects.push(UiRect {
+                    self.writer.push_rect(UiRect {
                         rect: dr,
                         fill: theme.border_urgent.0,
                         border: [0.0; 4],
@@ -796,31 +865,31 @@ impl TitleBarPainter<'_> {
             }
             let avail = (rect[2] - left_pad - 5.0).max(0.0);
             if avail > 2.0 {
-                let fitted = theme.fit(label, avail, badge_px);
-                if !fitted.is_empty() {
-                    let fitted_w = theme.text_width(&fitted, badge_px).min(avail);
-                    let tx = rect[0] + left_pad + ((avail - fitted_w) * 0.5).max(0.0);
-                    self.dl.texts.push(UiText {
-                        pos: [tx, text_y_centered(rect, badge_px)],
-                        text: fitted.into_owned(),
-                        color: text_color,
-                        font_px: badge_px,
-                        max_width: Some(avail),
-                        z: 0.23,
-                    });
-                }
+                let ty = text_y_centered(rect, badge_px);
+                self.writer.push_fitted_text_aligned(
+                    label,
+                    avail,
+                    badge_px,
+                    char_aspect,
+                    text_color,
+                    0.23,
+                    true,
+                    |fitted| {
+                        let fitted_w = theme.text_width(fitted, badge_px).min(avail);
+                        let tx = rect[0] + left_pad + ((avail - fitted_w) * 0.5).max(0.0);
+                        [tx, ty]
+                    },
+                );
             }
-            self.dl.hit_boxes.push(UiHitBox {
-                id: join_prefix_u64(TITLEBAR_ZLAYER_HIT_PREFIX, window_id),
-                rect,
-            });
+            self.writer
+                .push_hit_prefix_u64(TITLEBAR_ZLAYER_HIT_PREFIX, window_id, rect);
         }
 
         if let Some((label, cw)) = self.m.z_chips.chat_action {
             let raw_rect = [x, self.m.inner_y, cw, self.m.inner_h];
             x += cw + pill_gap;
             if let Some(rect) = clip_to_bounds(raw_rect, self.bounds()) {
-                self.dl.rects.push(UiRect {
+                self.writer.push_rect(UiRect {
                     rect,
                     fill: theme.bg_panel.with_alpha(0.45).0,
                     border: theme.border_subtle.with_alpha(0.42).0,
@@ -831,34 +900,34 @@ impl TitleBarPainter<'_> {
                 });
                 let avail = (rect[2] - 8.0).max(0.0);
                 if avail > 2.0 {
-                    let fitted = theme.fit(label, avail, badge_px);
-                    if !fitted.is_empty() {
-                        let fitted_w = theme.text_width(&fitted, badge_px).min(avail);
-                        let tx = rect[0] + 4.0 + ((avail - fitted_w) * 0.5).max(0.0);
-                        self.dl.texts.push(UiText {
-                            pos: [tx, text_y_centered(rect, badge_px)],
-                            text: fitted.into_owned(),
-                            color: theme.text_muted.with_alpha(0.88).0,
-                            font_px: badge_px,
-                            max_width: Some(avail),
-                            z: 0.23,
-                        });
-                    }
+                    let ty = text_y_centered(rect, badge_px);
+                    self.writer.push_fitted_text_aligned(
+                        label,
+                        avail,
+                        badge_px,
+                        char_aspect,
+                        theme.text_muted.with_alpha(0.88).0,
+                        0.23,
+                        true,
+                        |fitted| {
+                            let fitted_w = theme.text_width(fitted, badge_px).min(avail);
+                            let tx = rect[0] + 4.0 + ((avail - fitted_w) * 0.5).max(0.0);
+                            [tx, ty]
+                        },
+                    );
                 }
-                self.dl.hit_boxes.push(UiHitBox {
-                    id: join_prefix_u64(TITLEBAR_ZCHAT_HIT_PREFIX, model.window_id),
-                    rect,
-                });
+                self.writer
+                    .push_hit_prefix_u64(TITLEBAR_ZCHAT_HIT_PREFIX, model.window_id, rect);
             }
         }
 
-        match &self.m.z_chips.popout {
+        match self.m.z_chips.popout {
             ZPopoutChip::None => {}
             ZPopoutChip::CanPopOut { width } => {
                 if let Some(rect) =
-                    clip_to_bounds([x, self.m.inner_y, *width, self.m.inner_h], self.bounds())
+                    clip_to_bounds([x, self.m.inner_y, width, self.m.inner_h], self.bounds())
                 {
-                    self.dl.rects.push(UiRect {
+                    self.writer.push_rect(UiRect {
                         rect,
                         fill: theme.bg_panel.with_alpha(0.45).0,
                         border: theme.border_subtle.with_alpha(0.42).0,
@@ -871,26 +940,27 @@ impl TitleBarPainter<'_> {
                         let glyph_px = (rect[3] * 0.68).min(badge_px).max(7.0);
                         let gw = theme.text_width("↗", glyph_px);
                         let gx = rect[0] + ((rect[2] - gw).max(0.0) * 0.5);
-                        self.dl.texts.push(UiText {
-                            pos: [gx, text_y_centered(rect, glyph_px)],
-                            text: "↗".to_owned(),
-                            color: theme.text_muted.with_alpha(0.88).0,
-                            font_px: glyph_px,
-                            max_width: Some(rect[2]),
-                            z: 0.23,
-                        });
+                        self.writer.push_text_str(
+                            [gx, text_y_centered(rect, glyph_px)],
+                            "↗",
+                            theme.text_muted.with_alpha(0.88).0,
+                            glyph_px,
+                            Some(rect[2]),
+                            0.23,
+                        );
                     }
-                    self.dl.hit_boxes.push(UiHitBox {
-                        id: join_prefix_u64(TITLEBAR_ZPOP_HIT_PREFIX, model.window_id),
+                    self.writer.push_hit_prefix_u64(
+                        TITLEBAR_ZPOP_HIT_PREFIX,
+                        model.window_id,
                         rect,
-                    });
+                    );
                 }
             }
-            ZPopoutChip::PoppedOut { label, width } => {
+            ZPopoutChip::PoppedOut { home, width } => {
                 if let Some(rect) =
-                    clip_to_bounds([x, self.m.inner_y, *width, self.m.inner_h], self.bounds())
+                    clip_to_bounds([x, self.m.inner_y, width, self.m.inner_h], self.bounds())
                 {
-                    self.dl.rects.push(UiRect {
+                    self.writer.push_rect(UiRect {
                         rect,
                         fill: theme.accent.with_alpha(0.14).0,
                         border: theme.accent.with_alpha(0.58).0,
@@ -901,24 +971,34 @@ impl TitleBarPainter<'_> {
                     });
                     let avail = (rect[2] - 8.0).max(0.0);
                     if avail > 2.0 {
-                        let fitted = theme.fit(label, avail, badge_px);
-                        if !fitted.is_empty() {
-                            let fitted_w = theme.text_width(&fitted, badge_px).min(avail);
-                            let tx = rect[0] + 4.0 + ((avail - fitted_w) * 0.5).max(0.0);
-                            self.dl.texts.push(UiText {
-                                pos: [tx, text_y_centered(rect, badge_px)],
-                                text: fitted.into_owned(),
-                                color: theme.accent.with_alpha(0.96).0,
-                                font_px: badge_px,
-                                max_width: Some(avail),
-                                z: 0.23,
-                            });
-                        }
+                        let ty = text_y_centered(rect, badge_px);
+                        self.writer.push_composed_fitted_text_aligned(
+                            avail,
+                            badge_px,
+                            char_aspect,
+                            theme.accent.with_alpha(0.96).0,
+                            0.23,
+                            true,
+                            |buf| {
+                                if home.is_empty() {
+                                    buf.push('↩');
+                                } else {
+                                    buf.push_str("↩ ");
+                                    buf.push_str(home);
+                                }
+                            },
+                            |fitted| {
+                                let fitted_w = theme.text_width(fitted, badge_px).min(avail);
+                                let tx = rect[0] + 4.0 + ((avail - fitted_w) * 0.5).max(0.0);
+                                [tx, ty]
+                            },
+                        );
                     }
-                    self.dl.hit_boxes.push(UiHitBox {
-                        id: join_prefix_u64(TITLEBAR_ZRESTACK_HIT_PREFIX, model.window_id),
+                    self.writer.push_hit_prefix_u64(
+                        TITLEBAR_ZRESTACK_HIT_PREFIX,
+                        model.window_id,
                         rect,
-                    });
+                    );
                 }
             }
         }
@@ -930,7 +1010,7 @@ impl TitleBarPainter<'_> {
             let r = clean_finite(badge_color[0]).clamp(0.0, 1.0);
             let g = clean_finite(badge_color[1]).clamp(0.0, 1.0);
             let b = clean_finite(badge_color[2]).clamp(0.0, 1.0);
-            self.dl.rects.push(UiRect {
+            self.writer.push_rect(UiRect {
                 rect,
                 fill: [r, g, b, 0.18],
                 border: [0.0; 4],
@@ -943,14 +1023,14 @@ impl TitleBarPainter<'_> {
                 let pad = ((rect[2] - self.m.status_est_w) * 0.5)
                     .max(4.0)
                     .min(rect[2] * 0.5);
-                self.dl.texts.push(UiText {
-                    pos: [rect[0] + pad, text_y_centered(rect, self.m.badge_font_px)],
-                    text: badge_label.to_owned(),
-                    color: [r, g, b, 0.95],
-                    font_px: self.m.badge_font_px,
-                    max_width: Some((rect[2] - 8.0).max(0.0)),
-                    z: 0.2,
-                });
+                self.writer.push_text_str(
+                    [rect[0] + pad, text_y_centered(rect, self.m.badge_font_px)],
+                    badge_label,
+                    [r, g, b, 0.95],
+                    self.m.badge_font_px,
+                    Some((rect[2] - 8.0).max(0.0)),
+                    0.2,
+                );
             }
         }
     }
@@ -976,7 +1056,7 @@ impl TitleBarPainter<'_> {
                     "FLT",
                 )
             };
-            self.dl.rects.push(UiRect {
+            self.writer.push_rect(UiRect {
                 rect,
                 fill,
                 border,
@@ -989,19 +1069,17 @@ impl TitleBarPainter<'_> {
                 let pad = ((rect[2] - self.m.pin_est_w) * 0.5)
                     .max(3.0)
                     .min(rect[2] * 0.5);
-                self.dl.texts.push(UiText {
-                    pos: [rect[0] + pad, text_y_centered(rect, self.m.badge_font_px)],
-                    text: label.to_owned(),
-                    color: text_color,
-                    font_px: self.m.badge_font_px,
-                    max_width: Some((rect[2] - 6.0).max(0.0)),
-                    z: 0.24,
-                });
+                self.writer.push_text_str(
+                    [rect[0] + pad, text_y_centered(rect, self.m.badge_font_px)],
+                    label,
+                    text_color,
+                    self.m.badge_font_px,
+                    Some((rect[2] - 6.0).max(0.0)),
+                    0.24,
+                );
             }
-            self.dl.hit_boxes.push(UiHitBox {
-                id: join_prefix_u64("titlebar:pin:", model.window_id),
-                rect,
-            });
+            self.writer
+                .push_hit_prefix_u64("titlebar:pin:", model.window_id, rect);
         }
     }
 
@@ -1012,7 +1090,7 @@ impl TitleBarPainter<'_> {
             [x, close_y, self.m.close_sz, self.m.close_sz],
             self.bounds(),
         ) {
-            self.dl.rects.push(UiRect {
+            self.writer.push_rect(UiRect {
                 rect,
                 fill: if model.urgent {
                     theme.border_urgent.with_alpha(0.22).0
@@ -1038,45 +1116,48 @@ impl TitleBarPainter<'_> {
             if rect[2] >= 6.0 && rect[3] >= 6.0 {
                 let glyph_px = (rect[3] * 0.72).min(self.m.font_px).max(6.0);
                 let gx = rect[0] + ((rect[2] - theme.text_width("×", glyph_px)).max(0.0) * 0.5);
-                self.dl.texts.push(UiText {
-                    pos: [gx, text_y_centered(rect, glyph_px)],
-                    text: "×".to_owned(),
-                    color: if model.urgent {
+                self.writer.push_text_str(
+                    [gx, text_y_centered(rect, glyph_px)],
+                    "×",
+                    if model.urgent {
                         theme.border_urgent.0
                     } else if model.focused {
                         theme.text_primary.with_alpha(0.82).0
                     } else {
                         theme.text_muted.with_alpha(0.70).0
                     },
-                    font_px: glyph_px,
-                    max_width: Some(rect[2]),
-                    z: 0.25,
-                });
+                    glyph_px,
+                    Some(rect[2]),
+                    0.25,
+                );
             }
-            self.dl.hit_boxes.push(UiHitBox {
-                id: join_prefix_u64("close:", model.window_id),
-                rect,
-            });
+            self.writer
+                .push_hit_prefix_u64("close:", model.window_id, rect);
         }
     }
 }
 
-/// Build one window's native titlebar surface (with optional `app_id` pill, tab chips, drag handle,
-/// and close button).
-#[must_use]
-pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -> UiDrawList {
+/// Build one window's native titlebar surface into an existing [`UiDrawList`], recycling its
+/// backing `Vec` and `String` capacities across warm frames for zero steady-state heap
+/// allocations.
+pub fn build_title_bar_into(
+    model: &TitleBarModel,
+    width: f32,
+    theme: &ThemeTokens,
+    out: &mut UiDrawList,
+) {
     let w = clean_non_neg(width);
     let h = clean_non_neg(theme.titlebar_height);
     let Some(bar_rect) = clip_to_bounds([0.0, 0.0, w, h], (w, h)) else {
-        return UiDrawList::new(w, h);
+        out.reset_for_reuse(w, h);
+        return;
     };
 
     let (m, status_badge) = TitleBarMetrics::compute(model, w, h, theme);
     let extra_tabs = if m.has_tabs { model.tabs.len() } else { 0 };
     let extra_z = m.z_chips.chip_count();
-    let dl = UiDrawList::with_capacity(
-        w,
-        h,
+    let mut writer = out.reuse_writer(w, h);
+    writer.reserve(
         4 + extra_tabs
             + extra_z * 2
             + usize::from(m.show_app_badge)
@@ -1090,7 +1171,7 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
         1 + extra_tabs + extra_z + usize::from(m.show_pin) + usize::from(m.has_close),
     );
 
-    let mut painter = TitleBarPainter { dl, theme, m };
+    let mut painter = TitleBarPainter { writer, theme, m };
     painter.draw_chrome(bar_rect, model);
 
     let mut cursor_x = painter.m.inner_x;
@@ -1133,7 +1214,16 @@ pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -
         painter.draw_close_button(cursor_x, model);
     }
 
-    painter.dl
+    painter.writer.finish();
+}
+
+/// Build one window's native titlebar surface (with optional `app_id` pill, tab chips, drag handle,
+/// and close button).
+#[must_use]
+pub fn build_title_bar(model: &TitleBarModel, width: f32, theme: &ThemeTokens) -> UiDrawList {
+    let mut dl = UiDrawList::new(0.0, 0.0);
+    build_title_bar_into(model, width, theme, &mut dl);
+    dl
 }
 
 #[cfg(test)]

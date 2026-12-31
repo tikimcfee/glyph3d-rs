@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::draw::{
-    clean_finite, clip_to_bounds, intersect_rects, join_prefix_u64, safe_border, safe_radius,
-    UiDrawList, UiHitBox, UiRect, UiText,
+    clean_finite, clip_to_bounds, intersect_rects, safe_border, safe_radius, UiDrawList,
+    UiDrawListWriter, UiRect,
 };
 use crate::layout::clean_non_neg;
 use crate::theme::ThemeTokens;
@@ -245,8 +245,8 @@ impl GridLayout {
     }
 }
 
-struct MinimapPainter<'a> {
-    dl: UiDrawList,
+struct MinimapPainter<'a, 'b> {
+    writer: UiDrawListWriter<'b>,
     bounds: (f32, f32),
     theme: &'a ThemeTokens,
     label_font_px: f32,
@@ -254,7 +254,7 @@ struct MinimapPainter<'a> {
     hovered_workspace: Option<u64>,
 }
 
-impl MinimapPainter<'_> {
+impl MinimapPainter<'_, '_> {
     fn emit_dashed_outline(&mut self, rect: [f32; 4], color: [f32; 4]) {
         let [x, y, w, h] = rect;
         if w < 16.0 || h < 12.0 {
@@ -286,7 +286,7 @@ impl MinimapPainter<'_> {
                     [fixed, pos, 1.0, len]
                 };
                 if let Some(dash) = clip_to_bounds(raw, self.bounds) {
-                    self.dl.rects.push(UiRect {
+                    self.writer.push_rect(UiRect {
                         rect: dash,
                         fill: color,
                         border: [0.0; 4],
@@ -345,7 +345,7 @@ impl MinimapPainter<'_> {
                 0.16,
             )
         };
-        self.dl.rects.push(UiRect {
+        self.writer.push_rect(UiRect {
             rect: mrect,
             fill: wfill,
             border: wborder,
@@ -354,10 +354,8 @@ impl MinimapPainter<'_> {
             corners: 0,
             z: wz,
         });
-        self.dl.hit_boxes.push(UiHitBox {
-            id: join_prefix_u64("minimap:win:", win.window_id),
-            rect: mrect,
-        });
+        self.writer
+            .push_hit_prefix_u64("minimap:win:", win.window_id, mrect);
     }
 
     fn draw_workspace_cell(&mut self, ws: &MinimapWorkspace, raw_cell: [f32; 4]) {
@@ -410,7 +408,7 @@ impl MinimapPainter<'_> {
             )
         };
 
-        self.dl.rects.push(UiRect {
+        self.writer.push_rect(UiRect {
             rect: cell_rect,
             fill: cell_fill,
             border: cell_border,
@@ -424,10 +422,8 @@ impl MinimapPainter<'_> {
         }
 
         // Workspace hit box covers the entire cell (window hit boxes pushed later take priority).
-        self.dl.hit_boxes.push(UiHitBox {
-            id: join_prefix_u64("minimap:ws:", ws.workspace_id),
-            rect: cell_rect,
-        });
+        self.writer
+            .push_hit_prefix_u64("minimap:ws:", ws.workspace_id, cell_rect);
 
         // Quiet corner label in a slim top band when the cell is big enough so it never overlaps
         // miniature windows underneath.
@@ -436,24 +432,24 @@ impl MinimapPainter<'_> {
             && cell_rect[3] >= MIN_LABEL_CELL_H;
         let label_band_h = if show_label {
             let max_w = (cell_rect[2] - 6.0).max(0.0);
-            let fitted = theme.fit(&ws.name, max_w, self.label_font_px);
-            if !fitted.is_empty() && max_w > 0.0 {
-                let text_x = cell_rect[0] + 3.0;
-                let text_y = cell_rect[1] + 1.0;
-                if text_x < self.bounds.0 && text_y < self.bounds.1 {
-                    self.dl.texts.push(UiText {
-                        pos: [text_x, text_y],
-                        text: fitted.into_owned(),
-                        color: if ws.active || is_hovered {
-                            theme.text_primary.0
-                        } else {
-                            theme.text_muted.0
-                        },
-                        font_px: self.label_font_px,
-                        max_width: Some(max_w),
-                        z: 0.28,
-                    });
-                }
+            let text_x = cell_rect[0] + 3.0;
+            let text_y = cell_rect[1] + 1.0;
+            if max_w > 0.0 && text_x < self.bounds.0 && text_y < self.bounds.1 {
+                let color = if ws.active || is_hovered {
+                    theme.text_primary.0
+                } else {
+                    theme.text_muted.0
+                };
+                self.writer.push_fitted_text_aligned(
+                    &ws.name,
+                    max_w,
+                    self.label_font_px,
+                    theme.effective_char_aspect(),
+                    color,
+                    0.28,
+                    true,
+                    |_| [text_x, text_y],
+                );
             }
             (self.label_font_px + 2.0).min(cell_rect[3] * 0.4)
         } else {
@@ -501,7 +497,7 @@ impl MinimapPainter<'_> {
                         theme.accent.with_alpha(0.32).0,
                     )
                 };
-                self.dl.rects.push(UiRect {
+                self.writer.push_rect(UiRect {
                     rect: vrect,
                     fill: vfill,
                     border: vborder,
@@ -521,19 +517,25 @@ impl MinimapPainter<'_> {
     }
 }
 
-/// Build the minimap HUD surface as an aspect-preserved 2D spatial grid of workspace cells,
-/// miniature tiled and floating window rects, hover highlights, and accent viewport outlines.
-#[must_use]
-pub fn build_minimap(model: &MinimapModel, size: (f32, f32), theme: &ThemeTokens) -> UiDrawList {
+/// Build the minimap HUD surface into an existing [`UiDrawList`], recycling its backing `Vec`
+/// and `String` capacities across warm frames for zero steady-state heap allocations.
+pub fn build_minimap_into(
+    model: &MinimapModel,
+    size: (f32, f32),
+    theme: &ThemeTokens,
+    out: &mut UiDrawList,
+) {
     let w = clean_non_neg(size.0);
     let h = clean_non_neg(size.1);
     let Some(panel_rect) = clip_to_bounds([0.0, 0.0, w, h], (w, h)) else {
-        return UiDrawList::new(w, h);
+        out.reset_for_reuse(w, h);
+        return;
     };
 
     if model.workspaces.is_empty() {
-        let mut dl = UiDrawList::with_capacity(w, h, 1, 0, 0);
-        dl.rects.push(UiRect {
+        let mut writer = out.reuse_writer(w, h);
+        writer.reserve(1, 0, 0);
+        writer.push_rect(UiRect {
             rect: panel_rect,
             fill: theme.bg_panel.0,
             border: theme.border_subtle.0,
@@ -542,20 +544,20 @@ pub fn build_minimap(model: &MinimapModel, size: (f32, f32), theme: &ThemeTokens
             corners: 0,
             z: 0.0,
         });
-        return dl;
+        writer.finish();
+        return;
     }
 
     let ws_count = model.workspaces.len();
     let total_wins: usize = model.workspaces.iter().map(|ws| ws.windows.len()).sum();
-    let mut dl = UiDrawList::with_capacity(
-        w,
-        h,
+    let mut writer = out.reuse_writer(w, h);
+    writer.reserve(
         1 + ws_count * 3 + total_wins,
         ws_count,
         ws_count + total_wins,
     );
 
-    dl.rects.push(UiRect {
+    writer.push_rect(UiRect {
         rect: panel_rect,
         fill: theme.bg_panel.0,
         border: theme.border_subtle.0,
@@ -566,12 +568,13 @@ pub fn build_minimap(model: &MinimapModel, size: (f32, f32), theme: &ThemeTokens
     });
 
     let Some(grid) = GridLayout::compute(&model.workspaces, w, h, theme.spacing) else {
-        return dl;
+        writer.finish();
+        return;
     };
     let label_font_px = (clean_non_neg(theme.font_px) - 4.0).clamp(8.0, 10.0);
 
     let mut painter = MinimapPainter {
-        dl,
+        writer,
         bounds: (w, h),
         theme,
         label_font_px,
@@ -584,5 +587,14 @@ pub fn build_minimap(model: &MinimapModel, size: (f32, f32), theme: &ThemeTokens
         painter.draw_workspace_cell(ws, raw_cell);
     }
 
-    painter.dl
+    painter.writer.finish();
+}
+
+/// Build the minimap HUD surface as an aspect-preserved 2D spatial grid of workspace cells,
+/// miniature tiled and floating window rects, hover highlights, and accent viewport outlines.
+#[must_use]
+pub fn build_minimap(model: &MinimapModel, size: (f32, f32), theme: &ThemeTokens) -> UiDrawList {
+    let mut dl = UiDrawList::new(0.0, 0.0);
+    build_minimap_into(model, size, theme, &mut dl);
+    dl
 }

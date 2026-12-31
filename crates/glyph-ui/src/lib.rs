@@ -134,3 +134,8 @@ pub use theme::{
     theme_preset_by_name, Color, ThemePresetSpec, ThemeTokens, DEFAULT_UI_CHAR_ASPECT,
     THEME_PRESETS,
 };
+
+pub mod slab;
+pub use chrome::{build_minimap_into, build_perf_hud_into, build_title_bar_into};
+pub use draw::{UiClipWriter, UiDrawListWriter};
+pub use slab::{is_exact_64, DirtyFlags, NodeId, SolveStats, UiSlab};
