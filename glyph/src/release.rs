@@ -387,8 +387,10 @@ fn stage_linux_tarball(
     let _umask = PublicUmask::set();
     if let Some(termd) = termd {
         termd.check_portable(repo)?;
+        let termd_files: Vec<PathBuf> = termd.programs().map(|(_, p)| p.to_path_buf()).collect();
+        crate::dist::check_portable_x86_64_isa_files(&termd_files)?;
     }
-    let built = payload::stage_binaries(repo, "dist", true, false)?;
+    let built = payload::stage_binaries_portable(repo, "dist", true, false, true)?;
 
     let stage_root = plan.out_dir.join(".stage-linux");
     if stage_root.exists() {

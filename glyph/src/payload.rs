@@ -346,21 +346,34 @@ fn profile_dir(profile: &str) -> &str {
 }
 
 /// Builds [`crate::dist::DIST_BINS`] in `profile` and returns the directory they are in; with
-/// `build` false, what that profile last built. `dist` goes through [`crate::dist::build`] (or
-/// [`crate::dist::build_with_pgo`] when `pgo` is true), so an install and a release share what
-/// `target/dist` holds.
+/// `build` false, what that profile last built. `dist` goes through [`crate::dist::build_opts`],
+/// so an install and a release share what `target/dist` holds.
 pub fn stage_binaries(
     repo: &Path,
     profile: &str,
     build: bool,
     pgo: bool,
 ) -> Result<PathBuf, String> {
+    stage_binaries_portable(repo, profile, build, pgo, false)
+}
+
+/// Like [`stage_binaries`], with `portable_isa` forwarded to [`crate::dist::build_opts`] so
+/// portable Linux `x86_64` releases link with `ld.lld` and verify `<= x86-64-v2`.
+pub fn stage_binaries_portable(
+    repo: &Path,
+    profile: &str,
+    build: bool,
+    pgo: bool,
+    portable_isa: bool,
+) -> Result<PathBuf, String> {
     if pgo && (!build || profile != "dist") {
         return Err("--pgo requires building the dist profile".to_owned());
     }
     let bins = crate::dist::DIST_BINS.map(str::to_owned);
     if build && profile == "dist" {
-        if pgo {
+        if portable_isa {
+            crate::dist::build_opts(repo, &bins, pgo, true)?;
+        } else if pgo {
             crate::dist::build_with_pgo(repo, &bins)?;
         } else {
             crate::dist::build(repo, &bins)?;
@@ -374,13 +387,17 @@ pub fn stage_binaries(
             .args(bins.iter().map(|bin| format!("--bin={bin}"))))?;
     }
     let dir = repo.join("target").join(profile_dir(profile));
-    match bins.iter().find(|bin| !is_executable(&dir.join(bin))) {
-        Some(bin) => Err(format!(
+    if let Some(bin) = bins.iter().find(|bin| !is_executable(&dir.join(bin))) {
+        return Err(format!(
             "missing {} (run without --no-build first)",
             dir.join(bin).display()
-        )),
-        None => Ok(dir),
+        ));
     }
+    if portable_isa && cfg!(all(target_os = "linux", target_arch = "x86_64")) && !build {
+        let paths: Vec<PathBuf> = bins.iter().map(|bin| dir.join(bin)).collect();
+        crate::dist::check_portable_x86_64_isa_files(&paths)?;
+    }
+    Ok(dir)
 }
 
 /// A directory of a test's own, removed when it ends.

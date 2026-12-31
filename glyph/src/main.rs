@@ -25,6 +25,7 @@
 //! declared and read by nothing.
 
 mod artifacts;
+mod bench_rebuild;
 mod bounded;
 mod build_env;
 mod bundle;
@@ -153,6 +154,9 @@ enum Cmd {
     /// Build Stage in the dist profile, the one an install and a release run, with no path
     /// into this machine left in it; `--check FILE...` only reads files for such paths.
     Dist(crate::dist::DistArgs),
+    /// Benchmark isolated rebuild times and verify Cargo incremental/fingerprint cache contracts
+    /// on the pure-CPU `glyph-text + glyph-layout` slice.
+    BenchRebuild(crate::bench_rebuild::BenchRebuildArgs),
     /// Run a command holding this repository's GPU lock: one GPU-using suite at a time across
     /// its worktrees.
     GpuRun(crate::gpu_run::GpuRunArgs),
@@ -435,6 +439,7 @@ fn main() -> ExitCode {
         Cmd::Wt { cmd } => return crate::worktree::run_wt(cmd),
         Cmd::Release(args) => return crate::release::run_release(args),
         Cmd::Dist(args) => return crate::dist::run_dist(args),
+        Cmd::BenchRebuild(args) => return crate::bench_rebuild::run_bench_rebuild(args),
         Cmd::GpuRun(args) => return crate::gpu_run::run_gpu_run(&args),
         Cmd::PluginWatch(args) => return crate::plugin_watch::run_plugin_watch(&args),
         Cmd::Install(args) => return crate::install::run_install(&args),
@@ -576,6 +581,7 @@ fn main() -> ExitCode {
         | Cmd::PrivateNames { .. }
         | Cmd::Release(_)
         | Cmd::Dist(_)
+        | Cmd::BenchRebuild(_)
         | Cmd::GpuRun(_)
         | Cmd::PluginWatch(_)
         | Cmd::Install(_)
@@ -839,11 +845,16 @@ mod tests {
         let Ok(Cmd::Dist(build)) = parse(&["glyph", "dist"]) else {
             panic!("`glyph dist` alone builds");
         };
-        assert!(build.bins.is_empty() && build.check.is_empty() && !build.pgo);
+        assert!(build.bins.is_empty() && build.check.is_empty() && !build.pgo && !build.portable);
         let Ok(Cmd::Dist(pgo)) = parse(&["glyph", "dist", "--pgo"]) else {
             panic!("`--pgo` builds with PGO");
         };
-        assert!(pgo.pgo && pgo.bins.is_empty());
+        assert!(pgo.pgo && pgo.bins.is_empty() && !pgo.portable);
+        let Ok(Cmd::Dist(portable)) = parse(&["glyph", "dist", "--portable", "--bin=g3d-stage"])
+        else {
+            panic!("`--portable` builds with portable x86_64 ISA guard");
+        };
+        assert!(portable.portable && portable.bins == ["g3d-stage"]);
         let Ok(Cmd::Dist(one)) = parse(&["glyph", "dist", "--bin=stagectl", "--pgo"]) else {
             panic!("`--bin` names a binary with `--pgo`");
         };
@@ -856,6 +867,7 @@ mod tests {
         assert!(parse(&["glyph", "dist", "--check"]).is_err());
         assert!(parse(&["glyph", "dist", "--bin", "stagectl", "--check", "a"]).is_err());
         assert!(parse(&["glyph", "dist", "--pgo", "--check", "a"]).is_err());
+        assert!(parse(&["glyph", "dist", "--portable", "--check", "a"]).is_err());
         assert!(parse(&["glyph", "install", "--pgo"]).is_ok());
         assert!(parse(&["glyph", "install", "--pgo", "--fast"]).is_err());
         assert!(parse(&["glyph", "install", "--pgo", "--no-build"]).is_err());
@@ -921,5 +933,36 @@ mod tests {
             parse(&["glyph", "vendor-manifest", "--check"]),
             Ok(Cmd::VendorManifest(_))
         ));
+        let Ok(Cmd::BenchRebuild(br)) = parse(&[
+            "glyph",
+            "bench-rebuild",
+            "--runs",
+            "2",
+            "--format",
+            "json",
+            "--skip-wt-cow",
+            "--keep-work",
+            "--max-regression-pct",
+            "10.0",
+            "--noise-floor-ms",
+            "25.0",
+            "--fail-on-regression",
+        ]) else {
+            panic!("`bench-rebuild` flags should parse");
+        };
+        assert_eq!(br.runs, 2);
+        assert_eq!(br.format, crate::bench_rebuild::OutputFormat::Json);
+        assert!(br.skip_wt_cow && br.keep_work && br.fail_on_regression);
+        assert!(parse(&[
+            "glyph",
+            "bench-rebuild",
+            "--compare",
+            "base.json",
+            "--candidate",
+            "new.json",
+            "--fail-on-regression",
+        ])
+        .is_ok());
+        assert!(parse(&["glyph", "bench-rebuild", "--candidate", "new.json"]).is_err());
     }
 }

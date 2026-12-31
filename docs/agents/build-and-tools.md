@@ -103,7 +103,12 @@ backtrace names functions and not lines; a panic's own message still gives its l
 `cargo glyph dist --check FILE...` reads any file for the same paths without building. It
 looks for the home directory, and for the checkout only when that is not under the home (the
 home then finds it); its count is occurrences, 910 in the binary that had the 610 `strings`
-lines above.
+lines above. `cargo glyph dist --portable` additionally overrides the Linux `x86_64` linker with
+`ld.lld` (when on `PATH`, after base rustflags so it supersedes host `Wild` without losing
+`--jobs-frontend`) and verifies via a pure-Rust ELF64 `PT_NOTE` parser that no
+`GNU_PROPERTY_X86_ISA_1_NEEDED` bit above `x86-64-v2` (`x86-64-v3`/`x86-64-v4`) was emitted;
+`cargo glyph release` enforces this automatically for Linux tarballs on both Stage binaries and
+bundled `g3d-termd`.
 
 **Opt-in LLVM PGO (`--pgo`, 2026-12-31).** `cargo glyph dist --pgo`, `cargo glyph install --pgo`,
 and `cargo glyph bundle --pgo` run a 3-stage profile-guided build on top of `[profile.dist]`:
@@ -167,7 +172,10 @@ cargo glyph run --demo     build if stale, then launch the renderer; arguments
                            opens its terminal launcher)
 cargo glyph dist           build Stage as an install and a release run it, with
                            no path into this machine left in it (§ Build; add
-                           --pgo for 2-stage LLVM PGO)
+                           --pgo for 2-stage LLVM PGO, --portable for <=x86-64-v2)
+cargo glyph bench-rebuild  isolated rebuild timing and cache-contract harness on
+                           glyph-text+glyph-layout (--out JSON, --compare,
+                           --candidate, --fail-on-regression)
 cargo glyph release        build, checksum, tag and publish a signed GitHub
                            Release; a dry run until --apply
 cargo glyph notices        write the third-party notices of the Stage built
@@ -280,7 +288,12 @@ day.
   `GLYPH_SWEEP` and `GLYPH_GOLDEN_VIEWS` still move or narrow a run's scratch,
   renders and views.
 - **`cargo glyph gates`** prints what each check compares and cannot see;
-  **`graph`** the artifact graph; **`validate`** the manifest against its schema.
+  **`graph`** the artifact graph; **`validate`** the manifest against its schema;
+  **`bench-rebuild`** (`glyph/src/bench_rebuild.rs`) clones the repo into an
+  isolated scratch dir outside the checkout, measures `cold`, `noop`, `wt_cow`,
+  `edit_leaf`/`revert_leaf`, and `edit_mid`/`revert_mid` on `glyph-text` +
+  `glyph-layout`, verifies Cargo freshness and `.rmeta` SHA-256 contracts, and
+  gates Schema-1 JSON comparisons (`--compare`/`--candidate`/`--fail-on-regression`).
 
 **Run it in a worktree if anyone else is working in this repo.** It reads the
 WORKING TREE, not HEAD, so another thread's uncommitted edits fail your checks

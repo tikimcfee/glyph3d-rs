@@ -609,7 +609,7 @@ fn seed_needs_clean(
 
 /// Removes real non-symlink `incremental/` directories at depth 1 (`target/<profile>/incremental`)
 /// and depth 2 (`target/<triple>/<profile>/incremental`), returning `(dirs_removed, bytes_freed)`.
-fn strip_incremental_dirs(target_dir: &Path) -> Result<(usize, u64), String> {
+pub(crate) fn strip_incremental_dirs(target_dir: &Path) -> Result<(usize, u64), String> {
     if !is_real_dir(target_dir) {
         return Ok((0, 0));
     }
