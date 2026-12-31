@@ -10,10 +10,9 @@
 //! dynamically reallocating or appending chunks when [`HostSlots::resize`]
 //! expands capacity.
 
-use crate::{
-    BlockUploadPlan, FieldLayouts, HostSlots, ReleasedPatch, SlotChunk, SlotRecord,
-    UPLOAD_BATCH_BYTES,
-};
+use glyph_field::{BlockUploadPlan, HostSlots, ReleasedPatch, SlotRecord, UPLOAD_BATCH_BYTES};
+
+use crate::{FieldLayouts, SlotChunk};
 
 /// A mode's buffer labels, so captures and validation errors name the mode.
 pub struct UploadLabels {

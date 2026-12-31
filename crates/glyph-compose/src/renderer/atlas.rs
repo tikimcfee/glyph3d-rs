@@ -45,7 +45,7 @@ pub(super) const ATLAS_REBUILDS_FORCED: u8 = 8;
 
 /// Build a valid 180-byte minimal OpenType/TrueType font (`head`, `hhea`, `hmtx`, `maxp`, 1 empty
 /// `.notdef` glyph, `upem = 1000`, `ascender = 800`, `descender = -200`, `advance = 600`) so
-/// [`StageCompositor::with_font`]`(..., None)` can initialize a valid [`glyph_text::SharedGlyphAtlas`]
+/// [`StageCompositor::with_font`]`(..., None)` can initialize a valid [`glyph_gpu::SharedGlyphAtlas`]
 /// with zero disk I/O even in a fontless environment.
 fn minimal_empty_ttf_bytes() -> Vec<u8> {
     let mut head = [0u8; 54];
@@ -116,7 +116,7 @@ pub(super) struct AtlasLifecycle {
     /// High-water `font_atlas.slot_count()` recorded for `ComposeStats::glyph_texels_uploaded`.
     pub(super) last_synced_slots: u32,
     /// The shared atlas had no room for the glyphs of the last frame synced
-    /// ([`glyph_text::SharedGlyphAtlas::is_full`]).
+    /// ([`glyph_gpu::SharedGlyphAtlas::is_full`]).
     pub(super) atlas_full: bool,
     /// Wall-clock timestamp of the most recent atlas reload or rebuild attempt (`None` until the
     /// first reload/rebuild so the first full-atlas rebuild is immediately due).
@@ -189,7 +189,7 @@ impl StageCompositor {
     /// rebuilt by the compositor on its own: the caller does it, at the start of a frame
     /// ([`Self::rebuild_full_atlas`]), and has its own holders resolve again.
     #[must_use]
-    pub fn shared_atlas(&self) -> &std::sync::Arc<std::sync::Mutex<glyph_text::SharedGlyphAtlas>> {
+    pub fn shared_atlas(&self) -> &std::sync::Arc<std::sync::Mutex<glyph_gpu::SharedGlyphAtlas>> {
         if !self.atlas.handed_out.swap(true, Ordering::Relaxed) {
             log::info!(
                 "glyph-compose: the glyph atlas was handed out; its holder rebuilds it when it \
@@ -405,7 +405,7 @@ impl StageCompositor {
     }
 
     /// Gets the shared glyph atlas its room back when it has run out
-    /// ([`glyph_text::SharedGlyphAtlas::is_full`]): loads the font again and replaces the atlas,
+    /// ([`glyph_gpu::SharedGlyphAtlas::is_full`]): loads the font again and replaces the atlas,
     /// as a font weight change does, so only what is drawn from now on takes room. Until then
     /// a full atlas draws what it already held, a cluster new to it as its first letter, and
     /// a glyph new to it not at all.

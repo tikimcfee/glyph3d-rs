@@ -60,7 +60,7 @@ agents read; open them when the work touches them:
   `assert!` with a diagnostic message is the documented convention — do NOT
   convert to error-returning style. Bare `unwrap()` only in `#[cfg(test)]`.
 - **Every wait on the device is bounded** (2026-11-01): block on the GPU
-  only through `glyph_field::wait_for` / `glyph_field::map_read`, with
+  only through `glyph_gpu::wait_for` / `glyph_gpu::map_read`, with
   `crate::config::settings().gpu.wait_limit()` (`[gpu] wait_timeout_secs`,
   60). Past it the wait panics naming what it waited for. Never
   `PollType::Wait { timeout: None }` (or `wait_indefinitely()`): on

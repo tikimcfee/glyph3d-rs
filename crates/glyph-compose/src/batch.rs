@@ -1183,7 +1183,7 @@ impl StageFont {
     }
 
     /// Consume this [`StageFont`] into `(atlas, active_family, emoji_source)` for wiring into a
-    /// [`glyph_text::SharedGlyphAtlas`].
+    /// [`glyph_gpu::SharedGlyphAtlas`].
     #[must_use]
     pub fn into_parts(self) -> (FontAtlas, FamilyId, Option<Arc<SparseEmojiSource>>) {
         (self.atlas, self.family, self.emoji_source)

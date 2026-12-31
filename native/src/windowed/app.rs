@@ -112,12 +112,12 @@ fn route_key(egui_consumed: bool, pressed: bool, chord: bool, code: KeyCode) -> 
 fn ensure_shared_resources(
     ctx: &GpuContext,
     emoji_sheet: Option<&std::path::Path>,
-    override_atlas: Option<Arc<Mutex<glyph_text::SharedGlyphAtlas>>>,
+    override_atlas: Option<Arc<Mutex<glyph_gpu::SharedGlyphAtlas>>>,
     pipelines_slot: &mut Option<Arc<Mutex<glyph_field_derived::DerivedPipelines>>>,
-    atlas_slot: &mut Option<Arc<Mutex<glyph_text::SharedGlyphAtlas>>>,
+    atlas_slot: &mut Option<Arc<Mutex<glyph_gpu::SharedGlyphAtlas>>>,
 ) -> (
     Arc<Mutex<glyph_field_derived::DerivedPipelines>>,
-    Arc<Mutex<glyph_text::SharedGlyphAtlas>>,
+    Arc<Mutex<glyph_gpu::SharedGlyphAtlas>>,
 ) {
     let pipelines = pipelines_slot
         .get_or_insert_with(|| {

@@ -28,12 +28,12 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use glyph_field::{Footprint, GlesDrawUniform, PipeMode as FieldPipeMode, SyncStats};
+use glyph_field::{Footprint, GlesDrawUniform};
 use glyph_field_derived::DerivedPipelines;
 use glyph_font::FamilyId;
 use glyph_gpu::gpu::GpuContext;
 use glyph_port::{DebugOverlayFlags, StageShaderKind};
-use glyph_text::SharedGlyphAtlas;
+use glyph_gpu::{PipeMode as FieldPipeMode, SharedGlyphAtlas, SyncStats};
 use glyph_ui::ThemeTokens;
 use glyph_wm::{CameraProjection, WindowId};
 use serde::{Deserialize, Serialize};

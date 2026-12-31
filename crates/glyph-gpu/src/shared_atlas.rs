@@ -17,13 +17,15 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use glyph_field::{EmojiAtlasParams, FieldAtlasResources, FieldLayouts};
+use glyph_field::EmojiAtlasParams;
 use glyph_font::{
     BandedSlugBuffer, FontAtlas, Slot, TextureBacking, TextureDirty, TEXTURE_WIDTH, U32S_PER_TEXEL,
 };
+use glyph_text::sparse_emoji::SparseEmojiSource;
+use glyph_text::trie_snapshot::slot_ink_table;
 
-use crate::sparse_emoji::{SparseEmojiSource, SparseEmojiTexture};
-use crate::trie_snapshot::slot_ink_table;
+use crate::sparse_emoji::SparseEmojiTexture;
+use crate::{FieldAtlasResources, FieldLayouts};
 
 /// Bytes per `RGBA32Uint` texel (`4 × u32`).
 const BYTES_PER_TEXEL: u32 = U32S_PER_TEXEL * 4;
@@ -574,8 +576,9 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use glyph_field::{
-        pack_glyphmap_texel, FieldLayouts, GLYPH_MODE_BITMAP, GLYPH_MODE_OUTLINE, GLYPH_MODE_SPRITE,
+        pack_glyphmap_texel, GLYPH_MODE_BITMAP, GLYPH_MODE_OUTLINE, GLYPH_MODE_SPRITE,
     };
+    use crate::FieldLayouts;
     use glyph_font::{
         banded_advance_em, banded_curve_count, banded_mode, BandedSlugBuffer, EmojiSource, Face,
         FontChainBuilder,
@@ -614,7 +617,7 @@ mod tests {
 
     #[test]
     fn banded_slug_buffer_matches_glyph_field_pack_glyphmap_texel_bit_for_bit() {
-        let fonts_dir = crate::repo_assets_dir().join("fonts");
+        let fonts_dir = glyph_text::repo_assets_dir().join("fonts");
         let emoji = Arc::new(SparseEmojiSource::open_default().expect("open emoji-sheet.bin"));
         let (mut atlas, fam) = FontChainBuilder::new()
             .fonts_dir(&fonts_dir)
@@ -645,7 +648,7 @@ mod tests {
         assert_eq!(banded_mode(a_entry), GLYPH_MODE_OUTLINE);
         assert_eq!(
             banded_advance_em(a_entry).to_bits(),
-            crate::text::fu_to_world(1229, 2320).to_bits()
+            glyph_text::text::fu_to_world(1229, 2320).to_bits()
         );
 
         // Sprite slot matches glyph_field::pack_glyphmap_texel bit-for-bit.
@@ -677,7 +680,7 @@ mod tests {
         assert_eq!(banded_mode(em_entry), GLYPH_MODE_BITMAP);
         assert_eq!(
             banded_advance_em(em_entry).to_bits(),
-            crate::text::fu_to_world(2458, 2320).to_bits()
+            glyph_text::text::fu_to_world(2458, 2320).to_bits()
         );
     }
 
@@ -688,7 +691,7 @@ mod tests {
             return;
         };
         let layouts = FieldLayouts::new(&device, "test ", &[]);
-        let fonts_dir = crate::repo_assets_dir().join("fonts");
+        let fonts_dir = glyph_text::repo_assets_dir().join("fonts");
         let emoji = Arc::new(SparseEmojiSource::open_default().expect("open emoji-sheet.bin"));
         let (atlas, fam) = FontChainBuilder::new()
             .fonts_dir(&fonts_dir)
@@ -780,7 +783,7 @@ mod tests {
         };
         let limit = device.limits().max_texture_dimension_2d;
         let layouts = FieldLayouts::new(&device, "test ", &[]);
-        let fonts_dir = crate::repo_assets_dir().join("fonts");
+        let fonts_dir = glyph_text::repo_assets_dir().join("fonts");
         let emoji = Arc::new(SparseEmojiSource::open_default().expect("open emoji-sheet.bin"));
         let build = || {
             FontChainBuilder::new()

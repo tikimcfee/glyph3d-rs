@@ -588,7 +588,7 @@ pub(crate) fn read_buffer(
     encoder.copy_buffer_to_buffer(src, 0, &staging, 0, size);
     ctx.queue.submit([encoder.finish()]);
     let slice = staging.slice(..);
-    glyph_field::map_read(
+    glyph_gpu::map_read(
         &ctx.device,
         &slice,
         glyph_config::settings().gpu.wait_limit(),

@@ -24,11 +24,11 @@
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 
-use glyph_field::{FieldFrameResources, FieldTargets, GlyphFieldGpu, GlyphFieldMode};
+use glyph_field::GlyphFieldMode;
 use glyph_field_derived::{DerivedFieldGpu, DerivedPipelines};
 use glyph_gpu::gpu::GpuContext;
+use glyph_gpu::{FieldFrameResources, FieldTargets, GlyphFieldGpu, SharedGlyphAtlas};
 use glyph_scene_data::{FrameUniform, GroupRow};
-use glyph_text::SharedGlyphAtlas;
 use wgpu::util::DeviceExt;
 
 use super::cull::BackdropGpu;

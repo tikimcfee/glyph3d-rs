@@ -133,12 +133,14 @@ The full map, with each crate's history and contracts, is
   - `glyph-field` (the mode-neutral field contract) and `glyph-field-derived`
     (the Derived mode, the one field mode).
   - `glyph-scene-graph`: the transform tree.
-  - `glyph-text`: fold, trie, atlas, float tables, text metrics, asset paths.
-    No scene, layout, window or egui; wgpu only behind its `wgpu` feature.
+  - `glyph-text`: fold, trie, atlas, float tables, text metrics, PNG I/O, asset paths.
+    No wgpu, scene, layout, window or egui.
   - `glyph-config`: the settings schema, `config/defaults.toml` and
-    `settings()`. `glyph-text` only (wgpu behind a feature).
+    `settings()`. `glyph-text` only (no wgpu).
   - `glyph-gpu`: `GpuContext`, the memory budget, `create_depth`, the test
-    device. No scene, layout, window or egui; bare without its `wgpu` feature.
+    device, and shared wgpu field/atlas owners (`SlotStorage`, `FieldLayouts`,
+    `SharedGlyphAtlas`, `SparseEmojiTexture`). No scene, layout, window or egui;
+    bare without its `wgpu` feature.
   - `glyph-scene-data`: the engine's plain records (`GlyphInstance`, `GroupRow`,
     `FrameUniform`, `Params`, `BlockCull`/`SegCull`, `SegTintAccum`,
     `MeshInstance`/`FaceSpec`/`face_instance`, pick records, `Verb`/`parse_verb`,

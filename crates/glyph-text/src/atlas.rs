@@ -16,8 +16,8 @@
 //!   emoji-sheet.bin (G3ES) — the vendored font's PNG bytes verbatim, one cell
 //!                            per bitmap glyph, keyed by the font's glyph id
 //! [`EmojiSheet`] parses it on the CPU; GPU upload now goes lazily cell-by-cell
-//! through [`crate::SparseEmojiSource`] + [`crate::SparseEmojiTexture`] +
-//! [`crate::SharedGlyphAtlas`] (the eager 362 MiB full-sheet mip cache was
+//! through [`crate::SparseEmojiSource`] + `glyph_gpu::SparseEmojiTexture` +
+//! `glyph_gpu::SharedGlyphAtlas` (the eager 362 MiB full-sheet mip cache was
 //! retired in Wave 2). [`box_down_straight`] and [`mip_levels_for`] are shared
 //! with [`crate::sparse_emoji`], pinned by unit tests on a known 2×2 image.
 
@@ -457,7 +457,7 @@ impl TrieTable {
 
 /// Legacy host-side baked atlas container (kept lean without eager emoji PNG
 /// decoding or the retired 362 MiB mip cache; GPU rendering uses
-/// [`crate::SharedGlyphAtlas`] + [`crate::SparseEmojiTexture`]).
+/// `glyph_gpu::SharedGlyphAtlas` + `glyph_gpu::SparseEmojiTexture`).
 pub struct Atlas {
     /// The Slug curve and glyph-map texel payloads, as read.
     pub curves: SlugTexels,

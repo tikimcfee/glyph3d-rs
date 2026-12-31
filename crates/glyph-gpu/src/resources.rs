@@ -32,7 +32,7 @@ use std::num::NonZeroU64;
 
 use wgpu::util::DeviceExt;
 
-use crate::{EmojiAtlasParams, FieldParams, GlesDrawUniform};
+use glyph_field::{EmojiAtlasParams, FieldParams, Footprint, GlesDrawUniform};
 
 /// Bind group index for frame/scene resources (`camera`, `params`, `groups`, `clip_boxes`).
 pub const GROUP_FRAME: u32 = 0;
@@ -93,7 +93,7 @@ pub struct FieldTargets {
     /// MSAA sample count (1 for analytic coverage).
     pub sample_count: u32,
     /// AA derivative source (`Hardware` everywhere except Apple TBDR `Analytic`).
-    pub footprint: crate::Footprint,
+    pub footprint: Footprint,
     /// Blend/depth pipeline variant (`Normal`, `Overdraw`, or `Mask`).
     pub pipe_mode: PipeMode,
     /// Use the GLES 3.1 zero-storage-buffer vertex-instance path.
@@ -106,7 +106,7 @@ impl FieldTargets {
         color_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
         sample_count: u32,
-        footprint: crate::Footprint,
+        footprint: Footprint,
     ) -> Self {
         Self {
             color_format,
@@ -122,7 +122,7 @@ impl FieldTargets {
     pub const fn flat(
         color_format: wgpu::TextureFormat,
         sample_count: u32,
-        footprint: crate::Footprint,
+        footprint: Footprint,
         pipe_mode: PipeMode,
     ) -> Self {
         Self {

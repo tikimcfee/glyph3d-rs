@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use glyph_field::split_at_chunks;
-use glyph_field::{FieldLayouts, GlyphField, ItemParamsGpu, SyncStats};
+use glyph_field::{GlyphField, ItemParamsGpu};
 use glyph_field_derived::{DerivedField, DerivedFieldGpu, DerivedSlot};
 use glyph_font::{FontAtlas, GlyphCacheAtlas};
 use glyph_gpu::gpu::GpuContext;
+use glyph_gpu::{FieldLayouts, SyncStats};
 use term_cells::{Cursor, CursorShape, Screen};
 
 use super::{AtlasPass, GrowBuffer};

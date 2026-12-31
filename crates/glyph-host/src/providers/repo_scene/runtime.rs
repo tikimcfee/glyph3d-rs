@@ -13,7 +13,7 @@ use glyph_engine::{
 use glyph_field_derived::DerivedPipelines;
 use glyph_gpu::gpu::GpuContext;
 use glyph_layout::repo::{PrefetchedRepo, RepoLayoutMode, Strategy};
-use glyph_text::SharedGlyphAtlas;
+use glyph_gpu::SharedGlyphAtlas;
 
 use super::loader::StagedRepoPayload;
 use super::preflight::default_stage_repo_params;

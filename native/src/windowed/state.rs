@@ -38,7 +38,7 @@ pub(super) struct WindowState {
     pub(super) shared_pipelines: Option<Arc<Mutex<glyph_field_derived::DerivedPipelines>>>,
     /// Persistent shared `@group(1)` GPU glyph + sparse emoji atlas reused across
     /// `relayout` & `poll_live` (zero atlas re-upload on live edits or layout switches).
-    pub(super) shared_atlas: Option<Arc<Mutex<glyph_text::SharedGlyphAtlas>>>,
+    pub(super) shared_atlas: Option<Arc<Mutex<glyph_gpu::SharedGlyphAtlas>>>,
     pub(super) start: Instant,
     /// Stage F/G: mouse-look is active only while the pointer is grabbed
     /// (right button held, or backquote toggle).

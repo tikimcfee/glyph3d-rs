@@ -15,10 +15,8 @@ wgpu = [
     "dep:libc",
     "dep:objc2-metal",
     "dep:objc2-io-surface",
-    "glyph-field/wgpu",
     "glyph-field-derived/wgpu",
     "glyph-gpu/wgpu",
-    "glyph-text/wgpu",
 ]
 # Opt-in OpenGL ES 3.1 backend (e.g. Linux ARM64 Adreno/Freedreno devices).
 gles = ["wgpu", "wgpu?/gles", "glyph-gpu/gles"]

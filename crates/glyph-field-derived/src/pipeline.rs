@@ -3,7 +3,7 @@
 //! Apple TBDR Analytic, and GLES 3.1 zero-storage-buffer downlevel).
 //!
 //! `@group(2)` binding map:
-//! - `0`: `instances` (`DerivedSlot[]`, supplied by `glyph_field::FieldLayouts`)
+//! - `0`: `instances` (`DerivedSlot[]`, supplied by `glyph_gpu::FieldLayouts`)
 //! - `1`: `item_table` (`ItemParamsGpu[]`, 80 B/item)
 //! - `2`: `group_overrides` (`u32[]`, index 0 unused)
 //!
@@ -11,12 +11,12 @@
 //! `f32` advance is packed inline in `glyphmap.z` (`@group(1) @binding(0)`),
 //! eliminating one GPU buffer + binding and making `@group(1)` 0-SSBO for GLES 3.1.
 
-use glyph_field::{FieldLayouts, FieldPipelines, FieldShape, FieldTargets};
+use glyph_gpu::{FieldLayouts, FieldPipelines, FieldShape, FieldTargets};
 
 use crate::slot::DERIVED_SLOT_VERTEX_LAYOUT;
 
 /// `@group(2) @binding(0)`: per-chunk `DerivedSlot[]` storage buffer.
-pub const BINDING_INSTANCES: u32 = glyph_field::BINDING_SLOTS;
+pub const BINDING_INSTANCES: u32 = glyph_gpu::BINDING_SLOTS;
 /// `@group(2) @binding(1)`: per-field `ItemParamsGpu[]` (80 B/item) storage buffer.
 pub const BINDING_ITEM_TABLE: u32 = 1;
 /// `@group(2) @binding(2)`: per-field `u32[]` group-override storage buffer.

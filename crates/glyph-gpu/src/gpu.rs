@@ -1195,7 +1195,7 @@ mod error_tracker_tests {
     }
 }
 
-// ── Bounded device waits (2026-11-01, glyph_field::wait_for) ──────────────
+// ── Bounded device waits (2026-11-01, crate::wait_for) ───────────────────
 #[cfg(test)]
 mod wait_tests {
     use std::time::Duration;
@@ -1271,7 +1271,7 @@ fn main() {
         let busy = ctx.queue.submit([encoder.finish()]);
 
         let short = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            glyph_field::wait_for(
+            crate::wait_for(
                 device,
                 Some(busy.clone()),
                 Duration::from_millis(1),
@@ -1279,7 +1279,7 @@ fn main() {
             );
         }));
         // Settle the device before judging, so it drops idle either way.
-        glyph_field::wait_for(
+        crate::wait_for(
             device,
             Some(busy),
             glyph_config::settings().gpu.wait_limit(),

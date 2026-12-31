@@ -1,10 +1,10 @@
-//! Foundation text, fold, trie, runtime snapshot, sparse emoji, shared GPU atlas,
+//! Foundation text, fold, trie, runtime snapshot, sparse emoji, PNG I/O,
 //! and float-texture modules.
 //!
-//! Host-side text metrics, the serial layout fold, codepoint trie, lock-free
-//! [`TrieSnapshot`], lazy [`SparseEmojiSource`], and float-texture table converters.
-//! The wgpu upload types ([`SharedGlyphAtlas`], [`SparseEmojiTexture`]) are gated
-//! behind the `wgpu` feature so `--no-default-features` stays wgpu-free.
+//! Pure CPU crate (zero `wgpu` dependency): host-side text metrics, the serial
+//! layout fold, codepoint trie, lock-free [`TrieSnapshot`], lazy
+//! [`SparseEmojiSource`], PNG RGBA8 helpers, and float-texture table converters.
+//! The GPU atlas owners (`SharedGlyphAtlas`, `SparseEmojiTexture`) live in `glyph-gpu`.
 
 use std::path::{Path, PathBuf};
 
@@ -13,17 +13,11 @@ pub mod float_tables;
 pub mod fold;
 pub mod glyph_trie;
 pub mod png_io;
-#[cfg(feature = "wgpu")]
-pub mod shared_atlas;
 pub mod sparse_emoji;
 pub mod text;
 pub mod trie_snapshot;
 
 pub use atlas::default_trie;
-#[cfg(feature = "wgpu")]
-pub use shared_atlas::SharedGlyphAtlas;
-#[cfg(feature = "wgpu")]
-pub use sparse_emoji::SparseEmojiTexture;
 pub use sparse_emoji::{
     EmojiAtlasParams, EmojiMipLevel, PendingEmojiCell, SparseEmojiGrid, SparseEmojiSource,
     SPARSE_EMOJI_COLS, SPARSE_EMOJI_INIT_ROWS, SPARSE_EMOJI_MAX_ROWS,

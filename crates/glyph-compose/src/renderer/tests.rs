@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use glam::{Mat4, Vec3};
 use glyph_field::GlyphField;
 use glyph_field_derived::DerivedPipelines;
-use glyph_text::SharedGlyphAtlas;
+use glyph_gpu::SharedGlyphAtlas;
 use glyph_ui::ThemeTokens;
 
 use super::atlas::{ATLAS_REBUILDS_FORCED, ATLAS_REFILLED_AT_ONCE_SYNCS};

@@ -10,7 +10,8 @@ use glyph_engine::text_scene::StagedText;
 use glyph_engine::RepoWalkLimits;
 use glyph_gpu::budget::SlotHome;
 use glyph_layout::repo::Strategy;
-use glyph_text::{SharedGlyphAtlas, TrieSnapshot};
+use glyph_gpu::SharedGlyphAtlas;
+use glyph_text::TrieSnapshot;
 use glyph_wm::SurfaceId;
 
 use super::preflight::{default_stage_repo_params, format_stage_walk_error};

@@ -7,10 +7,7 @@ license.workspace = true
 description = "Renderer, layout, library, GPU, and wall settings schema, defaults.toml, and runtime override hook."
 
 [features]
-default = ["wgpu"]
-# Convert `[r, g, b, a]` colour settings to `wgpu::Color` (`wgpu_color`).
-# Off, the crate has no wgpu in its dependency tree.
-wgpu = ["dep:wgpu"]
+default = []
 # Optional: `EnvironmentMode` as a clap `ValueEnum`.
 clap = ["dep:clap"]
 
@@ -18,7 +15,6 @@ clap = ["dep:clap"]
 glyph-text = { path = "../glyph-text", default-features = false }
 serde = { version = "1", features = ["derive"] }
 toml = "1.1"
-wgpu = { workspace = true, optional = true }
 clap = { version = "4", features = ["derive"], optional = true }
 
 [lints]

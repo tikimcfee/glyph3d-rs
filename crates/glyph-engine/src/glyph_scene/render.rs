@@ -14,7 +14,7 @@ use crate::glyph_scene::renderer::{MeshGpu, DEPTH_FORMAT};
 use crate::glyph_scene::target::{ViewTarget, POOL_FORMAT};
 use crate::glyph_scene::GlyphRenderer;
 use crate::scene::{SceneLike, SceneRenderer};
-use glyph_field::FieldFrameResources;
+use glyph_gpu::FieldFrameResources;
 use glyph_gpu::gpu::GpuContext;
 use glyph_scene_data::{FrameData, GroupRow, MeshInstance, UnitMesh};
 
@@ -305,7 +305,7 @@ impl GlyphRenderer {
                 view: draw_color_view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(glyph_config::wgpu_color(frame.clear_color)),
+                    load: wgpu::LoadOp::Clear(glyph_gpu::wgpu_color(frame.clear_color)),
                     store: wgpu::StoreOp::Store,
                 },
                 depth_slice: None,
@@ -410,8 +410,8 @@ impl GlyphRenderer {
                         .as_ref()
                         .map(|p| p.borrow().begin_query("glyph stream", &mut pass));
                     pass.set_pipeline(&scene.normal_pipeline);
-                    pass.set_bind_group(glyph_field::GROUP_FRAME, &scene.frame_bg, &[]);
-                    pass.set_bind_group(glyph_field::GROUP_ATLAS, &atlas_bg, &[]);
+                    pass.set_bind_group(glyph_gpu::GROUP_FRAME, &scene.frame_bg, &[]);
+                    pass.set_bind_group(glyph_gpu::GROUP_ATLAS, &atlas_bg, &[]);
                     scene
                         .field
                         .record_draws(&mut pass, frame.glyph_ranges.pairs());
@@ -468,8 +468,8 @@ impl GlyphRenderer {
                     ..Default::default()
                 });
                 pass.set_pipeline(&fx.mask_pipeline);
-                pass.set_bind_group(glyph_field::GROUP_FRAME, &scene.frame_bg, &[]);
-                pass.set_bind_group(glyph_field::GROUP_ATLAS, &atlas_bg, &[]);
+                pass.set_bind_group(glyph_gpu::GROUP_FRAME, &scene.frame_bg, &[]);
+                pass.set_bind_group(glyph_gpu::GROUP_ATLAS, &atlas_bg, &[]);
                 scene.field.record_draws(&mut pass, sel.ranges.pairs());
             }
             if let (Some(p), Some(q)) = (&ctx.profiler, mask_query) {

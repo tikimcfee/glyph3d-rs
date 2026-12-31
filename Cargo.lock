@@ -1976,7 +1976,6 @@ dependencies = [
  "glyph-text",
  "serde",
  "toml",
- "wgpu",
 ]
 
 [[package]]
@@ -2034,7 +2033,6 @@ dependencies = [
  "clap",
  "encase",
  "rayon",
- "wgpu",
 ]
 
 [[package]]
@@ -2044,6 +2042,7 @@ dependencies = [
  "bytemuck",
  "encase",
  "glyph-field",
+ "glyph-gpu",
  "half",
  "log",
  "naga",
@@ -2069,9 +2068,12 @@ dependencies = [
  "bytemuck",
  "glyph-config",
  "glyph-field",
+ "glyph-font",
+ "glyph-text",
  "libc",
  "log",
  "pollster",
+ "rayon",
  "wgpu",
  "wgpu-profiler",
 ]
@@ -2240,7 +2242,6 @@ dependencies = [
  "memmap2",
  "png",
  "rayon",
- "wgpu",
 ]
 
 [[package]]

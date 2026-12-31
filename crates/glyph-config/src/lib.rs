@@ -538,7 +538,7 @@ pub struct LibrarySettings {
 pub struct GpuSettings {
     /// The longest any blocking wait on the device may take (a readback,
     /// the host-block upload's batches, a profiled frame), in seconds,
-    /// before it panics naming the wait (`glyph_field::wait_for`).
+    /// before it panics naming the wait (`glyph_gpu::wait_for`).
     /// 1..=86400.
     pub wait_timeout_secs: u32,
     /// Desired maximum swapchain frame latency passed to
@@ -549,7 +549,7 @@ pub struct GpuSettings {
 
 impl GpuSettings {
     /// `wait_timeout_secs` as the limit every wait passes to
-    /// `glyph_field::wait_for` and `glyph_field::map_read`.
+    /// `glyph_gpu::wait_for` and `glyph_gpu::map_read`.
     pub fn wait_limit(&self) -> std::time::Duration {
         std::time::Duration::from_secs(u64::from(self.wait_timeout_secs))
     }
@@ -675,12 +675,6 @@ fn merge(base: &mut toml::Table, over: toml::Table) {
             }
         }
     }
-}
-
-#[cfg(feature = "wgpu")]
-/// An `[r, g, b, a]` setting as a `wgpu::Color`.
-pub fn wgpu_color([r, g, b, a]: [f64; 4]) -> wgpu::Color {
-    wgpu::Color { r, g, b, a }
 }
 
 static SETTINGS: OnceLock<Settings> = OnceLock::new();

@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use glyph_field::{FieldTargets, Footprint, PipeMode as FieldPipeMode};
+use glyph_field::Footprint;
+use glyph_gpu::{FieldTargets, PipeMode as FieldPipeMode};
 use glyph_port::StageShaderKind;
 
 use crate::batch::DRAW_UNIFORM_SIZE;

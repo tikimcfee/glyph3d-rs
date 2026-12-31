@@ -16,18 +16,18 @@ use glyph_compose::batch::{hud_view_proj_y_up, FieldCameraUniform};
 use glyph_compose::{
     emit_shaped_line_slots, emit_shaped_line_slots_colored, pack_srgb_rgba8, ShapedLineItemSpec,
 };
-use glyph_field::{
-    FieldFrameResources, FieldParams, FieldTargets, Footprint, GlyphFieldGpu, GroupRow,
-    ItemParamsGpu, PipeMode, FIELD_FLAG_TARGET_SRGB, GROUP_ATLAS, GROUP_FRAME,
-};
+use glyph_field::{FieldParams, Footprint, GroupRow, ItemParamsGpu, FIELD_FLAG_TARGET_SRGB};
 use glyph_field_derived::{DerivedField, DerivedFieldGpu, DerivedPipelines, DerivedSlot};
 use glyph_font::{
     FontAtlas, FontSource, FontSpec, Variation, DEFAULT_FONT_FAMILY, MONASPACE_NEON_FAMILY,
     NOTO_SANS_FAMILY,
 };
-use glyph_gpu::{gpu, readback_rgba8};
+use glyph_gpu::{
+    gpu, readback_rgba8, FieldFrameResources, FieldTargets, GlyphFieldGpu, PipeMode,
+    SharedGlyphAtlas, GROUP_ATLAS, GROUP_FRAME,
+};
 use glyph_shaper::{OpenTypeFeature, ShapingFamilyKey, ShapingOptions, TextShaper};
-use glyph_text::{SharedGlyphAtlas, SparseEmojiSource};
+use glyph_text::SparseEmojiSource;
 use wgpu::util::DeviceExt;
 
 const IMAGE_WIDTH: u32 = 1680;

@@ -12,13 +12,13 @@
 //! On GLES 3.1 adapters (`max_storage_buffers_per_shader_stage == 0`), neither
 //! `item_table`/`group_overrides` SSBOs nor `@group(2)` bind groups are created;
 //! `SlotStorage` uses `VERTEX | COPY_DST | COPY_SRC` and draws stream through
-//! [`glyph_field::GlyphFieldGpu::record_draws_gles`].
+//! [`glyph_gpu::GlyphFieldGpu::record_draws_gles`].
 
 use std::ops::Range;
 
-use glyph_field::{
-    FieldCore, FieldLayouts, FieldTargets, GlyphField, GlyphFieldGpu, ItemParamsGpu, PipeMode,
-    SlotStorage, SyncStats,
+use glyph_field::{GlyphField, ItemParamsGpu};
+use glyph_gpu::{
+    FieldCore, FieldLayouts, FieldTargets, GlyphFieldGpu, PipeMode, SlotStorage, SyncStats,
 };
 use wgpu::util::DeviceExt;
 
@@ -357,7 +357,8 @@ mod tests {
     use std::thread::Thread;
     use std::time::Duration;
 
-    use glyph_field::{Footprint, PipeMode};
+    use glyph_field::Footprint;
+    use glyph_gpu::PipeMode;
 
     use super::*;
     use crate::DerivedField;

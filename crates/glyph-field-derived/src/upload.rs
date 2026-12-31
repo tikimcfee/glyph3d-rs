@@ -3,7 +3,7 @@
 //! blocks), and the labels the device copy's buffers carry.
 
 #[cfg(feature = "wgpu")]
-use glyph_field::UploadLabels;
+use glyph_gpu::UploadLabels;
 use glyph_field::{GlyphInstance, ItemParamsGpu, SlotRecord, Transcode};
 
 use crate::derive::{GLYPH_ID_MAX, WRAP_MAX};

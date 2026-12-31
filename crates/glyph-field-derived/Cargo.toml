@@ -10,10 +10,11 @@ description = "The Derived glyph field: compact 20 B DerivedSlot per glyph, posi
 default = ["wgpu"]
 # `DerivedFieldGpu` and its pipeline bindings (2026-10-31). Off, the Derived
 # field's host side alone.
-wgpu = ["dep:wgpu", "glyph-field/wgpu"]
+wgpu = ["dep:wgpu", "dep:glyph-gpu", "glyph-gpu/wgpu"]
 
 [dependencies]
 glyph-field = { path = "../glyph-field", default-features = false }
+glyph-gpu = { path = "../glyph-gpu", default-features = false, optional = true }
 wgpu = { workspace = true, optional = true }
 bytemuck = { version = "1", features = ["derive"] }
 encase = "0.12"

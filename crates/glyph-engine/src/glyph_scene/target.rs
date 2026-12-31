@@ -8,8 +8,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use glyph_field::{FieldTargets, Footprint, PipeMode};
+use glyph_field::Footprint;
 use glyph_field_derived::DerivedPipelines;
+use glyph_gpu::{FieldTargets, PipeMode};
 
 use super::pipelines::ScenePipelineCache;
 

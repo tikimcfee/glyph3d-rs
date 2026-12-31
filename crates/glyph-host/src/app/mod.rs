@@ -170,7 +170,7 @@ pub struct StageApp {
     /// Shared unified glyph-field pipeline cache & `@group(1)` glyph + sparse colour-emoji atlas
     /// united across `StageCompositor` and every `Scene3DProvider`.
     shared_pipelines: Option<Arc<Mutex<glyph_field_derived::DerivedPipelines>>>,
-    shared_atlas: Option<Arc<Mutex<glyph_text::SharedGlyphAtlas>>>,
+    shared_atlas: Option<Arc<Mutex<glyph_gpu::SharedGlyphAtlas>>>,
     compositor: Option<StageCompositor>,
     // Declared before `screens` so any Wayland clipboard drops before its display window.
     clipboard: Option<HostClipboard>,

@@ -11,7 +11,7 @@ use glyph_field_derived::DerivedPipelines;
 use glyph_gpu::budget::SlotHome;
 use glyph_gpu::gpu::GpuContext;
 use glyph_port::{ContentKind, SurfaceMeta};
-use glyph_text::SharedGlyphAtlas;
+use glyph_gpu::SharedGlyphAtlas;
 use glyph_wm::{ConfigureSerial, SizeConstraints, SurfaceId};
 
 use super::input::SceneInputState;

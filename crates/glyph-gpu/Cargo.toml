@@ -9,15 +9,19 @@ description = "Shared wgpu device initialization, hardware profiles, GPU/host me
 [features]
 default = ["wgpu"]
 # wgpu device context, hardware profile, profiling, depth texture helper,
-# test device, and Vulkan device-memory query. Off, the crate exposes only
-# host-side budget checks and offscreen dimensions (no wgpu in its tree).
+# test device, Vulkan device-memory query, and shared field/atlas GPU owners.
+# Off, the crate exposes only host-side budget checks and offscreen dimensions
+# (no wgpu in its tree).
 wgpu = [
     "dep:wgpu",
     "dep:wgpu-profiler",
     "dep:pollster",
     "dep:log",
+    "dep:bytemuck",
+    "dep:rayon",
     "dep:glyph-field",
-    "glyph-field/wgpu",
+    "dep:glyph-font",
+    "dep:glyph-text",
     "dep:ash",
     "dep:libc",
 ]
@@ -29,7 +33,11 @@ wgpu = { workspace = true, optional = true }
 wgpu-profiler = { version = "0.28", optional = true }
 pollster = { version = "0.4", optional = true }
 log = { version = "0.4", optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
+rayon = { version = "1.10", optional = true }
 glyph-field = { path = "../glyph-field", default-features = false, optional = true }
+glyph-font = { path = "../glyph-font", default-features = false, optional = true }
+glyph-text = { path = "../glyph-text", default-features = false, optional = true }
 
 # The device's memory budget (`budget.rs`, 2026-10-26): VK_EXT_memory_budget,
 # read through wgpu-hal's Vulkan adapter. The version wgpu-hal itself links.

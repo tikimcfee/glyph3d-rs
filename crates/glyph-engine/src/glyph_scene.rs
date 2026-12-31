@@ -123,7 +123,7 @@ pub(crate) enum SceneAtlasOwner {
     Host(Option<Box<crate::atlas::EngineAtlas>>),
     Shared {
         pipelines: std::sync::Arc<std::sync::Mutex<glyph_field_derived::DerivedPipelines>>,
-        atlas: std::sync::Arc<std::sync::Mutex<glyph_text::SharedGlyphAtlas>>,
+        atlas: std::sync::Arc<std::sync::Mutex<glyph_gpu::SharedGlyphAtlas>>,
     },
 }
 
@@ -394,7 +394,7 @@ impl GlyphScene {
     #[cfg(feature = "wgpu")]
     pub fn shared_atlas(
         &self,
-    ) -> Option<std::sync::Arc<std::sync::Mutex<glyph_text::SharedGlyphAtlas>>> {
+    ) -> Option<std::sync::Arc<std::sync::Mutex<glyph_gpu::SharedGlyphAtlas>>> {
         let guard = self.atlas_owner.lock().unwrap_or_else(|e| e.into_inner());
         match &*guard {
             SceneAtlasOwner::Shared { atlas, .. } => Some(std::sync::Arc::clone(atlas)),
@@ -543,7 +543,7 @@ impl SceneLike for GlyphScene {
         ctx: &GpuContext,
         color_format: wgpu::TextureFormat,
         pipelines: std::sync::Arc<std::sync::Mutex<glyph_field_derived::DerivedPipelines>>,
-        shared_atlas: std::sync::Arc<std::sync::Mutex<glyph_text::SharedGlyphAtlas>>,
+        shared_atlas: std::sync::Arc<std::sync::Mutex<glyph_gpu::SharedGlyphAtlas>>,
     ) -> Box<dyn crate::scene::SceneRenderer> {
         Box::new(GlyphRenderer::new_shared(
             ctx,

@@ -293,7 +293,7 @@ pub fn run_scene(
                     break;
                 }
                 waited = true;
-                glyph_field::wait_for(
+                glyph_gpu::wait_for(
                     device,
                     profiled_in_flight.front().cloned(),
                     glyph_config::settings().gpu.wait_limit(),

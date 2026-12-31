@@ -6,11 +6,11 @@
 
 use glam::{Mat4, Vec3};
 use glyph_field::{
-    FieldFrameResources, FieldLayouts, FieldParams, GlesDrawUniform, GlesFrameResources,
-    GlyphField, GroupRow, ItemParamsGpu, FIELD_FLAG_DEBUG_OVERDRAW,
+    FieldParams, GlesDrawUniform, GlyphField, GroupRow, ItemParamsGpu, FIELD_FLAG_DEBUG_OVERDRAW,
 };
 use glyph_field_derived::{DerivedField, DerivedFieldGpu};
 use glyph_gpu::gpu::GpuContext;
+use glyph_gpu::{FieldFrameResources, FieldLayouts, GlesFrameResources};
 
 use crate::batch::{hud_view_proj_y_up, FieldCameraUniform, DRAW_UNIFORM_SIZE};
 

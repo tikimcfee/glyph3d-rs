@@ -186,7 +186,7 @@ pub trait SceneLike {
         ctx: &GpuContext,
         color_format: wgpu::TextureFormat,
         pipelines: std::sync::Arc<std::sync::Mutex<glyph_field_derived::DerivedPipelines>>,
-        shared_atlas: std::sync::Arc<std::sync::Mutex<glyph_text::SharedGlyphAtlas>>,
+        shared_atlas: std::sync::Arc<std::sync::Mutex<glyph_gpu::SharedGlyphAtlas>>,
     ) -> Box<dyn SceneRenderer> {
         let _ = (pipelines, shared_atlas);
         self.make_renderer(ctx, color_format)
@@ -484,7 +484,7 @@ impl DemoRenderer {
                 view: color_view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(glyph_config::wgpu_color(
+                    load: wgpu::LoadOp::Clear(glyph_gpu::wgpu_color(
                         glyph_config::settings().quad_demo.clear_color,
                     )),
                     store: wgpu::StoreOp::Store,

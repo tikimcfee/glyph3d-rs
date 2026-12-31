@@ -7,13 +7,15 @@ use std::ops::Range;
 
 use glam::{Mat4, Vec3};
 use glyph_field::{
-    split_at_chunks, FieldFrameResources, FieldLayouts, FieldParams, GlesDrawUniform,
-    GlesFrameResources, GlyphField, GlyphFieldGpu, GroupRow, ItemParamsGpu, FIELD_FLAG_BAKE_SQRT,
-    GROUP_ATLAS, GROUP_FRAME,
+    split_at_chunks, FieldParams, GlesDrawUniform, GlyphField, GroupRow, ItemParamsGpu,
+    FIELD_FLAG_BAKE_SQRT,
 };
 use glyph_field_derived::{DerivedField, DerivedFieldGpu, DerivedSlot};
 use glyph_font::{GlyphCacheAtlas, GlyphCacheSync, PendingGlyphBake};
 use glyph_gpu::gpu::GpuContext;
+use glyph_gpu::{
+    FieldFrameResources, FieldLayouts, GlesFrameResources, GlyphFieldGpu, GROUP_ATLAS, GROUP_FRAME,
+};
 
 use crate::batch::{hud_view_proj_y_up, FieldCameraUniform};
 

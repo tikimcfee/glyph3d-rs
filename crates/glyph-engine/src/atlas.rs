@@ -5,10 +5,10 @@
 //! [`glyph_text::TrieSnapshot`] for both:
 //! - Standalone / `--no-default-features` / test callers (owns an [`EngineAtlas`],
 //!   which [`crate::glyph_scene::GlyphRenderer::new`] lazily promotes into a shared
-//!   `Arc<Mutex<glyph_text::SharedGlyphAtlas>>`), and
+//!   `Arc<Mutex<glyph_gpu::SharedGlyphAtlas>>`), and
 //! - Shared GPU hosts (`StageApp`, `Scene3DProvider`, and
 //!   `glyph3d-native`'s windowed `relayout` / `poll_live` loop), which keep ONE
-//!   `Arc<Mutex<glyph_text::SharedGlyphAtlas>>` and lay scenes directly into its
+//!   `Arc<Mutex<glyph_gpu::SharedGlyphAtlas>>` and lay scenes directly into its
 //!   `FontAtlas` via [`repo_family_id`].
 
 use std::path::Path;
@@ -134,15 +134,15 @@ impl EngineAtlas {
         TrieSnapshot::new(&mut self.font_atlas, self.family, Face::Regular, emoji_idx)
     }
 
-    /// Promote this host-only atlas into a GPU [`glyph_text::SharedGlyphAtlas`].
+    /// Promote this host-only atlas into a GPU [`glyph_gpu::SharedGlyphAtlas`].
     #[cfg(feature = "wgpu")]
     pub fn into_shared(
         self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        layouts: &glyph_field::FieldLayouts,
-    ) -> glyph_text::SharedGlyphAtlas {
-        glyph_text::SharedGlyphAtlas::new(
+        layouts: &glyph_gpu::FieldLayouts,
+    ) -> glyph_gpu::SharedGlyphAtlas {
+        glyph_gpu::SharedGlyphAtlas::new(
             device,
             queue,
             layouts,

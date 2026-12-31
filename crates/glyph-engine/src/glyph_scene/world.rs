@@ -25,7 +25,7 @@ use crate::atlas::EngineAtlas;
 
 /// Load a host-side Slug + lazy sparse-emoji glyph atlas for standalone live world rendering.
 ///
-/// Hosts that already own a shared `Arc<Mutex<glyph_text::SharedGlyphAtlas>>` (such as Stage's
+/// Hosts that already own a shared `Arc<Mutex<glyph_gpu::SharedGlyphAtlas>>` (such as Stage's
 /// `StageCompositor`) should prefer [`build_world_blocks_scene_shared`] and
 /// [`build_repo_world_scene_shared`] to avoid allocating a second atlas.
 #[must_use]
@@ -178,12 +178,12 @@ pub fn build_world_blocks_scene(
 }
 
 /// Build a live 3D [`GlyphScene`] from procedural text blocks directly into a shared
-/// `Arc<Mutex<glyph_text::SharedGlyphAtlas>>` + `Arc<Mutex<glyph_field_derived::DerivedPipelines>>`
+/// `Arc<Mutex<glyph_gpu::SharedGlyphAtlas>>` + `Arc<Mutex<glyph_field_derived::DerivedPipelines>>`
 /// (zero-duplicate-atlas path).
 #[cfg(feature = "wgpu")]
 pub fn build_world_blocks_scene_shared(
     pipelines: Arc<Mutex<glyph_field_derived::DerivedPipelines>>,
-    shared_atlas: Arc<Mutex<glyph_text::SharedGlyphAtlas>>,
+    shared_atlas: Arc<Mutex<glyph_gpu::SharedGlyphAtlas>>,
     blocks: &[WorldBlockSpec],
     field_mode: GlyphFieldMode,
 ) -> GlyphScene {
@@ -277,13 +277,13 @@ pub fn build_repo_world_scene(
 }
 
 /// Build a live 3D repository [`GlyphScene`] from an already-walked [`PrefetchedRepo`]
-/// directly into a shared `Arc<Mutex<glyph_text::SharedGlyphAtlas>>` +
+/// directly into a shared `Arc<Mutex<glyph_gpu::SharedGlyphAtlas>>` +
 /// `Arc<Mutex<glyph_field_derived::DerivedPipelines>>`
 /// (Stage's `Scene3DProvider` zero-duplicate-atlas path).
 #[cfg(feature = "wgpu")]
 pub fn build_repo_world_scene_from_prefetched_shared(
     pipelines: Arc<Mutex<glyph_field_derived::DerivedPipelines>>,
-    shared_atlas: Arc<Mutex<glyph_text::SharedGlyphAtlas>>,
+    shared_atlas: Arc<Mutex<glyph_gpu::SharedGlyphAtlas>>,
     dir: &Path,
     prefetched: PrefetchedRepo,
     params: &RepoParams,
@@ -324,12 +324,12 @@ pub fn build_repo_world_scene_from_prefetched_shared(
 }
 
 /// Build a live 3D repository [`GlyphScene`] directly into a shared
-/// `Arc<Mutex<glyph_text::SharedGlyphAtlas>>` + `Arc<Mutex<glyph_field_derived::DerivedPipelines>>`
+/// `Arc<Mutex<glyph_gpu::SharedGlyphAtlas>>` + `Arc<Mutex<glyph_field_derived::DerivedPipelines>>`
 /// (Stage's `Scene3DProvider` zero-duplicate-atlas path).
 #[cfg(feature = "wgpu")]
 pub fn build_repo_world_scene_shared(
     pipelines: Arc<Mutex<glyph_field_derived::DerivedPipelines>>,
-    shared_atlas: Arc<Mutex<glyph_text::SharedGlyphAtlas>>,
+    shared_atlas: Arc<Mutex<glyph_gpu::SharedGlyphAtlas>>,
     dir: &Path,
     layout_mode: RepoLayoutMode,
     field_mode: GlyphFieldMode,

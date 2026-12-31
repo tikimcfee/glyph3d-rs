@@ -278,15 +278,14 @@ mod shaped_gpu_tests {
     use std::time::Duration;
 
     use glam::{Mat4, Vec3};
-    use glyph_field::{
-        FieldFrameResources, FieldParams, FieldTargets, Footprint, GlyphFieldGpu, GroupRow,
-        PipeMode, GROUP_ATLAS, GROUP_FRAME,
-    };
+    use glyph_field::{FieldParams, Footprint, GroupRow};
     use glyph_field_derived::{DerivedField, DerivedFieldGpu, DerivedPipelines};
     use glyph_font::{FontChainBuilder, NOTO_SANS_FAMILY};
-    use glyph_gpu::readback_rgba8;
+    use glyph_gpu::{
+        readback_rgba8, FieldFrameResources, FieldTargets, GlyphFieldGpu, PipeMode,
+        SharedGlyphAtlas, GROUP_ATLAS, GROUP_FRAME,
+    };
     use glyph_shaper::{ShapedGlyphKind, ShapingFamilyKey, ShapingOptions, TextShaper};
-    use glyph_text::SharedGlyphAtlas;
     use wgpu::util::DeviceExt;
 
     use crate::batch::{hud_view_proj_y_up, FieldCameraUniform};

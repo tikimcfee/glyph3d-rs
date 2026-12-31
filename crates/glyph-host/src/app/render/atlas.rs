@@ -233,7 +233,7 @@ impl StageApp {
     /// its glyph atlas when that has run out of room ([`Self::text_render_sync_due`]).
     ///
     /// When the shared `FontAtlas` is replaced (a `font_weight` change, or a rebuild) via
-    /// [`glyph_text::SharedGlyphAtlas::replace_font_atlas`] (which preserves the `"cousine"`
+    /// [`glyph_gpu::SharedGlyphAtlas::replace_font_atlas`] (which preserves the `"cousine"`
     /// sibling family for 3D scenes), reloads open `Scene3DProvider` (`+Repo`) windows against
     /// the fresh shared atlas so no 3D scene retains stale slot indices.
     pub(in crate::app) fn sync_text_render_config(&mut self) -> bool {

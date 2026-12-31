@@ -62,7 +62,7 @@ impl GlyphScene {
     #[cfg(feature = "wgpu")]
     pub fn new_shared(
         pipelines: Arc<Mutex<glyph_field_derived::DerivedPipelines>>,
-        shared_atlas: Arc<Mutex<glyph_text::SharedGlyphAtlas>>,
+        shared_atlas: Arc<Mutex<glyph_gpu::SharedGlyphAtlas>>,
         trie: Arc<TrieSnapshot>,
         staged: StagedText,
         camera_mode: CameraMode,
@@ -825,7 +825,7 @@ mod tests {
         );
         ctx.queue.submit(Some(enc.finish()));
         let slice = readback.slice(..);
-        glyph_field::map_read(
+        glyph_gpu::map_read(
             &ctx.device,
             &slice,
             glyph_config::settings().gpu.wait_limit(),
@@ -971,7 +971,7 @@ mod tests {
         );
         ctx.queue.submit(Some(enc.finish()));
         let slice = readback.slice(..);
-        glyph_field::map_read(
+        glyph_gpu::map_read(
             &ctx.device,
             &slice,
             glyph_config::settings().gpu.wait_limit(),

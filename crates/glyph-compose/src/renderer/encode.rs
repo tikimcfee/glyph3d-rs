@@ -3,9 +3,8 @@
 
 use std::ops::Range;
 
-use glyph_field::{
-    split_at_chunks, FieldTargets, GlyphField, GlyphFieldGpu, GROUP_ATLAS, GROUP_FRAME,
-};
+use glyph_field::{split_at_chunks, GlyphField};
+use glyph_gpu::{FieldTargets, GlyphFieldGpu, GROUP_ATLAS, GROUP_FRAME};
 use glyph_wm::WindowId;
 
 use super::pipelines::{PipeKey, PipeKind, PipeMode, OVERLAY_KEY};

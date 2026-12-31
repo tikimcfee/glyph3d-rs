@@ -6,9 +6,64 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use crate::{
-    FieldLayouts, FieldTargets, Footprint, PipeMode, SlotRecord, SlotStorage, GROUP_CHUNK,
-};
+use glyph_field::{analytic_source, Footprint, GlyphField, SlotRecord};
+
+use crate::{FieldLayouts, FieldTargets, PipeMode, SlotStorage, SyncStats, GROUP_CHUNK};
+
+/// A field's draw on a wgpu device: the device copy of its slots and tables,
+/// its `@group(2)` chunk bind groups, and draw recording.
+///
+/// The caller binds `@group(0)` (frame/scene) and `@group(1)` (shared atlas)
+/// once per pass, then invokes [`Self::record_draws`] (desktop) or
+/// [`Self::record_draws_gles`] (GLES 3.1 downlevel).
+pub trait GlyphFieldGpu {
+    /// Bring the device copy up to `field`'s host state: upload only dirty
+    /// slot sub-ranges, grow/reallocate chunk or item buffers as needed, and
+    /// upload dirty group overrides.
+    fn sync(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        field: &dyn GlyphField,
+    ) -> SyncStats;
+
+    /// The standalone normal glyph pipeline, if this GPU object owns pipelines
+    /// (returns `None` for lightweight Stage fields sharing a central pipeline cache).
+    fn glyph_pipeline(&self) -> Option<&wgpu::RenderPipeline>;
+
+    /// Build a pipeline over this field's shader and layout for `pipe_mode` and
+    /// target formats (`PipeMode::Mask` for selection masks / `R8Unorm` bake).
+    fn create_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+        depth_format: Option<wgpu::TextureFormat>,
+        sample_count: u32,
+        pipe_mode: PipeMode,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Option<wgpu::RenderPipeline>;
+
+    /// Record desktop draws for `(chunk, chunk-local slot range)` pairs.
+    /// Caller has already set pipeline, `@group(0)`, and `@group(1)`.
+    /// Sets index buffer and binds `@group(2)` only when `chunk` changes.
+    fn record_draws(&self, pass: &mut wgpu::RenderPass<'_>, draws: &[(u32, Range<u32>)]);
+
+    /// Record GLES 3.1 downlevel draws (`VertexStepMode::Instance`, slot 0).
+    /// Caller has already set the GLES pipeline, `@group(0)` (with dynamic offset),
+    /// and `@group(1)`.
+    fn record_draws_gles(&self, pass: &mut wgpu::RenderPass<'_>, draws: &[(u32, Range<u32>)]);
+
+    /// Read back `out.len()` raw 32-bit words of the device copy starting at
+    /// `slot`'s first byte, waiting at most `wait_limit`.
+    fn read_slot_words(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot: u32,
+        out: &mut [u32],
+        wait_limit: std::time::Duration,
+    );
+}
 
 /// A mode's shader and layout contribution to [`FieldPipelines`].
 pub struct FieldShape<'a> {
@@ -157,7 +212,7 @@ impl FieldPipelines {
             }
             Footprint::Analytic => {
                 if self.analytic_shader.is_none() {
-                    let src = crate::analytic_source(self.shader_source);
+                    let src = analytic_source(self.shader_source);
                     self.analytic_shader =
                         Some(device.create_shader_module(wgpu::ShaderModuleDescriptor {
                             label: Some(&format!("{p}analytic {}", self.shader_label)),

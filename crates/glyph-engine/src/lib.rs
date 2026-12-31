@@ -161,7 +161,7 @@ pub struct SceneLoad {
     #[cfg(feature = "wgpu")]
     pub shared_pipelines: Option<Arc<Mutex<glyph_field_derived::DerivedPipelines>>>,
     #[cfg(feature = "wgpu")]
-    pub shared_atlas: Option<Arc<Mutex<glyph_text::SharedGlyphAtlas>>>,
+    pub shared_atlas: Option<Arc<Mutex<glyph_gpu::SharedGlyphAtlas>>>,
 }
 
 impl SceneLoad {
@@ -226,7 +226,7 @@ impl SceneLoad {
     pub fn with_shared(
         mut self,
         pipelines: Arc<Mutex<glyph_field_derived::DerivedPipelines>>,
-        atlas: Arc<Mutex<glyph_text::SharedGlyphAtlas>>,
+        atlas: Arc<Mutex<glyph_gpu::SharedGlyphAtlas>>,
     ) -> Self {
         self.shared_pipelines = Some(pipelines);
         self.shared_atlas = Some(atlas);
@@ -325,7 +325,7 @@ pub fn build_scene_from_staged_probed(
 #[cfg(feature = "wgpu")]
 pub fn build_scene_from_staged_shared(
     pipelines: Arc<Mutex<glyph_field_derived::DerivedPipelines>>,
-    shared_atlas: Arc<Mutex<glyph_text::SharedGlyphAtlas>>,
+    shared_atlas: Arc<Mutex<glyph_gpu::SharedGlyphAtlas>>,
     trie: Arc<glyph_text::TrieSnapshot>,
     staged: text_scene::StagedText,
     camera_mode: CameraMode,
@@ -347,7 +347,7 @@ pub fn build_scene_from_staged_shared(
 #[cfg(feature = "wgpu")]
 pub fn build_scene_from_staged_shared_probed(
     pipelines: Arc<Mutex<glyph_field_derived::DerivedPipelines>>,
-    shared_atlas: Arc<Mutex<glyph_text::SharedGlyphAtlas>>,
+    shared_atlas: Arc<Mutex<glyph_gpu::SharedGlyphAtlas>>,
     trie: Arc<glyph_text::TrieSnapshot>,
     staged: text_scene::StagedText,
     camera_mode: CameraMode,
