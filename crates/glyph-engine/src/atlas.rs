@@ -142,12 +142,6 @@ impl EngineAtlas {
         queue: &wgpu::Queue,
         layouts: &glyph_gpu::FieldLayouts,
     ) -> glyph_gpu::SharedGlyphAtlas {
-        glyph_gpu::SharedGlyphAtlas::new(
-            device,
-            queue,
-            layouts,
-            self.font_atlas,
-            self.emoji_source,
-        )
+        glyph_gpu::SharedGlyphAtlas::new(device, queue, layouts, self.font_atlas, self.emoji_source)
     }
 }

@@ -575,10 +575,10 @@ mod tests {
     use std::pin::pin;
     use std::task::{Context, Poll, Waker};
 
+    use crate::FieldLayouts;
     use glyph_field::{
         pack_glyphmap_texel, GLYPH_MODE_BITMAP, GLYPH_MODE_OUTLINE, GLYPH_MODE_SPRITE,
     };
-    use crate::FieldLayouts;
     use glyph_font::{
         banded_advance_em, banded_curve_count, banded_mode, BandedSlugBuffer, EmojiSource, Face,
         FontChainBuilder,

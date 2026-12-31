@@ -90,7 +90,7 @@ impl RgbaImage {
 
     /// Iterate over every RGBA pixel in row-major order.
     pub fn pixels(&self) -> impl Iterator<Item = [u8; 4]> + '_ {
-        self.data.chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]])
+        self.data.as_chunks::<4>().0.iter().copied()
     }
 
     /// Iterate over `(x, y, [r, g, b, a])` in row-major order.
@@ -233,14 +233,14 @@ fn decode_png_reader<R: std::io::BufRead + std::io::Seek>(reader: R) -> Result<R
         png::ColorType::Rgba => raw.to_vec(),
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity(pixel_count * 4);
-            for chunk in raw.chunks_exact(3) {
+            for chunk in raw.as_chunks::<3>().0 {
                 out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
             }
             out
         }
         png::ColorType::GrayscaleAlpha => {
             let mut out = Vec::with_capacity(pixel_count * 4);
-            for chunk in raw.chunks_exact(2) {
+            for chunk in raw.as_chunks::<2>().0 {
                 out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
             }
             out
@@ -254,8 +254,12 @@ fn decode_png_reader<R: std::io::BufRead + std::io::Seek>(reader: R) -> Result<R
         }
         other => return Err(format!("unsupported expanded PNG color type {other:?}")),
     };
-    RgbaImage::from_raw(info.width, info.height, rgba)
-        .ok_or_else(|| format!("decoded PNG size mismatch for {}x{}", info.width, info.height))
+    RgbaImage::from_raw(info.width, info.height, rgba).ok_or_else(|| {
+        format!(
+            "decoded PNG size mismatch for {}x{}",
+            info.width, info.height
+        )
+    })
 }
 
 /// Decode an in-memory PNG (RGBA, RGB, Grayscale, GrayscaleAlpha, Indexed/tRNS, 8/16-bit) to RGBA8.

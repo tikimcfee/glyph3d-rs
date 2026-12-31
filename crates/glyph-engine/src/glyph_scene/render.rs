@@ -14,8 +14,8 @@ use crate::glyph_scene::renderer::{MeshGpu, DEPTH_FORMAT};
 use crate::glyph_scene::target::{ViewTarget, POOL_FORMAT};
 use crate::glyph_scene::GlyphRenderer;
 use crate::scene::{SceneLike, SceneRenderer};
-use glyph_gpu::FieldFrameResources;
 use glyph_gpu::gpu::GpuContext;
+use glyph_gpu::FieldFrameResources;
 use glyph_scene_data::{FrameData, GroupRow, MeshInstance, UnitMesh};
 
 impl SceneRenderer for GlyphRenderer {

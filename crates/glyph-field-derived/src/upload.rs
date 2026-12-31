@@ -2,9 +2,9 @@
 //! `DerivedSlot` (`glyph_field::transcode_host_slots` runs it into host
 //! blocks), and the labels the device copy's buffers carry.
 
+use glyph_field::{GlyphInstance, ItemParamsGpu, SlotRecord, Transcode};
 #[cfg(feature = "wgpu")]
 use glyph_gpu::UploadLabels;
-use glyph_field::{GlyphInstance, ItemParamsGpu, SlotRecord, Transcode};
 
 use crate::derive::{GLYPH_ID_MAX, WRAP_MAX};
 use crate::slot::{DerivedSlot, COLOR_OFFSET};

@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use glam::Mat4;
-use glyph_gpu::{FieldTargets, PipeMode as FieldPipeMode, SyncStats};
 use glyph_font::GlyphCacheSync;
 use glyph_gpu::gpu::GpuContext;
+use glyph_gpu::{FieldTargets, PipeMode as FieldPipeMode, SyncStats};
 use glyph_wm::WindowId;
 
 use crate::batch::FLAG_DEBUG_OVERDRAW;

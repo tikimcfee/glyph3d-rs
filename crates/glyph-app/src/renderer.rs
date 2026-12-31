@@ -261,8 +261,9 @@ pub fn render_capture_to_png(
     }
 
     // Guard against blank renders.
-    let first = &rgba[..4];
-    let inked = rgba.chunks_exact(4).filter(|p| *p != first).count();
+    let pixels = rgba.as_chunks::<4>().0;
+    let first = pixels[0];
+    let inked = pixels.iter().filter(|p| **p != first).count();
     if inked == 0 {
         bail!("captured image is completely blank ({w}x{h})");
     }
