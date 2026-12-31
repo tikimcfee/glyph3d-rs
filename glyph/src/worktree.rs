@@ -269,7 +269,51 @@ pub(crate) fn rewrite_target_paths(
         }
         let build = p.join("build");
         if build.is_dir() {
+            // Layout v1: `<profile>/build/<pkg>-<hash>/output`
             collect_files_recursive(&build, Some("output"), &mut candidates);
+            // Layout v2 (Cargo 1.100+): `<profile>/build/<pkg>/<hash>/{fingerprint/*,run/{root-output,stdout},out/*.d}`
+            if let Ok(pkgs) = fs::read_dir(&build) {
+                for pkg in pkgs.flatten() {
+                    if !pkg.file_type().is_ok_and(|t| t.is_dir()) {
+                        continue;
+                    }
+                    let Ok(hashes) = fs::read_dir(pkg.path()) else {
+                        continue;
+                    };
+                    for hash in hashes.flatten() {
+                        if !hash.file_type().is_ok_and(|t| t.is_dir()) {
+                            continue;
+                        }
+                        let unit = hash.path();
+                        let v2_fp = unit.join("fingerprint");
+                        if v2_fp.is_dir() {
+                            collect_files_recursive(&v2_fp, None, &mut candidates);
+                        }
+                        let v2_run = unit.join("run");
+                        if v2_run.is_dir() {
+                            for name in ["root-output", "stdout", "output"] {
+                                let f = v2_run.join(name);
+                                if f.is_file() {
+                                    candidates.push(f);
+                                }
+                            }
+                        }
+                        let v2_out = unit.join("out");
+                        if v2_out.is_dir() {
+                            if let Ok(out_entries) = fs::read_dir(&v2_out) {
+                                for oe in out_entries.flatten() {
+                                    let op = oe.path();
+                                    if oe.file_type().is_ok_and(|t| t.is_file())
+                                        && op.extension().and_then(|e| e.to_str()) == Some("d")
+                                    {
+                                        candidates.push(op);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         let deps = p.join("deps");
         if deps.is_dir() {

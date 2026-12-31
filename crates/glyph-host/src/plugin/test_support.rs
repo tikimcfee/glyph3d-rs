@@ -386,15 +386,29 @@ pub(super) fn assert_baseline_kept(host: &UiPluginHost, err: &str, needle: &str)
     assert_eq!(st.last_error.as_deref(), Some(err));
 }
 
+/// Resolve `<target>/<profile>` from a Cargo test executable path across both Cargo
+/// Build Dir Layout v1 (`<target>/<profile>/deps/<bin>`) and Layout v2 (Cargo 1.100+,
+/// `<target>/<profile>/build/<pkg>/<hash>/out/<bin>`).
+fn cargo_profile_dir(exe: &Path) -> Option<PathBuf> {
+    let parent = exe.parent()?;
+    if parent.file_name().and_then(|s| s.to_str()) == Some("deps") {
+        return parent.parent().map(Path::to_path_buf);
+    }
+    if parent.file_name().and_then(|s| s.to_str()) == Some("out") {
+        let build_dir = parent.parent()?.parent()?.parent()?;
+        if build_dir.file_name().and_then(|s| s.to_str()) == Some("build") {
+            return build_dir.parent().map(Path::to_path_buf);
+        }
+    }
+    Some(parent.to_path_buf())
+}
+
 /// Locate `libglyph_ui_live.{so,dylib}` next to the test binary, building it fresh when
 /// missing or older than the plugin/UI/ABI sources so this e2e test never silently skips
 /// or validates a stale artifact.
 pub(super) fn ensure_fresh_glyph_ui_live() -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
-    let profile_dir = exe
-        .parent()
-        .and_then(Path::parent)
-        .expect("target/<profile> dir");
+    let profile_dir = cargo_profile_dir(&exe).expect("target/<profile> dir");
     let built = profile_dir.join(format!("libglyph_ui_live.{EXT}"));
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir

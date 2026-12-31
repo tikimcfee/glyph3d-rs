@@ -38,18 +38,19 @@ impl Unit {
     }
 
     /// The dep-info rustc wrote for this unit: every source file it read.
-    /// Beside the unit in `deps/` (`<crate>-<hash>.d`, the `lib` prefix and
+    /// Beside the unit in `deps/` (build-dir layout v1) or `build/<pkg>/<hash>/out/`
+    /// (build-dir layout v2, Cargo 1.100+): `<crate>-<hash>.d` (the `lib` prefix and
     /// extension dropped), or cargo's own beside an uplifted binary
     /// (`target/release/<name>.d`). On a fresh `cargo test --no-run`, cargo
-    /// hardlinks uplifted bins from `deps/<crate>-<hash>` without uplifting a
-    /// top-level `<name>.d`, so fall back to the matching inode in `deps/`.
+    /// hardlinks uplifted bins without uplifting a top-level `<name>.d`, so fall
+    /// back to the matching inode in `deps/` or `build/*/*/out/`.
     pub(crate) fn dep_info(&self) -> Option<PathBuf> {
         self.filenames.iter().chain(&self.executable).find_map(|f| {
             let dir = f.parent()?;
             let file = f.file_name()?.to_string_lossy();
-            let d = if dir.ends_with("deps") {
+            let d = if dir.ends_with("deps") || dir.ends_with("out") {
                 let stem = match file.rsplit_once('.') {
-                    Some((stem, "rlib" | "rmeta" | "so" | "a")) => {
+                    Some((stem, "rlib" | "rmeta" | "so" | "dylib" | "a")) => {
                         stem.strip_prefix("lib").unwrap_or(stem)
                     }
                     _ => &file,
@@ -67,29 +68,55 @@ impl Unit {
     }
 }
 
-/// Find the `deps/<crate>-<hash>.d` sibling of an uplifted binary `f` by
-/// matching its `(dev, ino)` against entries in `dir/deps/` (cargo hardlinks
-/// uplifted bins from `deps/` during `cargo test --no-run`).
+/// Find the `<crate>-<hash>.d` (or `<bin>.d`) sibling of an uplifted binary `f`
+/// by matching its `(dev, ino)` against entries in `dir/deps/` (layout v1) or
+/// `dir/build/*/*/out/` (layout v2, Cargo 1.100+).
 fn uplifted_bin_dep_info(bin: &Path, dir: &Path) -> Option<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let target_meta = std::fs::metadata(bin).ok()?;
-        let deps_dir = dir.join("deps");
-        let prefix = format!("{}-", bin.file_name()?.to_string_lossy().replace('-', "_"));
-        for entry in std::fs::read_dir(&deps_dir).ok()?.flatten() {
-            let name = entry.file_name();
-            let Some(name_s) = name.to_str() else {
-                continue;
-            };
-            if !name_s.starts_with(&prefix) || name_s.ends_with(".d") {
-                continue;
+        let bin_name = bin.file_name()?.to_string_lossy();
+        let underscored = bin_name.replace('-', "_");
+        let prefix = format!("{underscored}-");
+        let match_in_dir = |search_dir: &Path| -> Option<PathBuf> {
+            for entry in std::fs::read_dir(search_dir).ok()?.flatten() {
+                let name = entry.file_name();
+                let Some(name_s) = name.to_str() else {
+                    continue;
+                };
+                if name_s.ends_with(".d") {
+                    continue;
+                }
+                if !name_s.starts_with(&prefix) && name_s != bin_name && name_s != underscored {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata() {
+                    if meta.dev() == target_meta.dev() && meta.ino() == target_meta.ino() {
+                        let d = search_dir.join(format!("{name_s}.d"));
+                        if d.exists() {
+                            return Some(d);
+                        }
+                    }
+                }
             }
-            if let Ok(meta) = entry.metadata() {
-                if meta.dev() == target_meta.dev() && meta.ino() == target_meta.ino() {
-                    let d = deps_dir.join(format!("{name_s}.d"));
-                    if d.exists() {
-                        return Some(d);
+            None
+        };
+        if let Some(found) = match_in_dir(&dir.join("deps")) {
+            return Some(found);
+        }
+        // Build-dir layout v2: <profile>/build/<pkg>/<hash>/out/<bin>
+        if let Ok(pkgs) = std::fs::read_dir(dir.join("build")) {
+            for pkg in pkgs.flatten() {
+                let Ok(hashes) = std::fs::read_dir(pkg.path()) else {
+                    continue;
+                };
+                for hash in hashes.flatten() {
+                    let out_dir = hash.path().join("out");
+                    if out_dir.is_dir() {
+                        if let Some(found) = match_in_dir(&out_dir) {
+                            return Some(found);
+                        }
                     }
                 }
             }
@@ -181,6 +208,48 @@ mod tests {
             filenames: vec![uplifted],
         };
         assert_eq!(unit.dep_info(), Some(dep_d));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dep_info_supports_build_dir_v2_out_libs_and_uplifted_bins() {
+        let dir = std::env::temp_dir().join(format!("glyph-dep-info-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib_out = dir.join("build/glyph-host/0123456789abcdef/out");
+        let bin_out = dir.join("build/glyph-port/fedcba9876543210/out");
+        std::fs::create_dir_all(&lib_out).unwrap();
+        std::fs::create_dir_all(&bin_out).unwrap();
+
+        let rlib = lib_out.join("libglyph_host-0123456789abcdef.rlib");
+        let lib_d = lib_out.join("glyph_host-0123456789abcdef.d");
+        std::fs::write(&rlib, b"rlib").unwrap();
+        std::fs::write(&lib_d, b"lib: src/lib.rs\n").unwrap();
+        let lib_unit = Unit {
+            package_dir: dir.clone(),
+            kind: "lib".into(),
+            name: "glyph-host".into(),
+            harness: false,
+            executable: None,
+            filenames: vec![rlib],
+        };
+        assert_eq!(lib_unit.dep_info(), Some(lib_d));
+
+        let bin_inner = bin_out.join("g3d-stage");
+        let bin_d = bin_out.join("g3d-stage.d");
+        let uplifted = dir.join("g3d-stage");
+        std::fs::write(&bin_inner, b"elf").unwrap();
+        std::fs::write(&bin_d, b"bin: src/main.rs\n").unwrap();
+        std::fs::hard_link(&bin_inner, &uplifted).unwrap();
+        let bin_unit = Unit {
+            package_dir: dir.clone(),
+            kind: "bin".into(),
+            name: "g3d-stage".into(),
+            harness: false,
+            executable: Some(uplifted.clone()),
+            filenames: vec![uplifted],
+        };
+        assert_eq!(bin_unit.dep_info(), Some(bin_d));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
