@@ -181,8 +181,11 @@ documentation.
 
 - `WGPU_BACKEND`, `WGPU_*` (`wgpu::InstanceFlags::from_env_or_default()`) —
   standard `wgpu` backend/instance overrides honored by `glyph_gpu::init`. When
-  `WGPU_BACKEND` is unset, `init` tries `PRIMARY` (Vulkan/Metal/DX12) first and
+  `WGPU_BACKEND` is unset, `init` tries `PRIMARY` (Vulkan/Metal) first and
   falls back to `GL` (GLES 3.1 downlevel limits) only when `PRIMARY` yields no
   adapter and `compatible_surface` is `None` (intended for headless GLES 3.1
   targets such as Adreno 509 / FD509; windowed GL presentation requires an
-  instance created with a native display handle).
+  instance created with a native display handle). The GLES backend (both `GL`
+  fallback and `WGPU_BACKEND=gl`) is compiled in automatically on Linux
+  `aarch64` targets and is opt-in via `--features gles` on desktop (`x86_64`
+  Linux / macOS) targets.

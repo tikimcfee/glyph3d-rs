@@ -25,7 +25,8 @@ wgpu = [
     "dep:ash",
     "dep:libc",
 ]
-# Opt-in OpenGL ES 3.1 backend (e.g. Linux ARM64 Adreno/Freedreno devices).
+# Opt-in OpenGL ES 3.1 backend on desktop targets (enabled automatically on
+# all Linux aarch64 targets below for Adreno/Freedreno GPUs without Vulkan).
 gles = ["wgpu", "wgpu?/gles"]
 
 [dependencies]
@@ -38,6 +39,12 @@ rayon = { version = "1.10", optional = true }
 glyph-field = { path = "../glyph-field", default-features = false, optional = true }
 glyph-font = { path = "../glyph-font", default-features = false, optional = true }
 glyph-text = { path = "../glyph-text", default-features = false, optional = true }
+
+# Enable wgpu's GLES 3.1 backend automatically on all Linux aarch64 targets
+# (e.g. mobile/tablet Adreno/Freedreno GPUs without a Vulkan ICD), while
+# keeping desktop x86_64 Linux and macOS builds free of glsl-out/glow/khronos-egl.
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["gles"] }
 
 # The device's memory budget (`budget.rs`, 2026-10-26): VK_EXT_memory_budget,
 # read through wgpu-hal's Vulkan adapter. The version wgpu-hal itself links.

@@ -392,6 +392,7 @@ mod tests {
 
     #[test]
     fn batched_sparse_emoji_texture_sync_matches_single_cell_upload_bit_for_bit() {
+        let _gpu = crate::gpu::test_device::section();
         use std::future::Future;
         use std::pin::pin;
         use std::task::{Context, Poll, Waker};

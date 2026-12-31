@@ -231,7 +231,7 @@ the session contract (`crates/term-session/tests/frame_pace.rs`); the host's sid
 
 ## The glyph atlas
 
-Every glyph a window draws comes from one atlas (`glyph_text::SharedGlyphAtlas`): a slot
+Every glyph a window draws comes from one atlas (`glyph_gpu::SharedGlyphAtlas`): a slot
 number per glyph, and two textures the slots point into. A slot is made the first time a
 glyph or a cluster (a letter under combining marks, an emoji sequence) is drawn, and kept.
 

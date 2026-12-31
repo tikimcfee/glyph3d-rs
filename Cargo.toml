@@ -53,12 +53,12 @@ glyph-unicode = { git = "https://github.com/tikimcfee/g3d-termd", branch = "main
 # Pure-Rust PNG codec shared across renderer, Stage, tests, and tooling.
 png = "0.18"
 # Trimmed desktop wgpu features: drops unused dx12 (naga hlsl-out) and webgpu
-# (naga wgsl-out); GLES 3.1 (Adreno/Freedreno Linux ARM64) is opt-in via the
-# `gles` feature on GPU crates.
+# (naga wgsl-out); GLES 3.1 (Adreno/Freedreno) is enabled automatically on
+# Linux aarch64 via glyph-gpu and opt-in via `--features gles` on desktop targets.
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "metal", "vulkan", "wgsl"] }
-# Trimmed winit features: switch wayland-csd-adwaita -> wayland-csd-adwaita-notitle
-# to drop duplicate ttf-parser + ab_glyph font rasterizer while preserving GNOME Mutter CSD frames.
-winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
+# Workspace-centralized winit features: keep wayland-csd-adwaita so GNOME/Mutter
+# client-side decorations still render window titles cleanly.
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
 
 # The one place lint levels are set (2026-10-11); every member opts in with
 # `[lints] workspace = true`. cargo-build and cargo-clippy are zero-warning
@@ -126,6 +126,11 @@ codegen-units = 1
 lto = "thin"
 debug = false
 strip = "debuginfo"
+
+# Shipped `dist` binaries optimize `glyph-config` while dev `--release` loops keep
+# `opt-level = 0` (-2.95s LLVM time on startup-once TOML schema deserialization).
+[profile.dist.package.glyph-config]
+opt-level = 2
 
 [profile.dev]
 # Test and debug builds (2026-12-05, measured on the Linux host for the t40

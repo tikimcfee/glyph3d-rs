@@ -639,7 +639,11 @@ pub async fn init(compatible_surface: Option<&wgpu::Surface<'_>>) -> GpuContext 
             break;
         }
     }
-    let (instance, adapter) = chosen.expect("no suitable wgpu adapter found");
+    #[cfg(not(any(feature = "gles", all(target_os = "linux", target_arch = "aarch64"))))]
+    const NO_ADAPTER_MSG: &str = "no suitable wgpu adapter found (GLES backend is disabled in this build; rebuild with `--features gles` for GL/GLES-only hosts or WGPU_BACKEND=gl)";
+    #[cfg(any(feature = "gles", all(target_os = "linux", target_arch = "aarch64")))]
+    const NO_ADAPTER_MSG: &str = "no suitable wgpu adapter found";
+    let (instance, adapter) = chosen.expect(NO_ADAPTER_MSG);
 
     let info = adapter.get_info();
     log::info!(

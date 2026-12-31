@@ -220,7 +220,7 @@ day.
   more waiting on it), and a run held the battery 353 s until killed by
   hand. The device's own waits fail first, at `[gpu] wait_timeout_secs`
   (60, config/defaults.toml), panicking with the wait's name
-  (`glyph_field::wait_for`). Not bounded: the compiles (products, the
+  (`glyph_gpu::wait_for`). Not bounded: the compiles (products, the
   cargo gates, the test build) and committed-artifacts' generators; and
   inside wgpu, a queue's
   wait for idle on drop and device creation, which only the process limit

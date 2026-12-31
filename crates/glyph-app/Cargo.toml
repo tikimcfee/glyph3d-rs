@@ -13,14 +13,15 @@ windowed = [
     "dep:wgpu",
     "dep:glyph-gpu",
     "dep:glyph-compose",
+    "dep:glyph-text",
     "dep:glyph-wm",
     "dep:glam",
-    "dep:png",
     "dep:pollster",
     "glyph-gpu/wgpu",
     "glyph-compose/wgpu",
 ]
-# Opt-in OpenGL ES 3.1 backend (e.g. Linux ARM64 Adreno/Freedreno devices).
+# Opt-in OpenGL ES 3.1 backend on desktop targets (enabled automatically on
+# Linux aarch64 via glyph-gpu).
 gles = ["windowed", "wgpu?/gles", "glyph-gpu/gles", "glyph-compose/gles"]
 cli = ["dep:clap"]
 
@@ -36,10 +37,10 @@ clap = { version = "4", features = ["derive", "env"], optional = true }
 winit = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 glam = { version = "0.33", features = ["debug-glam-assert"], optional = true }
-png = { workspace = true, optional = true }
 pollster = { version = "0.4", optional = true }
 glyph-gpu = { path = "../glyph-gpu", default-features = false, optional = true }
 glyph-compose = { path = "../glyph-compose", default-features = false, optional = true }
+glyph-text = { path = "../glyph-text", default-features = false, optional = true }
 glyph-wm = { path = "../glyph-wm", optional = true }
 
 [target.'cfg(unix)'.dependencies]

@@ -262,7 +262,8 @@ fn decode_png_reader<R: std::io::BufRead + std::io::Seek>(reader: R) -> Result<R
     })
 }
 
-/// Decode an in-memory PNG (RGBA, RGB, Grayscale, GrayscaleAlpha, Indexed/tRNS, 8/16-bit) to RGBA8.
+/// Decode an in-memory PNG (RGBA, RGB, Grayscale, GrayscaleAlpha, Indexed/tRNS; 16-bit channels
+/// are truncated to 8-bit via `png::Transformations::STRIP_16`) to RGBA8.
 ///
 /// # Errors
 /// Returns an error if the bytes are not a valid PNG.
@@ -270,7 +271,8 @@ pub fn decode_png_rgba8(bytes: &[u8]) -> Result<RgbaImage, String> {
     decode_png_reader(Cursor::new(bytes))
 }
 
-/// Open and decode a PNG file on disk to RGBA8.
+/// Open and decode a PNG file on disk to RGBA8 (16-bit channels are truncated to 8-bit via
+/// `png::Transformations::STRIP_16`).
 ///
 /// # Errors
 /// Returns an error if the file cannot be opened or is not a valid PNG.

@@ -273,22 +273,12 @@ pub fn render_capture_to_png(
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
     let tmp = out_path.with_extension(format!("tmp.{}.png", std::process::id()));
-    let write_res = (|| -> Result<()> {
-        let file = std::fs::File::create(&tmp)?;
-        let mut buf = std::io::BufWriter::new(file);
-        let mut encoder = png::Encoder::new(&mut buf, w, h);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
-        encoder.set_filter(png::Filter::Adaptive);
-        encoder.write_header()?.write_image_data(&rgba)?;
-        std::io::Write::flush(&mut buf)?;
-        Ok(())
-    })();
-    write_res.with_context(|| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("failed to encode PNG to {}", tmp.display())
-    })?;
+    glyph_text::png_io::save_png_rgba8(&tmp, w, h, &rgba)
+        .map_err(|e| anyhow!("{e}"))
+        .with_context(|| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("failed to encode PNG to {}", tmp.display())
+        })?;
     std::fs::rename(&tmp, out_path).with_context(|| {
         let _ = std::fs::remove_file(&tmp);
         format!("failed to finalize capture at {}", out_path.display())

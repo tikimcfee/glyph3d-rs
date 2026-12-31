@@ -598,6 +598,10 @@ mod tests {
     }
 
     fn try_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        assert!(
+            crate::gpu::test_device::held_here(),
+            "GPU unit tests in glyph-gpu must hold crate::gpu::test_device::section()"
+        );
         let instance = wgpu::Instance::default();
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
@@ -686,6 +690,7 @@ mod tests {
 
     #[test]
     fn shared_glyph_atlas_sync_generation_and_sparse_vram_budget() {
+        let _gpu = crate::gpu::test_device::section();
         let Some((device, queue)) = try_headless_device() else {
             eprintln!("skipping GPU SharedGlyphAtlas test: no headless wgpu adapter available");
             return;
@@ -752,6 +757,10 @@ mod tests {
     /// A device whose textures stop at 2048 rows (the downlevel default), so the limit is
     /// reached with a few thousand glyphs instead of tens of thousands.
     fn try_small_limit_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        assert!(
+            crate::gpu::test_device::held_here(),
+            "GPU unit tests in glyph-gpu must hold crate::gpu::test_device::section()"
+        );
         let instance = wgpu::Instance::default();
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
@@ -777,6 +786,7 @@ mod tests {
     /// once replaced.
     #[test]
     fn an_atlas_past_the_device_limit_stays_valid_and_says_it_is_full() {
+        let _gpu = crate::gpu::test_device::section();
         let Some((device, queue)) = try_small_limit_device() else {
             eprintln!("skipping GPU SharedGlyphAtlas test: no headless wgpu adapter available");
             return;
