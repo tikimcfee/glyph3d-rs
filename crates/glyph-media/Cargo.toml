@@ -10,7 +10,6 @@ description = "UI-free codec-agnostic video wire protocol, hardware codecs (Vide
 agent-dp-wire = { workspace = true }
 agent-wire = { workspace = true }
 glyph-port = { path = "../glyph-port" }
-local-sock = { path = "../local-sock" }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -18,7 +18,7 @@ license.workspace = true
 # content-hash stamps that tell a product from a stale one.
 clap = { version = "4", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
+toml = "1.1"
 glob = "0.3"
 sha2 = "0.10"
 # `glyph drift`: decode this host's renders and another platform's golden set

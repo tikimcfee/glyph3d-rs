@@ -8,7 +8,6 @@ description = "A terminal emulator behind one seam: a terminal's bytes in, a ter
 
 [dependencies]
 g3d-vt.workspace = true
-glyph-unicode.workspace = true
 term-cells = { path = "../term-cells" }
 
 [lints]

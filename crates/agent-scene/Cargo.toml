@@ -12,7 +12,6 @@ glyph-scene-data = { path = "../glyph-scene-data" }
 bevy_ecs = { version = "0.20.0-rc.2", default-features = false, features = ["std"] }
 bevy_transform = { version = "0.20.0-rc.2", default-features = false, features = ["std", "bevy-support"] }
 glam = { version = "0.33", features = ["debug-glam-assert"] }
-log = "0.4"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 

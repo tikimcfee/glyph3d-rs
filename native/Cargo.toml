@@ -17,7 +17,6 @@ path = "src/lib.rs"
 # Latest stable wgpu (v30.x). Let cargo resolve within the major line.
 wgpu = { version = "30", optional = true }
 # Foundation text metrics, fold, codepoint trie, Slug/emoji atlas, and float tables.
-glyph-font = { path = "../crates/glyph-font", default-features = false }
 glyph-text = { path = "../crates/glyph-text", default-features = false, features = ["clap"] }
 # Settings schema, defaults.toml, library enums, and runtime override hook.
 glyph-config = { path = "../crates/glyph-config", default-features = false, features = ["clap"] }
@@ -27,8 +26,6 @@ glyph-gpu = { path = "../crates/glyph-gpu", default-features = false }
 glyph-scene-data = { path = "../crates/glyph-scene-data" }
 # Parallel text layout engine (HyperLayout), dispatch, repo walk/params/rederive, and fixture/hyper oracles.
 glyph-layout = { path = "../crates/glyph-layout", features = ["clap"] }
-# 3D library layout scheme (books, shelves, rolodex volumes, animated easing).
-glyph-library = { path = "../crates/glyph-library" }
 # The glyph engine: scenes, layout stacks, repo loads, relayout, staging, offscreen.
 glyph-engine = { path = "../crates/glyph-engine", default-features = false }
 # Agent Carrel & 3D spatial scene subsystem (transcript events, R(n) revisions, Bevy ECS spatial scene).
@@ -38,51 +35,24 @@ agent-scene = { path = "../crates/agent-scene" }
 # owning its slot format, upload, WGSL and pipelines.
 glyph-field = { path = "../crates/glyph-field", default-features = false, features = ["clap"] }
 glyph-field-derived = { path = "../crates/glyph-field-derived", default-features = false }
-# The transform tree (2026-10-10): every group row a node, resolved on
-# the CPU into the group table, whose changed rows are uploaded
-# (glyph_scene/nodes.rs; a GPU compute pass until 2026-10-26).
-glyph-scene-graph = { path = "../crates/glyph-scene-graph" }
 # The window (`windowed/`), behind the `windowed` feature (2026-10-26): a
 # host that brings its own window links the library without it.
 winit = { version = "0.30", optional = true }
 pollster = { version = "0.4", optional = true }
-bytemuck = { version = "1", features = ["derive"] }
 log = "0.4"
 image = "0.25"
-# Stage I: 0.30 → 0.33 bump (its own gated mini-stage — see out/history/STAGE_I_REPORT.md).
-# Feature flags: debug-glam-assert, extra validation asserts in debug builds
-# only. Stage H also enabled `approx` (epsilon-compare traits) and `mint` (an
-# interop shim) for code that never came; both were dropped 2026-10-11, used
-# by nothing (no import or trait use in the tree; glyph3d-native was the only
-# crate enabling either).
-# 0.33.2 moved look_at/look_to/perspective off the matrix types into
-# glam::camera::{rh,lh}::{view,proj::*} free functions (old methods deprecated);
-# call sites use the WebGPU-convention directx projection module.
-glam = { version = "0.33", features = ["debug-glam-assert"] }
 # Stage H: real CLI (generated --help/errors/completions) replacing the
 # hand-rolled parser. Op-stream interleaving order is preserved via clap
 # occurrence indices — see build_ops() and the parity tests in main.rs.
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
-wgpu-profiler = { version = "0.28", optional = true }
-encase = "0.12"
-rayon = "1.10"
-memchr = "2"
-simdutf8 = "0.1"
-memmap2 = "0.9"
-bevy_ecs = { version = "0.20.0-rc.2", default-features = false, features = ["std"] }
-bevy_transform = { version = "0.20.0-rc.2", default-features = false, features = ["std", "bevy-support"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 # Config files (launch_config.toml).
 toml = "1.1"
 # The load path's tracing substrate (note 22): spans over the chain, its
 # tail, and the repo load, so measurements stop being ad-hoc Instant
-# pairs. Both crates are already resolved in the lockfile through wgpu
-# (tracing 0.1.44 / tracing-subscriber 0.3.23, env-filter's matchers +
-# regex-automata included) — a version-unified add, no new resolution.
-# Default OFF: GLYPH_TRACE (fallback RUST_LOG) names the filter.
-tracing = "0.1"
+# pairs. Default OFF: GLYPH_TRACE (fallback RUST_LOG) names the filter.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Stage K (K1): egui overlay on the WINDOWED renderer (windowed.rs only;
 # offscreen never touches it). egui-wgpu WITHOUT its `winit` feature — that
@@ -110,7 +80,7 @@ default = ["wgpu", "windowed", "egui-ui", "launcher"]
 # alone (scenes, layout, picks and verbs, the frame) for a host that draws
 # the frames with its own renderer; the binary then refuses to render.
 # `--no-default-features` is that build, with no wgpu, winit or egui in its tree.
-wgpu = ["dep:wgpu", "dep:wgpu-profiler", "dep:pollster", "glyph-text/wgpu", "glyph-config/wgpu", "glyph-gpu/wgpu", "glyph-engine/wgpu", "glyph-field/wgpu", "glyph-field-derived/wgpu"]
+wgpu = ["dep:wgpu", "dep:pollster", "glyph-text/wgpu", "glyph-config/wgpu", "glyph-gpu/wgpu", "glyph-engine/wgpu", "glyph-field/wgpu", "glyph-field-derived/wgpu"]
 # The window: `windowed/` and winit (2026-10-26). Off, there is no window
 # (the binary refuses a windowed run).
 windowed = ["wgpu", "dep:winit"]
@@ -122,6 +92,8 @@ launcher = ["windowed", "dep:ratatui", "dep:crossterm", "dep:toml_edit"]
 egui-ui = ["windowed", "dep:egui", "dep:egui-winit", "dep:egui-wgpu"]
 
 [dev-dependencies]
+# Curve-cap invariant test (`tests/curve_cap.rs`) checks WGSL `MAX_CURVES` against `glyph-font`.
+glyph-font = { path = "../crates/glyph-font", default-features = false }
 # Stage H: validate the hand-written WGSL in `cargo test` with the exact
 # compiler wgpu 30 bundles (naga 30.0.1 is already in the tree via wgpu, so
 # version pairing is automatic). Test-only — never ships in release bins.

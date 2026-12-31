@@ -28,7 +28,6 @@ local-sock = { path = "../local-sock" }
 fleet-client = { path = "../fleet-client" }
 agent-dp-wire = { workspace = true, features = ["client"] }
 agent-manager-core = { workspace = true }
-agent-wire = { workspace = true }
 jiff = "1.0"
 clap = { version = "4", features = ["derive"] }
 arboard = { version = "3", default-features = false }
@@ -56,6 +55,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CADisplayLink", "CABase", "objc2-core-foundation"] }
 
 [dev-dependencies]
+agent-wire = { workspace = true }
 fleet-client = { path = "../fleet-client", features = ["test-support"] }
 # `glyph_ui::fixtures` and `glyph_ui::gallery`, for the `ui_gallery` example.
 glyph-ui = { path = "../glyph-ui", features = ["test-support"] }
