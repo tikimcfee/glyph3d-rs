@@ -8,7 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use glyph_port::StageShaderKind;
-use glyph_ui::{theme_preset_by_name, Color, ThemePresetSpec, ThemeTokens, THEME_PRESETS};
+use glyph_ui::{
+    resolve_desktop_theme_json, theme_preset_by_name, Color, ThemePresetSpec, ThemeTokens,
+    THEME_PRESETS,
+};
 use glyph_wm::WmConfig;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -590,8 +593,17 @@ impl StageConfigPatch {
         for (key, value) in &self.fields {
             merge_json(&mut tree[key.as_str()], value);
         }
+        let desktop_theme = resolve_desktop_theme_json(&tree)?;
         let mut next: StageLiveConfig =
             serde_json::from_value(tree).map_err(|e| format!("invalid stage config: {e}"))?;
+        next.theme = desktop_theme.tokens;
+        next.compose.clear_color = desktop_theme.clear_color;
+        if let Some(family) = desktop_theme.font_family {
+            next.compose.font_family = family;
+        }
+        if let Some(weight) = desktop_theme.font_weight {
+            next.compose.font_weight = weight;
+        }
         next.keybinds = match &self.keybinds {
             Some(patch) => patch.apply_to(&base.keybinds)?,
             None => base.keybinds.clone(),
@@ -1800,5 +1812,36 @@ mod tests {
         assert_eq!(all.compose.unfocused_dim, 0.5);
         assert!(!all.compose.floating_shadow);
         assert!(all.validate().is_ok());
+    }
+
+    #[test]
+    fn shared_desktop_theme_resolver_matches_stage_live_config_across_presets_and_overrides() {
+        for name in THEME_PRESET_NAMES {
+            let doc = serde_json::json!({
+                "theme_preset": name,
+                "theme": {
+                    "accent": "#22cc88",
+                    "spacing": 11.0
+                },
+                "compose": {
+                    "clear_color": "#112233",
+                    "font_family": "monaspace-argon",
+                    "font_weight": 550.0
+                }
+            });
+            let stage_cfg = StageConfigPatch::from_json_value(doc.clone())
+                .expect("parse stage patch")
+                .apply_to(&StageLiveConfig::default())
+                .expect("apply stage patch");
+            let shared = resolve_desktop_theme_json(&doc).expect("resolve shared desktop theme");
+            assert_eq!(shared.preset_name, name);
+            assert_eq!(shared.tokens, stage_cfg.theme);
+            assert_eq!(shared.clear_color, stage_cfg.compose.clear_color);
+            assert_eq!(
+                shared.font_family.as_deref(),
+                Some(stage_cfg.compose.font_family.as_str())
+            );
+            assert_eq!(shared.font_weight, Some(stage_cfg.compose.font_weight));
+        }
     }
 }

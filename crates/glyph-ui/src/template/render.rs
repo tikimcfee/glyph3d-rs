@@ -322,14 +322,14 @@ impl<'a> TemplatePainter<'a> {
             return;
         }
         let room = (w - pos[0]).max(0.0);
-        self.dl.texts.push(UiText {
+        self.dl.texts.push(UiText::plain(
             pos,
             text,
-            color: style.color,
-            font_px: style.font_px,
-            max_width: Some(style.max_width.map_or(room, |m| m.min(room))),
-            z: style.z,
-        });
+            style.color,
+            style.font_px,
+            Some(style.max_width.map_or(room, |m| m.min(room))),
+            style.z,
+        ));
     }
 
     fn paint_title(

@@ -27,6 +27,7 @@
 use std::time::{Duration, Instant};
 
 use crate::draw::{clean_color, clip_to_bounds, safe_radius, UiDrawList, UiRect};
+use crate::layout::clean_non_neg;
 use crate::theme::ThemeTokens;
 
 /// Pixel threshold below which `offset_px` snaps to `target_px` (0 Hz idle).
@@ -124,6 +125,12 @@ impl ScrollConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum WheelClock {
+    Instant(Instant),
+    Millis(u64),
+}
+
 /// Reusable vertical pixel-scroll state for GPU-clipped HUD lists, documents, and streams.
 #[derive(Clone, Debug)]
 pub struct ScrollState {
@@ -133,7 +140,7 @@ pub struct ScrollState {
     target_px: f32,
     content_height: f32,
     viewport_height: f32,
-    last_wheel_at: Option<Instant>,
+    last_wheel_at: Option<WheelClock>,
     last_wheel_sign: i8,
     flick_mult: f32,
 }
@@ -248,6 +255,18 @@ impl ScrollState {
         match self.anchor {
             ScrollAnchor::Top => self.offset_px,
             ScrollAnchor::Bottom => (self.max_scroll_px() - self.offset_px).max(0.0),
+        }
+    }
+
+    /// Compute the visible viewport top in content coordinates against *live* `content_h` and
+    /// `viewport_h` (never lagging a frame behind [`Self::set_bounds`] under 0 Hz idle).
+    #[must_use]
+    pub fn live_view_top_px(&self, content_h: f32, viewport_h: f32) -> f32 {
+        let max = (clean_non_neg(content_h) - clean_non_neg(viewport_h)).max(0.0);
+        let off = self.offset_px.clamp(0.0, max);
+        match self.anchor {
+            ScrollAnchor::Top => off,
+            ScrollAnchor::Bottom => (max - off).max(0.0),
         }
     }
 
@@ -370,12 +389,54 @@ impl ScrollState {
         if !lines_y.is_finite() || lines_y == 0.0 {
             return false;
         }
-        let was_animating = self.is_animating();
         let sign: i8 = if lines_y > 0.0 { 1 } else { -1 };
         let consecutive_same_dir = self.last_wheel_sign == sign
-            && self.last_wheel_at.is_some_and(|t| {
-                now.saturating_duration_since(t) <= self.config.rapid_flick_window
-            });
+            && matches!(
+                self.last_wheel_at,
+                Some(WheelClock::Instant(t))
+                    if now.saturating_duration_since(t) <= self.config.rapid_flick_window
+            );
+        self.apply_line_delta(
+            lines_y,
+            sign,
+            consecutive_same_dir,
+            WheelClock::Instant(now),
+        )
+    }
+
+    /// Deterministic millisecond-clock variant of [`Self::on_line_delta`] requiring no
+    /// [`std::time::Instant`].
+    ///
+    /// `now_ms` is a host-supplied monotonic millisecond timestamp (live wall-clock ms or
+    /// deterministic test-tape virtual ms).
+    pub fn on_line_delta_ms(&mut self, lines_y: f32, now_ms: u64) -> bool {
+        if !lines_y.is_finite() || lines_y == 0.0 {
+            return false;
+        }
+        let sign: i8 = if lines_y > 0.0 { 1 } else { -1 };
+        let window_ms =
+            u64::try_from(self.config.rapid_flick_window.as_millis()).unwrap_or(u64::MAX);
+        let consecutive_same_dir = self.last_wheel_sign == sign
+            && matches!(
+                self.last_wheel_at,
+                Some(WheelClock::Millis(prev)) if now_ms >= prev && now_ms - prev <= window_ms
+            );
+        self.apply_line_delta(
+            lines_y,
+            sign,
+            consecutive_same_dir,
+            WheelClock::Millis(now_ms),
+        )
+    }
+
+    fn apply_line_delta(
+        &mut self,
+        lines_y: f32,
+        sign: i8,
+        consecutive_same_dir: bool,
+        clock: WheelClock,
+    ) -> bool {
+        let was_animating = self.is_animating();
         let reversed = if consecutive_same_dir {
             self.flick_mult = (self.flick_mult + self.config.rapid_flick_step)
                 .min(self.config.rapid_flick_max_mult);
@@ -390,7 +451,7 @@ impl ScrollState {
             rev
         };
         self.last_wheel_sign = sign;
-        self.last_wheel_at = Some(now);
+        self.last_wheel_at = Some(clock);
 
         let max = self.max_scroll_px();
         let delta_px = lines_y * self.config.line_height_px * self.flick_mult;
@@ -1276,5 +1337,77 @@ mod tests {
         assert!(g.thumb_h >= ScrollbarMetrics::STAGE.min_thumb_h - 1e-4);
         assert!(g.thumb_y >= g.track_y);
         assert!(g.thumb_y + g.thumb_h <= g.track_y + g.track_h + 1e-4);
+    }
+
+    #[test]
+    fn live_view_top_px_avoids_first_frame_bottom_anchor_lag() {
+        // Brand-new bottom-anchored ScrollState before `set_bounds` ever ran (`content_height == 0`):
+        // legacy `view_top_px()` returns 0.0, while `live_view_top_px(1200, 400)` returns 800.0!
+        let mut bot = ScrollState::new_anchored(ScrollAnchor::Bottom);
+        assert_eq!(bot.view_top_px(), 0.0);
+        assert!((bot.live_view_top_px(1200.0, 400.0) - 800.0).abs() < 1e-4);
+
+        // Once scrolled up by 150px, live_view_top_px reacts immediately if content grows to 1500px.
+        bot.set_bounds(1200.0, 400.0);
+        bot.set_offset_px(150.0);
+        assert!((bot.live_view_top_px(1500.0, 400.0) - 950.0).abs() < 1e-4);
+        // If content shrinks smaller than viewport, clamps cleanly to 0.0.
+        assert_eq!(bot.live_view_top_px(200.0, 400.0), 0.0);
+        assert_eq!(bot.live_view_top_px(f32::NAN, -10.0), 0.0);
+
+        // Top-anchored clamps offset against live max.
+        let mut top = ScrollState::new();
+        top.set_bounds(1200.0, 400.0);
+        top.set_offset_px(500.0);
+        assert!((top.live_view_top_px(1200.0, 400.0) - 500.0).abs() < 1e-4);
+        assert!((top.live_view_top_px(600.0, 400.0) - 200.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn on_line_delta_ms_accelerates_resets_reverses_and_guards_non_monotonic_clock() {
+        let mut s = ScrollState::with_line_height(30.0);
+        s.set_bounds(2000.0, 400.0);
+
+        // Notch 1 at t=1000ms -> 1.0x = 30px
+        assert!(s.on_line_delta_ms(1.0, 1_000));
+        assert!((s.target_px() - 30.0).abs() < 1e-3);
+
+        // Rapid notch at t=1040ms (within 120ms) -> ramped > 30px
+        assert!(s.on_line_delta_ms(1.0, 1_040));
+        let step2 = s.target_px() - 30.0;
+        assert!(step2 > 30.0 && step2 < 30.0 * RAPID_FLICK_MAX_MULT);
+
+        // Non-monotonic timestamp (< prev) must NOT falsely accelerate; resets to 1.0x.
+        let prev = s.target_px();
+        assert!(s.on_line_delta_ms(1.0, 500));
+        assert!((s.target_px() - (prev + 30.0)).abs() < 1e-3);
+
+        // Many rapid notches cap at RAPID_FLICK_MAX_MULT.
+        let mut t = 500;
+        for _ in 0..8 {
+            t += 30;
+            let before = s.target_px();
+            s.on_line_delta_ms(1.0, t);
+            let delta = s.target_px() - before;
+            assert!(delta <= 30.0 * RAPID_FLICK_MAX_MULT + 1e-3);
+        }
+
+        // Direction reversal cancels remaining ease and uses 1.0x.
+        s.step(0.016);
+        let cur = s.offset_px();
+        assert!(s.target_px() > cur);
+        t += 20;
+        s.on_line_delta_ms(-1.0, t);
+        assert!((s.target_px() - (cur - 30.0).max(0.0)).abs() < 1e-3);
+
+        // Pause > 120ms resets ramp back to 1.0x.
+        s.snap();
+        let before = s.target_px();
+        s.on_line_delta_ms(1.0, t + 300);
+        assert!((s.target_px() - (before + 30.0)).abs() < 1e-3);
+
+        // Non-finite / zero deltas are no-ops.
+        assert!(!s.on_line_delta_ms(0.0, t + 310));
+        assert!(!s.on_line_delta_ms(f32::NAN, t + 320));
     }
 }

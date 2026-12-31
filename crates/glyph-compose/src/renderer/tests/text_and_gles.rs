@@ -549,14 +549,14 @@ fn gpu_ui_text_emoji_zwj_cjk_renders_colored_non_overlapping_in_both_modes() {
         corners: 0,
         z: 0.0,
     });
-    ui.texts.push(UiText {
-        pos: [origin_x, origin_y],
-        text: text.to_owned(),
-        color: [0.12, 1.0, 0.43, 1.0], // neon green so monochrome vs colour emoji is unmistakable
+    ui.texts.push(UiText::plain(
+        [origin_x, origin_y],
+        text,
+        [0.12, 1.0, 0.43, 1.0], // neon green so monochrome vs colour emoji is unmistakable
         font_px,
-        max_width: None,
-        z: 0.1,
-    });
+        None,
+        0.1,
+    ));
 
     let cam = StageCamera {
         target: Vec3::new(bw * 0.5, -bh * 0.5, 0.0),
@@ -782,14 +782,14 @@ fn gpu_gles_downlevel_zero_storage_buffers_matches_desktop_in_both_modes() {
     let clip = ClipBox::from_slab(slab, bounds);
 
     let mut hud = UiDrawList::new(tw as f32, th as f32);
-    hud.texts.push(UiText {
-        pos: [10.0, bh + 16.0],
-        text: "HUD 🚀 OK".to_owned(),
-        color: [0.3, 1.0, 0.5, 1.0],
-        font_px: 20.0,
-        max_width: None,
-        z: 0.2,
-    });
+    hud.texts.push(UiText::plain(
+        [10.0, bh + 16.0],
+        "HUD 🚀 OK",
+        [0.3, 1.0, 0.5, 1.0],
+        20.0,
+        None,
+        0.2,
+    ));
     let cam = StageCamera {
         target: Vec3::new(tw as f32 * 0.5, -(th as f32) * 0.5, 0.0),
         ..StageCamera::default()

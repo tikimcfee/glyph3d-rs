@@ -654,14 +654,14 @@ fn push_keycap(
         z: 0.18,
     });
     let tw = theme.text_width(key, typo.tiny_px);
-    texts.push(UiText {
-        pos: [x + (w - tw) * 0.5, text_y_centered(rect, typo.tiny_px)],
-        text: key.to_owned(),
-        color: clean_color(color.0),
-        font_px: typo.tiny_px,
-        max_width: Some(tw.max(1.0)),
-        z: 0.24,
-    });
+    texts.push(UiText::plain(
+        [x + (w - tw) * 0.5, text_y_centered(rect, typo.tiny_px)],
+        key,
+        clean_color(color.0),
+        typo.tiny_px,
+        Some(tw.max(1.0)),
+        0.24,
+    ));
     w
 }
 
@@ -692,17 +692,17 @@ fn render_query_row(
     let prompt_col = cols.glyph_w.max(prompt_tw);
     let text_x = cols.content_x + prompt_col + GLYPH_GAP;
     if cols.content_right - cols.content_x > prompt_col + GLYPH_GAP + 8.0 {
-        dl.texts.push(UiText {
-            pos: [
+        dl.texts.push(UiText::plain(
+            [
                 cols.content_x + (prompt_col - prompt_tw) * 0.5,
                 text_y_centered(qrect, typo.query_px),
             ],
-            text: prompt.to_owned(),
-            color: clean_color(theme.accent.0),
-            font_px: typo.query_px,
-            max_width: Some(prompt_tw.max(1.0)),
-            z: 0.24,
-        });
+            prompt,
+            clean_color(theme.accent.0),
+            typo.query_px,
+            Some(prompt_tw.max(1.0)),
+            0.24,
+        ));
     }
 
     // Right-aligned match count (`"12 / 64"`), ending where the keycaps under it end.
@@ -716,14 +716,14 @@ fn render_query_row(
         let count_w = theme.text_width(&count_text, typo.tiny_px);
         if right_x - count_w > text_x + 48.0 {
             let cx = right_x - count_w;
-            dl.texts.push(UiText {
-                pos: [cx, text_y_centered(qrect, typo.tiny_px)],
-                text: count_text,
-                color: clean_color(theme.text_muted.with_alpha(0.75).0),
-                font_px: typo.tiny_px,
-                max_width: Some(count_w.max(1.0)),
-                z: 0.24,
-            });
+            dl.texts.push(UiText::plain(
+                [cx, text_y_centered(qrect, typo.tiny_px)],
+                count_text,
+                clean_color(theme.text_muted.with_alpha(0.75).0),
+                typo.tiny_px,
+                Some(count_w.max(1.0)),
+                0.24,
+            ));
             right_x = cx - 8.0;
         }
     }
@@ -734,14 +734,14 @@ fn render_query_row(
         return;
     }
     if !model.query.is_empty() {
-        dl.texts.push(UiText {
-            pos: [text_x, text_y],
-            text: model.query.clone(),
-            color: clean_color(theme.text_primary.0),
-            font_px: typo.query_px,
-            max_width: Some(text_max_w),
-            z: 0.24,
-        });
+        dl.texts.push(UiText::plain(
+            [text_x, text_y],
+            model.query.clone(),
+            clean_color(theme.text_primary.0),
+            typo.query_px,
+            Some(text_max_w),
+            0.24,
+        ));
     } else {
         let placeholder = if !model.placeholder.trim().is_empty() {
             model.placeholder.trim()
@@ -753,16 +753,16 @@ fn render_query_row(
         // After the caret, which stands where typing starts, not under it.
         let text_x = text_x + PLACEHOLDER_INSET;
         let text_max_w = (text_max_w - PLACEHOLDER_INSET).max(0.0);
-        dl.texts.push(UiText {
-            pos: [text_x, text_y],
-            text: theme
+        dl.texts.push(UiText::plain(
+            [text_x, text_y],
+            theme
                 .fit(placeholder, text_max_w, typo.query_px)
                 .into_owned(),
-            color: clean_color(theme.text_muted.with_alpha(0.60).0),
-            font_px: typo.query_px,
-            max_width: Some(text_max_w),
-            z: 0.24,
-        });
+            clean_color(theme.text_muted.with_alpha(0.60).0),
+            typo.query_px,
+            Some(text_max_w),
+            0.24,
+        ));
     }
 
     // Focused caret measured in Unicode display columns via `approx_text_width` (zero alloc).
@@ -854,30 +854,30 @@ fn render_scope_chips(
         let prefix = chip.prefix.trim();
         if !prefix.is_empty() {
             let pw = theme.text_width(prefix, px);
-            dl.texts.push(UiText {
-                pos: [tx, ty],
-                text: prefix.to_owned(),
-                color: clean_color(theme.text_muted.with_alpha(0.50).0),
-                font_px: px,
-                max_width: Some(pw.max(1.0)),
-                z: 0.24,
-            });
+            dl.texts.push(UiText::plain(
+                [tx, ty],
+                prefix,
+                clean_color(theme.text_muted.with_alpha(0.50).0),
+                px,
+                Some(pw.max(1.0)),
+                0.24,
+            ));
             tx += pw + CHIP_PREFIX_GAP;
         }
         let label = chip.label.trim();
         let lw = theme.text_width(label, px);
-        dl.texts.push(UiText {
-            pos: [tx, ty],
-            text: label.to_owned(),
-            color: clean_color(if chip.active {
+        dl.texts.push(UiText::plain(
+            [tx, ty],
+            label,
+            clean_color(if chip.active {
                 theme.text_primary.0
             } else {
                 theme.text_muted.0
             }),
-            font_px: px,
-            max_width: Some(lw.max(1.0)),
-            z: 0.24,
-        });
+            px,
+            Some(lw.max(1.0)),
+            0.24,
+        ));
         if let Some(hit) = clip_to_bounds(crect, bounds) {
             dl.hit_boxes.push(UiHitBox {
                 id: join_prefix_str(PALETTE_SCOPE_HIT_PREFIX, chip.id.trim()),
@@ -909,14 +909,14 @@ fn render_footer(
         };
         let hint_max = (right - left).max(0.0);
         if hint_max > 12.0 {
-            dl.texts.push(UiText {
-                pos: [left, text_y_centered(frect, typo.tiny_px)],
-                text: theme.fit(hint, hint_max, typo.tiny_px).into_owned(),
-                color: clean_color(word_color.0),
-                font_px: typo.tiny_px,
-                max_width: Some(hint_max),
-                z: 0.22,
-            });
+            dl.texts.push(UiText::plain(
+                [left, text_y_centered(frect, typo.tiny_px)],
+                theme.fit(hint, hint_max, typo.tiny_px).into_owned(),
+                clean_color(word_color.0),
+                typo.tiny_px,
+                Some(hint_max),
+                0.22,
+            ));
         }
         return;
     }
@@ -936,17 +936,17 @@ fn render_footer(
             theme,
         );
         let ww = theme.text_width(word, typo.tiny_px);
-        dl.texts.push(UiText {
-            pos: [
+        dl.texts.push(UiText::plain(
+            [
                 x + kw + FOOTER_KEY_GAP,
                 text_y_centered(frect, typo.tiny_px),
             ],
-            text: word.to_owned(),
-            color: clean_color(word_color.0),
-            font_px: typo.tiny_px,
-            max_width: Some(ww.max(1.0)),
-            z: 0.22,
-        });
+            word,
+            clean_color(word_color.0),
+            typo.tiny_px,
+            Some(ww.max(1.0)),
+            0.22,
+        ));
     };
 
     // `esc close` at the right edge, when it fits at all.
@@ -1007,6 +1007,7 @@ fn render_scroll_list(
         rect: vp,
         rects: Vec::with_capacity(3 + vis_n * 4),
         texts: Vec::with_capacity(vis_n * 5 + 1),
+        ..UiClipRegion::default()
     };
 
     // The widest keycap group and the widest category tag of the whole list, not of what is
@@ -1032,16 +1033,16 @@ fn render_scroll_list(
         let tw = theme.text_width(msg, typo.font_px).min(vp[2] - 16.0);
         let tx = vp[0] + ((vp[2] - tw) * 0.5).max(8.0);
         let ty = vp[1] + (vp[3] * 0.35).min((vp[3] - typo.font_px).max(4.0));
-        clip.texts.push(UiText {
-            pos: [tx, ty],
-            text: theme
+        clip.texts.push(UiText::plain(
+            [tx, ty],
+            theme
                 .fit(msg, (vp[2] - 16.0).max(0.0), typo.font_px)
                 .into_owned(),
-            color: clean_color(theme.text_muted.with_alpha(0.72).0),
-            font_px: typo.font_px,
-            max_width: Some((vp[2] - 16.0).max(0.0)),
-            z: 0.24,
-        });
+            clean_color(theme.text_muted.with_alpha(0.72).0),
+            typo.font_px,
+            Some((vp[2] - 16.0).max(0.0)),
+            0.24,
+        ));
     }
 
     for &span in visible_slice {
@@ -1059,14 +1060,14 @@ fn render_scroll_list(
                 let heading = title.trim().to_uppercase();
                 let room = (row_right - content_x).max(0.0);
                 if !heading.is_empty() && room > 6.0 {
-                    clip.texts.push(UiText {
-                        pos: [content_x, text_y_centered(row_rect, typo.tiny_px)],
-                        text: theme.fit(&heading, room, typo.tiny_px).into_owned(),
-                        color: clean_color(theme.text_muted.with_alpha(0.76).0),
-                        font_px: typo.tiny_px,
-                        max_width: Some(room),
-                        z: 0.22,
-                    });
+                    clip.texts.push(UiText::plain(
+                        [content_x, text_y_centered(row_rect, typo.tiny_px)],
+                        theme.fit(&heading, room, typo.tiny_px).into_owned(),
+                        clean_color(theme.text_muted.with_alpha(0.76).0),
+                        typo.tiny_px,
+                        Some(room),
+                        0.22,
+                    ));
                 }
             }
             PaletteEntry::Item {
@@ -1122,21 +1123,21 @@ fn render_scroll_list(
                 let glyph = glyph.trim();
                 if cols.glyph_w > 0.0 && !glyph.is_empty() && row_right - content_x > cols.glyph_w {
                     let gw = theme.text_width(glyph, typo.font_px).min(cols.glyph_w);
-                    clip.texts.push(UiText {
-                        pos: [
+                    clip.texts.push(UiText::plain(
+                        [
                             content_x + (cols.glyph_w - gw) * 0.5,
                             text_y_centered(row_rect, typo.font_px),
                         ],
-                        text: theme.fit(glyph, cols.glyph_w, typo.font_px).into_owned(),
-                        color: clean_color(if is_selected {
+                        theme.fit(glyph, cols.glyph_w, typo.font_px).into_owned(),
+                        clean_color(if is_selected {
                             theme.accent.0
                         } else {
                             theme.text_muted.with_alpha(0.65).0
                         }),
-                        font_px: typo.font_px,
-                        max_width: Some(cols.glyph_w),
-                        z: 0.24,
-                    });
+                        typo.font_px,
+                        Some(cols.glyph_w),
+                        0.24,
+                    ));
                 }
                 let label_x = content_x + (cols.label_x - cols.content_x);
                 let mut right_x = row_right;
@@ -1190,14 +1191,14 @@ fn render_scroll_list(
                             z: 0.18,
                         });
                         let room = (tag_col_w - 12.0).max(0.0);
-                        clip.texts.push(UiText {
-                            pos: [tag_x + 6.0, text_y_centered(crect, typo.tiny_px)],
-                            text: theme.fit(cat_trim, room, typo.tiny_px).into_owned(),
-                            color: clean_color(theme.text_muted.with_alpha(0.84).0),
-                            font_px: typo.tiny_px,
-                            max_width: Some(room),
-                            z: 0.24,
-                        });
+                        clip.texts.push(UiText::plain(
+                            [tag_x + 6.0, text_y_centered(crect, typo.tiny_px)],
+                            theme.fit(cat_trim, room, typo.tiny_px).into_owned(),
+                            clean_color(theme.text_muted.with_alpha(0.84).0),
+                            typo.tiny_px,
+                            Some(room),
+                            0.24,
+                        ));
                     }
                     right_x = right_x.min(tag_x - 8.0);
                 }
@@ -1212,14 +1213,14 @@ fn render_scroll_list(
                     } else {
                         theme.text_primary.with_alpha(0.84)
                     };
-                    clip.texts.push(UiText {
-                        pos: [label_x, text_y_centered(row_rect, typo.font_px)],
-                        text: theme.fit(label, label_max_w, typo.font_px).into_owned(),
-                        color: clean_color(color.0),
-                        font_px: typo.font_px,
-                        max_width: Some(label_max_w),
-                        z: 0.24,
-                    });
+                    clip.texts.push(UiText::plain(
+                        [label_x, text_y_centered(row_rect, typo.font_px)],
+                        theme.fit(label, label_max_w, typo.font_px).into_owned(),
+                        clean_color(color.0),
+                        typo.font_px,
+                        Some(label_max_w),
+                        0.24,
+                    ));
                 }
 
                 // Strictly clip the hit box to `vp` so partially scrolled items never steal clicks

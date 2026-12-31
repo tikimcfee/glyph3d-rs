@@ -38,14 +38,14 @@ fn gpu_render_batch_multi_target_matches_individual_renders_desktop_and_gles() {
         corners: 0,
         z: 0.0,
     });
-    hud0.texts.push(UiText {
-        pos: [16.0, 14.0],
-        text: "HUD BATCH 60FPS 🔥".to_owned(),
-        color: [0.95, 0.96, 1.0, 1.0],
-        font_px: 18.0,
-        max_width: None,
-        z: 0.2,
-    });
+    hud0.texts.push(UiText::plain(
+        [16.0, 14.0],
+        "HUD BATCH 60FPS 🔥",
+        [0.95, 0.96, 1.0, 1.0],
+        18.0,
+        None,
+        0.2,
+    ));
 
     // Pass 1: Dock bar (different dimensions & CachedAtlas text)
     let mut dock1 = UiDrawList::new(320.0, 64.0);
@@ -58,25 +58,25 @@ fn gpu_render_batch_multi_target_matches_individual_renders_desktop_and_gles() {
         corners: 0,
         z: 0.0,
     });
-    dock1.texts.push(UiText {
-        pos: [22.0, 22.0],
-        text: "SEND NOW".to_owned(),
-        color: [1.0, 1.0, 1.0, 1.0],
-        font_px: 20.0,
-        max_width: None,
-        z: 0.2,
-    });
+    dock1.texts.push(UiText::plain(
+        [22.0, 22.0],
+        "SEND NOW",
+        [1.0, 1.0, 1.0, 1.0],
+        20.0,
+        None,
+        0.2,
+    ));
 
     // Pass 2: Scroll tile (AnalyticSlug text over white e-ink background)
     let mut tile2 = UiDrawList::new(256.0, 96.0);
-    tile2.texts.push(UiText {
-        pos: [10.0, 12.0],
-        text: "Chat tile message ⚡".to_owned(),
-        color: [0.05, 0.05, 0.08, 1.0],
-        font_px: 20.0,
-        max_width: None,
-        z: 0.1,
-    });
+    tile2.texts.push(UiText::plain(
+        [10.0, 12.0],
+        "Chat tile message ⚡",
+        [0.05, 0.05, 0.08, 1.0],
+        20.0,
+        None,
+        0.1,
+    ));
 
     // Pass 3: Live terminal with ASCII + emoji in CachedAtlas
     let cell_size = (10.0f32, 18.0f32);
@@ -533,23 +533,23 @@ fn gpu_render_batch_recovers_cleanly_when_glyph_cache_wraps_mid_batch() {
     };
 
     let mut hud_a = UiDrawList::new(320.0, 80.0);
-    hud_a.texts.push(UiText {
-        pos: [12.0, 12.0],
-        text: "ALPHA BETA".to_owned(),
-        color: [0.95, 0.95, 0.95, 1.0],
-        font_px: 44.0,
-        max_width: None,
-        z: 0.1,
-    });
+    hud_a.texts.push(UiText::plain(
+        [12.0, 12.0],
+        "ALPHA BETA",
+        [0.95, 0.95, 0.95, 1.0],
+        44.0,
+        None,
+        0.1,
+    ));
     let mut hud_b = UiDrawList::new(320.0, 80.0);
-    hud_b.texts.push(UiText {
-        pos: [12.0, 12.0],
-        text: "GAMMA DELTA 0123456789".to_owned(),
-        color: [0.2, 0.9, 0.4, 1.0],
-        font_px: 44.0,
-        max_width: None,
-        z: 0.1,
-    });
+    hud_b.texts.push(UiText::plain(
+        [12.0, 12.0],
+        "GAMMA DELTA 0123456789",
+        [0.2, 0.9, 0.4, 1.0],
+        44.0,
+        None,
+        0.1,
+    ));
 
     let layer_a = [HudLayerDraw {
         layer_id: LayerSurfaceId(430),
@@ -693,14 +693,14 @@ fn gpu_back_to_back_glyph_bake_submits_rotate_disjoint_bake_slots_in_gles_and_de
             .iter()
             .map(|&s| {
                 let mut d = UiDrawList::new(240.0, 48.0);
-                d.texts.push(UiText {
-                    pos: [10.0, 12.0],
-                    text: s.to_owned(),
-                    color: [0.05, 0.05, 0.08, 1.0],
-                    font_px: 20.0,
-                    max_width: None,
-                    z: 0.1,
-                });
+                d.texts.push(UiText::plain(
+                    [10.0, 12.0],
+                    s,
+                    [0.05, 0.05, 0.08, 1.0],
+                    20.0,
+                    None,
+                    0.1,
+                ));
                 d
             })
             .collect();

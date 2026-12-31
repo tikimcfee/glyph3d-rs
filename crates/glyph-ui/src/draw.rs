@@ -45,8 +45,104 @@ pub struct UiShadow {
     pub z: f32,
 }
 
-/// Text run emitted by `glyph-ui` (rendered via `glyph-compose`'s Slug font pipeline).
+/// Strictly paint-only per-run GPU text parameters (`TextFxCapability`).
+///
+/// Never alters glyph advances, line wrapping, or caret positions. `None` on standard runs omits
+/// the field on the wire for zero runtime cost and 100% output neutrality.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UiTextFx {
+    /// Per-run Slug coverage dilation in logical px (`-0.5..=1.5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dilate_px: Option<f32>,
+    /// Per-run AA reconstruction filter scale (`0.8..=2.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub softness: Option<f32>,
+    /// Per-run perceptual coverage gamma (`0.5..=2.5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gamma: Option<f32>,
+    /// Paint-only sub-pixel offset `[dx, dy]` in logical px (`-16.0..=16.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_px: Option<[f32; 2]>,
+}
+
+/// Opt-in Tier-2 host-local scroll physics metadata attached to a [`UiClipRegion`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScrollViewportMeta {
+    /// Surface-local identifier for this scrollable viewport.
+    pub scroll_id: u32,
+    /// Producer's committed scroll offset `[x, y]` already baked into `rects`/`texts`.
+    pub committed_offset: [f32; 2],
+    /// Full virtual content extent `[w, h]` in logical px.
+    pub content_size: [f32; 2],
+    /// Extra logical px pre-rendered above/below the clip viewport for local host translation.
+    pub prebuffer_px: [f32; 2],
+    /// Allowed scroll axes bitmask (`1 = X`, `2 = Y`).
+    pub axes: u8,
+}
+
+/// Surface-local custom shader handle (`1..=65_535`; `0` reserved).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ShaderId(pub u32);
+
+/// Blend mode for a sandboxed custom fragment shader pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomBlendMode {
+    /// Premultiplied alpha (`One / OneMinusSrcAlpha`), matching `stage_shapes.wgsl`.
+    #[default]
+    PremulAlpha,
+    /// Additive glow (`One / One`), always drawn with depth-write disabled.
+    Additive,
+}
+
+/// Ordering of a [`UiCustomPass`] relative to text rendering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomPassOrder {
+    /// Drawn after `UiRect`s and before `UiText` (e.g. background effects, block cursors).
+    #[default]
+    BeforeText,
+    /// Drawn after `UiText` with depth-write disabled so translucent/additive effects blend cleanly.
+    AfterText,
+}
+
+/// Sandboxed WGSL fragment shader definition registered via `SurfaceAction::RegisterShader`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomShaderDef {
+    pub id: ShaderId,
+    /// Straight-line WGSL snippet (`<= 16 KiB`) defining ONLY pure helper functions and
+    /// `eval_custom(uv, local_px, size_px, u) -> vec4<f32>`. Loops are forbidden.
+    pub wgsl_body: String,
+    #[serde(default)]
+    pub blend: CustomBlendMode,
+}
+
+/// One sandboxed custom fragment shader invocation inside [`UiDrawList::custom_passes`] or
+/// [`UiClipRegion::custom_passes`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiCustomPass {
+    pub shader_id: ShaderId,
+    /// Bounding quad `[x, y, width, height]` in surface-local logical px.
+    pub rect: [f32; 4],
+    /// Local sub-layer depth bias (`-4000.0..=4000.0`, same space as [`UiRect::z`]).
+    pub z: f32,
+    #[serde(default)]
+    pub order: CustomPassOrder,
+    /// Fixed 64-byte uniform payload (`4 x vec4<f32>`), all finite floats.
+    pub params: [[f32; 4]; 4],
+    /// Declarative SDF fallback (`0..=4` [`UiRect`]s) rendered automatically when custom shaders
+    /// are unsupported, compiling off-frame, or invalidated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_rects: Vec<UiRect>,
+}
+
+#[inline]
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Text run emitted by `glyph-ui` (rendered via `glyph-compose`'s Slug font pipeline).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UiText {
     /// Top-left anchor `[x, y]` in surface-local logical pixels.
     pub pos: [f32; 2],
@@ -55,15 +151,52 @@ pub struct UiText {
     pub font_px: f32,
     pub max_width: Option<f32>,
     pub z: f32,
+    /// Layout-affecting typography (`None` == upright regular monospace at [`Self::font_px`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<TextStyle>,
+    /// When `true` and [`Self::max_width`] is `Some(w)`, host truncates on a grapheme boundary
+    /// with a trailing `…` instead of silently dropping overflow glyphs.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ellipsize: bool,
+    /// Strictly paint-only GPU text parameters (never alters glyph advances or wrapping).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx: Option<UiTextFx>,
 }
 
 impl UiText {
-    /// Return the [`TextStyle`] represented by this text run (default upright regular monospace at
-    /// [`Self::font_px`]).
+    /// Construct a plain upright monospace [`UiText`] run with default optional fields.
+    #[inline]
+    #[must_use]
+    pub fn plain(
+        pos: [f32; 2],
+        text: impl Into<String>,
+        color: [f32; 4],
+        font_px: f32,
+        max_width: Option<f32>,
+        z: f32,
+    ) -> Self {
+        Self {
+            pos,
+            text: text.into(),
+            color,
+            font_px,
+            max_width,
+            z,
+            style: None,
+            ellipsize: false,
+            fx: None,
+        }
+    }
+
+    /// Return the [`TextStyle`] represented by this text run (`self.style` when set, otherwise
+    /// upright regular monospace at [`Self::font_px`]).
     #[inline]
     #[must_use]
     pub const fn text_style(&self) -> TextStyle {
-        TextStyle::monospace(self.font_px)
+        match self.style {
+            Some(style) => style,
+            None => TextStyle::monospace(self.font_px),
+        }
     }
 }
 
@@ -86,6 +219,12 @@ pub struct UiClipRegion {
     pub rects: Vec<UiRect>,
     #[serde(default)]
     pub texts: Vec<UiText>,
+    /// Opt-in Tier-2 host-local scroll physics metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_meta: Option<ScrollViewportMeta>,
+    /// Optional sandboxed custom fragment shader passes clipped to [`Self::rect`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_passes: Vec<UiCustomPass>,
 }
 
 /// Complete retained/emitted draw list for one `glyph-ui` surface.
@@ -101,6 +240,9 @@ pub struct UiDrawList {
     /// Soft drop shadows under floating cards, in `z` order (see [`UiShadow`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shadows: Vec<UiShadow>,
+    /// Optional sandboxed custom fragment shader passes drawn on this surface.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_passes: Vec<UiCustomPass>,
 }
 
 impl UiDrawList {
@@ -113,6 +255,7 @@ impl UiDrawList {
             hit_boxes: Vec::new(),
             clips: Vec::new(),
             shadows: Vec::new(),
+            custom_passes: Vec::new(),
         }
     }
 
@@ -133,6 +276,7 @@ impl UiDrawList {
             hit_boxes: Vec::with_capacity(hit_boxes),
             clips: Vec::new(),
             shadows: Vec::new(),
+            custom_passes: Vec::new(),
         }
     }
 
@@ -183,7 +327,8 @@ impl UiDrawList {
 }
 
 /// Intersection of two axis-aligned `[x, y, width, height]` rectangles; `None` if empty or invalid.
-pub(crate) fn intersect_rects(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
+#[must_use]
+pub fn intersect_rects(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
     if a.iter().any(|v| !v.is_finite()) || b.iter().any(|v| !v.is_finite()) {
         return None;
     }
@@ -198,6 +343,26 @@ pub(crate) fn intersect_rects(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
     let h = y1 - y0;
     (w > 0.0 && h > 0.0 && x0.is_finite() && y0.is_finite() && w.is_finite() && h.is_finite())
         .then_some([x0, y0, w, h])
+}
+
+/// Whether point `(x, y)` lies inside `[r[0]..=r[0]+r[2]] × [r[1]..=r[1]+r[3]]`.
+///
+/// Returns `false` for non-finite coordinates or non-positive width/height.
+#[inline]
+#[must_use]
+pub fn rect_contains_pt(r: [f32; 4], x: f32, y: f32) -> bool {
+    r[2] > 0.0
+        && r[3] > 0.0
+        && x.is_finite()
+        && y.is_finite()
+        && r[0].is_finite()
+        && r[1].is_finite()
+        && r[2].is_finite()
+        && r[3].is_finite()
+        && x >= r[0]
+        && x <= r[0] + r[2]
+        && y >= r[1]
+        && y <= r[1] + r[3]
 }
 
 // Geometry helpers shared by the builders (chrome, dock, settings, templates).
@@ -300,7 +465,8 @@ pub(crate) fn join_u64_suffix(value: u64, suffix: &str) -> String {
 
 /// `v`, or `0.0` when it is not finite.
 #[inline]
-pub(crate) fn clean_finite(v: f32) -> f32 {
+#[must_use]
+pub fn clean_finite(v: f32) -> f32 {
     if v.is_finite() {
         v
     } else {
@@ -310,7 +476,8 @@ pub(crate) fn clean_finite(v: f32) -> f32 {
 
 /// `c` with every channel clamped to `0..=1` (non-finite channels become `0`).
 #[inline]
-pub(crate) fn clean_color(c: [f32; 4]) -> [f32; 4] {
+#[must_use]
+pub fn clean_color(c: [f32; 4]) -> [f32; 4] {
     c.map(|v| {
         if v.is_finite() {
             v.clamp(0.0, 1.0)
@@ -321,7 +488,8 @@ pub(crate) fn clean_color(c: [f32; 4]) -> [f32; 4] {
 }
 
 /// Clip `rect` to `[0..bounds.0, 0..bounds.1]`; `None` when empty or non-finite.
-pub(crate) fn clip_to_bounds(rect: [f32; 4], bounds: (f32, f32)) -> Option<[f32; 4]> {
+#[must_use]
+pub fn clip_to_bounds(rect: [f32; 4], bounds: (f32, f32)) -> Option<[f32; 4]> {
     let bw = clean_non_neg(bounds.0);
     let bh = clean_non_neg(bounds.1);
     if bw <= 0.0 || bh <= 0.0 {
@@ -342,19 +510,22 @@ pub(crate) fn clip_to_bounds(rect: [f32; 4], bounds: (f32, f32)) -> Option<[f32;
 
 /// Top of a `font_px` line centered vertically in `rect`.
 #[inline]
-pub(crate) fn text_y_centered(rect: [f32; 4], font_px: f32) -> f32 {
+#[must_use]
+pub fn text_y_centered(rect: [f32; 4], font_px: f32) -> f32 {
     rect[1] + ((rect[3] - clean_non_neg(font_px)).max(0.0) * 0.5)
 }
 
 /// `radius`, at most half of `rect`'s smaller side.
 #[inline]
-pub(crate) fn safe_radius(radius: f32, rect: [f32; 4]) -> f32 {
+#[must_use]
+pub fn safe_radius(radius: f32, rect: [f32; 4]) -> f32 {
     clean_non_neg(radius).min(rect[2] * 0.5).min(rect[3] * 0.5)
 }
 
 /// `border_width`, at most half of `rect`'s smaller side.
 #[inline]
-pub(crate) fn safe_border(border_width: f32, rect: [f32; 4]) -> f32 {
+#[must_use]
+pub fn safe_border(border_width: f32, rect: [f32; 4]) -> f32 {
     clean_non_neg(border_width)
         .min(rect[2] * 0.5)
         .min(rect[3] * 0.5)
@@ -418,13 +589,15 @@ impl UiCanvas {
             rect,
             rects: Vec::with_capacity(rects_cap),
             texts: Vec::with_capacity(texts_cap),
+            scroll_meta: None,
+            custom_passes: Vec::new(),
         });
     }
 
     /// Close the active scroll viewport and append it to `dl.clips` when non-empty.
     pub fn end_clip(&mut self) {
         if let Some(clip) = self.active_clip.take() {
-            if !clip.rects.is_empty() || !clip.texts.is_empty() {
+            if !clip.rects.is_empty() || !clip.texts.is_empty() || !clip.custom_passes.is_empty() {
                 self.dl.clips.push(clip);
             }
         }
@@ -532,6 +705,9 @@ impl UiCanvas {
             font_px,
             max_width: Some(clean_non_neg(max_width)),
             z,
+            style: None,
+            ellipsize: false,
+            fx: None,
         };
         if let Some(clip) = self.active_clip.as_mut() {
             clip.texts.push(prim);
@@ -682,6 +858,7 @@ impl UiDrawList {
         self.hit_boxes.clear();
         self.clips.clear();
         self.shadows.clear();
+        self.custom_passes.clear();
     }
 
     /// Begin an in-place reuse pass that overwrites existing slots in `self` (recycling existing
@@ -704,6 +881,8 @@ impl<'a> UiClipWriter<'a> {
     fn new(clip: &'a mut UiClipRegion, rect: [f32; 4]) -> Self {
         clip.rect = rect;
         clip.rects.clear();
+        clip.scroll_meta = None;
+        clip.custom_passes.clear();
         Self {
             clip,
             text_len: 0,
@@ -750,20 +929,18 @@ impl<'a> UiClipWriter<'a> {
             slot.font_px = font_px;
             slot.max_width = max_width;
             slot.z = z;
+            slot.style = None;
+            slot.ellipsize = false;
+            slot.fx = None;
         } else {
             let mut text = String::with_capacity(48);
             write_text(&mut text);
             if text.capacity().saturating_sub(text.len()) < 12 {
                 text.reserve(12);
             }
-            self.clip.texts.push(UiText {
-                pos,
-                text,
-                color,
-                font_px,
-                max_width,
-                z,
-            });
+            self.clip
+                .texts
+                .push(UiText::plain(pos, text, color, font_px, max_width, z));
         }
         self.text_len += 1;
     }
@@ -788,15 +965,18 @@ impl<'a> UiClipWriter<'a> {
             slot.font_px = font_px;
             slot.max_width = max_width;
             slot.z = z;
+            slot.style = None;
+            slot.ellipsize = false;
+            slot.fx = None;
         } else {
-            self.clip.texts.push(UiText {
+            self.clip.texts.push(UiText::plain(
                 pos,
-                text: text.to_owned(),
+                text.to_owned(),
                 color,
                 font_px,
                 max_width,
                 z,
-            });
+            ));
         }
         self.text_len += 1;
     }
@@ -854,6 +1034,7 @@ impl<'a> UiDrawListWriter<'a> {
         dl.size = (width, height);
         dl.rects.clear();
         dl.shadows.clear();
+        dl.custom_passes.clear();
         Self {
             dl,
             text_len: 0,
@@ -914,20 +1095,18 @@ impl<'a> UiDrawListWriter<'a> {
             slot.font_px = font_px;
             slot.max_width = max_width;
             slot.z = z;
+            slot.style = None;
+            slot.ellipsize = false;
+            slot.fx = None;
         } else {
             let mut text = String::with_capacity(48);
             write_text(&mut text);
             if text.capacity().saturating_sub(text.len()) < 12 {
                 text.reserve(12);
             }
-            self.dl.texts.push(UiText {
-                pos,
-                text,
-                color,
-                font_px,
-                max_width,
-                z,
-            });
+            self.dl
+                .texts
+                .push(UiText::plain(pos, text, color, font_px, max_width, z));
         }
         self.text_len += 1;
     }
@@ -952,15 +1131,18 @@ impl<'a> UiDrawListWriter<'a> {
             slot.font_px = font_px;
             slot.max_width = max_width;
             slot.z = z;
+            slot.style = None;
+            slot.ellipsize = false;
+            slot.fx = None;
         } else {
-            self.dl.texts.push(UiText {
+            self.dl.texts.push(UiText::plain(
                 pos,
-                text: text.to_owned(),
+                text.to_owned(),
                 color,
                 font_px,
                 max_width,
                 z,
-            });
+            ));
         }
         self.text_len += 1;
     }
@@ -1029,6 +1211,9 @@ impl<'a> UiDrawListWriter<'a> {
             slot.font_px = font_px;
             slot.max_width = Some(max_width);
             slot.z = z;
+            slot.style = None;
+            slot.ellipsize = false;
+            slot.fx = None;
         } else {
             let mut buf = String::new();
             fit_text_into(text, max_width, font_px, char_aspect, &mut buf);
@@ -1036,14 +1221,9 @@ impl<'a> UiDrawListWriter<'a> {
                 return;
             }
             let pos = place(buf.as_str());
-            self.dl.texts.push(UiText {
-                pos,
-                text: buf,
-                color,
-                font_px,
-                max_width: Some(max_width),
-                z,
-            });
+            self.dl
+                .texts
+                .push(UiText::plain(pos, buf, color, font_px, Some(max_width), z));
         }
         self.text_len += 1;
     }
@@ -1078,6 +1258,9 @@ impl<'a> UiDrawListWriter<'a> {
             slot.font_px = font_px;
             slot.max_width = Some(max_width);
             slot.z = z;
+            slot.style = None;
+            slot.ellipsize = false;
+            slot.fx = None;
         } else {
             let mut buf = String::new();
             write_raw(&mut buf);
@@ -1086,14 +1269,9 @@ impl<'a> UiDrawListWriter<'a> {
                 return;
             }
             let pos = place(buf.as_str());
-            self.dl.texts.push(UiText {
-                pos,
-                text: buf,
-                color,
-                font_px,
-                max_width: Some(max_width),
-                z,
-            });
+            self.dl
+                .texts
+                .push(UiText::plain(pos, buf, color, font_px, Some(max_width), z));
         }
         self.text_len += 1;
     }
@@ -1177,6 +1355,8 @@ impl<'a> UiDrawListWriter<'a> {
                 rect,
                 rects: Vec::new(),
                 texts: Vec::new(),
+                scroll_meta: None,
+                custom_passes: Vec::new(),
             });
             let idx = self.dl.clips.len() - 1;
             {
@@ -1416,5 +1596,115 @@ mod tests {
         let dl = c.finish();
         assert!(dl.clips.is_empty());
         assert_eq!(dl.rects.len(), 1);
+    }
+
+    #[test]
+    fn rect_contains_pt_handles_edges_empty_and_non_finite() {
+        let r = [10.0, 20.0, 100.0, 50.0];
+        assert!(rect_contains_pt(r, 10.0, 20.0));
+        assert!(rect_contains_pt(r, 110.0, 70.0));
+        assert!(rect_contains_pt(r, 60.0, 45.0));
+        assert!(!rect_contains_pt(r, 9.99, 45.0));
+        assert!(!rect_contains_pt(r, 110.01, 45.0));
+        assert!(!rect_contains_pt(r, 60.0, 19.99));
+        assert!(!rect_contains_pt(r, 60.0, 70.01));
+        assert!(!rect_contains_pt([10.0, 20.0, 0.0, 50.0], 10.0, 20.0));
+        assert!(!rect_contains_pt([10.0, 20.0, -5.0, 50.0], 8.0, 25.0));
+        assert!(!rect_contains_pt(r, f32::NAN, 30.0));
+        assert!(!rect_contains_pt(
+            [f32::INFINITY, 0.0, 10.0, 10.0],
+            5.0,
+            5.0
+        ));
+    }
+
+    #[test]
+    fn draw_ir_extensions_are_backward_compatible_and_round_trip() {
+        use crate::text_measure::{FontRole, FontWeight};
+
+        // Plain draw list omits all optional new fields on wire serialization.
+        let mut plain = UiDrawList::new(200.0, 100.0);
+        plain.texts.push(UiText::plain(
+            [4.0, 6.0],
+            "hello",
+            [1.0; 4],
+            13.0,
+            Some(120.0),
+            0.1,
+        ));
+        plain.clips.push(UiClipRegion {
+            rect: [0.0, 0.0, 200.0, 100.0],
+            rects: Vec::new(),
+            texts: Vec::new(),
+            scroll_meta: None,
+            custom_passes: Vec::new(),
+        });
+        let plain_json = serde_json::to_string(&plain).expect("serialize plain");
+        assert!(!plain_json.contains("\"style\""));
+        assert!(!plain_json.contains("\"ellipsize\""));
+        assert!(!plain_json.contains("\"fx\""));
+        assert!(!plain_json.contains("\"scroll_meta\""));
+        assert!(!plain_json.contains("\"custom_passes\""));
+        let plain_back: UiDrawList = serde_json::from_str(&plain_json).expect("deserialize plain");
+        assert_eq!(plain_back, plain);
+        assert_eq!(plain.texts[0].text_style(), TextStyle::monospace(13.0));
+
+        // Populated optional IR fields round-trip cleanly.
+        let style = TextStyle::proportional_sans(16.0)
+            .with_weight(FontWeight::SemiBold)
+            .with_italic(true);
+        let fx = UiTextFx {
+            dilate_px: Some(0.25),
+            softness: Some(1.4),
+            gamma: Some(0.85),
+            offset_px: Some([0.5, -0.25]),
+        };
+        let pass = UiCustomPass {
+            shader_id: ShaderId(7),
+            rect: [10.0, 12.0, 80.0, 24.0],
+            z: 0.3,
+            order: CustomPassOrder::AfterText,
+            params: [[1.0, 2.0, 3.0, 4.0]; 4],
+            fallback_rects: vec![UiRect {
+                rect: [10.0, 12.0, 2.0, 24.0],
+                fill: [0.4, 0.7, 1.0, 1.0],
+                border: [0.0; 4],
+                border_width: 0.0,
+                radius: 1.0,
+                corners: 0,
+                z: 0.3,
+            }],
+        };
+        let mut rich = UiDrawList::new(320.0, 200.0);
+        rich.texts.push(UiText {
+            pos: [8.0, 8.0],
+            text: "Styled".into(),
+            color: [1.0; 4],
+            font_px: 16.0,
+            max_width: Some(100.0),
+            z: 0.2,
+            style: Some(style),
+            ellipsize: true,
+            fx: Some(fx),
+        });
+        assert_eq!(rich.texts[0].text_style(), style);
+        assert_eq!(rich.texts[0].text_style().role, FontRole::ProportionalSans);
+        rich.custom_passes.push(pass.clone());
+        rich.clips.push(UiClipRegion {
+            rect: [0.0, 40.0, 320.0, 160.0],
+            rects: Vec::new(),
+            texts: Vec::new(),
+            scroll_meta: Some(ScrollViewportMeta {
+                scroll_id: 3,
+                committed_offset: [0.0, 48.0],
+                content_size: [320.0, 1200.0],
+                prebuffer_px: [0.0, 160.0],
+                axes: 2,
+            }),
+            custom_passes: vec![pass],
+        });
+        let rich_json = serde_json::to_string(&rich).expect("serialize rich");
+        let rich_back: UiDrawList = serde_json::from_str(&rich_json).expect("deserialize rich");
+        assert_eq!(rich_back, rich);
     }
 }

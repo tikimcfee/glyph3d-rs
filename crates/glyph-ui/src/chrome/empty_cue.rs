@@ -283,14 +283,14 @@ impl CuePillPainter<'_> {
                 });
                 let tw = self.theme.text_width(pill.label, self.btn_font);
                 let tx = btn_rect[0] + ((btn_rect[2] - tw).max(0.0) * 0.5);
-                dl.texts.push(UiText {
-                    pos: [tx, text_y_centered(btn_rect, self.btn_font)],
-                    text: pill.label.to_owned(),
-                    color: pill.text_color,
-                    font_px: self.btn_font,
-                    max_width: Some((btn_rect[2] - 12.0).max(0.0)),
-                    z: 0.25,
-                });
+                dl.texts.push(UiText::plain(
+                    [tx, text_y_centered(btn_rect, self.btn_font)],
+                    pill.label,
+                    pill.text_color,
+                    self.btn_font,
+                    Some((btn_rect[2] - 12.0).max(0.0)),
+                    0.25,
+                ));
             }
             dl.hit_boxes.push(UiHitBox {
                 id: pill.id.to_owned(),
@@ -364,14 +364,14 @@ fn build_empty_viewport_cue_inner(
         let coord_text = format!("{row}, {col}");
         let cx = frame.x0 + 14.0;
         let cy = frame.y0 + 10.0;
-        dl.texts.push(UiText {
-            pos: [cx, cy],
-            text: coord_text,
-            color: theme.text_muted.with_alpha(0.42 * op).0,
-            font_px: coord_font,
-            max_width: Some((frame.cw - 28.0).max(0.0)),
-            z: 0.15,
-        });
+        dl.texts.push(UiText::plain(
+            [cx, cy],
+            coord_text,
+            theme.text_muted.with_alpha(0.42 * op).0,
+            coord_font,
+            Some((frame.cw - 28.0).max(0.0)),
+            0.15,
+        ));
     }
 
     let spawn = model.spawn_shortcut.trim();
@@ -419,14 +419,14 @@ fn build_empty_viewport_cue_inner(
             if let Some(hrect) = clip_to_bounds([hx, y, avail_w, hint_h], frame.bounds) {
                 let tw = theme.text_width(&hint_text, hint_font);
                 let tx = hrect[0] + ((hrect[2] - tw).max(0.0) * 0.5);
-                dl.texts.push(UiText {
-                    pos: [tx, text_y_centered(hrect, hint_font)],
-                    text: hint_text,
-                    color: theme.text_muted.with_alpha(0.76 * op).0,
-                    font_px: hint_font,
-                    max_width: Some(hrect[2]),
-                    z: 0.2,
-                });
+                dl.texts.push(UiText::plain(
+                    [tx, text_y_centered(hrect, hint_font)],
+                    hint_text,
+                    theme.text_muted.with_alpha(0.76 * op).0,
+                    hint_font,
+                    Some(hrect[2]),
+                    0.2,
+                ));
             }
         }
         y += hint_h + gap_hint_btn;

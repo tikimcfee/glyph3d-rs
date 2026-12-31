@@ -171,16 +171,16 @@ pub fn build_context_menu(
     let mut y = PAD;
     if !model.title.is_empty() {
         if let Some(r) = clip_to_bounds([PAD, y, inner_w, row_h], (w, h)) {
-            dl.texts.push(UiText {
-                pos: [r[0] + ROW_PAD_X, text_y_centered(r, hint)],
-                text: theme
+            dl.texts.push(UiText::plain(
+                [r[0] + ROW_PAD_X, text_y_centered(r, hint)],
+                theme
                     .fit(&model.title, (r[2] - 2.0 * ROW_PAD_X).max(0.0), hint)
                     .into_owned(),
-                color: theme.text_muted.0,
-                font_px: hint,
-                max_width: Some((r[2] - 2.0 * ROW_PAD_X).max(0.0)),
-                z: 0.2,
-            });
+                theme.text_muted.0,
+                hint,
+                Some((r[2] - 2.0 * ROW_PAD_X).max(0.0)),
+                0.2,
+            ));
         }
         y += row_h;
     }
@@ -251,30 +251,30 @@ pub fn build_context_menu(
                 0.0
             })
         .max(0.0);
-        dl.texts.push(UiText {
-            pos: [inner_left, text_y_centered(r, font)],
-            text: theme.fit(&item.label, label_room, font).into_owned(),
+        dl.texts.push(UiText::plain(
+            [inner_left, text_y_centered(r, font)],
+            theme.fit(&item.label, label_room, font).into_owned(),
             color,
-            font_px: font,
-            max_width: Some(label_room),
-            z: 0.2,
-        });
+            font,
+            Some(label_room),
+            0.2,
+        ));
         if hint_draw_w > 0.0 {
             let hint_x = (inner_right - hint_draw_w).max(inner_left);
-            dl.texts.push(UiText {
-                pos: [hint_x, text_y_centered(r, hint)],
-                text: theme
+            dl.texts.push(UiText::plain(
+                [hint_x, text_y_centered(r, hint)],
+                theme
                     .fit(&item.hint, (hint_draw_w + 1.0).min(avail_w), hint)
                     .into_owned(),
-                color: if item.danger && item.enabled {
+                if item.danger && item.enabled {
                     hazard
                 } else {
                     theme.text_muted.0
                 },
-                font_px: hint,
-                max_width: Some((hint_draw_w + 1.0).min(avail_w)),
-                z: 0.2,
-            });
+                hint,
+                Some((hint_draw_w + 1.0).min(avail_w)),
+                0.2,
+            ));
         }
         if item.enabled {
             dl.hit_boxes.push(UiHitBox {

@@ -320,6 +320,7 @@ fn default_focus_glow_alpha() -> f32 {
 
 /// Complete theme token set used by all native `glyph-ui` surfaces.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ThemeTokens {
     pub bg_bar: Color,
     pub bg_panel: Color,
@@ -833,6 +834,679 @@ pub fn theme_preset_by_name(name: &str) -> Option<&'static ThemePresetSpec> {
         .find(|spec| spec.name.eq_ignore_ascii_case(key))
 }
 
+/// Current wire schema version for [`ResolvedTheme`].
+pub const THEME_SCHEMA_VER: u16 = 1;
+
+const fn default_theme_schema_ver() -> u16 {
+    THEME_SCHEMA_VER
+}
+
+const fn default_clear_color() -> [f32; 4] {
+    THEME_PRESETS[0].clear_color
+}
+
+/// Sparse token overlay applied atop a resolved base theme.
+///
+/// Every `None` field inherits from the base; `Some(v)` overrides that token.
+/// Deliberately omits `deny_unknown_fields` for forward-compatible config and wire decoding.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemePatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clear_color: Option<Color>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bg_bar: Option<Color>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bg_panel: Option<Color>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bg_raised: Option<Color>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bg_selected: Option<Color>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bg_scrim: Option<Color>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub border_subtle: Option<Color>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub border_focused: Option<Color>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub border_urgent: Option<Color>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_primary: Option<Color>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_muted: Option<Color>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent: Option<Color>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radius_sm: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radius_md: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spacing: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font_px: Option<f32>,
+}
+
+impl ThemePatch {
+    /// Identity helper: keeps all base surfaces and text, re-tinting `accent` and `border_focused`.
+    #[must_use]
+    pub fn accent(color: Color) -> Self {
+        Self {
+            accent: Some(color),
+            border_focused: Some(color.with_alpha(0.88)),
+            ..Self::default()
+        }
+    }
+
+    /// Returns `true` when every override slot is `None`.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.clear_color.is_none()
+            && self.bg_bar.is_none()
+            && self.bg_panel.is_none()
+            && self.bg_raised.is_none()
+            && self.bg_selected.is_none()
+            && self.bg_scrim.is_none()
+            && self.border_subtle.is_none()
+            && self.border_focused.is_none()
+            && self.border_urgent.is_none()
+            && self.text_primary.is_none()
+            && self.text_muted.is_none()
+            && self.accent.is_none()
+            && self.radius_sm.is_none()
+            && self.radius_md.is_none()
+            && self.spacing.is_none()
+            && self.font_px.is_none()
+    }
+
+    /// Apply sparse overrides onto `(base, clear_color)`, sanitizing color channels and numeric
+    /// bounds while preserving `base.char_aspect`.
+    #[must_use]
+    pub fn apply_to(&self, base: &ThemeTokens, clear: [f32; 4]) -> (ThemeTokens, [f32; 4]) {
+        let mut tokens = base.clone();
+        let mut out_clear = crate::draw::clean_color(clear);
+
+        let clean = |c: Color| Color(crate::draw::clean_color(c.0));
+        if let Some(c) = self.clear_color {
+            out_clear = crate::draw::clean_color(c.0);
+        }
+        if let Some(c) = self.bg_bar {
+            tokens.bg_bar = clean(c);
+        }
+        if let Some(c) = self.bg_panel {
+            tokens.bg_panel = clean(c);
+        }
+        if let Some(c) = self.bg_raised {
+            tokens.bg_raised = clean(c);
+        }
+        if let Some(c) = self.bg_selected {
+            tokens.bg_selected = clean(c);
+        }
+        if let Some(c) = self.bg_scrim {
+            tokens.bg_scrim = clean(c);
+        }
+        if let Some(c) = self.border_subtle {
+            tokens.border_subtle = clean(c);
+        }
+        if let Some(c) = self.border_focused {
+            tokens.border_focused = clean(c);
+        }
+        if let Some(c) = self.border_urgent {
+            tokens.border_urgent = clean(c);
+        }
+        if let Some(c) = self.text_primary {
+            tokens.text_primary = clean(c);
+        }
+        if let Some(c) = self.text_muted {
+            tokens.text_muted = clean(c);
+        }
+        if let Some(c) = self.accent {
+            tokens.accent = clean(c);
+        }
+        if let Some(v) = self
+            .radius_sm
+            .filter(|v| v.is_finite() && (0.0..=1e4).contains(v))
+        {
+            tokens.radius_sm = v;
+        }
+        if let Some(v) = self
+            .radius_md
+            .filter(|v| v.is_finite() && (0.0..=1e4).contains(v))
+        {
+            tokens.radius_md = v;
+        }
+        if let Some(v) = self
+            .spacing
+            .filter(|v| v.is_finite() && (0.0..=1e4).contains(v))
+        {
+            tokens.spacing = v;
+        }
+        if let Some(v) = self
+            .font_px
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1e3)
+        {
+            tokens.font_px = v;
+        }
+        tokens.char_aspect = base.char_aspect;
+        (tokens, out_clear)
+    }
+}
+
+/// How an application derives its active theme relative to the desktop base truth.
+///
+/// Deliberately omits `deny_unknown_fields` for forward compatibility.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ThemePreference {
+    /// Follow the desktop base theme verbatim.
+    #[default]
+    FollowDesktop,
+    /// Follow the desktop base theme, then overlay a sparse per-app identity patch.
+    FollowWithPatch {
+        #[serde(default)]
+        patch: ThemePatch,
+    },
+    /// Pin a specific named preset (ignoring desktop theme changes), with optional sparse patch.
+    Preset {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        patch: Option<ThemePatch>,
+    },
+}
+
+impl ThemePreference {
+    /// Returns the attached sparse patch, if any.
+    #[must_use]
+    pub fn patch(&self) -> Option<&ThemePatch> {
+        match self {
+            Self::FollowDesktop => None,
+            Self::FollowWithPatch { patch } => Some(patch),
+            Self::Preset { patch, .. } => patch.as_ref(),
+        }
+    }
+
+    /// Returns `true` when this preference carries a non-empty [`ThemePatch`].
+    #[must_use]
+    pub fn has_patch(&self) -> bool {
+        self.patch().is_some_and(|p| !p.is_empty())
+    }
+}
+
+/// Complete host-resolved theme snapshot carried in `SurfaceEnv`, `HelloAck`, and `ThemeUpdate`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedTheme {
+    #[serde(default = "default_theme_schema_ver")]
+    pub schema_ver: u16,
+    #[serde(default)]
+    pub preset_name: String,
+    #[serde(default)]
+    pub tokens: ThemeTokens,
+    #[serde(default = "default_clear_color")]
+    pub clear_color: [f32; 4],
+}
+
+impl Default for ResolvedTheme {
+    fn default() -> Self {
+        Self::builtin_dark()
+    }
+}
+
+impl ResolvedTheme {
+    /// Built-in deterministic dark theme (`THEME_PRESETS[0]`, zero disk I/O).
+    #[must_use]
+    pub fn builtin_dark() -> Self {
+        let spec = &THEME_PRESETS[0];
+        Self {
+            schema_ver: THEME_SCHEMA_VER,
+            preset_name: spec.name.to_owned(),
+            tokens: (spec.build_tokens)(),
+            clear_color: spec.clear_color,
+        }
+    }
+
+    /// Build a [`ResolvedTheme`] from a named built-in preset (`THEME_PRESETS`).
+    #[must_use]
+    pub fn from_preset(name: &str) -> Option<Self> {
+        let spec = theme_preset_by_name(name)?;
+        Some(Self {
+            schema_ver: THEME_SCHEMA_VER,
+            preset_name: spec.name.to_owned(),
+            tokens: (spec.build_tokens)(),
+            clear_color: spec.clear_color,
+        })
+    }
+}
+
+/// Resolved desktop theme base extracted from `stage.json` (or pushed via host `ThemeUpdate`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DesktopThemeBase {
+    pub preset_name: String,
+    pub tokens: ThemeTokens,
+    pub clear_color: [f32; 4],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_weight: Option<f32>,
+}
+
+impl Default for DesktopThemeBase {
+    fn default() -> Self {
+        Self::builtin_dark()
+    }
+}
+
+impl DesktopThemeBase {
+    /// Built-in deterministic dark desktop base (`THEME_PRESETS[0]`, zero disk I/O).
+    #[must_use]
+    pub fn builtin_dark() -> Self {
+        let spec = &THEME_PRESETS[0];
+        Self {
+            preset_name: spec.name.to_owned(),
+            tokens: (spec.build_tokens)(),
+            clear_color: spec.clear_color,
+            font_family: None,
+            font_weight: None,
+        }
+    }
+
+    /// Build a desktop base from a named built-in preset (`THEME_PRESETS`).
+    #[must_use]
+    pub fn from_preset_name(name: &str) -> Option<Self> {
+        let spec = theme_preset_by_name(name)?;
+        Some(Self {
+            preset_name: spec.name.to_owned(),
+            tokens: (spec.build_tokens)(),
+            clear_color: spec.clear_color,
+            font_family: None,
+            font_weight: None,
+        })
+    }
+}
+
+fn parse_valid_color(val: &serde_json::Value, key: &str) -> Result<Color, String> {
+    let color: Color =
+        serde_json::from_value(val.clone()).map_err(|e| format!("invalid {key}: {e}"))?;
+    if color
+        .0
+        .iter()
+        .any(|c| !c.is_finite() || !(0.0..=1.0).contains(c))
+    {
+        return Err(format!("{key} channels must be finite and in 0.0..=1.0"));
+    }
+    Ok(color)
+}
+
+fn parse_valid_f32(
+    val: &serde_json::Value,
+    key: &str,
+    min: f32,
+    max: f32,
+    min_exclusive: bool,
+) -> Result<f32, String> {
+    let Some(num) = val.as_f64() else {
+        return Err(format!("invalid {key}: expected a number (got {val})"));
+    };
+    let v = num as f32;
+    let above_min = if min_exclusive { v > min } else { v >= min };
+    if !v.is_finite() || !above_min || v > max {
+        let cmp = if min_exclusive { ">" } else { ">=" };
+        return Err(format!(
+            "{key} must be finite, {cmp} {min}, and <= {max} (got {num})"
+        ));
+    }
+    Ok(v)
+}
+
+/// Single shared pure resolver extracting [`DesktopThemeBase`] from a Stage config JSON object.
+///
+/// Called by both `glyph-host` (`stage.json` / `StageConfigPatch`) and standalone `glyph-app`
+/// watchers so preset lookup, `theme.*` overrides, `compose.clear_color`, and desktop font
+/// preferences never drift. Unknown keys are ignored for forward compatibility, and `null` leaf
+/// values leave the base token unchanged.
+pub fn resolve_desktop_theme_json(val: &serde_json::Value) -> Result<DesktopThemeBase, String> {
+    let Some(root) = val.as_object() else {
+        return Err("invalid desktop theme JSON: expected a JSON object".to_owned());
+    };
+
+    let spec = match root.get("theme_preset") {
+        None | Some(serde_json::Value::Null) => &THEME_PRESETS[0],
+        Some(serde_json::Value::String(name)) => theme_preset_by_name(name).ok_or_else(|| {
+            let names: Vec<&str> = THEME_PRESETS.iter().map(|s| s.name).collect();
+            format!(
+                "unknown theme_preset '{}' (expected one of: {})",
+                name.trim().to_ascii_lowercase(),
+                names.join(", ")
+            )
+        })?,
+        Some(other) => {
+            return Err(format!(
+                "invalid theme_preset: expected string (got {other})"
+            ));
+        }
+    };
+
+    let mut tokens = (spec.build_tokens)();
+    let mut clear_color = spec.clear_color;
+    let mut font_family = None;
+    let mut font_weight = None;
+
+    match root.get("theme") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Object(theme_map)) => {
+            for (k, v) in theme_map {
+                if v.is_null() {
+                    continue;
+                }
+                match k.as_str() {
+                    "bg_bar" => tokens.bg_bar = parse_valid_color(v, "theme.bg_bar")?,
+                    "bg_panel" => tokens.bg_panel = parse_valid_color(v, "theme.bg_panel")?,
+                    "bg_raised" => tokens.bg_raised = parse_valid_color(v, "theme.bg_raised")?,
+                    "bg_selected" => {
+                        tokens.bg_selected = parse_valid_color(v, "theme.bg_selected")?;
+                    }
+                    "bg_scrim" => tokens.bg_scrim = parse_valid_color(v, "theme.bg_scrim")?,
+                    "border_subtle" => {
+                        tokens.border_subtle = parse_valid_color(v, "theme.border_subtle")?;
+                    }
+                    "border_focused" => {
+                        tokens.border_focused = parse_valid_color(v, "theme.border_focused")?;
+                    }
+                    "border_urgent" => {
+                        tokens.border_urgent = parse_valid_color(v, "theme.border_urgent")?;
+                    }
+                    "text_primary" => {
+                        tokens.text_primary = parse_valid_color(v, "theme.text_primary")?;
+                    }
+                    "text_muted" => tokens.text_muted = parse_valid_color(v, "theme.text_muted")?,
+                    "accent" => tokens.accent = parse_valid_color(v, "theme.accent")?,
+                    "radius_sm" => {
+                        tokens.radius_sm = parse_valid_f32(v, "theme.radius_sm", 0.0, 1e4, false)?;
+                    }
+                    "radius_md" => {
+                        tokens.radius_md = parse_valid_f32(v, "theme.radius_md", 0.0, 1e4, false)?;
+                    }
+                    "spacing" => {
+                        tokens.spacing = parse_valid_f32(v, "theme.spacing", 0.0, 1e4, false)?;
+                    }
+                    "titlebar_height" => {
+                        tokens.titlebar_height =
+                            parse_valid_f32(v, "theme.titlebar_height", 0.0, 1e4, true)?;
+                    }
+                    "border_width" => {
+                        tokens.border_width =
+                            parse_valid_f32(v, "theme.border_width", 0.0, 1e4, false)?;
+                    }
+                    "focus_border_width" => {
+                        tokens.focus_border_width =
+                            parse_valid_f32(v, "theme.focus_border_width", 0.0, 64.0, false)?;
+                    }
+                    "focus_glow_width" => {
+                        tokens.focus_glow_width =
+                            parse_valid_f32(v, "theme.focus_glow_width", 0.0, 128.0, false)?;
+                    }
+                    "focus_glow_alpha" => {
+                        tokens.focus_glow_alpha =
+                            parse_valid_f32(v, "theme.focus_glow_alpha", 0.0, 1.0, false)?;
+                    }
+                    "font_px" => {
+                        tokens.font_px = parse_valid_f32(v, "theme.font_px", 0.0, 1e3, true)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(other) => {
+            return Err(format!("invalid theme: expected JSON object (got {other})"));
+        }
+    }
+
+    match root.get("compose") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Object(compose_map)) => {
+            if let Some(v) = compose_map.get("clear_color").filter(|v| !v.is_null()) {
+                clear_color = parse_valid_color(v, "compose.clear_color")?.0;
+            }
+            if let Some(v) = compose_map.get("font_family").filter(|v| !v.is_null()) {
+                let Some(s) = v.as_str() else {
+                    return Err(format!(
+                        "invalid compose.font_family: expected string (got {v})"
+                    ));
+                };
+                font_family = Some(s.to_owned());
+            }
+            if let Some(v) = compose_map.get("font_weight").filter(|v| !v.is_null()) {
+                font_weight = Some(parse_valid_f32(
+                    v,
+                    "compose.font_weight",
+                    200.0,
+                    800.0,
+                    false,
+                )?);
+            }
+        }
+        Some(other) => {
+            return Err(format!(
+                "invalid compose: expected JSON object (got {other})"
+            ));
+        }
+    }
+
+    Ok(DesktopThemeBase {
+        preset_name: spec.name.to_owned(),
+        tokens,
+        clear_color,
+        font_family,
+        font_weight,
+    })
+}
+
+/// Host-side theme state combining desktop base truth, per-app [`ThemePreference`], ephemeral CLI
+/// `--theme` override, and live compositor `char_aspect` into a cached [`ResolvedTheme`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThemeState {
+    desktop_base: DesktopThemeBase,
+    app_default_pref: ThemePreference,
+    pref: ThemePreference,
+    cli_override: Option<String>,
+    char_aspect: f32,
+    active: ResolvedTheme,
+}
+
+impl Default for ThemeState {
+    fn default() -> Self {
+        Self::new(
+            DesktopThemeBase::builtin_dark(),
+            ThemePreference::FollowDesktop,
+            ThemePreference::FollowDesktop,
+            None,
+        )
+    }
+}
+
+impl ThemeState {
+    /// Construct a [`ThemeState`] from desktop base truth, compiled-in app default preference,
+    /// active per-app preference, and optional ephemeral CLI `--theme` override.
+    #[must_use]
+    pub fn new(
+        desktop_base: DesktopThemeBase,
+        app_default_pref: ThemePreference,
+        pref: ThemePreference,
+        cli_override: Option<String>,
+    ) -> Self {
+        let mut state = Self {
+            desktop_base,
+            app_default_pref,
+            pref,
+            cli_override,
+            char_aspect: DEFAULT_UI_CHAR_ASPECT,
+            active: ResolvedTheme::builtin_dark(),
+        };
+        state.active = state.compute_resolved();
+        state
+    }
+
+    /// Construct a [`ThemeState`] with `pref` as both the app default and active preference.
+    #[must_use]
+    pub fn from_desktop_and_pref(desktop_base: DesktopThemeBase, pref: ThemePreference) -> Self {
+        Self::new(desktop_base, pref.clone(), pref, None)
+    }
+
+    /// Currently resolved active theme (with `char_aspect` stamped).
+    #[must_use]
+    pub const fn resolved(&self) -> &ResolvedTheme {
+        &self.active
+    }
+
+    /// Active [`ThemeTokens`] (with `char_aspect` stamped).
+    #[must_use]
+    pub const fn tokens(&self) -> &ThemeTokens {
+        &self.active.tokens
+    }
+
+    /// Active sRGB clear color.
+    #[must_use]
+    pub const fn clear_color(&self) -> [f32; 4] {
+        self.active.clear_color
+    }
+
+    /// Active theme preset name.
+    #[must_use]
+    pub fn active_theme_name(&self) -> &str {
+        &self.active.preset_name
+    }
+
+    /// Current desktop base truth.
+    #[must_use]
+    pub const fn desktop_base(&self) -> &DesktopThemeBase {
+        &self.desktop_base
+    }
+
+    /// Current desktop base preset name.
+    #[must_use]
+    pub fn desktop_theme_name(&self) -> &str {
+        &self.desktop_base.preset_name
+    }
+
+    /// Active per-app [`ThemePreference`].
+    #[must_use]
+    pub const fn preference(&self) -> &ThemePreference {
+        &self.pref
+    }
+
+    /// Compiled-in default [`ThemePreference`] for this app.
+    #[must_use]
+    pub const fn app_default_preference(&self) -> &ThemePreference {
+        &self.app_default_pref
+    }
+
+    /// Ephemeral CLI `--theme` override, if active.
+    #[must_use]
+    pub fn cli_override(&self) -> Option<&str> {
+        self.cli_override.as_deref()
+    }
+
+    /// Whether either the app's compiled-in default or active preference defines a non-empty patch.
+    #[must_use]
+    pub fn has_app_patch(&self) -> bool {
+        self.app_default_pref.has_patch() || self.pref.has_patch()
+    }
+
+    /// Stamp compositor `char_aspect` onto the resolved tokens. Returns `true` if `char_aspect`
+    /// changed.
+    pub fn set_char_aspect(&mut self, char_aspect: f32) -> bool {
+        if !(char_aspect.is_finite() && char_aspect > 0.1 && char_aspect <= 2.0) {
+            return false;
+        }
+        let changed = (self.char_aspect - char_aspect).abs() > 1e-6;
+        self.char_aspect = char_aspect;
+        self.active.tokens = self.active.tokens.clone().with_char_aspect(char_aspect);
+        changed
+    }
+
+    /// Update the cached desktop base truth. Always retains the latest desktop base, returning
+    /// `true` only when the effective active [`ResolvedTheme`] actually changed (pinned presets
+    /// and CLI overrides stay quiet and return `false`).
+    pub fn set_desktop_base(&mut self, base: DesktopThemeBase) -> bool {
+        self.desktop_base = base;
+        self.recompute()
+    }
+
+    /// Update the per-app [`ThemePreference`] (clearing any ephemeral CLI override so interactive
+    /// selection takes effect immediately). Returns `true` if the resolved theme changed.
+    pub fn set_preference(&mut self, pref: ThemePreference) -> bool {
+        self.cli_override = None;
+        self.pref = pref;
+        self.recompute()
+    }
+
+    /// Set or clear an ephemeral CLI `--theme` override. Returns `true` if the resolved theme
+    /// changed.
+    pub fn set_cli_override(&mut self, preset: Option<String>) -> bool {
+        self.cli_override = preset;
+        self.recompute()
+    }
+
+    /// Advance to the next built-in preset in [`THEME_PRESETS`] as a pinned preset preference,
+    /// returning the newly active preset name.
+    pub fn cycle_preset(&mut self) -> &str {
+        let cur_idx = THEME_PRESETS
+            .iter()
+            .position(|p| p.name.eq_ignore_ascii_case(&self.active.preset_name))
+            .unwrap_or(0);
+        let next = THEME_PRESETS[(cur_idx + 1) % THEME_PRESETS.len()].name;
+        self.set_preference(ThemePreference::Preset {
+            name: next.to_owned(),
+            patch: None,
+        });
+        &self.active.preset_name
+    }
+
+    fn recompute(&mut self) -> bool {
+        let next = self.compute_resolved();
+        let changed = next != self.active;
+        self.active = next;
+        changed
+    }
+
+    fn compute_resolved(&self) -> ResolvedTheme {
+        let (preset_name, tokens, clear_color) =
+            if let Some(spec) = self.cli_override.as_deref().and_then(theme_preset_by_name) {
+                (
+                    spec.name.to_owned(),
+                    (spec.build_tokens)(),
+                    spec.clear_color,
+                )
+            } else {
+                match &self.pref {
+                    ThemePreference::FollowDesktop => (
+                        self.desktop_base.preset_name.clone(),
+                        self.desktop_base.tokens.clone(),
+                        self.desktop_base.clear_color,
+                    ),
+                    ThemePreference::FollowWithPatch { patch } => {
+                        let (t, c) = patch
+                            .apply_to(&self.desktop_base.tokens, self.desktop_base.clear_color);
+                        (self.desktop_base.preset_name.clone(), t, c)
+                    }
+                    ThemePreference::Preset { name, patch } => {
+                        let spec = theme_preset_by_name(name).unwrap_or(&THEME_PRESETS[0]);
+                        let base_tokens = (spec.build_tokens)();
+                        let (t, c) = match patch {
+                            Some(p) => p.apply_to(&base_tokens, spec.clear_color),
+                            None => (base_tokens, spec.clear_color),
+                        };
+                        (spec.name.to_owned(), t, c)
+                    }
+                }
+            };
+        ResolvedTheme {
+            schema_ver: THEME_SCHEMA_VER,
+            preset_name,
+            tokens: tokens.with_char_aspect(self.char_aspect),
+            clear_color,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -998,5 +1672,187 @@ mod tests {
         // Black vs white contrast ratio is 21.0.
         let ratio = Color::rgba(1.0, 1.0, 1.0, 1.0).contrast_ratio(Color::rgba(0.0, 0.0, 0.0, 1.0));
         assert!((ratio - 21.0).abs() < 1e-4, "bw contrast={ratio}");
+    }
+
+    #[test]
+    fn theme_tokens_serde_defaults_and_forward_compat() {
+        let empty: ThemeTokens = serde_json::from_str("{}").expect("empty ThemeTokens defaults");
+        assert_eq!(empty, ThemeTokens::dark());
+        assert_eq!(empty.char_aspect, DEFAULT_UI_CHAR_ASPECT);
+
+        let partial: ThemeTokens = serde_json::from_str(
+            r##"{"accent": "#34d399", "font_px": 15.0, "future_token_v2": 99}"##,
+        )
+        .expect("partial ThemeTokens with unknown keys");
+        assert_eq!(partial.accent, Color::parse_hex("#34d399").unwrap());
+        assert_eq!(partial.font_px, 15.0);
+        assert_eq!(partial.bg_panel, ThemeTokens::dark().bg_panel);
+        assert_eq!(partial.char_aspect, DEFAULT_UI_CHAR_ASPECT);
+    }
+
+    #[test]
+    fn theme_patch_and_preference_round_trip_and_sanitize() {
+        assert!(ThemePatch::default().is_empty());
+        let green = Color::rgb_hex(0x34d399, 1.0);
+        let patch = ThemePatch::accent(green);
+        assert!(!patch.is_empty());
+        assert_eq!(patch.accent, Some(green));
+        assert_eq!(patch.border_focused, Some(green.with_alpha(0.88)));
+
+        // Sanitization & char_aspect preservation.
+        let base = ThemeTokens::tokyo_night().with_char_aspect(0.61);
+        let dirty_patch = ThemePatch {
+            clear_color: Some(Color::rgba(2.0, -1.0, f32::NAN, 1.0)),
+            accent: Some(green),
+            radius_sm: Some(-4.0),
+            radius_md: Some(12.0),
+            spacing: Some(f32::INFINITY),
+            font_px: Some(0.0),
+            ..ThemePatch::default()
+        };
+        let (patched, clear) = dirty_patch.apply_to(&base, [0.1, 0.2, 0.3, 1.0]);
+        assert_eq!(clear, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(patched.accent, green);
+        assert_eq!(patched.radius_sm, base.radius_sm); // negative ignored
+        assert_eq!(patched.radius_md, 12.0);
+        assert_eq!(patched.spacing, base.spacing); // inf ignored
+        assert_eq!(patched.font_px, base.font_px); // 0.0 ignored
+        assert_eq!(patched.char_aspect, 0.61);
+
+        // Forward compatibility: unknown keys in ThemePatch & ThemePreference never fail.
+        let patch_from_future: ThemePatch =
+            serde_json::from_str(r##"{"accent":"#ff00aa","future_glow":true}"##)
+                .expect("ThemePatch ignores unknown keys");
+        assert_eq!(
+            patch_from_future.accent,
+            Some(Color::parse_hex("#ff00aa").unwrap())
+        );
+
+        let pref_from_future: ThemePreference = serde_json::from_str(
+            r##"{"mode":"follow_with_patch","patch":{"accent":"#00ff88","x":1},"extra_v2":"ok"}"##,
+        )
+        .expect("ThemePreference ignores unknown keys");
+        assert!(pref_from_future.has_patch());
+
+        for pref in [
+            ThemePreference::FollowDesktop,
+            ThemePreference::FollowWithPatch {
+                patch: ThemePatch::accent(green),
+            },
+            ThemePreference::Preset {
+                name: "nord".into(),
+                patch: Some(ThemePatch {
+                    spacing: Some(10.0),
+                    ..ThemePatch::default()
+                }),
+            },
+        ] {
+            let s = serde_json::to_string(&pref).unwrap();
+            let back: ThemePreference = serde_json::from_str(&s).unwrap();
+            assert_eq!(back, pref);
+        }
+
+        let rt: ResolvedTheme = serde_json::from_str("{}").expect("empty ResolvedTheme");
+        assert_eq!(rt.schema_ver, THEME_SCHEMA_VER);
+        assert_eq!(rt.tokens, ThemeTokens::dark());
+        assert_eq!(rt.clear_color, THEME_PRESETS[0].clear_color);
+    }
+
+    #[test]
+    fn resolve_desktop_theme_json_merges_presets_overrides_and_rejects_bad_values() {
+        let empty = resolve_desktop_theme_json(&serde_json::json!({})).expect("empty object");
+        assert_eq!(empty, DesktopThemeBase::builtin_dark());
+
+        let doc = serde_json::json!({
+            "theme_preset": "Tokyo_Night",
+            "theme": {
+                "accent": "#ff5500",
+                "spacing": 10.0,
+                "font_px": null,
+                "unknown_future_key": 42
+            },
+            "compose": {
+                "clear_color": "#101820",
+                "font_family": "monaspace-argon",
+                "font_weight": 600.0,
+                "floor_grid": false
+            },
+            "wm": { "gap": 12.0 }
+        });
+        let base = resolve_desktop_theme_json(&doc).expect("valid desktop theme json");
+        assert_eq!(base.preset_name, "tokyo_night");
+        assert_eq!(base.tokens.bg_panel, ThemeTokens::tokyo_night().bg_panel);
+        assert_eq!(base.tokens.accent, Color::parse_hex("#ff5500").unwrap());
+        assert_eq!(base.tokens.spacing, 10.0);
+        assert_eq!(base.tokens.font_px, ThemeTokens::tokyo_night().font_px);
+        assert_eq!(base.clear_color, Color::parse_hex("#101820").unwrap().0);
+        assert_eq!(base.font_family.as_deref(), Some("monaspace-argon"));
+        assert_eq!(base.font_weight, Some(600.0));
+
+        // Rejections name the offending key.
+        assert!(resolve_desktop_theme_json(&serde_json::json!(42)).is_err());
+        let err = resolve_desktop_theme_json(&serde_json::json!({"theme_preset": "bogus"}))
+            .expect_err("unknown preset");
+        assert!(err.contains("bogus"));
+        let err = resolve_desktop_theme_json(&serde_json::json!({"theme": {"font_px": 0.0}}))
+            .expect_err("zero font_px");
+        assert!(err.contains("font_px"));
+        let err = resolve_desktop_theme_json(
+            &serde_json::json!({"compose": {"clear_color": [2.0, 0.0, 0.0, 1.0]}}),
+        )
+        .expect_err("out of range clear_color");
+        assert!(err.contains("clear_color"));
+        let err = resolve_desktop_theme_json(&serde_json::json!({"compose": {"font_weight": 950}}))
+            .expect_err("out of range font_weight");
+        assert!(err.contains("font_weight"));
+    }
+
+    #[test]
+    fn theme_state_enforces_precedence_quiet_cache_and_char_aspect() {
+        let green = Color::rgb_hex(0x34d399, 1.0);
+        let app_default = ThemePreference::FollowWithPatch {
+            patch: ThemePatch::accent(green),
+        };
+        let mut st = ThemeState::new(
+            DesktopThemeBase::builtin_dark(),
+            app_default.clone(),
+            app_default.clone(),
+            Some("nord".into()),
+        );
+        assert!(st.set_char_aspect(0.58));
+        assert!(st.has_app_patch());
+
+        // 1. CLI --theme wins and suppresses desktop reload redraws (quiet cache).
+        assert_eq!(st.active_theme_name(), "nord");
+        assert_eq!(st.tokens().accent, ThemeTokens::nord().accent);
+        assert_eq!(st.tokens().char_aspect, 0.58);
+        assert!(!st.set_desktop_base(DesktopThemeBase::from_preset_name("dracula").unwrap()));
+        assert_eq!(st.desktop_theme_name(), "dracula");
+        assert_eq!(st.active_theme_name(), "nord");
+
+        // 2. Clearing CLI override reveals FollowWithPatch over the quietly cached dracula base!
+        assert!(st.set_cli_override(None));
+        assert_eq!(st.active_theme_name(), "dracula");
+        assert_eq!(st.tokens().bg_panel, ThemeTokens::dracula().bg_panel);
+        assert_eq!(st.tokens().accent, green);
+        assert_eq!(st.tokens().char_aspect, 0.58);
+
+        // 3. Pinning a preset suppresses desktop base updates until returning to FollowDesktop.
+        assert!(st.set_preference(ThemePreference::Preset {
+            name: "warm".into(),
+            patch: None,
+        }));
+        assert_eq!(st.active_theme_name(), "warm");
+        assert!(!st.set_desktop_base(DesktopThemeBase::from_preset_name("kanagawa").unwrap()));
+        assert_eq!(st.active_theme_name(), "warm");
+        assert!(st.set_preference(ThemePreference::FollowDesktop));
+        assert_eq!(st.active_theme_name(), "kanagawa");
+        assert_eq!(st.tokens().char_aspect, 0.58);
+
+        // 4. Cycling advances cleanly through THEME_PRESETS.
+        let before = st.active_theme_name().to_owned();
+        let after = st.cycle_preset().to_owned();
+        assert_ne!(before, after);
+        assert_eq!(st.tokens().char_aspect, 0.58);
     }
 }

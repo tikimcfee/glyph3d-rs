@@ -753,14 +753,7 @@ mod tests {
     use super::{hit_box_labels, MAX_LABEL_CHARS};
 
     fn text(x: f32, y: f32, s: &str) -> UiText {
-        UiText {
-            pos: [x, y],
-            text: s.to_owned(),
-            color: [1.0; 4],
-            font_px: 12.0,
-            max_width: None,
-            z: 0.0,
-        }
+        UiText::plain([x, y], s, [1.0; 4], 12.0, None, 0.0)
     }
 
     fn hit(id: &str, rect: [f32; 4]) -> UiHitBox {

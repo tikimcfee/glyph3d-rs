@@ -46,14 +46,14 @@ fn gpu_shared_atlas_constructor_shares_single_atlas_and_stays_under_10_mib() {
     assert!(!comp_b.glyph_cache_allocated());
 
     let mut hud = UiDrawList::new(320.0, 64.0);
-    hud.texts.push(UiText {
-        pos: [8.0, 12.0],
-        text: "Shared 🔥😀❤️⚡⌚🚀👍🏽 漢字".to_owned(),
-        color: [1.0; 4],
-        font_px: 24.0,
-        max_width: None,
-        z: 0.1,
-    });
+    hud.texts.push(UiText::plain(
+        [8.0, 12.0],
+        "Shared 🔥😀❤️⚡⌚🚀👍🏽 漢字",
+        [1.0; 4],
+        24.0,
+        None,
+        0.1,
+    ));
     let frame = ComposeFrame {
         output_id: OutputId(1),
         camera: ortho_camera(),
@@ -97,14 +97,14 @@ fn gpu_a_full_glyph_atlas_keeps_drawing_and_is_rebuilt_from_what_is_on_screen() 
     // Lit pixels of one line of HUD text.
     let render = |comp: &mut StageCompositor, text: &str, font_px: f32, now: Instant| -> usize {
         let mut list = UiDrawList::new(HW as f32, HH as f32);
-        list.texts.push(UiText {
-            pos: [8.0, 8.0],
-            text: text.to_owned(),
-            color: [1.0, 1.0, 1.0, 1.0],
+        list.texts.push(UiText::plain(
+            [8.0, 8.0],
+            text,
+            [1.0, 1.0, 1.0, 1.0],
             font_px,
-            max_width: None,
-            z: 0.1,
-        });
+            None,
+            0.1,
+        ));
         let layers = [HudLayerDraw {
             layer_id: LayerSurfaceId(440),
             rect: Rect2D::new(0.0, 0.0, HW as f32, HH as f32),
@@ -469,14 +469,14 @@ fn gpu_a_compositor_that_kept_its_atlas_rebuilds_it_as_a_frame_begins() {
                  screen: Option<&Screen>,
                  now: Instant| {
         let mut list = UiDrawList::new(W as f32, H as f32);
-        list.texts.push(UiText {
-            pos: [8.0, 300.0],
-            text: text.to_owned(),
-            color: [1.0, 1.0, 1.0, 1.0],
+        list.texts.push(UiText::plain(
+            [8.0, 300.0],
+            text,
+            [1.0, 1.0, 1.0, 1.0],
             font_px,
-            max_width: None,
-            z: 0.1,
-        });
+            None,
+            0.1,
+        ));
         let layers = [HudLayerDraw {
             layer_id: LayerSurfaceId(450),
             rect: Rect2D::new(0.0, 0.0, W as f32, H as f32),
@@ -694,14 +694,14 @@ fn gpu_atlas_rebuild_min_interval_blocks_240hz_thrash_and_preserves_forced_guard
     };
     let draw_text = |comp: &mut StageCompositor, text: &str, now: Instant| {
         let mut list = UiDrawList::new(TW as f32, TH as f32);
-        list.texts.push(UiText {
-            pos: [4.0, 4.0],
-            text: text.to_owned(),
-            color: [1.0, 1.0, 1.0, 1.0],
-            font_px: 12.0,
-            max_width: None,
-            z: 0.1,
-        });
+        list.texts.push(UiText::plain(
+            [4.0, 4.0],
+            text,
+            [1.0, 1.0, 1.0, 1.0],
+            12.0,
+            None,
+            0.1,
+        ));
         let layers = [HudLayerDraw {
             layer_id: LayerSurfaceId(710),
             rect: Rect2D::new(0.0, 0.0, TW as f32, TH as f32),
@@ -850,14 +850,14 @@ fn gpu_atlas_rebuild_min_interval_blocks_240hz_thrash_and_preserves_forced_guard
     let mut bnow = Instant::now();
     let batch_draw = |comp: &mut StageCompositor, text: &str, now: Instant| {
         let mut list = UiDrawList::new(TW as f32, TH as f32);
-        list.texts.push(UiText {
-            pos: [4.0, 4.0],
-            text: text.to_owned(),
-            color: [1.0, 1.0, 1.0, 1.0],
-            font_px: 12.0,
-            max_width: None,
-            z: 0.1,
-        });
+        list.texts.push(UiText::plain(
+            [4.0, 4.0],
+            text,
+            [1.0, 1.0, 1.0, 1.0],
+            12.0,
+            None,
+            0.1,
+        ));
         let layers = [HudLayerDraw {
             layer_id: LayerSurfaceId(711),
             rect: Rect2D::new(0.0, 0.0, TW as f32, TH as f32),

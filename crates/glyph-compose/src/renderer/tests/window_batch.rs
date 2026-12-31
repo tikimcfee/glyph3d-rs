@@ -50,14 +50,14 @@ fn gpu_batched_opaque_and_translucent_overlapping_painter_order_parity() {
             corners: 12,
             z: 0.0,
         });
-        dl.texts.push(UiText {
-            pos: [8.0, 4.0],
-            text: title.to_owned(),
-            color: [0.92, 0.95, 1.0, 1.0],
-            font_px: 14.0,
-            max_width: Some(w - 16.0),
-            z: 0.2,
-        });
+        dl.texts.push(UiText::plain(
+            [8.0, 4.0],
+            title,
+            [0.92, 0.95, 1.0, 1.0],
+            14.0,
+            Some(w - 16.0),
+            0.2,
+        ));
         dl
     };
     let tb0 = make_tb(270.0, "term-0 (focused)");
@@ -75,14 +75,14 @@ fn gpu_batched_opaque_and_translucent_overlapping_painter_order_parity() {
         corners: 0,
         z: 0.1,
     });
-    ui_panel.texts.push(UiText {
-        pos: [22.0, 30.0],
-        text: "Panel text line one".to_owned(),
-        color: [0.95, 0.95, 0.98, 1.0],
-        font_px: 15.0,
-        max_width: Some(220.0),
-        z: 0.3,
-    });
+    ui_panel.texts.push(UiText::plain(
+        [22.0, 30.0],
+        "Panel text line one",
+        [0.95, 0.95, 0.98, 1.0],
+        15.0,
+        Some(220.0),
+        0.3,
+    ));
 
     let mut hud_top = UiDrawList::new(W as f32, 24.0);
     hud_top.rects.push(UiRect {
@@ -94,14 +94,14 @@ fn gpu_batched_opaque_and_translucent_overlapping_painter_order_parity() {
         corners: 0,
         z: 0.0,
     });
-    hud_top.texts.push(UiText {
-        pos: [12.0, 4.0],
-        text: "TOP STATUS BAR".to_owned(),
-        color: [0.95, 0.95, 0.95, 1.0],
-        font_px: 14.0,
-        max_width: None,
-        z: 0.2,
-    });
+    hud_top.texts.push(UiText::plain(
+        [12.0, 4.0],
+        "TOP STATUS BAR",
+        [0.95, 0.95, 0.95, 1.0],
+        14.0,
+        None,
+        0.2,
+    ));
 
     let mut hud_bot = UiDrawList::new(W as f32, 24.0);
     hud_bot.rects.push(UiRect {
@@ -113,14 +113,14 @@ fn gpu_batched_opaque_and_translucent_overlapping_painter_order_parity() {
         corners: 0,
         z: 0.0,
     });
-    hud_bot.texts.push(UiText {
-        pos: [12.0, 4.0],
-        text: "BOTTOM DOCK".to_owned(),
-        color: [0.85, 0.92, 1.0, 1.0],
-        font_px: 14.0,
-        max_width: None,
-        z: 0.2,
-    });
+    hud_bot.texts.push(UiText::plain(
+        [12.0, 4.0],
+        "BOTTOM DOCK",
+        [0.85, 0.92, 1.0, 1.0],
+        14.0,
+        None,
+        0.2,
+    ));
 
     fn make_win<'a>(
         id: u64,
@@ -347,14 +347,14 @@ fn gpu_batched_opaque_and_translucent_overlapping_painter_order_parity() {
         corners: 0,
         z: 0.0,
     });
-    hud_modal.texts.push(UiText {
-        pos: [12.0, 10.0],
-        text: "OVERLAPPING MODAL".to_owned(),
-        color: [1.0, 1.0, 1.0, 1.0],
-        font_px: 14.0,
-        max_width: None,
-        z: 0.2,
-    });
+    hud_modal.texts.push(UiText::plain(
+        [12.0, 10.0],
+        "OVERLAPPING MODAL",
+        [1.0, 1.0, 1.0, 1.0],
+        14.0,
+        None,
+        0.2,
+    ));
 
     let overlapping_wins = [win_overlay, win_translucent, win_hazard];
     let overlapping_hud = [
@@ -431,14 +431,14 @@ fn gpu_batched_outset_frame_full_bleed_texture_and_terminal_parity() {
         corners: 12,
         z: 0.0,
     });
-    tb.texts.push(UiText {
-        pos: [6.0, 3.0],
-        text: "Texture slab".to_owned(),
-        color: [0.96, 0.98, 1.0, 1.0],
-        font_px: 14.0,
-        max_width: Some(220.0),
-        z: 0.2,
-    });
+    tb.texts.push(UiText::plain(
+        [6.0, 3.0],
+        "Texture slab",
+        [0.96, 0.98, 1.0, 1.0],
+        14.0,
+        Some(220.0),
+        0.2,
+    ));
 
     fn make_slab<'a>(
         id: u64,
@@ -615,22 +615,22 @@ fn gpu_batched_cached_before_field_blend_order_parity() {
             corners: 0,
             z: 0.0,
         });
-        dl.texts.push(UiText {
-            pos: [12.0, 8.0],
-            text: "WW".to_owned(),
-            color: [1.0, 0.15, 0.15, 0.65],
-            font_px: 20.0,
-            max_width: None,
-            z: 0.2,
-        });
-        dl.texts.push(UiText {
-            pos: [12.0, 8.0],
-            text: "🔥".to_owned(),
-            color: [1.0, 1.0, 1.0, 0.70],
-            font_px: 20.0,
-            max_width: None,
-            z: 0.2,
-        });
+        dl.texts.push(UiText::plain(
+            [12.0, 8.0],
+            "WW",
+            [1.0, 0.15, 0.15, 0.65],
+            20.0,
+            None,
+            0.2,
+        ));
+        dl.texts.push(UiText::plain(
+            [12.0, 8.0],
+            "🔥",
+            [1.0, 1.0, 1.0, 0.70],
+            20.0,
+            None,
+            0.2,
+        ));
         dl
     };
 
@@ -772,14 +772,14 @@ fn gpu_clipped_ui_slab_excluded_from_batch_matches_sequential_parity() {
         corners: 0,
         z: 0.1,
     });
-    plain_ui.texts.push(UiText {
-        pos: [16.0, 24.0],
-        text: "Plain batchable slab".to_owned(),
-        color: [0.95, 0.96, 1.0, 1.0],
-        font_px: 14.0,
-        max_width: Some(180.0),
-        z: 0.2,
-    });
+    plain_ui.texts.push(UiText::plain(
+        [16.0, 24.0],
+        "Plain batchable slab",
+        [0.95, 0.96, 1.0, 1.0],
+        14.0,
+        Some(180.0),
+        0.2,
+    ));
 
     let mut clipped_ui = UiDrawList::new(220.0, 140.0);
     clipped_ui.clips.push(UiClipRegion {
@@ -793,14 +793,15 @@ fn gpu_clipped_ui_slab_excluded_from_batch_matches_sequential_parity() {
             corners: 0,
             z: 0.2,
         }],
-        texts: vec![UiText {
-            pos: [4.0, 44.0],
-            text: "CLIPPED SLAB TEXT OVERFLOW".to_owned(),
-            color: [1.0, 1.0, 1.0, 1.0],
-            font_px: 18.0,
-            max_width: None,
-            z: 0.3,
-        }],
+        texts: vec![UiText::plain(
+            [4.0, 44.0],
+            "CLIPPED SLAB TEXT OVERFLOW",
+            [1.0, 1.0, 1.0, 1.0],
+            18.0,
+            None,
+            0.3,
+        )],
+        ..UiClipRegion::default()
     });
 
     let make_win = |id: u64, x: f32, y: f32, content| {

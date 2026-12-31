@@ -439,14 +439,14 @@ fn gpu_cells_shader_reload_commits_tinted_unified_shader_and_resets_cleanly() {
     let mut comp = StageCompositor::new(&gpu, SURFACE);
 
     let mut hud = UiDrawList::new(W as f32, H as f32);
-    hud.texts.push(UiText {
-        pos: [16.0, 24.0],
-        text: "HOT RELOAD CELLS".to_owned(),
-        color: [1.0, 0.2, 0.1, 1.0],
-        font_px: 32.0,
-        max_width: None,
-        z: 0.1,
-    });
+    hud.texts.push(UiText::plain(
+        [16.0, 24.0],
+        "HOT RELOAD CELLS",
+        [1.0, 0.2, 0.1, 1.0],
+        32.0,
+        None,
+        0.1,
+    ));
     let hud_layers = [HudLayerDraw {
         layer_id: LayerSurfaceId(306),
         rect: Rect2D::new(0.0, 0.0, W as f32, H as f32),

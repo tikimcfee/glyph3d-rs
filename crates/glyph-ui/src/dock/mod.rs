@@ -459,18 +459,18 @@ pub fn build_dock_collapsed_tab(
     if rect[2] > 6.0 && rect[3] > font_px {
         let est_w = theme.text_width(glyph, font_px);
         let tx = rect[0] + ((rect[2] - est_w).max(0.0) * 0.5);
-        dl.texts.push(UiText {
-            pos: [tx, text_y_centered(rect, font_px)],
-            text: glyph.to_owned(),
-            color: if has_notice {
+        dl.texts.push(UiText::plain(
+            [tx, text_y_centered(rect, font_px)],
+            glyph,
+            if has_notice {
                 theme.border_urgent.0
             } else {
                 theme.accent.0
             },
             font_px,
-            max_width: Some(rect[2]),
-            z: 0.2,
-        });
+            Some(rect[2]),
+            0.2,
+        ));
     }
 
     dl.hit_boxes.push(UiHitBox {

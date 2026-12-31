@@ -4,8 +4,11 @@
 use serde::{Deserialize, Serialize};
 
 use crate::chrome::{MinimapModel, PerfHudModel, TitleBarModel};
-use crate::draw::{UiDrawList, UiRect, UiShadow, UiText};
+use crate::draw::{
+    ScrollViewportMeta, UiCustomPass, UiDrawList, UiRect, UiShadow, UiText, UiTextFx,
+};
 use crate::palette::PaletteModel;
+use crate::surface::SurfaceFrame;
 use crate::theme::ThemeTokens;
 
 /// Maximum logical canvas extent accepted from a plugin draw list (px).
@@ -36,6 +39,14 @@ pub const MAX_PLUGIN_CLIPS: usize = 64;
 pub const MAX_PLUGIN_HIT_ID_BYTES: usize = 256;
 /// Valid corner bitmask (`0` = all corners, bits `1=BL, 2=BR, 4=TR, 8=TL`).
 pub const MAX_PLUGIN_CORNER_MASK: u32 = 0b1111;
+/// Maximum number of distinct `(dilate_px, softness, gamma)` [`UiTextFx`] tuples per frame.
+pub const MAX_TEXT_FX_TUPLES_PER_FRAME: usize = 8;
+/// Maximum number of [`UiCustomPass`] entries accepted per frame (`main + overlay` combined).
+pub const MAX_CUSTOM_PASSES_PER_FRAME: usize = 8;
+/// Maximum number of declarative `fallback_rects` inside one [`UiCustomPass`].
+pub const MAX_CUSTOM_PASS_FALLBACK_RECTS: usize = 4;
+/// Maximum valid [`crate::draw::ShaderId`] value (`1..=65_535`; `0` reserved).
+pub const MAX_CUSTOM_SHADER_ID: u32 = 65_535;
 
 /// Input payload for `OP_UI_TITLE_BAR`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -155,7 +166,169 @@ fn validate_shadow(s: &UiShadow, label: &str) -> Result<(), String> {
     )
 }
 
-fn validate_text(t: &UiText, label: &str, total_text_bytes: &mut usize) -> Result<(), String> {
+type FxTupleKey = (Option<u32>, Option<u32>, Option<u32>);
+
+#[inline]
+fn canon_f32_bits(v: Option<f32>) -> Option<u32> {
+    v.map(|f| {
+        if f == 0.0 {
+            0.0_f32.to_bits()
+        } else {
+            f.to_bits()
+        }
+    })
+}
+
+#[derive(Default)]
+struct FrameBudget {
+    rects: usize,
+    texts: usize,
+    total_text_bytes: usize,
+    hit_boxes: usize,
+    clips: usize,
+    custom_passes: usize,
+    fx_tuples: [Option<FxTupleKey>; MAX_TEXT_FX_TUPLES_PER_FRAME],
+    fx_tuple_count: usize,
+}
+
+impl FrameBudget {
+    fn record_fx_tuple(&mut self, fx: &UiTextFx, label: &str) -> Result<(), String> {
+        if fx.dilate_px.is_none() && fx.softness.is_none() && fx.gamma.is_none() {
+            return Ok(());
+        }
+        let key = (
+            canon_f32_bits(fx.dilate_px),
+            canon_f32_bits(fx.softness),
+            canon_f32_bits(fx.gamma),
+        );
+        for slot in &self.fx_tuples[..self.fx_tuple_count] {
+            if *slot == Some(key) {
+                return Ok(());
+            }
+        }
+        if self.fx_tuple_count >= MAX_TEXT_FX_TUPLES_PER_FRAME {
+            return Err(format!(
+                "{label} distinct UiTextFx tuples exceeds cap {MAX_TEXT_FX_TUPLES_PER_FRAME}"
+            ));
+        }
+        self.fx_tuples[self.fx_tuple_count] = Some(key);
+        self.fx_tuple_count += 1;
+        Ok(())
+    }
+}
+
+fn validate_text_fx(fx: &UiTextFx, label: &str, budget: &mut FrameBudget) -> Result<(), String> {
+    if let Some(d) = fx.dilate_px {
+        if !d.is_finite() || !(-0.5..=1.5).contains(&d) {
+            return Err(format!("{label}.fx.dilate_px {d} outside -0.5..=1.5"));
+        }
+    }
+    if let Some(s) = fx.softness {
+        if !s.is_finite() || !(0.8..=2.0).contains(&s) {
+            return Err(format!("{label}.fx.softness {s} outside 0.8..=2.0"));
+        }
+    }
+    if let Some(g) = fx.gamma {
+        if !g.is_finite() || !(0.5..=2.5).contains(&g) {
+            return Err(format!("{label}.fx.gamma {g} outside 0.5..=2.5"));
+        }
+    }
+    if let Some([dx, dy]) = fx.offset_px {
+        if !dx.is_finite()
+            || !dy.is_finite()
+            || !(-16.0..=16.0).contains(&dx)
+            || !(-16.0..=16.0).contains(&dy)
+        {
+            return Err(format!(
+                "{label}.fx.offset_px [{dx}, {dy}] outside -16.0..=16.0"
+            ));
+        }
+    }
+    budget.record_fx_tuple(fx, label)
+}
+
+fn validate_scroll_meta(meta: &ScrollViewportMeta, label: &str) -> Result<(), String> {
+    if meta
+        .committed_offset
+        .iter()
+        .any(|v| !v.is_finite() || v.abs() > MAX_PLUGIN_COORD_PX)
+    {
+        return Err(format!("{label}.scroll_meta has invalid committed_offset"));
+    }
+    if meta
+        .content_size
+        .iter()
+        .any(|v| !v.is_finite() || *v < 0.0 || *v > MAX_PLUGIN_COORD_PX)
+    {
+        return Err(format!("{label}.scroll_meta has invalid content_size"));
+    }
+    if meta
+        .prebuffer_px
+        .iter()
+        .any(|v| !v.is_finite() || *v < 0.0 || *v > MAX_PLUGIN_COORD_PX)
+    {
+        return Err(format!("{label}.scroll_meta has invalid prebuffer_px"));
+    }
+    if meta.axes > 0b11 {
+        return Err(format!(
+            "{label}.scroll_meta has invalid axes mask 0x{:x}",
+            meta.axes
+        ));
+    }
+    Ok(())
+}
+
+fn validate_custom_pass(
+    pass: &UiCustomPass,
+    label: &str,
+    budget: &mut FrameBudget,
+) -> Result<(), String> {
+    budget.custom_passes = budget.custom_passes.saturating_add(1);
+    if budget.custom_passes > MAX_CUSTOM_PASSES_PER_FRAME {
+        return Err(format!(
+            "UiCustomPass count {} exceeds cap {MAX_CUSTOM_PASSES_PER_FRAME}",
+            budget.custom_passes
+        ));
+    }
+    if pass.shader_id.0 == 0 || pass.shader_id.0 > MAX_CUSTOM_SHADER_ID {
+        return Err(format!(
+            "{label} has invalid shader_id {} (expected 1..={MAX_CUSTOM_SHADER_ID})",
+            pass.shader_id.0
+        ));
+    }
+    if pass
+        .rect
+        .iter()
+        .any(|v| !v.is_finite() || v.abs() > MAX_PLUGIN_COORD_PX)
+        || pass.rect[2] < 0.0
+        || pass.rect[3] < 0.0
+    {
+        return Err(format!("{label} has invalid geometry {:?}", pass.rect));
+    }
+    if !pass.z.is_finite() || pass.z.abs() > MAX_PLUGIN_Z_ABS {
+        return Err(format!("{label} has invalid z {}", pass.z));
+    }
+    if pass
+        .params
+        .iter()
+        .flat_map(|row| row.iter())
+        .any(|v| !v.is_finite())
+    {
+        return Err(format!("{label} has non-finite shader params"));
+    }
+    if pass.fallback_rects.len() > MAX_CUSTOM_PASS_FALLBACK_RECTS {
+        return Err(format!(
+            "{label} fallback_rects count {} exceeds cap {MAX_CUSTOM_PASS_FALLBACK_RECTS}",
+            pass.fallback_rects.len()
+        ));
+    }
+    for (idx, r) in pass.fallback_rects.iter().enumerate() {
+        validate_rect(r, &format!("{label}.fallback_rect[{idx}]"))?;
+    }
+    Ok(())
+}
+
+fn validate_text(t: &UiText, label: &str, budget: &mut FrameBudget) -> Result<(), String> {
     if t.text.len() > MAX_PLUGIN_TEXT_RUN_BYTES {
         return Err(format!(
             "{label} byte length {} exceeds cap {}",
@@ -163,10 +336,11 @@ fn validate_text(t: &UiText, label: &str, total_text_bytes: &mut usize) -> Resul
             MAX_PLUGIN_TEXT_RUN_BYTES
         ));
     }
-    *total_text_bytes = total_text_bytes.saturating_add(t.text.len());
-    if *total_text_bytes > MAX_PLUGIN_TOTAL_TEXT_BYTES {
+    budget.total_text_bytes = budget.total_text_bytes.saturating_add(t.text.len());
+    if budget.total_text_bytes > MAX_PLUGIN_TOTAL_TEXT_BYTES {
         return Err(format!(
-            "UiDrawList total text bytes {total_text_bytes} exceeds cap {MAX_PLUGIN_TOTAL_TEXT_BYTES}"
+            "UiDrawList total text bytes {} exceeds cap {MAX_PLUGIN_TOTAL_TEXT_BYTES}",
+            budget.total_text_bytes
         ));
     }
     if !t.pos[0].is_finite()
@@ -189,12 +363,24 @@ fn validate_text(t: &UiText, label: &str, total_text_bytes: &mut usize) -> Resul
             return Err(format!("{label} has invalid max_width {mw}"));
         }
     }
+    if let Some(style) = t.style {
+        if !style.font_size_px.is_finite()
+            || style.font_size_px < MIN_PLUGIN_FONT_PX
+            || style.font_size_px > MAX_PLUGIN_FONT_PX
+        {
+            return Err(format!(
+                "{label} has invalid style.font_size_px {}",
+                style.font_size_px
+            ));
+        }
+    }
+    if let Some(fx) = &t.fx {
+        validate_text_fx(fx, label, budget)?;
+    }
     Ok(())
 }
 
-/// Validate a [`UiDrawList`] produced by an external plugin or template before handing it to the
-/// compositor: rejects non-finite numbers, negative sizes, and runaway primitive counts.
-pub fn validate_draw_list(dl: &UiDrawList) -> Result<(), String> {
+fn validate_layer(dl: &UiDrawList, budget: &mut FrameBudget, layer: &str) -> Result<(), String> {
     let (w, h) = dl.size;
     if !w.is_finite()
         || !h.is_finite()
@@ -203,50 +389,56 @@ pub fn validate_draw_list(dl: &UiDrawList) -> Result<(), String> {
         || w > MAX_PLUGIN_CANVAS_PX
         || h > MAX_PLUGIN_CANVAS_PX
     {
-        return Err(format!("invalid UiDrawList canvas size ({w}, {h})"));
+        return Err(format!("invalid {layer} canvas size ({w}, {h})"));
     }
-    if dl.clips.len() > MAX_PLUGIN_CLIPS {
+    budget.clips = budget.clips.saturating_add(dl.clips.len());
+    if budget.clips > MAX_PLUGIN_CLIPS {
         return Err(format!(
-            "UiDrawList clip count {} exceeds cap {}",
-            dl.clips.len(),
-            MAX_PLUGIN_CLIPS
+            "{layer} clip count {} exceeds cap {MAX_PLUGIN_CLIPS}",
+            budget.clips
         ));
     }
-    let total_rects = dl
+    let layer_rects = dl
         .rects
         .len()
         .saturating_add(dl.shadows.len())
         .saturating_add(dl.clips.iter().map(|c| c.rects.len()).sum());
-    if total_rects > MAX_PLUGIN_RECTS {
+    budget.rects = budget.rects.saturating_add(layer_rects);
+    if budget.rects > MAX_PLUGIN_RECTS {
         return Err(format!(
-            "UiDrawList rect count {total_rects} exceeds cap {MAX_PLUGIN_RECTS}"
+            "{layer} rect count {} exceeds cap {MAX_PLUGIN_RECTS}",
+            budget.rects
         ));
     }
-    let total_texts = dl
+    let layer_texts = dl
         .texts
         .len()
         .saturating_add(dl.clips.iter().map(|c| c.texts.len()).sum());
-    if total_texts > MAX_PLUGIN_TEXTS {
+    budget.texts = budget.texts.saturating_add(layer_texts);
+    if budget.texts > MAX_PLUGIN_TEXTS {
         return Err(format!(
-            "UiDrawList text count {total_texts} exceeds cap {MAX_PLUGIN_TEXTS}"
+            "{layer} text count {} exceeds cap {MAX_PLUGIN_TEXTS}",
+            budget.texts
         ));
     }
-    if dl.hit_boxes.len() > MAX_PLUGIN_HIT_BOXES {
+    budget.hit_boxes = budget.hit_boxes.saturating_add(dl.hit_boxes.len());
+    if budget.hit_boxes > MAX_PLUGIN_HIT_BOXES {
         return Err(format!(
-            "UiDrawList hit_box count {} exceeds cap {}",
-            dl.hit_boxes.len(),
-            MAX_PLUGIN_HIT_BOXES
+            "{layer} hit_box count {} exceeds cap {MAX_PLUGIN_HIT_BOXES}",
+            budget.hit_boxes
         ));
     }
     for (idx, r) in dl.rects.iter().enumerate() {
-        validate_rect(r, &format!("rect[{idx}]"))?;
+        validate_rect(r, &format!("{layer}.rect[{idx}]"))?;
     }
     for (idx, s) in dl.shadows.iter().enumerate() {
-        validate_shadow(s, &format!("shadow[{idx}]"))?;
+        validate_shadow(s, &format!("{layer}.shadow[{idx}]"))?;
     }
-    let mut total_text_bytes: usize = 0;
     for (idx, t) in dl.texts.iter().enumerate() {
-        validate_text(t, &format!("text[{idx}]"), &mut total_text_bytes)?;
+        validate_text(t, &format!("{layer}.text[{idx}]"), budget)?;
+    }
+    for (idx, p) in dl.custom_passes.iter().enumerate() {
+        validate_custom_pass(p, &format!("{layer}.custom_pass[{idx}]"), budget)?;
     }
     for (ci, clip) in dl.clips.iter().enumerate() {
         if clip
@@ -256,21 +448,34 @@ pub fn validate_draw_list(dl: &UiDrawList) -> Result<(), String> {
             || clip.rect[2] < 0.0
             || clip.rect[3] < 0.0
         {
-            return Err(format!("clip[{ci}] has invalid geometry {:?}", clip.rect));
+            return Err(format!(
+                "{layer}.clip[{ci}] has invalid geometry {:?}",
+                clip.rect
+            ));
+        }
+        if let Some(meta) = &clip.scroll_meta {
+            validate_scroll_meta(meta, &format!("{layer}.clip[{ci}]"))?;
         }
         for (ri, r) in clip.rects.iter().enumerate() {
-            validate_rect(r, &format!("clip[{ci}].rect[{ri}]"))?;
+            validate_rect(r, &format!("{layer}.clip[{ci}].rect[{ri}]"))?;
         }
         for (ti, t) in clip.texts.iter().enumerate() {
-            validate_text(t, &format!("clip[{ci}].text[{ti}]"), &mut total_text_bytes)?;
+            validate_text(t, &format!("{layer}.clip[{ci}].text[{ti}]"), budget)?;
+        }
+        for (pi, p) in clip.custom_passes.iter().enumerate() {
+            validate_custom_pass(p, &format!("{layer}.clip[{ci}].custom_pass[{pi}]"), budget)?;
         }
     }
     for (idx, h) in dl.hit_boxes.iter().enumerate() {
         if h.id.len() > MAX_PLUGIN_HIT_ID_BYTES {
             return Err(format!(
-                "hit_box[{idx}] id length {} exceeds cap {}",
-                h.id.len(),
-                MAX_PLUGIN_HIT_ID_BYTES
+                "{layer}.hit_box[{idx}] id length {} exceeds cap {MAX_PLUGIN_HIT_ID_BYTES}",
+                h.id.len()
+            ));
+        }
+        if h.id.chars().any(char::is_control) {
+            return Err(format!(
+                "{layer}.hit_box[{idx}] id contains non-printable control character"
             ));
         }
         if h.rect
@@ -279,8 +484,41 @@ pub fn validate_draw_list(dl: &UiDrawList) -> Result<(), String> {
             || h.rect[2] < 0.0
             || h.rect[3] < 0.0
         {
-            return Err(format!("hit_box[{idx}] has invalid geometry {:?}", h.rect));
+            return Err(format!(
+                "{layer}.hit_box[{idx}] has invalid geometry {:?}",
+                h.rect
+            ));
         }
+    }
+    Ok(())
+}
+
+/// Validate a [`UiDrawList`] produced by an external plugin or template before handing it to the
+/// compositor: rejects non-finite numbers, negative sizes, and runaway primitive counts.
+pub fn validate_draw_list(dl: &UiDrawList) -> Result<(), String> {
+    let mut budget = FrameBudget::default();
+    validate_layer(dl, &mut budget, "UiDrawList")
+}
+
+/// Validate a complete [`SurfaceFrame`] (`main` + optional `overlay`), enforcing combined
+/// primitive budgets across both layers plus caps on distinct [`UiTextFx`] tuples (`<= 8`),
+/// [`UiCustomPass`] entries (`<= 8`, `<= 4` `fallback_rects` each, finite params), and printable
+/// non-control `UiHitBox::id` strings (`<= 256 B`).
+pub fn validate_surface_frame(frame: &SurfaceFrame) -> Result<(), String> {
+    if let Some(clear) = frame.clear_color {
+        if clear
+            .iter()
+            .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
+        {
+            return Err(
+                "SurfaceFrame clear_color has out-of-range or non-finite channel".to_owned(),
+            );
+        }
+    }
+    let mut budget = FrameBudget::default();
+    validate_layer(&frame.main, &mut budget, "main")?;
+    if let Some(overlay) = &frame.overlay {
+        validate_layer(overlay, &mut budget, "overlay")?;
     }
     Ok(())
 }
@@ -405,14 +643,7 @@ mod tests {
     }
 
     fn text() -> UiText {
-        UiText {
-            pos: [4.0, 5.0],
-            text: "hi".into(),
-            color: [1.0; 4],
-            font_px: 13.0,
-            max_width: Some(100.0),
-            z: 1.0,
-        }
+        UiText::plain([4.0, 5.0], "hi", [1.0; 4], 13.0, Some(100.0), 1.0)
     }
 
     fn shadow() -> UiShadow {
@@ -648,5 +879,182 @@ mod tests {
             break_it(&mut dl);
             assert!(validate_draw_list(&dl).is_err(), "accepted: {why}");
         }
+    }
+
+    #[test]
+    fn validate_surface_frame_enforces_combined_caps_fx_passes_and_hit_ids() {
+        use crate::draw::{CustomPassOrder, ScrollViewportMeta, ShaderId, UiClipRegion};
+        use crate::surface::WakeRequest;
+        use crate::text_measure::TextStyle;
+
+        let make_pass = |id: u32| UiCustomPass {
+            shader_id: ShaderId(id),
+            rect: [0.0, 0.0, 40.0, 40.0],
+            z: 0.2,
+            order: CustomPassOrder::AfterText,
+            params: [[0.5; 4]; 4],
+            fallback_rects: vec![rect(); MAX_CUSTOM_PASS_FALLBACK_RECTS],
+        };
+
+        // 1. Valid frame at exact caps: 8 distinct UiTextFx tuples + 8 UiCustomPasses + valid
+        //    scroll_meta + style + overlay passes cleanly.
+        let mut main = valid();
+        for i in 0..5 {
+            let mut t = text();
+            t.style = Some(TextStyle::proportional_sans(14.0));
+            t.ellipsize = true;
+            t.fx = Some(UiTextFx {
+                dilate_px: Some(i as f32 * 0.1),
+                softness: Some(1.2),
+                gamma: Some(1.0),
+                offset_px: Some([0.5, -0.5]),
+            });
+            main.texts.push(t);
+        }
+        // Offset-only fx does NOT consume a FieldParams tuple slot.
+        for _ in 0..4 {
+            let mut t = text();
+            t.fx = Some(UiTextFx {
+                offset_px: Some([1.0, 2.0]),
+                ..UiTextFx::default()
+            });
+            main.texts.push(t);
+        }
+        main.custom_passes = (1..=4).map(make_pass).collect();
+        main.clips.push(UiClipRegion {
+            rect: [0.0, 0.0, 100.0, 100.0],
+            rects: Vec::new(),
+            texts: Vec::new(),
+            scroll_meta: Some(ScrollViewportMeta {
+                scroll_id: 1,
+                committed_offset: [0.0, 20.0],
+                content_size: [100.0, 500.0],
+                prebuffer_px: [0.0, 80.0],
+                axes: 2,
+            }),
+            custom_passes: Vec::new(),
+        });
+
+        let mut overlay = valid();
+        for i in 5..8 {
+            let mut t = text();
+            t.fx = Some(UiTextFx {
+                dilate_px: Some(i as f32 * 0.1),
+                softness: Some(1.2),
+                gamma: Some(1.0),
+                offset_px: None,
+            });
+            overlay.texts.push(t);
+        }
+        // Duplicate existing tuple in overlay is allowed (still 8 distinct tuples total).
+        let mut dup = text();
+        dup.fx = Some(UiTextFx {
+            dilate_px: Some(0.0),
+            softness: Some(1.2),
+            gamma: Some(1.0),
+            offset_px: None,
+        });
+        overlay.texts.push(dup);
+        overlay.custom_passes = (5..=8).map(make_pass).collect();
+
+        let base_frame = SurfaceFrame {
+            main,
+            overlay: Some(overlay),
+            clear_color: Some([0.05, 0.06, 0.09, 1.0]),
+            wake: WakeRequest::Idle,
+        };
+        validate_surface_frame(&base_frame).expect("frame at exact caps must pass");
+
+        // 2. 9th distinct UiTextFx tuple across main + overlay is rejected.
+        let mut bad_fx = base_frame.clone();
+        let mut extra = text();
+        extra.fx = Some(UiTextFx {
+            dilate_px: Some(1.25),
+            ..UiTextFx::default()
+        });
+        bad_fx.overlay.as_mut().unwrap().texts.push(extra);
+        assert!(validate_surface_frame(&bad_fx).is_err());
+
+        // 3. 9th UiCustomPass across main + overlay is rejected.
+        let mut bad_pass_cnt = base_frame.clone();
+        bad_pass_cnt
+            .overlay
+            .as_mut()
+            .unwrap()
+            .custom_passes
+            .push(make_pass(9));
+        assert!(validate_surface_frame(&bad_pass_cnt).is_err());
+
+        // 4. Combined rect budget across main + overlay enforced.
+        let mut combined_rects = SurfaceFrame {
+            main: UiDrawList::new(200.0, 200.0),
+            overlay: Some(UiDrawList::new(200.0, 200.0)),
+            clear_color: None,
+            wake: WakeRequest::Idle,
+        };
+        combined_rects.main.rects = vec![rect(); MAX_PLUGIN_RECTS / 2];
+        combined_rects.overlay.as_mut().unwrap().rects = vec![rect(); MAX_PLUGIN_RECTS / 2 + 1];
+        assert!(validate_surface_frame(&combined_rects).is_err());
+
+        // 5. Combined hit_box budget across main + overlay enforced.
+        let mut combined_hits = SurfaceFrame {
+            main: UiDrawList::new(200.0, 200.0),
+            overlay: Some(UiDrawList::new(200.0, 200.0)),
+            clear_color: None,
+            wake: WakeRequest::Idle,
+        };
+        let hb = UiHitBox {
+            id: "ok".into(),
+            rect: [0.0, 0.0, 10.0, 10.0],
+        };
+        combined_hits.main.hit_boxes = vec![hb.clone(); MAX_PLUGIN_HIT_BOXES / 2];
+        combined_hits.overlay.as_mut().unwrap().hit_boxes = vec![hb; MAX_PLUGIN_HIT_BOXES / 2 + 1];
+        assert!(validate_surface_frame(&combined_hits).is_err());
+
+        // 6. Control chars in UiHitBox::id rejected.
+        for bad_id in ["btn\0x", "btn\nnewline", "btn\x1besc", "btn\t"] {
+            let mut f = SurfaceFrame {
+                main: valid(),
+                ..SurfaceFrame::default()
+            };
+            f.main.hit_boxes[0].id = bad_id.into();
+            assert!(
+                validate_surface_frame(&f).is_err(),
+                "must reject control char in hit id {bad_id:?}"
+            );
+        }
+
+        // 7. Invalid custom pass fields, fx bounds, scroll_meta, and clear_color rejected.
+        let mut bad_shader_id = base_frame.clone();
+        bad_shader_id.main.custom_passes[0].shader_id = ShaderId(0);
+        assert!(validate_surface_frame(&bad_shader_id).is_err());
+
+        let mut bad_params = base_frame.clone();
+        bad_params.main.custom_passes[0].params[2][1] = f32::NAN;
+        assert!(validate_surface_frame(&bad_params).is_err());
+
+        let mut too_many_fb = base_frame.clone();
+        too_many_fb.main.custom_passes[0]
+            .fallback_rects
+            .push(rect());
+        assert!(validate_surface_frame(&too_many_fb).is_err());
+
+        let mut bad_dilate = SurfaceFrame {
+            main: valid(),
+            ..SurfaceFrame::default()
+        };
+        bad_dilate.main.texts[0].fx = Some(UiTextFx {
+            dilate_px: Some(2.0),
+            ..UiTextFx::default()
+        });
+        assert!(validate_surface_frame(&bad_dilate).is_err());
+
+        let mut bad_axes = base_frame.clone();
+        bad_axes.main.clips[0].scroll_meta.as_mut().unwrap().axes = 0b100;
+        assert!(validate_surface_frame(&bad_axes).is_err());
+
+        let mut bad_clear = base_frame;
+        bad_clear.clear_color = Some([0.0, 1.5, 0.0, 1.0]);
+        assert!(validate_surface_frame(&bad_clear).is_err());
     }
 }

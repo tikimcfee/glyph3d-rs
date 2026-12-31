@@ -497,8 +497,7 @@ fn gpu_hud_clip_region_clips_shapes_cached_text_and_field_text_on_all_edges() {
     let mut hud = UiDrawList::new(400.0, 300.0);
     let mut region = UiClipRegion {
         rect: clip_rect,
-        rects: Vec::new(),
-        texts: Vec::new(),
+        ..UiClipRegion::default()
     };
     // Oversized teal shape extending 40px past ALL four clip edges.
     region.rects.push(UiRect {
@@ -517,14 +516,14 @@ fn gpu_hud_clip_region_clips_shapes_cached_text_and_field_text_on_all_edges() {
         (138.0, 22.0, "MMMMMMMMMMMMMMMMMMMMMM"),
         (72.0, 48.0, "🔥🚀🔥🚀🔥🚀"),
     ] {
-        region.texts.push(UiText {
-            pos: [16.0, y],
-            text: line.to_owned(),
-            color: [1.0, 1.0, 1.0, 1.0],
+        region.texts.push(UiText::plain(
+            [16.0, y],
+            line,
+            [1.0, 1.0, 1.0, 1.0],
             font_px,
-            max_width: None,
-            z: 0.25,
-        });
+            None,
+            0.25,
+        ));
     }
     hud.clips.push(region);
 
@@ -1941,8 +1940,7 @@ fn gpu_window_ui_clip_region_clips_shapes_and_text_flat_and_tilted_3d() {
     let mut ui = UiDrawList::new(bounds.width, bounds.height - title_h);
     let mut region = UiClipRegion {
         rect: clip_rect,
-        rects: Vec::new(),
-        texts: Vec::new(),
+        ..UiClipRegion::default()
     };
     // Oversized bright cyan/teal shape overflowing all 4 clip edges (and upward into title bar).
     region.rects.push(UiRect {
@@ -1961,14 +1959,14 @@ fn gpu_window_ui_clip_region_clips_shapes_and_text_flat_and_tilted_3d() {
         (114.0, 22.0, "MMMMMMMMMMMMMMMMMMMMMMMMMM"),
         (140.0, 22.0, "MMMMMMMMMMMMMMMMMMMMMMMMMM"),
     ] {
-        region.texts.push(UiText {
-            pos: [12.0, y],
-            text: line.to_owned(),
-            color: [1.0, 1.0, 1.0, 1.0],
+        region.texts.push(UiText::plain(
+            [12.0, y],
+            line,
+            [1.0, 1.0, 1.0, 1.0],
             font_px,
-            max_width: None,
-            z: 0.4,
-        });
+            None,
+            0.4,
+        ));
     }
     ui.clips.push(region);
 

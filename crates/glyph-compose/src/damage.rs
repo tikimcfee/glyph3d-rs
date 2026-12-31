@@ -581,14 +581,14 @@ mod tests {
     }
 
     fn mk_text(x: f32, y: f32, text: &str, font_px: f32) -> UiText {
-        UiText {
-            pos: [x, y],
-            text: text.to_owned(),
-            color: [0.0, 0.0, 0.0, 1.0],
+        UiText::plain(
+            [x, y],
+            text,
+            [0.0, 0.0, 0.0, 1.0],
             font_px,
-            max_width: Some(400.0),
-            z: 2.0,
-        }
+            Some(400.0),
+            2.0,
+        )
     }
 
     #[test]
@@ -804,14 +804,9 @@ mod tests {
             let mut dt = DamageTracker::new(400, 80, 0.6).with_align_px(1);
             let empty = UiDrawList::new(400.0, 80.0);
             let mut with_text = UiDrawList::new(400.0, 80.0);
-            with_text.texts.push(UiText {
-                pos: [10.0, 10.0],
-                text: s.to_owned(),
-                color: [1.0; 4],
-                font_px: 20.0,
-                max_width: None,
-                z: 1.0,
-            });
+            with_text
+                .texts
+                .push(UiText::plain([10.0, 10.0], s, [1.0; 4], 20.0, None, 1.0));
             let rect = Rect2D::new(0.0, 0.0, 400.0, 80.0);
             let _ = dt.diff_and_commit(
                 &[],

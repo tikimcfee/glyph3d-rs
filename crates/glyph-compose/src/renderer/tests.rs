@@ -157,14 +157,14 @@ fn title_bar() -> UiDrawList {
         corners: 0,
         z: 0.0,
     });
-    t.texts.push(UiText {
-        pos: [8.0, 4.0],
-        text: "shell".to_owned(),
-        color: [1.0; 4],
-        font_px: 14.0,
-        max_width: None,
-        z: 0.1,
-    });
+    t.texts.push(UiText::plain(
+        [8.0, 4.0],
+        "shell",
+        [1.0; 4],
+        14.0,
+        None,
+        0.1,
+    ));
     t
 }
 
@@ -192,14 +192,14 @@ fn hud_list() -> UiDrawList {
         corners: 0,
         z: 0.0,
     });
-    hud.texts.push(UiText {
-        pos: [8.0, H as f32 - 22.0],
-        text: "WS 1  STATUS".to_owned(),
-        color: [1.0; 4],
-        font_px: 16.0,
-        max_width: None,
-        z: 0.1,
-    });
+    hud.texts.push(UiText::plain(
+        [8.0, H as f32 - 22.0],
+        "WS 1  STATUS",
+        [1.0; 4],
+        16.0,
+        None,
+        0.1,
+    ));
     hud
 }
 

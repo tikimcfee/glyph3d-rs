@@ -1969,8 +1969,7 @@ mod frame_tests {
         assert!(window_batch_eligible(&make(&ui)));
         ui.clips.push(glyph_ui::UiClipRegion {
             rect: [0.0, 0.0, 100.0, 100.0],
-            rects: Vec::new(),
-            texts: Vec::new(),
+            ..glyph_ui::UiClipRegion::default()
         });
         assert!(!window_batch_eligible(&make(&ui)));
     }

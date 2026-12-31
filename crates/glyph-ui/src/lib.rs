@@ -26,6 +26,7 @@ pub mod plugin_wire;
 pub mod scroll;
 pub mod settings;
 pub mod spawn_modal;
+pub mod surface;
 pub mod template;
 pub mod text_input;
 pub mod text_measure;
@@ -66,7 +67,12 @@ pub use dock::{
     DockSide, DockSidebarModel, DockSurfaceEntry, DockViewportBounds, DOCK_COLLAPSED_TAB_SIZE,
     DOCK_RESIZE_EDGE_PX,
 };
-pub use draw::{UiClipRegion, UiDrawList, UiHitBox, UiRect, UiShadow, UiText};
+pub use draw::{
+    clean_color, clean_finite, clip_to_bounds, intersect_rects, rect_contains_pt, safe_border,
+    safe_radius, text_y_centered, CustomBlendMode, CustomPassOrder, CustomShaderDef,
+    ScrollViewportMeta, ShaderId, UiClipRegion, UiCustomPass, UiDrawList, UiHitBox, UiRect,
+    UiShadow, UiText, UiTextFx,
+};
 pub use guide::{
     build_guide, clean_inline_markdown, content_font_sizes, content_source_gutter_width,
     guide_content_width_px, guide_content_width_px_for, guide_layout_metrics, guide_line_height,
@@ -79,7 +85,9 @@ pub use guide::{
     WrappedLinkSpan, CONTENT_MAX_FONT_PX, CONTENT_MIN_FONT_PX, DEFAULT_CHAR_ASPECT,
     GUIDE_DEFAULT_SIZE,
 };
-pub use inspect::{FrameReport, PointerButton, UiEvent, UiHarness, UiTape};
+pub use inspect::{
+    FrameReport, PointerButton, SurfaceFrameReport, SurfaceTestHarness, UiEvent, UiHarness, UiTape,
+};
 pub use layout::{find_rect, solve_layout, Align, Edges, Flow, LayoutNode, Size, SolvedRect, Walk};
 pub use links::{
     classify_uri, decode_viewer_text, detect_document_mode, detect_oauth_loopback, document_title,
@@ -102,8 +110,10 @@ pub use palette::{
     PALETTE_MIN_WIDTH, PALETTE_SCOPE_HIT_PREFIX,
 };
 pub use plugin_wire::{
-    validate_draw_list, MinimapInput, MinimapInputRef, PaletteInput, PaletteInputRef, PerfHudInput,
-    PerfHudInputRef, TitleBarInput, TitleBarInputRef, MAX_PLUGIN_CLIPS,
+    validate_draw_list, validate_surface_frame, MinimapInput, MinimapInputRef, PaletteInput,
+    PaletteInputRef, PerfHudInput, PerfHudInputRef, TitleBarInput, TitleBarInputRef,
+    MAX_CUSTOM_PASSES_PER_FRAME, MAX_CUSTOM_PASS_FALLBACK_RECTS, MAX_PLUGIN_CLIPS,
+    MAX_TEXT_FX_TUPLES_PER_FRAME,
 };
 pub use scroll::{
     paint_scrollbar, ScrollAnchor, ScrollConfig, ScrollState, ScrollbarGeom, ScrollbarMetrics,
@@ -120,6 +130,13 @@ pub use spawn_modal::{
     build_spawn_modal, SpawnField, SpawnHarnessChoice, SpawnHostChoice, SpawnModalModel, SpawnMode,
     SpawnModelChoice, DEFAULT_EFFORT_LEVELS, DEFAULT_PICK_KINDS,
 };
+pub use surface::{
+    service_flags, AppSurface, CapabilityRequest, CursorIcon, DisplayCapabilities,
+    FontMetricsSnapshot, GrantedCapabilities, KeyMods, RenderCapabilities, ShaderCapability,
+    SurfaceAction, SurfaceButton, SurfaceColorSpace, SurfaceDescriptor, SurfaceEnv, SurfaceEvent,
+    SurfaceFrame, SurfaceMetrics, SurfaceScrollUnit, SurfaceStep, TextFxCapability, WakeHandle,
+    WakeRequest, WakeSink,
+};
 pub use template::{
     interpolate_template_str, validate_identifier, validate_template_str, ColorRef, ColorSpec,
     CompiledProbe, ProbeEval, ProbeExpr, ProbeRule, ProbeSeverity, ProbeStatus, ProbeValue,
@@ -131,8 +148,9 @@ pub use text_measure::{
     DEFAULT_TEXT_STYLE_FONT_SIZE_PX, MAX_FONT_WEIGHT, MIN_FONT_WEIGHT,
 };
 pub use theme::{
-    theme_preset_by_name, Color, ThemePresetSpec, ThemeTokens, DEFAULT_UI_CHAR_ASPECT,
-    THEME_PRESETS,
+    resolve_desktop_theme_json, theme_preset_by_name, Color, DesktopThemeBase, ResolvedTheme,
+    ThemePatch, ThemePreference, ThemePresetSpec, ThemeState, ThemeTokens, DEFAULT_UI_CHAR_ASPECT,
+    THEME_PRESETS, THEME_SCHEMA_VER,
 };
 
 pub mod slab;

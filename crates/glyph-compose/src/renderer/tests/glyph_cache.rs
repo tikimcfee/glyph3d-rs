@@ -63,14 +63,14 @@ fn gpu_stage2_cached_atlas_matches_analytic_slug_and_hits_steady_state() {
     let tw = bw as u32;
     let th = (bh as u32) + 32;
     let mut hud = glyph_ui::UiDrawList::new(tw as f32, th as f32);
-    hud.texts.push(glyph_ui::UiText {
-        pos: [8.0, bh + 6.0],
-        text: "HUD Status: 100% crisp".to_owned(),
-        color: [0.95, 0.9, 0.4, 1.0],
-        font_px: 18.0,
-        max_width: Some(tw as f32 - 16.0),
-        z: 1.0,
-    });
+    hud.texts.push(glyph_ui::UiText::plain(
+        [8.0, bh + 6.0],
+        "HUD Status: 100% crisp",
+        [0.95, 0.9, 0.4, 1.0],
+        18.0,
+        Some(tw as f32 - 16.0),
+        1.0,
+    ));
     let cam = StageCamera {
         target: Vec3::new(tw as f32 * 0.5, -(th as f32) * 0.5, 0.0),
         ..StageCamera::default()
@@ -271,22 +271,22 @@ fn gpu_stage2_explicit_mode_precedence_and_oversized_fallback() {
     };
     let mut hud = glyph_ui::UiDrawList::new(W as f32, H as f32);
     // Normal 18px text (cached) + oversized 80px text (> CACHE_MAX_GLYPH_H=64 -> analytic overflow).
-    hud.texts.push(glyph_ui::UiText {
-        pos: [12.0, 12.0],
-        text: "small".to_owned(),
-        color: [1.0, 1.0, 1.0, 1.0],
-        font_px: 18.0,
-        max_width: None,
-        z: 1.0,
-    });
-    hud.texts.push(glyph_ui::UiText {
-        pos: [12.0, 48.0],
-        text: "BIG".to_owned(),
-        color: [1.0, 0.5, 0.2, 1.0],
-        font_px: 80.0,
-        max_width: None,
-        z: 1.0,
-    });
+    hud.texts.push(glyph_ui::UiText::plain(
+        [12.0, 12.0],
+        "small",
+        [1.0, 1.0, 1.0, 1.0],
+        18.0,
+        None,
+        1.0,
+    ));
+    hud.texts.push(glyph_ui::UiText::plain(
+        [12.0, 48.0],
+        "BIG",
+        [1.0, 0.5, 0.2, 1.0],
+        80.0,
+        None,
+        1.0,
+    ));
     let hud_layers = [HudLayerDraw {
         layer_id: LayerSurfaceId(81),
         rect: Rect2D::new(0.0, 0.0, W as f32, H as f32),
@@ -401,14 +401,14 @@ fn gpu_stage2_reload_cells_shader_invalidates_and_rebakes_glyph_cache() {
     comp.set_glyph_mode(GlyphRenderMode::CachedAtlas);
 
     let mut hud = glyph_ui::UiDrawList::new(160.0, 64.0);
-    hud.texts.push(glyph_ui::UiText {
-        pos: [8.0, 16.0],
-        text: "RELOAD".to_owned(),
-        color: [1.0, 1.0, 1.0, 1.0],
-        font_px: 20.0,
-        max_width: None,
-        z: 1.0,
-    });
+    hud.texts.push(glyph_ui::UiText::plain(
+        [8.0, 16.0],
+        "RELOAD",
+        [1.0, 1.0, 1.0, 1.0],
+        20.0,
+        None,
+        1.0,
+    ));
     let frame = ComposeFrame {
         output_id: OutputId(1),
         camera: ortho_camera(),
