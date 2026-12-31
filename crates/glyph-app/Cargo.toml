@@ -1,0 +1,51 @@
+[package]
+name = "glyph-app"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license.workspace = true
+description = "Thin standalone OS/GPU host crate for GlyphApp and AppSurface (winit 0.30, wgpu 30, live theme watch, FocusPoller, AppTestHarness)."
+
+[features]
+default = ["windowed", "cli"]
+windowed = [
+    "dep:winit",
+    "dep:wgpu",
+    "dep:glyph-gpu",
+    "dep:glyph-compose",
+    "dep:glyph-wm",
+    "dep:glam",
+    "dep:image",
+    "dep:pollster",
+    "glyph-gpu/wgpu",
+    "glyph-compose/wgpu",
+]
+cli = ["dep:clap"]
+
+[dependencies]
+glyph-ui = { path = "../glyph-ui" }
+anyhow = "1"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1.1"
+
+clap = { version = "4", features = ["derive", "env"], optional = true }
+winit = { version = "0.30", optional = true }
+wgpu = { version = "30", optional = true }
+glam = { version = "0.33", features = ["debug-glam-assert"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+pollster = { version = "0.4", optional = true }
+glyph-gpu = { path = "../glyph-gpu", default-features = false, optional = true }
+glyph-compose = { path = "../glyph-compose", default-features = false, optional = true }
+glyph-wm = { path = "../glyph-wm", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[[example]]
+name = "hello_app"
+required-features = ["windowed", "cli"]
+
+[lints]
+workspace = true

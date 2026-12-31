@@ -2083,6 +2083,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "glyph-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "glam",
+ "glyph-compose",
+ "glyph-gpu",
+ "glyph-ui",
+ "glyph-wm",
+ "image",
+ "libc",
+ "log",
+ "pollster",
+ "serde",
+ "serde_json",
+ "toml 1.1.6+spec-1.1.0",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "glyph-compose"
 version = "0.1.0"
 dependencies = [
