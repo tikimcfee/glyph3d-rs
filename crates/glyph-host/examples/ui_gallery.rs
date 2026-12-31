@@ -378,7 +378,7 @@ impl Renderer {
         frame: &GalleryFrame,
         look: &GalleryLook,
         scale: u32,
-    ) -> Result<image::RgbaImage, String> {
+    ) -> Result<glyph_text::png_io::RgbaImage, String> {
         self.compositor.set_theme(look.theme.clone());
         let (w, h) = frame.viewport;
         let (px_w, px_h) = ((w as u32) * scale, (h as u32) * scale);
@@ -453,7 +453,7 @@ impl Renderer {
             scale as f32,
             &compose,
         )?;
-        image::RgbaImage::from_raw(px_w, px_h, rgba)
+        glyph_text::png_io::RgbaImage::from_raw(px_w, px_h, rgba)
             .ok_or_else(|| format!("the readback is not {px_w}x{px_h} RGBA8"))
     }
 }
@@ -498,19 +498,23 @@ fn terminal_screen(lines: &[String], size: (f32, f32), colors: ([f32; 4], [f32; 
 }
 
 /// `rect` of logical pixels as a sub-image of `image` at `scale`.
-fn cropped(image: &image::RgbaImage, rect: [f32; 4], scale: u32) -> image::RgbaImage {
+fn cropped(
+    image: &glyph_text::png_io::RgbaImage,
+    rect: [f32; 4],
+    scale: u32,
+) -> glyph_text::png_io::RgbaImage {
     let s = scale as f32;
     let x = ((rect[0] * s).floor().max(0.0) as u32).min(image.width().saturating_sub(1));
     let y = ((rect[1] * s).floor().max(0.0) as u32).min(image.height().saturating_sub(1));
     let w = ((rect[2] * s).ceil() as u32).clamp(1, image.width() - x);
     let h = ((rect[3] * s).ceil() as u32).clamp(1, image.height() - y);
-    image::imageops::crop_imm(image, x, y, w, h).to_image()
+    image.crop(x, y, w, h)
 }
 
 /// How many pixels of `image` differ from its top-left one.
-fn inked(image: &image::RgbaImage) -> usize {
-    let first = *image.get_pixel(0, 0);
-    image.pixels().filter(|p| **p != first).count()
+fn inked(image: &glyph_text::png_io::RgbaImage) -> usize {
+    let first = image.get_pixel(0, 0);
+    image.pixels().filter(|p| *p != first).count()
 }
 
 /// Why a run ended early: a mistake in what was asked (exit 2), or something that failed
@@ -521,12 +525,10 @@ enum Stopped {
 }
 
 /// `image` as a PNG in memory, so its file can be written whole or not at all.
-fn png_bytes(image: &image::RgbaImage) -> Result<Vec<u8>, String> {
-    let mut encoded = std::io::Cursor::new(Vec::new());
+fn png_bytes(image: &glyph_text::png_io::RgbaImage) -> Result<Vec<u8>, String> {
     image
-        .write_to(&mut encoded, image::ImageFormat::Png)
-        .map_err(|e| format!("PNG encoding failed: {e}"))?;
-    Ok(encoded.into_inner())
+        .encode_png()
+        .map_err(|e| format!("PNG encoding failed: {e}"))
 }
 
 /// Why a picture was not written, and whether a file of its name may have been replaced by

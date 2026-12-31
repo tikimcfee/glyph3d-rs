@@ -656,8 +656,8 @@ fn decode_cell_mips_and_ink(
     mip_levels: u32,
     sheet_cell: u32,
 ) -> Option<(Vec<EmojiMipLevel>, [f32; 4])> {
-    let img = match image::load_from_memory(png) {
-        Ok(i) => i.into_rgba8(),
+    let img = match crate::png_io::decode_png_rgba8(png) {
+        Ok(i) => i,
         Err(e) => {
             log::warn!("sparse emoji: failed to decode PNG for sheet cell {sheet_cell}: {e}");
             return None;
@@ -1258,7 +1258,7 @@ mod tests {
             .index()
             .cell_png_slice(&sheet_bytes, fire_sheet_cell)
             .expect("fire PNG slice");
-        let decoded = image::load_from_memory(png).unwrap().into_rgba8();
+        let decoded = crate::png_io::decode_png_rgba8(png).unwrap();
         assert_eq!(
             source.cell_ink(fire),
             Some(compute_cell_ink(decoded.as_raw(), 136, 128))

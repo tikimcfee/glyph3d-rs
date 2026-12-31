@@ -31,7 +31,7 @@ fn scratch() -> PathBuf {
 }
 
 /// One offscreen frame of the fixture with `args`.
-fn render(out: &Path, args: &[&str]) -> image::RgbaImage {
+fn render(out: &Path, args: &[&str]) -> glyph_text::png_io::RgbaImage {
     let bin = env!("CARGO_BIN_EXE_glyph3d-native");
     let output = Command::new(bin)
         .current_dir(native_dir())
@@ -47,10 +47,10 @@ fn render(out: &Path, args: &[&str]) -> image::RgbaImage {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    image::open(out).expect("read the screenshot").to_rgba8()
+    glyph_text::png_io::open_png_rgba8(out).expect("read the screenshot")
 }
 
-fn differing(a: &image::RgbaImage, b: &image::RgbaImage) -> usize {
+fn differing(a: &glyph_text::png_io::RgbaImage, b: &glyph_text::png_io::RgbaImage) -> usize {
     assert_eq!(a.dimensions(), b.dimensions());
     a.pixels().zip(b.pixels()).filter(|(p, q)| p != q).count()
 }
@@ -59,10 +59,10 @@ fn differing(a: &image::RgbaImage, b: &image::RgbaImage) -> usize {
 fn every_field_draws_the_same_frame_at_every_tab_width() {
     let dir = scratch();
     let default = render(&dir.join("default.png"), &[]);
-    let mut by_width: Vec<(u32, image::RgbaImage)> = Vec::new();
+    let mut by_width: Vec<(u32, glyph_text::png_io::RgbaImage)> = Vec::new();
     for width in [1u32, 4, 8] {
         let w = width.to_string();
-        let mut frames: Vec<(&str, image::RgbaImage)> = Vec::new();
+        let mut frames: Vec<(&str, glyph_text::png_io::RgbaImage)> = Vec::new();
         for field in glyph_field::GlyphFieldMode::ALL.map(|m| m.as_str()) {
             let out = dir.join(format!("{field}-{width}.png"));
             frames.push((

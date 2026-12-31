@@ -42,7 +42,7 @@ fn native_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
 }
 
-fn render(extra: &[&str], out: &Path) -> image::RgbaImage {
+fn render(extra: &[&str], out: &Path) -> glyph_text::png_io::RgbaImage {
     let output = Command::new(env!("CARGO_BIN_EXE_glyph3d-native"))
         .current_dir(native_dir())
         .args(["--render-file", FILE, "--frames", "2"])
@@ -56,11 +56,16 @@ fn render(extra: &[&str], out: &Path) -> image::RgbaImage {
         "glyph3d-native failed ({extra:?}):\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    image::open(out).expect("read screenshot").to_rgba8()
+    glyph_text::png_io::open_png_rgba8(out).expect("read screenshot")
 }
 
 /// Pixels of quadrant `(right, bottom)` that differ between `a` and `b`.
-fn quadrant_diff(a: &image::RgbaImage, b: &image::RgbaImage, right: bool, bottom: bool) -> usize {
+fn quadrant_diff(
+    a: &glyph_text::png_io::RgbaImage,
+    b: &glyph_text::png_io::RgbaImage,
+    right: bool,
+    bottom: bool,
+) -> usize {
     let (w, h) = a.dimensions();
     let xs = if right { w / 2..w } else { 0..w / 2 };
     let ys = if bottom { h / 2..h } else { 0..h / 2 };
@@ -98,7 +103,7 @@ fn copies_tile_in_every_field() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn differing(a: &image::RgbaImage, b: &image::RgbaImage) -> usize {
+fn differing(a: &glyph_text::png_io::RgbaImage, b: &glyph_text::png_io::RgbaImage) -> usize {
     assert_eq!(a.dimensions(), b.dimensions());
     a.pixels().zip(b.pixels()).filter(|(p, q)| p != q).count()
 }

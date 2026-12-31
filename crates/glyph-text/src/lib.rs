@@ -12,6 +12,7 @@ pub mod atlas;
 pub mod float_tables;
 pub mod fold;
 pub mod glyph_trie;
+pub mod png_io;
 #[cfg(feature = "wgpu")]
 pub mod shared_atlas;
 pub mod sparse_emoji;

@@ -97,7 +97,7 @@ mod drive {
     use fleet_client::{RosterView, RosterViewEntry};
     use glyph_port::client::send_one_request;
     use glyph_port::{ControlCommand, INPUT_INJECTION_FLAG};
-    use image::RgbaImage;
+    use glyph_text::png_io::RgbaImage;
     use serde::Serialize;
     use serde_json::{json, Value};
     use termd_client::{ConnectOptions, Target, Termd};
@@ -795,9 +795,7 @@ mod drive {
                 output_id: None,
                 path: path.display().to_string(),
             })?;
-            Ok(image::open(&path)
-                .map_err(|e| format!("{}: {e}", path.display()))?
-                .to_rgba8())
+            glyph_text::png_io::open_png_rgba8(&path)
         };
         let mut captures = 1_u32;
         let mut last = take(stage)?;

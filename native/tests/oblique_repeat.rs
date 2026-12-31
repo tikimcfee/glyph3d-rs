@@ -85,9 +85,9 @@ fn a_still_oblique_frame_repeats_in_one_process_in_every_mode() {
     let (frames, differ, lines) = repeat(mode, &out);
     assert_eq!(frames, 12, "{mode}: the check compared every frame");
     // A blank frame would repeat trivially.
-    let img = image::open(&out).expect("read the screenshot").to_rgba8();
-    let bg = *img.get_pixel(0, 0);
-    let ink = img.pixels().filter(|p| **p != bg).count();
+    let img = glyph_text::png_io::open_png_rgba8(&out).expect("read the screenshot");
+    let bg = img.get_pixel(0, 0);
+    let ink = img.pixels().filter(|p| *p != bg).count();
     assert!(
         ink > 300_000,
         "{mode}: the pose shows the corpus: {ink} non-background px"

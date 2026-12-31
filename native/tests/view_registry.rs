@@ -51,7 +51,7 @@ fn scratch() -> PathBuf {
 
 /// One offscreen frame of `g-pick-repo` with `args`, the group rows
 /// permuted or not; the PNG and stdout.
-fn render(out: &Path, args: &[&str], permuted: bool) -> (image::RgbaImage, String) {
+fn render(out: &Path, args: &[&str], permuted: bool) -> (glyph_text::png_io::RgbaImage, String) {
     let bin = env!("CARGO_BIN_EXE_glyph3d-native");
     let output = Command::new(bin)
         .current_dir(native_dir())
@@ -68,12 +68,15 @@ fn render(out: &Path, args: &[&str], permuted: bool) -> (image::RgbaImage, Strin
         "glyph3d-native failed ({args:?}, permuted {permuted}):\n--- stdout ---\n{stdout}\n--- stderr ---\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let img = image::open(out).expect("read the screenshot").to_rgba8();
+    let img = glyph_text::png_io::open_png_rgba8(out).expect("read the screenshot");
     (img, stdout)
 }
 
 /// The pixels that differ between two frames, and the bounding box of them.
-fn difference(a: &image::RgbaImage, b: &image::RgbaImage) -> (usize, Option<(u32, u32, u32, u32)>) {
+fn difference(
+    a: &glyph_text::png_io::RgbaImage,
+    b: &glyph_text::png_io::RgbaImage,
+) -> (usize, Option<(u32, u32, u32, u32)>) {
     assert_eq!(a.dimensions(), b.dimensions());
     let mut count = 0usize;
     let mut bbox: Option<(u32, u32, u32, u32)> = None;
@@ -242,9 +245,8 @@ fn a_permuted_group_table_renders_the_unpermuted_frames() {
     // repo-wide, so every difference is the verbs').
     for field in ALL_FIELDS {
         let open = |case: &str| {
-            image::open(dir.join(format!("{case}-{field}-plain.png")))
+            glyph_text::png_io::open_png_rgba8(&dir.join(format!("{case}-{field}-plain.png")))
                 .expect("read the frame")
-                .to_rgba8()
         };
         let (count, bbox) = difference(&open("repo-wide"), &open("verbs"));
         println!(

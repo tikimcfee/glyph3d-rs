@@ -668,11 +668,10 @@ impl EmojiSheet {
                         let Some(cell) = self.cells.get(ci) else {
                             break;
                         };
-                        let img = image::load_from_memory(self.png_of(cell))
+                        let img = crate::png_io::decode_png_rgba8(self.png_of(cell))
                             .unwrap_or_else(|e| {
                                 panic!("emoji cell {ci} (glyph {}): {e}", cell.glyph_id)
-                            })
-                            .into_rgba8();
+                            });
                         assert_eq!(
                             img.dimensions(),
                             (self.cell_w, self.cell_h),

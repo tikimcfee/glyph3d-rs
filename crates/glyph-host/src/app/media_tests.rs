@@ -507,10 +507,10 @@ fn dial_data_socket_split_and_remote_media_provider_nv12_renders_on_tick_n() {
     let shot_path = dir.0.join("nv12-tick-n.png");
     app.capture_output_png_with_gpu(&gpu, Some(out_a), shot_path.to_str().unwrap())
         .expect("capture NV12 on Tick N");
-    let img = image::open(&shot_path).expect("decode png").to_rgba8();
+    let img = glyph_text::png_io::open_png_rgba8(&shot_path).expect("decode png");
     let (iw, ih) = img.dimensions();
     assert_eq!((iw, ih), (320, 240));
-    let px = img.get_pixel(iw / 2, ih / 2).0;
+    let px = img.get_pixel(iw / 2, ih / 2);
     assert!(
         px[0] <= 15 && px[1] >= 240 && px[2] <= 15 && px[3] >= 250,
         "NV12 green pixel expected ~[0,255,0,255], got {px:?}"

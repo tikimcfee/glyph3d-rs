@@ -19,7 +19,7 @@ clap = ["dep:clap"]
 glyph-field = { path = "../glyph-field", default-features = false }
 glyph-font = { path = "../glyph-font", default-features = false }
 bytemuck = { version = "1", features = ["derive"] }
-image = "0.25"
+png = { workspace = true }
 log = "0.4"
 memmap2 = "0.9"
 rayon = "1.10"

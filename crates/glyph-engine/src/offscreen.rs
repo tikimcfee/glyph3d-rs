@@ -340,14 +340,8 @@ pub fn run_scene(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("create output directory");
     }
-    image::save_buffer(
-        path,
-        &pixels,
-        size.width,
-        size.height,
-        image::ColorType::Rgba8,
-    )
-    .expect("failed to write PNG");
+    glyph_text::png_io::save_png_rgba8(path, size.width, size.height, &pixels)
+        .expect("failed to write PNG");
 
     let total = t0.elapsed();
     // Stage H: drain every profiler frame the GPU has completed (the readback

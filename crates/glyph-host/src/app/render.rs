@@ -54,12 +54,8 @@ pub(super) fn write_png_atomic(
     rgba: Vec<u8>,
 ) -> Result<u64, String> {
     verify_capture_target_path(path)?;
-    let img = image::RgbaImage::from_raw(width, height, rgba)
-        .ok_or_else(|| format!("RGBA readback size mismatch for {width}x{height}"))?;
-    let mut encoded = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut encoded, image::ImageFormat::Png)
+    let bytes = glyph_text::png_io::encode_png_rgba8(width, height, &rgba)
         .map_err(|e| format!("PNG encode failed: {e}"))?;
-    let bytes = encoded.into_inner();
     local_sock::write_atomic(path, &bytes)
         .map_err(|e| format!("failed writing capture {}: {e}", path.display()))?;
     Ok(bytes.len() as u64)

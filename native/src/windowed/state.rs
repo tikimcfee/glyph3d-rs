@@ -285,7 +285,7 @@ impl WindowState {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).expect("create windowed-shot directory");
         }
-        image::save_buffer(path, &pixels, w, h, image::ColorType::Rgba8)
+        glyph_text::png_io::save_png_rgba8(path, w, h, &pixels)
             .expect("failed to write windowed-shot PNG");
         let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         println!("windowed shot: wrote {}", abs.display());

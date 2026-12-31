@@ -36,7 +36,6 @@ bevy_ecs = { version = "0.20.0-rc.2", default-features = false, features = ["std
 bevy_transform = { version = "0.20.0-rc.2", default-features = false, features = ["std", "bevy-support"] }
 bytemuck = { version = "1", features = ["derive"] }
 glam = { version = "0.33", features = ["debug-glam-assert"] }
-image = "0.25"
 log = "0.4"
 rayon = "1.10"
 serde_json = "1"

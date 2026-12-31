@@ -30,7 +30,11 @@ fn scratch() -> PathBuf {
 
 /// One offscreen frame of g-pick-repo's library with `extra` arguments and
 /// environment; the PNG and the stdout lines.
-fn render(out: &Path, extra: &[&str], env: &[(&str, &str)]) -> (image::RgbaImage, Vec<String>) {
+fn render(
+    out: &Path,
+    extra: &[&str],
+    env: &[(&str, &str)],
+) -> (glyph_text::png_io::RgbaImage, Vec<String>) {
     let bin = env!("CARGO_BIN_EXE_glyph3d-native");
     let output = Command::new(bin)
         .current_dir(native_dir())
@@ -54,7 +58,7 @@ fn render(out: &Path, extra: &[&str], env: &[(&str, &str)]) -> (image::RgbaImage
         "renderer failed: {}\n{stdout}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let img = image::open(out).expect("read the screenshot").to_rgba8();
+    let img = glyph_text::png_io::open_png_rgba8(out).expect("read the screenshot");
     (
         img,
         stdout

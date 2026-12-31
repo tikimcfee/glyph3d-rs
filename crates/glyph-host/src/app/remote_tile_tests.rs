@@ -288,10 +288,10 @@ fn m9_four_rect_tile_batch_followed_by_silence_renders_on_same_tick_n() {
     let shot_path = dir.0.join("tick-n.png");
     app.capture_output_png_with_gpu(&gpu, Some(out_a), shot_path.to_str().unwrap())
         .expect("capture on Tick N");
-    let img = image::open(&shot_path).expect("decode png").to_rgba8();
+    let img = glyph_text::png_io::open_png_rgba8(&shot_path).expect("decode png");
     let (iw, ih) = img.dimensions();
     assert_eq!((iw, ih), (640, 480));
-    let px = |x: u32, y: u32| -> [u8; 4] { img.get_pixel(x, y).0 };
+    let px = |x: u32, y: u32| -> [u8; 4] { img.get_pixel(x, y) };
     assert_rgb_close(px(iw / 4, ih / 4), [255, 0, 0], "Tick N top-left red");
     assert_rgb_close(
         px(iw * 3 / 4, ih / 4),
@@ -432,11 +432,11 @@ fn retina_2x_scale_fp8_renders_full_buffer_and_rejects_stale_surface_gen() {
     let shot_2x = dir.0.join("retina-2x.png");
     app.capture_output_png_with_gpu(&gpu, Some(out_a), shot_2x.to_str().unwrap())
         .expect("capture 2x");
-    let img = image::open(&shot_2x).expect("png").to_rgba8();
+    let img = glyph_text::png_io::open_png_rgba8(&shot_2x).expect("png");
     let (iw, ih) = img.dimensions();
-    assert_rgb_close(img.get_pixel(iw / 4, ih / 4).0, [255, 0, 0], "2x TL red");
+    assert_rgb_close(img.get_pixel(iw / 4, ih / 4), [255, 0, 0], "2x TL red");
     assert_rgb_close(
-        img.get_pixel(iw * 3 / 4, ih * 3 / 4).0,
+        img.get_pixel(iw * 3 / 4, ih * 3 / 4),
         [255, 255, 0],
         "2x BR yellow must be visible (not cropped to top-left red!)",
     );
@@ -490,9 +490,9 @@ fn retina_2x_scale_fp8_renders_full_buffer_and_rejects_stale_surface_gen() {
     let shot_after = dir.0.join("retina-after-stale.png");
     app.capture_output_png_with_gpu(&gpu, Some(out_a), shot_after.to_str().unwrap())
         .expect("capture after stale");
-    let img_after = image::open(&shot_after).expect("png").to_rgba8();
+    let img_after = glyph_text::png_io::open_png_rgba8(&shot_after).expect("png");
     assert_rgb_close(
-        img_after.get_pixel(iw / 4, ih / 4).0,
+        img_after.get_pixel(iw / 4, ih / 4),
         [255, 0, 0],
         "rejected stale patch must leave top-left red untouched",
     );

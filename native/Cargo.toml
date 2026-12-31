@@ -40,7 +40,6 @@ glyph-field-derived = { path = "../crates/glyph-field-derived", default-features
 winit = { version = "0.30", optional = true }
 pollster = { version = "0.4", optional = true }
 log = "0.4"
-image = "0.25"
 # Stage H: real CLI (generated --help/errors/completions) replacing the
 # hand-rolled parser. Op-stream interleaving order is preserved via clap
 # occurrence indices — see build_ops() and the parity tests in main.rs.

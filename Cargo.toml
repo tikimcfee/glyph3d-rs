@@ -50,6 +50,8 @@ push-scan = { git = "https://github.com/tikimcfee/rmuxai", branch = "main" }
 g3d-wire = { git = "https://github.com/tikimcfee/g3d-termd", branch = "main" }
 g3d-vt = { git = "https://github.com/tikimcfee/g3d-termd", branch = "main" }
 glyph-unicode = { git = "https://github.com/tikimcfee/g3d-termd", branch = "main" }
+# Pure-Rust PNG codec shared across renderer, Stage, tests, and tooling.
+png = "0.18"
 
 # The one place lint levels are set (2026-10-11); every member opts in with
 # `[lints] workspace = true`. cargo-build and cargo-clippy are zero-warning

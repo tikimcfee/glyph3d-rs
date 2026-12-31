@@ -2041,9 +2041,7 @@ fn gpu_scrolled_settings_dock_and_guide_render_clipped_with_scrollbars() {
             };
             let rgba = comp.render_to_rgba(&gpu, w, h, &frame);
             if let Some(dir) = &proof_dir {
-                let img =
-                    image::RgbaImage::from_raw(w, h, rgba.clone()).expect("valid rgba buffer");
-                img.save(dir.join(format!("{name}.png")))
+                glyph_text::png_io::save_png_rgba8(&dir.join(format!("{name}.png")), w, h, &rgba)
                     .expect("save proof png");
             }
             let px = |x: u32, y: u32| -> [u8; 4] {

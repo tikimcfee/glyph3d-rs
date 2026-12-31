@@ -32,7 +32,6 @@ jiff = "1.0"
 clap = { version = "4", features = ["derive"] }
 arboard = { version = "3", default-features = false }
 glam = { version = "0.33", features = ["debug-glam-assert"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
 log = "0.4"
 pollster = "0.4"
 serde = { version = "1", features = ["derive"] }

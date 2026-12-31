@@ -52,7 +52,7 @@ objc2-metal = { version = "0.3", optional = true, features = ["objc2-io-surface"
 
 [dev-dependencies]
 naga = { version = "30", features = ["wgsl-in"] }
-png = "0.18"
+png = { workspace = true }
 
 [[example]]
 name = "shaped_torture"

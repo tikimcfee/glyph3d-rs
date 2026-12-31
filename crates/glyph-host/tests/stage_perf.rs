@@ -183,7 +183,7 @@ fn a_live_stage_is_inspected_reloaded_captured_and_then_idle() {
         output_id: None,
         path,
     });
-    let shot = image::open(&png).expect("the capture is a PNG").to_rgba8();
+    let shot = glyph_text::png_io::open_png_rgba8(&png).expect("the capture is a PNG");
     let first = shot.get_pixel(0, 0);
     let drawn = shot.pixels().any(|p| p != first);
     println!("capture: {}x{}", shot.width(), shot.height());

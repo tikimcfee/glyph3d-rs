@@ -252,12 +252,17 @@ pub fn render_capture_to_png(
         .try_render_to_rgba_scaled(&gpu, w, h, 1.0, &compose)
         .map_err(|e| anyhow!("offscreen render failed: {e}"))?;
 
-    let img = image::RgbaImage::from_raw(w, h, rgba)
-        .ok_or_else(|| anyhow!("RGBA readback size mismatch for {w}x{h}"))?;
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| anyhow!("RGBA readback size overflow for {w}x{h}"))?;
+    if rgba.len() != expected {
+        bail!("RGBA readback size mismatch for {w}x{h}");
+    }
 
     // Guard against blank renders.
-    let first = *img.get_pixel(0, 0);
-    let inked = img.pixels().filter(|p| **p != first).count();
+    let first = &rgba[..4];
+    let inked = rgba.chunks_exact(4).filter(|p| *p != first).count();
     if inked == 0 {
         bail!("captured image is completely blank ({w}x{h})");
     }
@@ -267,11 +272,22 @@ pub fn render_capture_to_png(
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
     let tmp = out_path.with_extension(format!("tmp.{}.png", std::process::id()));
-    img.save_with_format(&tmp, image::ImageFormat::Png)
-        .with_context(|| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("failed to encode PNG to {}", tmp.display())
-        })?;
+    let write_res = (|| -> Result<()> {
+        let file = std::fs::File::create(&tmp)?;
+        let mut buf = std::io::BufWriter::new(file);
+        let mut encoder = png::Encoder::new(&mut buf, w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        encoder.set_filter(png::Filter::Adaptive);
+        encoder.write_header()?.write_image_data(&rgba)?;
+        std::io::Write::flush(&mut buf)?;
+        Ok(())
+    })();
+    write_res.with_context(|| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("failed to encode PNG to {}", tmp.display())
+    })?;
     std::fs::rename(&tmp, out_path).with_context(|| {
         let _ = std::fs::remove_file(&tmp);
         format!("failed to finalize capture at {}", out_path.display())

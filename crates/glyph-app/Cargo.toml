@@ -15,7 +15,7 @@ windowed = [
     "dep:glyph-compose",
     "dep:glyph-wm",
     "dep:glam",
-    "dep:image",
+    "dep:png",
     "dep:pollster",
     "glyph-gpu/wgpu",
     "glyph-compose/wgpu",
@@ -34,7 +34,7 @@ clap = { version = "4", features = ["derive", "env"], optional = true }
 winit = { version = "0.30", optional = true }
 wgpu = { version = "30", optional = true }
 glam = { version = "0.33", features = ["debug-glam-assert"], optional = true }
-image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+png = { workspace = true, optional = true }
 pollster = { version = "0.4", optional = true }
 glyph-gpu = { path = "../glyph-gpu", default-features = false, optional = true }
 glyph-compose = { path = "../glyph-compose", default-features = false, optional = true }
