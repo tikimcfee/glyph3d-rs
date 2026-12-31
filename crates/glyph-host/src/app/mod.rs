@@ -771,8 +771,9 @@ impl Drop for StageApp {
     }
 }
 
-impl ApplicationHandler<HostUserEvent> for StageApp {
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+impl StageApp {
+    #[inline(never)]
+    fn on_exiting(&mut self) {
         // Flush any dirty debounced layout before latching `shutting_down` so OS-initiated exits
         // bypassing `CloseRequested` (e.g. macOS Cmd+Q) never drop recent layout changes.
         if self.booted && !self.shutting_down && self.autosave.is_dirty() {
@@ -809,7 +810,9 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
         self.clipboard = None;
         self.screens.clear();
     }
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+
+    #[inline(never)]
+    fn on_resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.booted {
             return;
         }
@@ -820,7 +823,8 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
         }
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: HostUserEvent) {
+    #[inline(never)]
+    fn on_user_event(&mut self, event_loop: &ActiveEventLoop, event: HostUserEvent) {
         // A wake ticks in `about_to_wait`, which `winit` always invokes right after `user_event`
         // (ticking here too would run two full ticks and 2x-count `wake_hz`). Hardware VSync
         // updates cached refresh duration and requests a redraw so `RedrawRequested` fires on the
@@ -841,11 +845,45 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
         }
     }
 
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+    #[inline(never)]
+    fn on_about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if !self.booted {
             return;
         }
         self.tick_and_schedule(event_loop);
+    }
+
+    #[inline(never)]
+    fn on_window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WinitWindowId,
+        event: WindowEvent,
+    ) {
+        self.handle_window_event(event_loop, window_id, event);
+    }
+}
+
+/// Thin `winit::application::ApplicationHandler` bridge keeping `StageApp` callbacks
+/// out-of-line (`#[inline(never)]`) so `winit`'s monomorphized Wayland/X11 dispatch loops
+/// do not inline `StageApp` method bodies into `run_stage_app`.
+struct WinitBridge<'a>(&'a mut StageApp);
+
+impl ApplicationHandler<HostUserEvent> for WinitBridge<'_> {
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.0.on_exiting();
+    }
+
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.0.on_resumed(event_loop);
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: HostUserEvent) {
+        self.0.on_user_event(event_loop, event);
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.0.on_about_to_wait(event_loop);
     }
 
     fn window_event(
@@ -854,7 +892,7 @@ impl ApplicationHandler<HostUserEvent> for StageApp {
         window_id: WinitWindowId,
         event: WindowEvent,
     ) {
-        self.handle_window_event(event_loop, window_id, event);
+        self.0.on_window_event(event_loop, window_id, event);
     }
 }
 
@@ -874,8 +912,9 @@ pub fn run_stage_app(opts: StageOptions) -> Result<(), String> {
     }
     let mut app = StageApp::new(opts, wake, AppLauncher::with_default_path());
     app.screens.set_event_loop_proxy(event_loop.create_proxy());
+    let mut bridge = WinitBridge(&mut app);
     event_loop
-        .run_app(&mut app)
+        .run_app(&mut bridge)
         .map_err(|e| format!("winit event loop error: {e}"))?;
     if let Some(err) = app.boot_error.take() {
         return Err(err);

@@ -139,6 +139,10 @@ impl CtrlQueuePolicy<PairedControlMsg> for MediaCtrlPolicy {
         PairedControlMsg::Close
     }
 
+    fn encode_json(msg: &PairedControlMsg) -> serde_json::Result<Vec<u8>> {
+        msg.to_json_vec()
+    }
+
     fn enqueue(
         control: &mut VecDeque<PairedControlMsg>,
         input: &mut VecDeque<PairedControlMsg>,

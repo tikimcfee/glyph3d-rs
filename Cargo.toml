@@ -90,6 +90,15 @@ incremental = true
 debug = "line-tables-only"
 lto = "off"
 
+# Cold startup-once TOML schema deserialization (`glyph-config`: ~77% LLVM passes
+# in release builds) and dev-only build/gate CLI (`glyph`): cut release LLVM time
+# with zero impact on hot render/VT loops.
+[profile.release.package.glyph-config]
+opt-level = 0
+
+[profile.release.package.glyph]
+opt-level = 1
+
 # What an install runs (`cargo glyph install`, 2026-12-19). The release profile
 # above is the edit loop's: incremental, which is 256 codegen units a crate, and
 # no LTO, so nothing is inlined across a unit, in this tree or in a dependency.

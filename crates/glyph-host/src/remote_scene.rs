@@ -47,6 +47,10 @@ impl CtrlQueuePolicy<SceneControlMsg> for SceneCtrlPolicy {
         SceneControlMsg::Close
     }
 
+    fn encode_json(msg: &SceneControlMsg) -> serde_json::Result<Vec<u8>> {
+        msg.to_json_vec()
+    }
+
     fn enqueue(
         control: &mut VecDeque<SceneControlMsg>,
         input: &mut VecDeque<SceneControlMsg>,

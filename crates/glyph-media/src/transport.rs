@@ -46,6 +46,46 @@ pub fn read_exact_eintr<R: Read>(reader: &mut R, mut buf: &mut [u8]) -> io::Resu
     Ok(())
 }
 
+/// Write one length-prefixed pre-encoded JSON control payload (`[len: u32 LE][json]`)
+/// capped at `max_bytes`.
+///
+/// # Errors
+/// Returns `InvalidInput` if `json` exceeds `max_bytes`, or any underlying I/O error.
+pub fn write_framed_ctrl_bytes<W: Write>(
+    writer: &mut W,
+    json: &[u8],
+    max_bytes: usize,
+) -> io::Result<()> {
+    if json.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("ctrl msg {} exceeds {max_bytes} B", json.len()),
+        ));
+    }
+    writer.write_all(&(json.len() as u32).to_le_bytes())?;
+    writer.write_all(json)?;
+    writer.flush()
+}
+
+/// Read one length-prefixed control payload (`[len: u32 LE][json]`) capped at `max_bytes`.
+///
+/// # Errors
+/// Returns `UnexpectedEof` on clean close, `InvalidData` on invalid length, or any I/O error.
+pub fn read_framed_ctrl_bytes<R: Read>(reader: &mut R, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    read_exact_eintr(reader, &mut len_buf)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid ctrl msg length {len}"),
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    read_exact_eintr(reader, &mut buf)?;
+    Ok(buf)
+}
+
 /// Write one length-prefixed JSON control message (`[len: u32 LE][json]`) capped at `max_bytes`.
 ///
 /// # Errors
@@ -58,15 +98,7 @@ pub fn write_json_ctrl<W: Write, T: Serialize>(
 ) -> io::Result<()> {
     let json = serde_json::to_vec(msg)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("encode ctrl: {e}")))?;
-    if json.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("ctrl msg {} exceeds {max_bytes} B", json.len()),
-        ));
-    }
-    writer.write_all(&(json.len() as u32).to_le_bytes())?;
-    writer.write_all(&json)?;
-    writer.flush()
+    write_framed_ctrl_bytes(writer, &json, max_bytes)
 }
 
 /// Read one length-prefixed JSON control message (`[len: u32 LE][json]`) capped at `max_bytes`.
@@ -78,17 +110,7 @@ pub fn read_json_ctrl<R: Read, T: DeserializeOwned>(
     reader: &mut R,
     max_bytes: usize,
 ) -> io::Result<T> {
-    let mut len_buf = [0u8; 4];
-    read_exact_eintr(reader, &mut len_buf)?;
-    let len = u32::from_le_bytes(len_buf) as usize;
-    if len == 0 || len > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid ctrl msg length {len}"),
-        ));
-    }
-    let mut buf = vec![0u8; len];
-    read_exact_eintr(reader, &mut buf)?;
+    let buf = read_framed_ctrl_bytes(reader, max_bytes)?;
     serde_json::from_slice(&buf)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad ctrl JSON: {e}")))
 }
@@ -242,6 +264,16 @@ pub trait CtrlQueuePolicy<M>: Send + Sync + 'static {
     /// Enqueue a non-`Close` message into either `control` (higher priority) or `input`
     /// (lower priority), applying caller-specific coalescing and overflow eviction rules.
     fn enqueue(control: &mut VecDeque<M>, input: &mut VecDeque<M>, msg: M);
+
+    /// Encode one control message to JSON bytes. Override with a non-generic codec method
+    /// (such as `PairedControlMsg::to_json_vec`) so downstream crates do not monomorphize
+    /// `serde_json::to_vec::<M>` into their own codegen units.
+    fn encode_json(msg: &M) -> serde_json::Result<Vec<u8>>
+    where
+        M: Serialize,
+    {
+        serde_json::to_vec(msg)
+    }
 }
 
 struct PriorityCtrlQueueState<M> {
@@ -363,7 +395,14 @@ where
                     break;
                 }
                 let is_close = P::is_close(&msg);
-                if let Err(err) = write_json_ctrl(&mut ctrl_writer, &msg, cfg.max_msg_bytes) {
+                let write_res = P::encode_json(&msg)
+                    .map_err(|e| {
+                        io::Error::new(io::ErrorKind::InvalidInput, format!("encode ctrl: {e}"))
+                    })
+                    .and_then(|json| {
+                        write_framed_ctrl_bytes(&mut ctrl_writer, &json, cfg.max_msg_bytes)
+                    });
+                if let Err(err) = write_res {
                     if !is_close && !ctl.is_shutdown() {
                         log::warn!("{}: ctrl_fd write failed: {err}", cfg.log_tag);
                         ctl.mark_closed();

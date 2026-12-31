@@ -21,7 +21,7 @@ use glyph_port::{SurfaceInput, SurfaceMeta};
 use serde::{Deserialize, Serialize};
 
 use super::audio::AUDIO_MAX_PACKET_BYTES;
-use super::transport::{read_json_ctrl, write_json_ctrl};
+use super::transport::{read_framed_ctrl_bytes, write_framed_ctrl_bytes};
 use super::{
     CodecId, DecodedSurface, EncodedUnit, MediaColorInfo, MediaDecoder, MediaDecoderConfig,
     MediaEncoder, MediaEncoderConfig, MediaFrameInput, UnitFlags,
@@ -375,6 +375,28 @@ pub enum PairedControlMsg {
 }
 
 impl PairedControlMsg {
+    /// Deserialize a [`PairedControlMsg`] from JSON bytes.
+    ///
+    /// Non-generic entry point compiled once inside `glyph-media` so downstream crates
+    /// (`glyph-host`, `glyph-desk`) do not re-monomorphize its `serde` `Deserialize` graph.
+    ///
+    /// # Errors
+    /// Returns a `serde_json::Error` if `bytes` is not valid [`PairedControlMsg`] JSON.
+    pub fn from_json_slice(bytes: &[u8]) -> serde_json::Result<Self> {
+        serde_json::from_slice(bytes)
+    }
+
+    /// Serialize this [`PairedControlMsg`] to JSON bytes.
+    ///
+    /// Non-generic entry point compiled once inside `glyph-media` so downstream crates do
+    /// not re-monomorphize its `serde` `Serialize` graph.
+    ///
+    /// # Errors
+    /// Returns a `serde_json::Error` if serialization fails.
+    pub fn to_json_vec(&self) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_vec(self)
+    }
+
     /// Construct a [`Self::Clipboard`] message only if `text` fits safely within
     /// [`MAX_CLIPBOARD_CTRL_BYTES`] (and the encoded JSON stays under [`MAX_CTRL_MSG_BYTES`]).
     ///
@@ -395,7 +417,7 @@ impl PairedControlMsg {
             mime: mime.into(),
             text,
         };
-        let encoded_len = serde_json::to_vec(&msg).map_or(usize::MAX, |v| v.len());
+        let encoded_len = msg.to_json_vec().map_or(usize::MAX, |v| v.len());
         if encoded_len > MAX_CTRL_MSG_BYTES {
             return Err(len);
         }
@@ -784,7 +806,10 @@ impl DeskRtDatagram {
 /// # Errors
 /// Returns an error if serialization fails, message exceeds 64 KiB, or the write fails.
 pub fn write_ctrl_msg<W: Write>(writer: &mut W, msg: &PairedControlMsg) -> io::Result<()> {
-    write_json_ctrl(writer, msg, MAX_CTRL_MSG_BYTES)
+    let json = msg
+        .to_json_vec()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("encode ctrl: {e}")))?;
+    write_framed_ctrl_bytes(writer, &json, MAX_CTRL_MSG_BYTES)
 }
 
 /// Read one length-prefixed JSON [`PairedControlMsg`] (`[len: u32 LE][json]`) from `ctrl_fd`.
@@ -792,7 +817,9 @@ pub fn write_ctrl_msg<W: Write>(writer: &mut W, msg: &PairedControlMsg) -> io::R
 /// # Errors
 /// Returns `UnexpectedEof` on clean close, `InvalidData` on corrupt framing/JSON, or I/O errors.
 pub fn read_ctrl_msg<R: Read>(reader: &mut R) -> io::Result<PairedControlMsg> {
-    read_json_ctrl(reader, MAX_CTRL_MSG_BYTES)
+    let buf = read_framed_ctrl_bytes(reader, MAX_CTRL_MSG_BYTES)?;
+    PairedControlMsg::from_json_slice(&buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad ctrl JSON: {e}")))
 }
 
 /// Deterministic receiver PLI rate limiter enforcing `interval >= max(250 ms, 2 * srtt)`.

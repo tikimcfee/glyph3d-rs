@@ -27,7 +27,7 @@ use agent_dp_wire::{DataFrame, PathTelemetry};
 use glyph_port::SurfaceInput;
 use serde::{Deserialize, Serialize};
 
-use crate::transport::{read_json_ctrl, write_json_ctrl};
+use crate::transport::{read_framed_ctrl_bytes, write_framed_ctrl_bytes};
 
 /// Exact Profile 3A app datagram header length in bytes (`PLAN.md §4.4A`: 14 B).
 pub const STATE_DATAGRAM_HEADER_LEN: usize = 14;
@@ -460,12 +460,33 @@ pub enum SceneControlMsg {
     Close,
 }
 
+impl SceneControlMsg {
+    /// Deserialize a [`SceneControlMsg`] from JSON bytes (non-generic, compiled once in `glyph-media`).
+    ///
+    /// # Errors
+    /// Returns a `serde_json::Error` if `bytes` is not valid [`SceneControlMsg`] JSON.
+    pub fn from_json_slice(bytes: &[u8]) -> serde_json::Result<Self> {
+        serde_json::from_slice(bytes)
+    }
+
+    /// Serialize this [`SceneControlMsg`] to JSON bytes (non-generic, compiled once in `glyph-media`).
+    ///
+    /// # Errors
+    /// Returns a `serde_json::Error` if serialization fails.
+    pub fn to_json_vec(&self) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_vec(self)
+    }
+}
+
 /// Write one length-prefixed JSON [`SceneControlMsg`] to `ctrl_fd`.
 ///
 /// # Errors
 /// Returns an error if serialization fails, exceeds 64 KiB, or writing fails.
 pub fn write_scene_ctrl<W: Write>(writer: &mut W, msg: &SceneControlMsg) -> io::Result<()> {
-    write_json_ctrl(writer, msg, MAX_SCENE_CTRL_BYTES)
+    let json = msg
+        .to_json_vec()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("encode ctrl: {e}")))?;
+    write_framed_ctrl_bytes(writer, &json, MAX_SCENE_CTRL_BYTES)
 }
 
 /// Read one length-prefixed JSON [`SceneControlMsg`] from `ctrl_fd`.
@@ -473,7 +494,9 @@ pub fn write_scene_ctrl<W: Write>(writer: &mut W, msg: &SceneControlMsg) -> io::
 /// # Errors
 /// Returns `UnexpectedEof` on clean close, `InvalidData` on corrupt framing/JSON, or I/O errors.
 pub fn read_scene_ctrl<R: Read>(reader: &mut R) -> io::Result<SceneControlMsg> {
-    read_json_ctrl(reader, MAX_SCENE_CTRL_BYTES)
+    let buf = read_framed_ctrl_bytes(reader, MAX_SCENE_CTRL_BYTES)?;
+    SceneControlMsg::from_json_slice(&buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad ctrl JSON: {e}")))
 }
 
 /// Pacing cadence step controller adapting state broadcast rate (`60 -> 30 -> 15 Hz`) from
