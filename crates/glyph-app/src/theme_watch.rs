@@ -85,6 +85,16 @@ impl DesktopThemeWatcher {
             let _ = h.join();
         }
     }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    fn watch_attach_count(&self) -> usize {
+        self.stop.attach_count.load(Ordering::Acquire)
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    fn error_backoff_count(&self) -> usize {
+        self.stop.error_backoff_count.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for DesktopThemeWatcher {
@@ -151,12 +161,33 @@ fn nearest_existing_dir(parent: &Path) -> Option<(PathBuf, bool)> {
     }
 }
 
+/// Interruptible backoff sleep on a stop wake descriptor (`wake_fd` on Linux, `pipe_read` on
+/// macOS): returns immediately if shutdown is signaled, or after `timeout_ms` ms.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wait_interruptible_ms(wake_fd: libc::c_int, timeout_ms: libc::c_int) {
+    if wake_fd < 0 {
+        thread::sleep(std::time::Duration::from_millis(timeout_ms.max(1) as u64));
+        return;
+    }
+    let mut fds = [libc::pollfd {
+        fd: wake_fd,
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    // SAFETY: `fds` points to 1 valid `pollfd` entry.
+    let _ = unsafe { libc::poll(fds.as_mut_ptr(), 1, timeout_ms) };
+}
+
 // ── Linux: inotify + eventfd (0 idle wakeups) ───────────────────────────────
 
 #[cfg(target_os = "linux")]
 struct WatcherStop {
     flag: AtomicBool,
     wake_fd: libc::c_int,
+    #[cfg(test)]
+    attach_count: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    error_backoff_count: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(target_os = "linux")]
@@ -167,6 +198,10 @@ impl WatcherStop {
         Self {
             flag: AtomicBool::new(false),
             wake_fd: fd,
+            #[cfg(test)]
+            attach_count: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            error_backoff_count: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -275,6 +310,8 @@ where
             // SAFETY: `ino_fd.0` is open and `dir_cstr` is a valid NUL-terminated path.
             wd = unsafe { libc::inotify_add_watch(ino_fd.0, dir_cstr.as_ptr(), mask) };
             if wd >= 0 {
+                #[cfg(test)]
+                stop.attach_count.fetch_add(1, Ordering::Release);
                 watched_dir = Some(dir_to_watch);
                 watching_exact_parent = exact;
                 if exact {
@@ -294,7 +331,19 @@ where
                     continue;
                 }
             } else {
-                // Rare race (ancestor disappeared concurrently); loop immediately to re-walk.
+                // Watch failed (e.g. ENOSPC / EACCES / transient race): back off interruptibly on
+                // `wake_fd` so we never spin at 100% CPU while still exiting immediately on drop.
+                #[cfg(test)]
+                stop.error_backoff_count.fetch_add(1, Ordering::Release);
+                log::debug!(
+                    "glyph-app: inotify_add_watch failed on {}; backing off 1s",
+                    dir_to_watch.display()
+                );
+                wait_interruptible_ms(stop.wake_fd, 1000);
+                if stop.is_stopped() {
+                    break;
+                }
+                try_reload_if_changed(path, &mut last_bytes, &mut on_change);
                 continue;
             }
         }
@@ -326,6 +375,7 @@ where
 
         let mut matched = false;
         let mut need_rewatch = false;
+        let mut watch_removed_by_kernel = false;
         loop {
             // SAFETY: `ino_fd.0` is open and `buf.0` is a valid writable 4096-byte buffer.
             let n = unsafe {
@@ -350,13 +400,27 @@ where
                 let name_len = ev.len as usize;
                 let name_start = off + hdr_size;
                 let name_end = (name_start + name_len).min(total);
-                if (ev.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED)) != 0 {
-                    need_rewatch = true;
-                    matched = true;
-                } else if (ev.mask & libc::IN_Q_OVERFLOW) != 0 {
+                off = name_start.saturating_add(name_len);
+
+                // Queue overflow uses `ev.wd == -1`; handle before filtering by active `wd`.
+                if (ev.mask & libc::IN_Q_OVERFLOW) != 0 {
                     matched = true;
                     if !watching_exact_parent {
                         need_rewatch = true;
+                    }
+                    continue;
+                }
+                // Filter out stale events (especially `IN_IGNORED` queued by `inotify_rm_watch`
+                // after an ancestor->parent upgrade) so they never invalidate the active watch.
+                if ev.wd != wd {
+                    continue;
+                }
+
+                if (ev.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED)) != 0 {
+                    need_rewatch = true;
+                    matched = true;
+                    if (ev.mask & libc::IN_IGNORED) != 0 {
+                        watch_removed_by_kernel = true;
                     }
                 } else if !watching_exact_parent {
                     // Watching an ancestor directory: check if a closer ancestor or target parent
@@ -376,12 +440,11 @@ where
                         matched = true;
                     }
                 }
-                off = name_start.saturating_add(name_len);
             }
         }
 
         if need_rewatch {
-            if wd >= 0 {
+            if wd >= 0 && !watch_removed_by_kernel {
                 // SAFETY: `ino_fd.0` is open and `wd` is a valid watch descriptor on it.
                 unsafe {
                     libc::inotify_rm_watch(ino_fd.0, wd);
@@ -408,7 +471,7 @@ fn watch_loop_poll_fallback<F>(
 {
     while !stop.is_stopped() {
         try_reload_if_changed(path, &mut last_bytes, &mut on_change);
-        thread::sleep(std::time::Duration::from_secs(2));
+        wait_interruptible_ms(stop.wake_fd, 2000);
     }
 }
 
@@ -419,6 +482,10 @@ struct WatcherStop {
     flag: AtomicBool,
     pipe_read: libc::c_int,
     pipe_write: libc::c_int,
+    #[cfg(test)]
+    attach_count: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    error_backoff_count: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(target_os = "macos")]
@@ -439,6 +506,10 @@ impl WatcherStop {
             flag: AtomicBool::new(false),
             pipe_read: fds[0],
             pipe_write: fds[1],
+            #[cfg(test)]
+            attach_count: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            error_backoff_count: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -579,6 +650,8 @@ where
                     )
                 };
                 if rc >= 0 {
+                    #[cfg(test)]
+                    stop.attach_count.fetch_add(1, Ordering::Release);
                     dir_fd = Some(OwnedFd(fd));
                     watched_dir = Some(dir_to_watch);
                     watching_exact_parent = exact;
@@ -596,8 +669,24 @@ where
                     unsafe {
                         libc::close(fd);
                     }
+                    #[cfg(test)]
+                    stop.error_backoff_count.fetch_add(1, Ordering::Release);
+                    wait_interruptible_ms(stop.pipe_read, 1000);
+                    if stop.is_stopped() {
+                        break;
+                    }
+                    try_reload_if_changed(path, &mut last_bytes, &mut on_change);
+                    continue;
                 }
             } else {
+                // `open(O_EVTONLY)` failed (e.g. EACCES / EMFILE): interruptible 1s backoff.
+                #[cfg(test)]
+                stop.error_backoff_count.fetch_add(1, Ordering::Release);
+                wait_interruptible_ms(stop.pipe_read, 1000);
+                if stop.is_stopped() {
+                    break;
+                }
+                try_reload_if_changed(path, &mut last_bytes, &mut on_change);
                 continue;
             }
         }
@@ -828,10 +917,81 @@ mod tests {
             .expect("watcher should upgrade from ancestor and deliver dracula theme");
         assert_eq!(loaded.preset_name, "dracula");
 
+        // R1 regression guard: dwell 120ms after upgrading from ancestor -> target parent and
+        // confirm stale `IN_IGNORED` events do NOT cause an add/rm ping-pong loop.
+        thread::sleep(Duration::from_millis(120));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let attaches = watcher.watch_attach_count();
+            assert!(
+                attaches <= 3,
+                "ancestor upgrade must not ping-pong watch attachments (got {attaches})"
+            );
+        }
+
         let t0 = Instant::now();
         watcher.shutdown();
         assert!(t0.elapsed() < Duration::from_millis(500));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn unwatchable_dir_backs_off_without_spinning_and_interruptible_shutdown_is_instant() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Direct verification that `wait_interruptible_ms` wakes immediately on stop signal.
+        let stop = Arc::new(WatcherStop::new());
+        let stop_bg = Arc::clone(&stop);
+        let t0 = Instant::now();
+        let h = thread::spawn(move || {
+            #[cfg(target_os = "linux")]
+            wait_interruptible_ms(stop_bg.wake_fd, 5000);
+            #[cfg(target_os = "macos")]
+            wait_interruptible_ms(stop_bg.pipe_read, 5000);
+        });
+        thread::sleep(Duration::from_millis(25));
+        stop.signal();
+        h.join().unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(400),
+            "interruptible backoff must wake immediately on stop signal"
+        );
+
+        // 2. When non-root, chmod 0o000 causes EACCES on inotify_add_watch/open(O_EVTONLY):
+        // verify the watcher backs off cleanly (<= 2 retries in 120ms, zero CPU spin) and joins
+        // promptly on shutdown.
+        // SAFETY: `geteuid()` is a standard POSIX query with no preconditions.
+        let is_root = unsafe { libc::geteuid() } == 0;
+        if !is_root {
+            let root = temp_dir("eacces_backoff");
+            let locked = root.join("locked");
+            std::fs::create_dir_all(&locked).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+            let mut watcher = DesktopThemeWatcher::start(locked.join("stage.json"), None, |_| {});
+            thread::sleep(Duration::from_millis(120));
+            let attaches = watcher.watch_attach_count();
+            let backoffs = watcher.error_backoff_count();
+
+            let t_stop = Instant::now();
+            watcher.shutdown();
+            let stop_elapsed = t_stop.elapsed();
+
+            // Always restore permissions before asserting so cleanup succeeds even on failure.
+            let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::remove_dir_all(&root);
+
+            assert_eq!(attaches, 0, "0o000 dir should not attach successfully");
+            assert!(
+                (1..=2).contains(&backoffs),
+                "watch error must back off 1s instead of spinning (got {backoffs} in 120ms)"
+            );
+            assert!(
+                stop_elapsed < Duration::from_millis(300),
+                "shutdown during error backoff must wake immediately (took {stop_elapsed:?})"
+            );
+        }
     }
 }

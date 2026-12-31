@@ -43,6 +43,9 @@ const MAX_AFTER_MS: u32 = 60_000;
 /// Bounded backoff after swapchain acquire returns `Skipped` (prevents 100% CPU busy loops while
 /// allowing automatic recovery after VT switch / GPU reset without requiring a window resize).
 const SWAPCHAIN_RETRY_BACKOFF: Duration = Duration::from_millis(100);
+/// Maximum consecutive `RenderOutcome::Skipped` auto-retries before settling to `ControlFlow::Wait`
+/// (0 Hz idle) until the next resize, visibility/focus transition, or user input event.
+const MAX_SKIPPED_AUTO_RETRIES: u8 = 5;
 
 #[derive(Debug)]
 enum RunnerEvent {
@@ -163,6 +166,7 @@ pub fn run_surface(mut surface: Box<dyn AppSurface>, cli: &HostCliArgs) -> Resul
         metrics_gen: 1,
         timer_deadline: None,
         swapchain_retry_at: None,
+        skipped_auto_retries: 0,
         last_tick_at: None,
         last_anim_tick: None,
         current_cursor: CursorIcon::Default,
@@ -224,6 +228,7 @@ struct SurfaceRunner {
     metrics_gen: u32,
     timer_deadline: Option<Instant>,
     swapchain_retry_at: Option<Instant>,
+    skipped_auto_retries: u8,
     last_tick_at: Option<Instant>,
     last_anim_tick: Option<Instant>,
     current_cursor: CursorIcon,
@@ -600,6 +605,7 @@ impl ApplicationHandler<RunnerEvent> for SurfaceRunner {
             }
             WindowEvent::Focused(focused) => {
                 self.env.focused = focused;
+                self.skipped_auto_retries = 0;
                 if !focused {
                     self.primary_button_held = false;
                 }
@@ -607,6 +613,7 @@ impl ApplicationHandler<RunnerEvent> for SurfaceRunner {
             }
             WindowEvent::Occluded(occluded) => {
                 let visible = !occluded;
+                self.skipped_auto_retries = 0;
                 if self.env.visible != visible {
                     self.env.visible = visible;
                     self.deliver(event_loop, SurfaceEvent::Visibility { visible });
@@ -622,6 +629,7 @@ impl ApplicationHandler<RunnerEvent> for SurfaceRunner {
                 }
             }
             WindowEvent::Resized(new_size) => {
+                self.skipped_auto_retries = 0;
                 if let Some(r) = self.renderer.as_mut() {
                     r.resize(new_size.width, new_size.height, None);
                     self.env.metrics =
@@ -637,6 +645,7 @@ impl ApplicationHandler<RunnerEvent> for SurfaceRunner {
                 self.request_redraw();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.skipped_auto_retries = 0;
                 if let Some(r) = self.renderer.as_mut() {
                     let sz = r.window.inner_size();
                     r.resize(sz.width, sz.height, Some(scale_factor));
@@ -690,6 +699,7 @@ impl ApplicationHandler<RunnerEvent> for SurfaceRunner {
                 self.deliver(event_loop, SurfaceEvent::PointerLeave);
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                self.skipped_auto_retries = 0;
                 let pressed = state == ElementState::Pressed;
                 let surf_btn = map_mouse_button(button);
                 if surf_btn == SurfaceButton::Left {
@@ -721,6 +731,7 @@ impl ApplicationHandler<RunnerEvent> for SurfaceRunner {
                 );
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                self.skipped_auto_retries = 0;
                 let scale = self.renderer.as_ref().map_or(1.0, |r| r.scale_factor);
                 let (dx, dy, unit) = map_scroll_delta(delta, scale);
                 let timestamp_ms = self.boot_instant.elapsed().as_millis() as u64;
@@ -738,6 +749,7 @@ impl ApplicationHandler<RunnerEvent> for SurfaceRunner {
                 );
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                self.skipped_auto_retries = 0;
                 let pressed = event.state == ElementState::Pressed;
                 let mods = self.key_mods();
                 if pressed
@@ -767,6 +779,7 @@ impl ApplicationHandler<RunnerEvent> for SurfaceRunner {
                 );
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
+                self.skipped_auto_retries = 0;
                 if text.is_empty() {
                     return;
                 }
@@ -843,14 +856,17 @@ impl ApplicationHandler<RunnerEvent> for SurfaceRunner {
                         self.sync_control_flow(event_loop);
                     }
                     RenderOutcome::Skipped => {
-                        // Bounded 100ms backoff prevents 100% CPU busy loops while recovering
-                        // automatically after VT switch / GPU reset without requiring a resize.
+                        // Bounded 100ms backoff (capped at MAX_SKIPPED_AUTO_RETRIES) prevents
+                        // 100% CPU busy loops and settles permanently failing surfaces to 0 Hz
+                        // idle until the next resize, visibility/focus change, or user input.
                         self.last_anim_tick = None;
-                        self.swapchain_retry_at = Some(now + SWAPCHAIN_RETRY_BACKOFF);
+                        self.swapchain_retry_at =
+                            next_skipped_backoff(&mut self.skipped_auto_retries, now);
                         self.sync_control_flow(event_loop);
                     }
                     RenderOutcome::Presented => {
                         self.swapchain_retry_at = None;
+                        self.skipped_auto_retries = 0;
                         match frame_wake {
                             WakeRequest::NextFrame if self.env.visible => {
                                 self.last_anim_tick = Some(now);
@@ -901,6 +917,15 @@ fn earliest_deadline(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> 
         (Some(x), Some(y)) => Some(x.min(y)),
         (Some(x), None) | (None, Some(x)) => Some(x),
         (None, None) => None,
+    }
+}
+
+fn next_skipped_backoff(retries: &mut u8, now: Instant) -> Option<Instant> {
+    if *retries < MAX_SKIPPED_AUTO_RETRIES {
+        *retries += 1;
+        Some(now + SWAPCHAIN_RETRY_BACKOFF)
+    } else {
+        None
     }
 }
 
@@ -1142,5 +1167,17 @@ mod tests {
         assert_eq!(earliest_deadline(Some(d0), None), Some(d0));
         assert_eq!(earliest_deadline(None, Some(d2)), Some(d2));
         assert_eq!(earliest_deadline(None, None), None);
+
+        // Skipped swapchain auto-retries cap at MAX_SKIPPED_AUTO_RETRIES and settle to 0 Hz Idle.
+        let mut skipped = 0u8;
+        for i in 1..=MAX_SKIPPED_AUTO_RETRIES {
+            let at = next_skipped_backoff(&mut skipped, t0);
+            assert_eq!(at, Some(t0 + SWAPCHAIN_RETRY_BACKOFF), "attempt {i}");
+        }
+        assert_eq!(
+            next_skipped_backoff(&mut skipped, t0),
+            None,
+            "permanently failing surface must stop auto-retrying after cap"
+        );
     }
 }
