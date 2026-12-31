@@ -4,9 +4,11 @@ use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
+
+use super::ignore::IgnoreScope;
 
 /// Per-file read cap. Doubles as the ordinal-wall guard (2^24 B = 16 MiB).
 pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
@@ -164,6 +166,7 @@ fn join_rel(prefix: &str, name: &str) -> String {
 struct WalkCtx<'a> {
     root: &'a Path,
     limits: Option<RepoWalkLimits>,
+    respect_gitignore: bool,
     aborted: AtomicBool,
     dirs_visited: AtomicUsize,
     source_files: AtomicUsize,
@@ -183,13 +186,27 @@ impl WalkCtx<'_> {
     }
 }
 
+#[inline]
+fn leaf_from_rel<'a>(rel_prefix: &str, rel: &'a str) -> &'a str {
+    if rel_prefix.is_empty() {
+        rel
+    } else {
+        &rel[rel_prefix.len() + 1..]
+    }
+}
+
 fn walk_dir_task<'scope>(
     scope: &rayon::Scope<'scope>,
     ctx: &'scope WalkCtx<'scope>,
     mut dir: PathBuf,
     mut rel_prefix: String,
+    mut active_ignore: Option<Arc<IgnoreScope>>,
 ) {
     let mut local_candidates: Vec<(String, PathBuf)> = Vec::new();
+    let mut scratch = String::new();
+    let mut raw_dirs: Vec<(String, PathBuf)> = Vec::new();
+    let mut raw_files: Vec<(String, PathBuf, Option<std::fs::DirEntry>)> = Vec::new();
+    let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
     loop {
         if ctx.aborted.load(Ordering::Relaxed) {
             break;
@@ -210,7 +227,13 @@ fn walk_dir_task<'scope>(
             }
         }
 
-        let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
+        raw_dirs.clear();
+        raw_files.clear();
+        subdirs.clear();
+        let mut has_git = false;
+        let mut has_gitignore = false;
+        let mut has_ignore = false;
+
         for entry in rd.flatten() {
             if ctx.aborted.load(Ordering::Relaxed) {
                 break;
@@ -219,6 +242,23 @@ fn walk_dir_task<'scope>(
             let Some(name) = file_name_os.to_str() else {
                 continue;
             };
+            if ctx.respect_gitignore {
+                match name {
+                    ".git" => {
+                        has_git = true;
+                        continue;
+                    }
+                    ".gitignore" => {
+                        has_gitignore = true;
+                        continue;
+                    }
+                    ".ignore" => {
+                        has_ignore = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             if name.starts_with('.') && name != ".github" {
                 continue;
             }
@@ -230,7 +270,7 @@ fn walk_dir_task<'scope>(
                 if is_skip_dir(name) {
                     continue;
                 }
-                subdirs.push((entry.path(), join_rel(&rel_prefix, name)));
+                raw_dirs.push((join_rel(&rel_prefix, name), entry.path()));
             } else if ft.is_file() {
                 let Some((_, ext)) = name.rsplit_once('.') else {
                     continue;
@@ -238,39 +278,82 @@ fn walk_dir_task<'scope>(
                 if !is_source_extension(ext) {
                     continue;
                 }
-                if let Some(lim) = ctx.limits {
-                    let Ok(meta) = entry.metadata() else {
-                        continue;
-                    };
-                    let len = meta.len();
-                    if len > MAX_FILE_BYTES {
-                        ctx.skipped_large.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    let files_now = ctx.source_files.fetch_add(1, Ordering::Relaxed) + 1;
-                    let bytes_now = ctx
-                        .source_bytes
-                        .fetch_add(len, Ordering::Relaxed)
-                        .saturating_add(len);
-                    if files_now > lim.max_files {
-                        ctx.set_error(RepoWalkError::TooManyFiles {
-                            path: ctx.root.to_path_buf(),
-                            source_files: lim.max_files + 1,
-                            max_files: lim.max_files,
-                        });
-                        break;
-                    }
-                    if bytes_now > lim.max_bytes {
-                        ctx.set_error(RepoWalkError::TooManyBytes {
-                            path: ctx.root.to_path_buf(),
-                            source_bytes: bytes_now,
-                            max_bytes: lim.max_bytes,
-                        });
-                        break;
-                    }
-                }
-                local_candidates.push((join_rel(&rel_prefix, name), entry.path()));
+                let path_for_file = entry.path();
+                let kept_entry = ctx.limits.is_some().then_some(entry);
+                raw_files.push((join_rel(&rel_prefix, name), path_for_file, kept_entry));
             }
+        }
+
+        if ctx.aborted.load(Ordering::Relaxed) {
+            break;
+        }
+
+        if ctx.respect_gitignore && (has_git || has_gitignore || has_ignore) {
+            active_ignore = IgnoreScope::load_dir(
+                active_ignore,
+                &dir,
+                &rel_prefix,
+                has_git,
+                has_gitignore,
+                has_ignore,
+            );
+        }
+
+        for (rel, path) in raw_dirs.drain(..) {
+            if let Some(ig) = active_ignore.as_deref() {
+                let name = leaf_from_rel(&rel_prefix, &rel);
+                if ig.is_ignored_entry(&rel_prefix, name, true, &mut scratch) {
+                    continue;
+                }
+            }
+            subdirs.push((path, rel));
+        }
+
+        for (rel, path, entry) in raw_files.drain(..) {
+            if ctx.aborted.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Some(ig) = active_ignore.as_deref() {
+                let name = leaf_from_rel(&rel_prefix, &rel);
+                if ig.is_ignored_entry(&rel_prefix, name, false, &mut scratch) {
+                    continue;
+                }
+            }
+            if let Some(lim) = ctx.limits {
+                let Ok(meta) = entry
+                    .as_ref()
+                    .map_or_else(|| std::fs::metadata(&path), std::fs::DirEntry::metadata)
+                else {
+                    continue;
+                };
+                let len = meta.len();
+                if len > MAX_FILE_BYTES {
+                    ctx.skipped_large.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                let files_now = ctx.source_files.fetch_add(1, Ordering::Relaxed) + 1;
+                let bytes_now = ctx
+                    .source_bytes
+                    .fetch_add(len, Ordering::Relaxed)
+                    .saturating_add(len);
+                if files_now > lim.max_files {
+                    ctx.set_error(RepoWalkError::TooManyFiles {
+                        path: ctx.root.to_path_buf(),
+                        source_files: lim.max_files + 1,
+                        max_files: lim.max_files,
+                    });
+                    break;
+                }
+                if bytes_now > lim.max_bytes {
+                    ctx.set_error(RepoWalkError::TooManyBytes {
+                        path: ctx.root.to_path_buf(),
+                        source_bytes: bytes_now,
+                        max_bytes: lim.max_bytes,
+                    });
+                    break;
+                }
+            }
+            local_candidates.push((rel, path));
         }
 
         if ctx.aborted.load(Ordering::Relaxed) {
@@ -279,8 +362,9 @@ fn walk_dir_task<'scope>(
         let Some((next_dir, next_rel)) = subdirs.pop() else {
             break;
         };
-        for (sub_dir, sub_rel) in subdirs {
-            scope.spawn(move |s| walk_dir_task(s, ctx, sub_dir, sub_rel));
+        for (sub_dir, sub_rel) in subdirs.drain(..) {
+            let child_ignore = active_ignore.clone();
+            scope.spawn(move |s| walk_dir_task(s, ctx, sub_dir, sub_rel, child_ignore));
         }
         dir = next_dir;
         rel_prefix = next_rel;
@@ -406,9 +490,34 @@ impl WalkResult {
     }
 }
 
+/// Configuration for [`walk_repo_with_options`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RepoWalkOptions {
+    /// Optional single-pass discovery bounds.
+    pub limits: Option<RepoWalkLimits>,
+    /// Whether to honor scoped `.git/info/exclude`, `.gitignore`, and `.ignore`
+    /// rules during traversal, pruning ignored directories before descending
+    /// (default: `true`).
+    pub respect_gitignore: bool,
+}
+
+impl Default for RepoWalkOptions {
+    fn default() -> Self {
+        Self {
+            limits: None,
+            respect_gitignore: true,
+        }
+    }
+}
+
 /// Recursive walk, deterministic order (files sorted by relative path).
+///
+/// Honors scoped `.git/info/exclude`, `.gitignore`, and `.ignore` rules rooted at
+/// `root` (in addition to [`SKIP_DIRS`]), pruning ignored directories before
+/// descending.
 pub fn walk_repo(root: &Path) -> WalkResult {
-    walk_repo_inner(root, None).expect("unbounded walk_repo never returns RepoWalkError")
+    walk_repo_with_options(root, RepoWalkOptions::default())
+        .expect("unbounded walk_repo never returns RepoWalkError")
 }
 
 /// Single-pass bounded recursive walk: enforces [`RepoWalkLimits`] during directory
@@ -416,22 +525,29 @@ pub fn walk_repo(root: &Path) -> WalkResult {
 /// then reads and validates UTF-8 across the discovered candidates in parallel with Rayon.
 ///
 /// Eliminates the redundant preflight-walk + full-walk double filesystem traversal while
-/// preserving identical file filtering, sorting, and `MAX_FILE_BYTES` skip semantics as
-/// [`walk_repo`].
+/// preserving identical file filtering, `.gitignore` pruning, sorting, and `MAX_FILE_BYTES`
+/// skip semantics as [`walk_repo`].
 pub fn walk_repo_with_limits(
     root: &Path,
     limits: RepoWalkLimits,
 ) -> Result<WalkResult, RepoWalkError> {
-    walk_repo_inner(root, Some(limits))
+    walk_repo_with_options(
+        root,
+        RepoWalkOptions {
+            limits: Some(limits),
+            ..Default::default()
+        },
+    )
 }
 
-fn walk_repo_inner(
+/// Recursive parallel repository walk with explicit [`RepoWalkOptions`].
+pub fn walk_repo_with_options(
     root: &Path,
-    limits: Option<RepoWalkLimits>,
+    options: RepoWalkOptions,
 ) -> Result<WalkResult, RepoWalkError> {
     let _sp = tracing::info_span!("repo.walk", root = %root.display()).entered();
     let t0 = std::time::Instant::now();
-    if limits.is_some() && !root.is_dir() {
+    if options.limits.is_some() && !root.is_dir() {
         return Err(RepoWalkError::NotADirectory {
             path: root.to_path_buf(),
         });
@@ -439,7 +555,8 @@ fn walk_repo_inner(
 
     let ctx = WalkCtx {
         root,
-        limits,
+        limits: options.limits,
+        respect_gitignore: options.respect_gitignore,
         aborted: AtomicBool::new(false),
         dirs_visited: AtomicUsize::new(0),
         source_files: AtomicUsize::new(0),
@@ -450,7 +567,7 @@ fn walk_repo_inner(
     };
 
     rayon::scope(|s| {
-        walk_dir_task(s, &ctx, root.to_path_buf(), String::new());
+        walk_dir_task(s, &ctx, root.to_path_buf(), String::new(), None);
     });
 
     if let Some(err) = ctx.error.into_inner().expect("walk error mutex poisoned") {
@@ -757,5 +874,344 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn walk_repo_respects_gitignore_nested_dot_ignore_and_git_exclude() {
+        let root = make_temp_dir("gitignore_full");
+        for d in [
+            ".git/info",
+            "excluded_dir/deep",
+            "ignored_dir/deep",
+            "selective",
+            "sub/sub_drop/deep",
+            "sub/deeper",
+            "sub/local_glob",
+            "a/x/y",
+            "b/a",
+            "spaced ",
+        ] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+
+        // .git/info/exclude (lowest tier)
+        std::fs::write(
+            root.join(".git/info/exclude"),
+            "*.sql\nexcluded_dir/\n*.excl_overridden\n",
+        )
+        .unwrap();
+        // root .gitignore (overrides .git/info/exclude)
+        std::fs::write(
+            root.join(".gitignore"),
+            "# root gitignore\n\
+             *.txt   \n\
+             !keep.txt\n\
+             !override.sql\n\
+             /root_only.rs\n\
+             ignored_dir/\n\
+             !ignored_dir/ghost.rs\n\
+             selective/*\n\
+             !selective/keep.rs\n\
+             **/deep_drop.py\n\
+             a/**/skip.rs\n\
+             log[0-9].md\n\
+             \\#hash.rs\n\
+             \\!bang.rs\n\
+             spaced\\    \n",
+        )
+        .unwrap();
+        // root .ignore (highest tier: overrides both root and nested .gitignore)
+        std::fs::write(
+            root.join(".ignore"),
+            "!dot_ignore_keep.txt\nignore_only.rs\n",
+        )
+        .unwrap();
+        // nested sub/.gitignore (scoped to sub/)
+        std::fs::write(
+            root.join("sub/.gitignore"),
+            "!sub_keep.txt\n\
+             dot_ignore_keep.txt\n\
+             /sub_local.rs\n\
+             sub_drop/\n\
+             local_glob/*.rs\n",
+        )
+        .unwrap();
+        // nested sub/.ignore (overrides root .ignore inside sub/)
+        std::fs::write(root.join("sub/.ignore"), "!ignore_only.rs\n").unwrap();
+
+        let files = [
+            ("excluded_dir/deep/x.rs", "excluded dir\n"),
+            ("ignored_dir/ghost.rs", "cannot resurface\n"),
+            ("ignored_dir/deep/y.rs", "pruned\n"),
+            ("drop.sql", "select 1;\n"),
+            ("override.sql", "select 2;\n"),
+            ("drop.txt", "dropped\n"),
+            ("keep.txt", "kept\n"),
+            ("root_only.rs", "root ignored\n"),
+            ("sub/root_only.rs", "nested kept\n"),
+            ("selective/drop.rs", "dropped\n"),
+            ("selective/keep.rs", "kept\n"),
+            ("deep_drop.py", "dropped\n"),
+            ("sub/deeper/deep_drop.py", "dropped\n"),
+            ("a/skip.rs", "dropped\n"),
+            ("a/x/y/skip.rs", "dropped\n"),
+            ("a/x/y/keep.rs", "kept\n"),
+            ("b/a/skip.rs", "kept because a/**/skip.rs is anchored\n"),
+            ("log3.md", "dropped\n"),
+            ("loga.md", "kept\n"),
+            ("#hash.rs", "dropped escaped hash\n"),
+            ("!bang.rs", "dropped escaped bang\n"),
+            (
+                "spaced /inside.rs",
+                "pruned dir with escaped trailing space\n",
+            ),
+            ("ignore_only.rs", "ignored by root .ignore\n"),
+            ("sub/ignore_only.rs", "kept by sub/.ignore\n"),
+            (
+                "sub/dot_ignore_keep.txt",
+                "root .ignore beats sub/.gitignore\n",
+            ),
+            ("sub/sub_keep.txt", "kept by sub/.gitignore\n"),
+            ("sub/sub_local.rs", "ignored anchored to sub/\n"),
+            (
+                "sub/deeper/sub_local.rs",
+                "kept because /sub_local.rs is anchored to sub/\n",
+            ),
+            ("sub/sub_drop/deep/never.rs", "pruned by sub/.gitignore\n"),
+            ("sub/local_glob/a.rs", "ignored by sub local_glob/*.rs\n"),
+            ("sub/local_glob/a.py", "kept\n"),
+        ];
+        for (rel, body) in files {
+            std::fs::write(root.join(rel), body).unwrap();
+        }
+
+        let respected = walk_repo(&root);
+        let paths: Vec<&str> = respected
+            .files
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "a/x/y/keep.rs",
+                "b/a/skip.rs",
+                "keep.txt",
+                "loga.md",
+                "override.sql",
+                "selective/keep.rs",
+                "sub/deeper/sub_local.rs",
+                "sub/dot_ignore_keep.txt",
+                "sub/ignore_only.rs",
+                "sub/local_glob/a.py",
+                "sub/root_only.rs",
+                "sub/sub_keep.txt",
+            ]
+        );
+
+        // Verify ignored directories were pruned BEFORE descending:
+        // Visited dirs: root, selective, sub, sub/deeper, sub/local_glob, a, a/x, a/x/y, b, b/a = 10.
+        // Excluded: excluded_dir (+deep), ignored_dir (+deep), sub/sub_drop (+deep), "spaced " = 7 pruned dirs!
+        assert_eq!(respected.dirs_visited, 10);
+
+        // With respect_gitignore = false, all 31 source files and 17 non-.git dirs are walked.
+        let unfiltered = walk_repo_with_options(
+            &root,
+            RepoWalkOptions {
+                limits: None,
+                respect_gitignore: false,
+            },
+        )
+        .expect("unfiltered walk succeeds");
+        assert_eq!(unfiltered.files.len(), files.len());
+        assert_eq!(unfiltered.dirs_visited, 17);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn walk_repo_prunes_ignored_dir_and_descends_negated_dir_before_limits() {
+        let root = make_temp_dir("dir_pruning");
+        std::fs::create_dir_all(root.join("pruned_gen/sub1/sub2")).unwrap();
+        std::fs::create_dir_all(root.join("reopened_gen")).unwrap();
+        std::fs::write(root.join("root.rs"), "fn root() {}\n").unwrap();
+        for i in 0..20 {
+            std::fs::write(
+                root.join(format!("pruned_gen/sub1/sub2/f{i}.rs")),
+                "fn pruned() {}\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join("pruned_gen/keep.rs"), "fn ghost() {}\n").unwrap();
+        std::fs::write(root.join("reopened_gen/keep.rs"), "fn ok() {}\n").unwrap();
+        std::fs::write(root.join("reopened_gen/drop.txt"), "ignored\n").unwrap();
+        std::fs::write(
+            root.join(".gitignore"),
+            "pruned_gen/\n\
+             !pruned_gen/keep.rs\n\
+             reopened_gen/\n\
+             !reopened_gen/\n\
+             reopened_gen/*.txt\n",
+        )
+        .unwrap();
+
+        // Tight limits (only 2 dirs: root + reopened_gen, 2 files: root.rs + reopened_gen/keep.rs)
+        // must succeed because pruned_gen/ is pruned before descending and before limit accounting.
+        let walked = walk_repo_with_limits(
+            &root,
+            RepoWalkLimits {
+                max_dirs: 2,
+                max_files: 2,
+                max_bytes: 1024,
+            },
+        )
+        .expect("pruned directory must not trip RepoWalkLimits");
+        let paths: Vec<&str> = walked.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(paths, vec!["reopened_gen/keep.rs", "root.rs"]);
+        assert_eq!(walked.dirs_visited, 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn walk_repo_handles_worktree_git_file_non_git_dir_and_symlinks() {
+        let root = make_temp_dir("worktree_and_symlinks");
+
+        // Linked worktree layout: common .git dir + worktree .git pointer file.
+        let common_git = root.join("main/.git");
+        let wt_gitdir = common_git.join("worktrees/wt");
+        let wt = root.join("wt");
+        std::fs::create_dir_all(common_git.join("info")).unwrap();
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::write(common_git.join("info/exclude"), "*.sql\n").unwrap();
+        std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+        std::fs::write(wt.join("src/keep.rs"), "fn keep() {}\n").unwrap();
+        std::fs::write(wt.join("src/drop.sql"), "select 1;\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Self-referential dir symlink + broken symlink must never loop or panic.
+            symlink(&wt, wt.join("src/loop_link")).unwrap();
+            symlink(wt.join("does_not_exist.rs"), wt.join("src/broken.rs")).unwrap();
+        }
+
+        let w = walk_repo(&wt);
+        let paths: Vec<&str> = w.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(paths, vec!["src/keep.rs"]);
+
+        // Non-git directory with only .gitignore still applies .gitignore cleanly.
+        let non_git = root.join("plain");
+        std::fs::create_dir_all(&non_git).unwrap();
+        std::fs::write(non_git.join(".gitignore"), "ignored.rs\n").unwrap();
+        std::fs::write(non_git.join("ignored.rs"), "fn no() {}\n").unwrap();
+        std::fs::write(non_git.join("kept.rs"), "fn yes() {}\n").unwrap();
+        let w2 = walk_repo(&non_git);
+        let paths2: Vec<&str> = w2.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(paths2, vec!["kept.rs"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn walk_repo_fixtures_walk_identically_with_and_without_gitignore() {
+        let fixtures_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../native/fixtures");
+        for name in [
+            "g-pick-repo",
+            "g-cluster-repo",
+            "cubecl-fork",
+            "tab-stops",
+            "library-tree",
+        ] {
+            let dir = fixtures_root.join(name);
+            let with_ig = walk_repo(&dir);
+            let without_ig = walk_repo_with_options(
+                &dir,
+                RepoWalkOptions {
+                    limits: None,
+                    respect_gitignore: false,
+                },
+            )
+            .expect("fixture walk succeeds");
+            assert!(
+                !with_ig.files.is_empty(),
+                "fixture {name} must yield source files"
+            );
+            assert_eq!(with_ig.dirs_visited, without_ig.dirs_visited, "{name}");
+            assert_eq!(with_ig.total_bytes, without_ig.total_bytes, "{name}");
+            let a: Vec<&str> = with_ig.files.iter().map(|f| f.rel_path.as_str()).collect();
+            let b: Vec<&str> = without_ig
+                .files
+                .iter()
+                .map(|f| f.rel_path.as_str())
+                .collect();
+            assert_eq!(a, b, "fixture {name} paths must match identically");
+        }
+    }
+
+    #[test]
+    fn parallel_walk_determinism_with_nested_gitignores() {
+        let root = make_temp_dir("parallel_nested_ig");
+        std::fs::write(root.join(".gitignore"), "*.tmp\n*.txt\n").unwrap();
+        for branch in 0..8 {
+            let bdir = root.join(format!("branch_{branch}"));
+            std::fs::create_dir_all(bdir.join("deep/gen")).unwrap();
+            std::fs::create_dir_all(bdir.join("deep/keep")).unwrap();
+            std::fs::write(
+                bdir.join(".gitignore"),
+                if branch % 2 == 0 {
+                    "gen/\n!note.txt\n"
+                } else {
+                    "gen/\n"
+                },
+            )
+            .unwrap();
+            std::fs::write(bdir.join("deep/gen/skip.rs"), "fn skip() {}\n").unwrap();
+            std::fs::write(bdir.join("deep/keep/mod.rs"), "fn ok() {}\n").unwrap();
+            std::fs::write(bdir.join("deep/keep/note.txt"), "hi\n").unwrap();
+        }
+
+        let baseline = walk_repo(&root);
+        let baseline_paths: Vec<String> =
+            baseline.files.iter().map(|f| f.rel_path.clone()).collect();
+        assert_eq!(baseline_paths.len(), 12); // 8 mod.rs + 4 even-branch note.txt
+        for _ in 0..8 {
+            let run = walk_repo(&root);
+            let paths: Vec<String> = run.files.iter().map(|f| f.rel_path.clone()).collect();
+            assert_eq!(paths, baseline_paths);
+            assert_eq!(run.dirs_visited, baseline.dirs_visited);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn walk_repo_workspace_sanity_is_sorted_and_excludes_gitignored_paths() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let walked = walk_repo(&workspace_root);
+        assert!(!walked.files.is_empty());
+        assert!(
+            walked
+                .files
+                .windows(2)
+                .all(|w| w[0].rel_path < w[1].rel_path),
+            "walked files must be strictly sorted by relative path"
+        );
+        assert!(
+            walked
+                .files
+                .iter()
+                .all(|f| f.rel_path != "launch_config.toml"
+                    && f.rel_path != "native/launch_config.toml"
+                    && !f.rel_path.starts_with("target/")
+                    && !f.rel_path.starts_with(".git/")),
+            "gitignored and SKIP_DIRS paths must not appear in workspace walk"
+        );
     }
 }
