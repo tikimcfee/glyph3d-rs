@@ -187,13 +187,62 @@ pub fn desktop_stage_config_path() -> Option<PathBuf> {
 
 /// Load per-app preferences from `$XDG_CONFIG_HOME/glyph3d/apps/<app_id>.toml`, falling back to
 /// defaults seeded with `default_theme` when missing or unreadable.
+///
+/// When an existing file fails to parse as valid TOML, logs a warning and preserves a one-time
+/// `.toml.bak` backup copy before returning defaults so a later save never silently destroys the
+/// unreadable file.
 #[must_use]
 pub fn load_app_prefs(app_id: &str, default_theme: ThemePreference) -> AppPrefs {
     let fallback = AppPrefs::default_for(default_theme, true);
     let Some(path) = app_prefs_path(app_id) else {
         return fallback;
     };
-    load_app_prefs_from(&path).unwrap_or(fallback)
+    load_app_prefs_or_backup(&path, fallback)
+}
+
+fn load_app_prefs_or_backup(path: &Path, fallback: AppPrefs) -> AppPrefs {
+    if !path.exists() {
+        return fallback;
+    }
+    match load_app_prefs_from(path) {
+        Ok(prefs) => prefs,
+        Err(err) => {
+            let bak = backup_path_for(path);
+            let backed_up = if !bak.exists() {
+                std::fs::copy(path, &bak).is_ok()
+            } else {
+                false
+            };
+            if backed_up {
+                log::warn!(
+                    "glyph-app: failed to parse {} ({err}); backed up to {} and using defaults",
+                    path.display(),
+                    bak.display()
+                );
+                eprintln!(
+                    "glyph-app: failed to parse {} ({err}); backed up to {} and using defaults",
+                    path.display(),
+                    bak.display()
+                );
+            } else {
+                log::warn!(
+                    "glyph-app: failed to parse {} ({err}); using defaults",
+                    path.display()
+                );
+                eprintln!(
+                    "glyph-app: failed to parse {} ({err}); using defaults",
+                    path.display()
+                );
+            }
+            fallback
+        }
+    }
+}
+
+fn backup_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".bak");
+    PathBuf::from(os)
 }
 
 /// Load [`AppPrefs`] from an explicit TOML path.
@@ -352,6 +401,37 @@ name = "tokyo_night"
         );
         assert_eq!(parsed.font_weight, Some(400.0));
         assert!(parsed.pause_when_unfocused);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_toml_creates_one_time_backup_before_returning_defaults() {
+        let dir = temp_test_dir("corrupt_bak");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("broken.toml");
+        let bak = backup_path_for(&path);
+        std::fs::write(&path, "theme_pref = [not valid toml").unwrap();
+
+        let fallback = AppPrefs::default_for(ThemePreference::FollowDesktop, true);
+        let loaded = load_app_prefs_or_backup(&path, fallback.clone());
+        assert_eq!(loaded, fallback);
+        assert!(
+            bak.exists(),
+            "corrupt config must be backed up to .toml.bak"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&bak).unwrap(),
+            "theme_pref = [not valid toml"
+        );
+
+        // Subsequent parse errors must NOT clobber the original .toml.bak.
+        std::fs::write(&path, "different broken content = {{").unwrap();
+        let _ = load_app_prefs_or_backup(&path, fallback);
+        assert_eq!(
+            std::fs::read_to_string(&bak).unwrap(),
+            "theme_pref = [not valid toml"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

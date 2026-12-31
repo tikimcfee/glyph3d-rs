@@ -152,16 +152,22 @@ impl<A: GlyphApp> AppTestHarness<A> {
     }
 
     /// Sweep all 12 curated [`THEME_PRESETS`] across every logical `(width, height)` viewport in
-    /// `viewports`, auditing every rendered frame (including overlay modals if open).
+    /// `viewports`, auditing every rendered frame (including overlay modals if open), and restore
+    /// the original theme and logical viewport size afterwards.
     ///
     /// If `viewports` is empty, sweeps all 12 themes at the current logical viewport size.
     pub fn sweep_all_themes(&mut self, viewports: &[(f32, f32)]) {
+        let orig_size = self.inner.env.metrics.logical_size;
+        let orig_theme = self.inner.env.theme.clone();
+        let orig_desktop = self.inner.env.desktop_theme_name.clone();
+        let orig_pref = self.inner.env.theme_pref.clone();
+
         let sizes: Vec<(f32, f32)> = if viewports.is_empty() {
-            vec![self.inner.env.metrics.logical_size]
+            vec![orig_size]
         } else {
             viewports.to_vec()
         };
-        let active_patch = match &self.inner.env.theme_pref {
+        let active_patch = match &orig_pref {
             ThemePreference::FollowWithPatch { patch } => Some(patch.clone()),
             _ => None,
         };
@@ -186,6 +192,13 @@ impl<A: GlyphApp> AppTestHarness<A> {
                 });
             }
         }
+
+        // Restore original theme and viewport size cleanly.
+        let _ = self.inner.set_theme(orig_theme, orig_desktop, orig_pref);
+        self.inner.step_ui_event(&UiEvent::Resize {
+            width: orig_size.0,
+            height: orig_size.1,
+        });
     }
 
     /// Assert that every recorded frame passed `validate_surface_frame`, was render-idempotent,
@@ -330,8 +343,12 @@ mod tests {
         let _ = h.set_focused(true);
         assert!(h.app().focused);
 
+        let orig_size = h.inner().env.metrics.logical_size;
+        let orig_theme_name = h.inner().env.theme.preset_name.clone();
         h.sweep_all_themes(&[(500.0, 360.0), (960.0, 640.0)]);
         assert!(h.reports().len() >= 12 * 2);
+        assert_eq!(h.inner().env.metrics.logical_size, orig_size);
+        assert_eq!(h.inner().env.theme.preset_name, orig_theme_name);
         h.assert_clean();
         h.detach();
     }

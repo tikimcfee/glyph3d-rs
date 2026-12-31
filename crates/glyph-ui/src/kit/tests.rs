@@ -2031,3 +2031,362 @@ fn text_input_multibyte_utf8_and_cjk_caret_scrolling_stays_in_bounds() {
         let _ = state.move_left();
     }
 }
+
+#[test]
+fn slider_and_level_meter_survive_narrow_and_edge_clipped_rects() {
+    let theme = ThemeTokens::dark();
+
+    // H2: narrow slider (20..30px) and edge-clipped slider on 800w must never panic.
+    for (bounds, rect) in [
+        ((800.0, 400.0), [0.0, 0.0, 24.0, 40.0]),
+        ((800.0, 400.0), [0.0, 0.0, 20.0, 40.0]),
+        ((800.0, 400.0), [780.0, 100.0, 200.0, 40.0]),
+    ] {
+        let mut c = Canvas::new(bounds, &theme);
+        let _ = c.slider(rect, "sl:edge", "Gain", 0.75, "75%", true);
+        let dl = c.finish();
+        assert!(crate::plugin_wire::validate_draw_list(&dl).is_ok());
+    }
+
+    // H3: edge-clipped vertical and horizontal level meters with peak markers must never panic.
+    for (bounds, rect, vertical) in [
+        ((400.0, 600.0), [10.0, 597.0, 12.0, 120.0], true),
+        ((800.0, 400.0), [797.0, 10.0, 120.0, 12.0], false),
+        ((400.0, 600.0), [10.0, 10.0, 12.0, 3.0], true),
+        ((400.0, 600.0), [10.0, 10.0, 3.0, 12.0], false),
+    ] {
+        let mut c = Canvas::new(bounds, &theme);
+        let _ = c.level_meter(rect, 0.5, Some(0.9), vertical);
+        let dl = c.finish();
+        assert!(crate::plugin_wire::validate_draw_list(&dl).is_ok());
+    }
+}
+
+#[test]
+fn kit_surface_preserves_after_ms_across_focus_visibility_snaps_scroll_and_emits_pause_action() {
+    struct MeterScrollApp {
+        scroll: ScrollState,
+        drag_phases: Vec<DragPhase>,
+        last_scroll_delta: Option<ScrollInput>,
+    }
+
+    impl MeterScrollApp {
+        fn new() -> Self {
+            let mut scroll = ScrollState::new();
+            scroll.set_bounds(1200.0, 200.0);
+            Self {
+                scroll,
+                drag_phases: Vec::new(),
+                last_scroll_delta: None,
+            }
+        }
+    }
+
+    impl GlyphApp for MeterScrollApp {
+        type Event = ();
+        type Layout = ();
+
+        fn title(&self) -> &str {
+            "MeterScroll"
+        }
+        fn app_id(&self) -> &str {
+            "meter-scroll"
+        }
+        fn supports_unfocused_pause(&self) -> bool {
+            true
+        }
+        fn is_animating(&self) -> bool {
+            self.scroll.is_animating()
+        }
+        fn step_animations(&mut self, dt_secs: f32) -> bool {
+            self.scroll.step(dt_secs)
+        }
+        fn on_start(&mut self, host: &mut HostCtx<()>) {
+            host.request_wake(WakeRequest::AfterMs { ms: 100 });
+        }
+        fn on_click(&mut self, hit_id: &str, _: bool, _: bool, host: &mut HostCtx<()>) -> bool {
+            if let Some(act) = parse_settings_hit(hit_id) {
+                let mut open = true;
+                let _ = host.handle_settings_action(act, &mut open);
+                return true;
+            }
+            false
+        }
+        fn on_drag(&mut self, drag: &DragEvent, _: &mut HostCtx<()>) -> bool {
+            self.drag_phases.push(drag.phase);
+            true
+        }
+        fn on_key(&mut self, _: &KeyInput, _: &mut HostCtx<()>) -> KeyOutcome {
+            KeyOutcome::Ignored
+        }
+        fn on_scroll(
+            &mut self,
+            _: (f32, f32),
+            _: Option<&str>,
+            _: KeyMods,
+            _: Option<&()>,
+            delta: ScrollInput,
+            _: &mut HostCtx<()>,
+        ) -> bool {
+            self.last_scroll_delta = Some(delta);
+            delta.apply_to(&mut self.scroll)
+        }
+        fn on_tick(&mut self, _: f32, host: &mut HostCtx<()>) -> bool {
+            host.request_wake(WakeRequest::AfterMs { ms: 100 });
+            false
+        }
+        fn build_frame(&self, ctx: &FrameCtx<'_>) -> BuiltFrame<()> {
+            let mut c = Canvas::from_ctx(ctx);
+            let _ = c.flat(
+                [0.0, 0.0, ctx.viewport.0, ctx.viewport.1],
+                Color(ctx.clear_color),
+                0.0,
+                z::BG,
+            );
+            let _ = c.button(
+                [20.0, 20.0, 120.0, 32.0],
+                Some("btn:drag"),
+                "Drag",
+                ButtonTone::Subtle,
+                false,
+            );
+            BuiltFrame {
+                main: c.finish(),
+                modal: None,
+                layout: (),
+            }
+        }
+    }
+
+    let mut h = SurfaceTestHarness::new(KitSurface::new(MeterScrollApp::new()), (400.0, 300.0));
+    assert_eq!(h.last_wake(), WakeRequest::AfterMs { ms: 100 });
+
+    // M1: focus round-trip masks to Idle while unfocused and restores AfterMs on refocus.
+    let _ = h.set_focused(false);
+    assert_eq!(h.last_wake(), WakeRequest::Idle);
+    let _ = h.set_focused(true);
+    assert_eq!(h.last_wake(), WakeRequest::AfterMs { ms: 100 });
+
+    // M1: visibility round-trip masks to Idle while hidden and restores AfterMs when shown.
+    let _ = h.set_visible(false);
+    assert_eq!(h.last_wake(), WakeRequest::Idle);
+    let _ = h.set_visible(true);
+    assert_eq!(h.last_wake(), WakeRequest::AfterMs { ms: 100 });
+
+    // M2: TogglePauseUnfocused emits SetPauseWhenUnfocused and updates harness state.
+    let _ = h.deliver(SurfaceEvent::PointerButton {
+        button: SurfaceButton::Left,
+        pressed: true,
+        x: 50.0,
+        y: 30.0,
+        hit_id: Some("settings:toggle_pause".into()),
+        click_count: 1,
+        frame_seq: 1,
+        mods: KeyMods::default(),
+    });
+    assert!(h
+        .last_actions
+        .contains(&SurfaceAction::SetPauseWhenUnfocused { pause: false }));
+    assert_eq!(h.pause_when_unfocused, Some(false));
+
+    // M5: focused wheel ease snaps immediately on Focus(false), and unfocused wheel scroll
+    // jumps the full distance in 1 frame while staying 0 Hz Idle.
+    let _ = h.deliver(SurfaceEvent::Scroll {
+        x: 50.0,
+        y: 50.0,
+        dx: 0.0,
+        dy: 2.0,
+        unit: SurfaceScrollUnit::Lines,
+        timestamp_ms: 10,
+        mods: KeyMods::default(),
+    });
+    assert!(h.surface.app().scroll.is_animating());
+    let target_before_blur = h.surface.app().scroll.target_px();
+    let _ = h.set_focused(false);
+    assert!(!h.surface.app().scroll.is_animating());
+    assert!((h.surface.app().scroll.offset_px() - target_before_blur).abs() < 1e-2);
+    assert_eq!(h.last_wake(), WakeRequest::Idle);
+
+    // Unfocused wheel scroll completes full jump immediately in 1 frame with 0 Hz idle.
+    let off_before = h.surface.app().scroll.offset_px();
+    let _ = h.deliver(SurfaceEvent::Scroll {
+        x: 50.0,
+        y: 50.0,
+        dx: 0.0,
+        dy: 3.0,
+        unit: SurfaceScrollUnit::Lines,
+        timestamp_ms: 20,
+        mods: KeyMods::default(),
+    });
+    assert!(!h.surface.app().scroll.is_animating());
+    assert!(
+        (h.surface.app().scroll.offset_px()
+            - (off_before + 3.0 * crate::scroll::DEFAULT_LINE_HEIGHT_PX))
+            .abs()
+            < 1e-2
+    );
+    assert_eq!(h.last_wake(), WakeRequest::Idle);
+
+    // #16: macOS Shift+wheel arriving on `dx` falls back to `dx` when `dy == 0`.
+    let _ = h.set_focused(true);
+    let _ = h.deliver(SurfaceEvent::Scroll {
+        x: 50.0,
+        y: 50.0,
+        dx: -1.5,
+        dy: 0.0,
+        unit: SurfaceScrollUnit::Lines,
+        timestamp_ms: 30,
+        mods: KeyMods {
+            shift: true,
+            ..KeyMods::default()
+        },
+    });
+    assert_eq!(
+        h.surface.app().last_scroll_delta,
+        Some(ScrollInput::Line {
+            lines: -1.5,
+            now_ms: 30
+        })
+    );
+
+    // #16: Visibility(false) cancels an active drag cleanly.
+    let _ = h.deliver(SurfaceEvent::PointerButton {
+        button: SurfaceButton::Left,
+        pressed: true,
+        x: 40.0,
+        y: 36.0,
+        hit_id: Some("btn:drag".into()),
+        click_count: 1,
+        frame_seq: 2,
+        mods: KeyMods::default(),
+    });
+    let _ = h.deliver(SurfaceEvent::PointerMove {
+        x: 55.0,
+        y: 36.0,
+        hit_id: Some("btn:drag".into()),
+        frame_seq: 2,
+        mods: KeyMods::default(),
+    });
+    assert_eq!(h.surface.app().drag_phases.last(), Some(&DragPhase::Start));
+    let _ = h.set_visible(false);
+    assert_eq!(h.surface.app().drag_phases.last(), Some(&DragPhase::End));
+
+    // #15: SurfaceTestHarness::set_theme syncs theme_state so later SetThemePreference uses the
+    // updated desktop base (not stale builtin_dark).
+    let _ = h.set_visible(true);
+    let nord = crate::ResolvedTheme::from_preset("nord").unwrap();
+    let _ = h.set_theme(nord, "nord", ThemePreference::FollowDesktop);
+    let green = Color::rgb_hex(0x34d399, 1.0);
+    h.surface
+        .host_mut()
+        .set_theme_preference(ThemePreference::FollowWithPatch {
+            patch: ThemePatch::accent(green),
+        });
+    let _ = h.deliver(SurfaceEvent::Configure { serial: 5 });
+    assert_eq!(h.env.desktop_theme_name, "nord");
+    assert_eq!(h.env.theme.preset_name, "nord");
+    assert_eq!(h.env.theme.tokens.bg_panel, ThemeTokens::nord().bg_panel);
+    assert_eq!(h.env.theme.tokens.accent, green);
+}
+
+#[test]
+fn scrollbar_and_shadow_inside_with_clip_stay_inside_clip_region() {
+    let theme = ThemeTokens::dark();
+    let mut c = Canvas::new((400.0, 300.0), &theme);
+    let outer_clip = [20.0, 20.0, 180.0, 120.0];
+    let _ = c.with_clip(outer_clip, 8, 4, |c| {
+        c.shadow(
+            [140.0, 90.0, 120.0, 80.0],
+            Color::rgba(0.0, 0.0, 0.0, 0.5),
+            6.0,
+            12.0,
+            z::CARD,
+        );
+        c.paint_scrollbar([30.0, 30.0, 160.0, 100.0], 600.0, 100.0, z::SCROLLBAR);
+    });
+    let dl = c.finish();
+
+    // Neither shadow nor scrollbar may escape to top-level unclipped dl.rects / dl.shadows.
+    assert!(
+        dl.shadows.is_empty(),
+        "clipped shadow must not emit unclipped UiShadow"
+    );
+    assert!(
+        dl.rects.is_empty(),
+        "clipped scrollbar/shadow must not emit unclipped dl.rects"
+    );
+    assert_eq!(dl.clips.len(), 1);
+    assert_eq!(dl.clips[0].rect, outer_clip);
+    assert_eq!(
+        dl.clips[0].rects.len(),
+        2,
+        "expected clipped shadow rect + clipped scrollbar thumb rect inside clip region"
+    );
+    for r in &dl.clips[0].rects {
+        assert!(
+            r.rect[0] >= outer_clip[0] - 0.1
+                && r.rect[1] >= outer_clip[1] - 0.1
+                && r.rect[0] + r.rect[2] <= outer_clip[0] + outer_clip[2] + 0.1
+                && r.rect[1] + r.rect[3] <= outer_clip[1] + outer_clip[3] + 0.1,
+            "clipped rect {:?} escaped outer_clip {:?}",
+            r.rect,
+            outer_clip
+        );
+    }
+}
+
+#[test]
+fn windows_altgr_inserts_text_and_small_settings_modal_fits_viewport() {
+    // #17: Windows AltGr reports ctrl + alt + printable text.
+    let altgr_at = KeyInput::from_surface_key(
+        "@",
+        Some("@".to_owned()),
+        KeyMods {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            super_key: false,
+        },
+    );
+    assert_eq!(
+        translate_text_edit_key(&altgr_at),
+        Some(TextEditAction::Insert("@".to_owned()))
+    );
+
+    // Regular Ctrl+A shortcut (without Alt) must still be ignored by text editing.
+    let ctrl_a = KeyInput::from_surface_key(
+        "a",
+        Some("a".to_owned()),
+        KeyMods {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            super_key: false,
+        },
+    );
+    assert_eq!(translate_text_edit_key(&ctrl_a), None);
+
+    // #18: Settings modal on a small Stage pane fits strictly inside viewport (no 320x240 overflow).
+    let theme = ThemeTokens::dark();
+    let pref = ThemePreference::FollowDesktop;
+    let ctx = FrameCtx {
+        viewport: (240.0, 180.0),
+        theme: &theme,
+        clear_color: THEME_PRESETS[0].clear_color,
+        active_theme_name: "dark",
+        desktop_theme_name: "dark",
+        theme_pref: &pref,
+        has_app_patch: false,
+        hovered: None,
+        focused: true,
+        caps: GrantedCapabilities::default(),
+        pause_when_unfocused: Some(true),
+    };
+    let modal = build_settings_modal(
+        &SettingsModalView::from_ctx("Mini", &ctx, &[], &[]),
+        &theme,
+        (240.0, 180.0),
+    );
+    assert_eq!(modal.size, (240.0, 180.0));
+    assert!(crate::plugin_wire::validate_draw_list(&modal).is_ok());
+}

@@ -137,6 +137,20 @@ where
     }
 }
 
+/// Walk upward from `parent` to find the nearest existing directory to watch so missing config
+/// directories still block at 0 idle wakeups (upgrading the watch as intermediate directories
+/// appear). Returns `(watch_dir, is_exact_parent)`.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn nearest_existing_dir(parent: &Path) -> Option<(PathBuf, bool)> {
+    let mut cur = parent;
+    loop {
+        if cur.is_dir() {
+            return Some((cur.to_path_buf(), cur == parent));
+        }
+        cur = cur.parent()?;
+    }
+}
+
 // ── Linux: inotify + eventfd (0 idle wakeups) ───────────────────────────────
 
 #[cfg(target_os = "linux")]
@@ -220,17 +234,19 @@ where
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let Ok(parent_cstr) = CString::new(parent.as_os_str().as_bytes()) else {
-        return;
-    };
 
     // SAFETY: `inotify_init1` with standard flags returns an owned fd or -1.
     let ino_raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-    if ino_raw < 0 || stop.wake_fd < 0 {
+    if ino_raw < 0 {
         watch_loop_poll_fallback(path, last_bytes, stop, on_change);
         return;
     }
+    // Wrap immediately in RAII `OwnedFd` so an `eventfd` failure never leaks `ino_raw`.
     let ino_fd = OwnedFd(ino_raw);
+    if stop.wake_fd < 0 {
+        watch_loop_poll_fallback(path, last_bytes, stop, on_change);
+        return;
+    }
 
     let mask = libc::IN_MOVED_TO
         | libc::IN_CLOSE_WRITE
@@ -241,6 +257,8 @@ where
         | libc::IN_MOVE_SELF;
 
     let mut wd: libc::c_int = -1;
+    let mut watched_dir: Option<PathBuf> = None;
+    let mut watching_exact_parent = false;
 
     #[repr(align(8))]
     struct AlignedBuf([u8; 4096]);
@@ -248,20 +266,35 @@ where
 
     while !stop.is_stopped() {
         if wd < 0 {
-            // SAFETY: `ino_fd.0` is open and `parent_cstr` is a valid NUL-terminated path.
-            wd = unsafe { libc::inotify_add_watch(ino_fd.0, parent_cstr.as_ptr(), mask) };
+            let Some((dir_to_watch, exact)) = nearest_existing_dir(parent) else {
+                break;
+            };
+            let Ok(dir_cstr) = CString::new(dir_to_watch.as_os_str().as_bytes()) else {
+                break;
+            };
+            // SAFETY: `ino_fd.0` is open and `dir_cstr` is a valid NUL-terminated path.
+            wd = unsafe { libc::inotify_add_watch(ino_fd.0, dir_cstr.as_ptr(), mask) };
             if wd >= 0 {
-                // Close startup race between initial read and watch registration.
-                try_reload_if_changed(path, &mut last_bytes, &mut on_change);
+                watched_dir = Some(dir_to_watch);
+                watching_exact_parent = exact;
+                if exact {
+                    // Close startup/upgrade race between dir creation and watch registration.
+                    try_reload_if_changed(path, &mut last_bytes, &mut on_change);
+                } else if nearest_existing_dir(parent)
+                    .is_some_and(|(next_dir, _)| watched_dir.as_ref() != Some(&next_dir))
+                {
+                    // A closer ancestor or target parent appeared before the watch attached:
+                    // immediately upgrade so we never miss a fast `create_dir_all`.
+                    // SAFETY: `ino_fd.0` is open and `wd` is a valid watch descriptor on it.
+                    unsafe {
+                        libc::inotify_rm_watch(ino_fd.0, wd);
+                    }
+                    wd = -1;
+                    watched_dir = None;
+                    continue;
+                }
             } else {
-                // Parent directory does not exist yet: sleep politely on wake_fd only.
-                let mut fds = [libc::pollfd {
-                    fd: stop.wake_fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                }];
-                // SAFETY: `fds` points to 1 valid `pollfd` entry.
-                let _ = unsafe { libc::poll(fds.as_mut_ptr(), 1, 1000) };
+                // Rare race (ancestor disappeared concurrently); loop immediately to re-walk.
                 continue;
             }
         }
@@ -278,7 +311,7 @@ where
                 revents: 0,
             },
         ];
-        // Infinite timeout (-1) -> strict 0 idle wakeups.
+        // Infinite timeout (-1) -> strict 0 idle wakeups even when target parent dir doesn't exist.
         // SAFETY: `fds` points to 2 valid `pollfd` entries.
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
         if stop.is_stopped() {
@@ -322,6 +355,17 @@ where
                     matched = true;
                 } else if (ev.mask & libc::IN_Q_OVERFLOW) != 0 {
                     matched = true;
+                    if !watching_exact_parent {
+                        need_rewatch = true;
+                    }
+                } else if !watching_exact_parent {
+                    // Watching an ancestor directory: check if a closer ancestor or target parent
+                    // appeared so we can upgrade the watch cleanly.
+                    if let Some((next_dir, _)) = nearest_existing_dir(parent) {
+                        if watched_dir.as_ref() != Some(&next_dir) {
+                            need_rewatch = true;
+                        }
+                    }
                 } else if name_len > 0 && name_start < name_end {
                     let raw_name = &buf.0[name_start..name_end];
                     let nul = raw_name
@@ -337,9 +381,17 @@ where
         }
 
         if need_rewatch {
+            if wd >= 0 {
+                // SAFETY: `ino_fd.0` is open and `wd` is a valid watch descriptor on it.
+                unsafe {
+                    libc::inotify_rm_watch(ino_fd.0, wd);
+                }
+            }
             wd = -1;
+            watched_dir = None;
+            watching_exact_parent = false;
         }
-        if matched {
+        if matched && watching_exact_parent {
             try_reload_if_changed(path, &mut last_bytes, &mut on_change);
         }
     }
@@ -453,13 +505,10 @@ where
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let Ok(parent_cstr) = CString::new(parent.as_os_str().as_bytes()) else {
-        return;
-    };
 
     // SAFETY: `kqueue()` returns an owned fd or -1.
     let kq_raw = unsafe { libc::kqueue() };
-    if kq_raw < 0 || stop.pipe_read < 0 {
+    if kq_raw < 0 {
         while !stop.is_stopped() {
             try_reload_if_changed(path, &mut last_bytes, &mut on_change);
             thread::sleep(std::time::Duration::from_secs(2));
@@ -467,6 +516,13 @@ where
         return;
     }
     let kq = OwnedFd(kq_raw);
+    if stop.pipe_read < 0 {
+        while !stop.is_stopped() {
+            try_reload_if_changed(path, &mut last_bytes, &mut on_change);
+            thread::sleep(std::time::Duration::from_secs(2));
+        }
+        return;
+    }
     // SAFETY: `kq.0` is a valid kqueue descriptor.
     unsafe {
         libc::fcntl(kq.0, libc::F_SETFD, libc::FD_CLOEXEC);
@@ -485,11 +541,19 @@ where
     let _ = unsafe { libc::kevent(kq.0, &wake_ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
 
     let mut dir_fd: Option<OwnedFd> = None;
+    let mut watched_dir: Option<PathBuf> = None;
+    let mut watching_exact_parent = false;
 
     while !stop.is_stopped() {
         if dir_fd.is_none() {
-            // SAFETY: `parent_cstr` is a valid NUL-terminated path.
-            let fd = unsafe { libc::open(parent_cstr.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
+            let Some((dir_to_watch, exact)) = nearest_existing_dir(parent) else {
+                break;
+            };
+            let Ok(dir_cstr) = CString::new(dir_to_watch.as_os_str().as_bytes()) else {
+                break;
+            };
+            // SAFETY: `dir_cstr` is a valid NUL-terminated path.
+            let fd = unsafe { libc::open(dir_cstr.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
             if fd >= 0 {
                 let vnode_ev = libc::kevent {
                     ident: fd as libc::uintptr_t,
@@ -516,7 +580,17 @@ where
                 };
                 if rc >= 0 {
                     dir_fd = Some(OwnedFd(fd));
-                    try_reload_if_changed(path, &mut last_bytes, &mut on_change);
+                    watched_dir = Some(dir_to_watch);
+                    watching_exact_parent = exact;
+                    if exact {
+                        try_reload_if_changed(path, &mut last_bytes, &mut on_change);
+                    } else if nearest_existing_dir(parent)
+                        .is_some_and(|(next_dir, _)| watched_dir.as_ref() != Some(&next_dir))
+                    {
+                        dir_fd = None;
+                        watched_dir = None;
+                        continue;
+                    }
                 } else {
                     // SAFETY: `fd` was just opened and failed to register.
                     unsafe {
@@ -524,19 +598,12 @@ where
                     }
                 }
             } else {
-                let mut out_ev: libc::kevent = unsafe { std::mem::zeroed() };
-                let ts = libc::timespec {
-                    tv_sec: 1,
-                    tv_nsec: 0,
-                };
-                // SAFETY: `kq.0` is open, `out_ev` is writable, and `ts` is a valid timeout.
-                let _ = unsafe { libc::kevent(kq.0, std::ptr::null(), 0, &mut out_ev, 1, &ts) };
                 continue;
             }
         }
 
         let mut events: [libc::kevent; 4] = unsafe { std::mem::zeroed() };
-        // Infinite timeout (null) -> strict 0 idle wakeups.
+        // Infinite timeout (null) -> strict 0 idle wakeups even while watching an ancestor dir.
         // SAFETY: `kq.0` is open and `events` has capacity 4.
         let n = unsafe {
             libc::kevent(
@@ -564,10 +631,18 @@ where
                 }
             }
         }
+        if !watching_exact_parent && dir_changed {
+            if let Some((next_dir, _)) = nearest_existing_dir(parent) {
+                if watched_dir.as_ref() != Some(&next_dir) {
+                    need_reopen = true;
+                }
+            }
+        }
         if need_reopen {
             dir_fd = None;
-        }
-        if dir_changed {
+            watched_dir = None;
+            watching_exact_parent = false;
+        } else if dir_changed && watching_exact_parent {
             try_reload_if_changed(path, &mut last_bytes, &mut on_change);
         }
     }
@@ -724,5 +799,39 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ancestor_watcher_upgrades_on_late_parent_dir_creation_and_delivers_reload() {
+        let root = temp_dir("late_parent");
+        let missing_parent = root.join("nested").join("glyph3d");
+        let stage_path = missing_parent.join("stage.json");
+        assert!(!missing_parent.exists());
+
+        let (tx, rx) = mpsc::channel::<DesktopThemeBase>();
+        let mut watcher = DesktopThemeWatcher::start(stage_path.clone(), None, move |base| {
+            let _ = tx.send(base);
+        });
+
+        // Give watcher time to attach onto existing ancestor `root`.
+        thread::sleep(Duration::from_millis(60));
+        assert!(rx.try_recv().is_err());
+
+        // Create nested parent dirs and atomically rename stage.json into place.
+        std::fs::create_dir_all(&missing_parent).unwrap();
+        let tmp = missing_parent.join("stage.json.tmp");
+        std::fs::write(&tmp, br#"{"theme_preset":"dracula"}"#).unwrap();
+        std::fs::rename(&tmp, &stage_path).unwrap();
+
+        let loaded = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("watcher should upgrade from ancestor and deliver dracula theme");
+        assert_eq!(loaded.preset_name, "dracula");
+
+        let t0 = Instant::now();
+        watcher.shutdown();
+        assert!(t0.elapsed() < Duration::from_millis(500));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

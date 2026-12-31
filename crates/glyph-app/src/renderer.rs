@@ -32,6 +32,7 @@ pub const MAX_ACQUIRE_RETRIES: u8 = 2;
 pub enum RenderOutcome {
     Presented,
     RetryRedraw,
+    Occluded,
     Skipped,
 }
 
@@ -267,7 +268,10 @@ pub fn render_capture_to_png(
     }
     let tmp = out_path.with_extension(format!("tmp.{}.png", std::process::id()));
     img.save_with_format(&tmp, image::ImageFormat::Png)
-        .with_context(|| format!("failed to encode PNG to {}", tmp.display()))?;
+        .with_context(|| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("failed to encode PNG to {}", tmp.display())
+        })?;
     std::fs::rename(&tmp, out_path).with_context(|| {
         let _ = std::fs::remove_file(&tmp);
         format!("failed to finalize capture at {}", out_path.display())
@@ -286,6 +290,7 @@ pub struct WindowRenderer {
     pub scale_factor: f32,
     pub logical_size: (f32, f32),
     acquire_retries: u8,
+    reconfigure_next: bool,
 }
 
 impl WindowRenderer {
@@ -361,6 +366,7 @@ impl WindowRenderer {
                 scale_factor,
                 logical_size,
                 acquire_retries: 0,
+                reconfigure_next: false,
             },
             font_aspect,
         ))
@@ -416,6 +422,7 @@ impl WindowRenderer {
         self.surface.configure(&self.gpu.device, &self.config);
         self.depth_view = glyph_gpu::create_depth(&self.gpu.device, STAGE_DEPTH_FORMAT, w, h);
         self.logical_size = (w as f32 / self.scale_factor, h as f32 / self.scale_factor);
+        self.reconfigure_next = false;
     }
 
     /// Resize the swapchain and optionally update the display scale factor.
@@ -455,28 +462,32 @@ impl WindowRenderer {
             return RenderOutcome::Skipped;
         }
         let (w, h) = self.clamped_dims(phys.width, phys.height);
-        if w != self.config.width || h != self.config.height {
+        if self.reconfigure_next || w != self.config.width || h != self.config.height {
             self.reconfigure_surface(w, h);
         }
 
         self.compositor.set_theme(theme.clone());
 
-        let surface_tex = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(tex)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
+        let (surface_tex, suboptimal) = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(tex) => {
                 self.acquire_retries = 0;
-                tex
+                (tex, false)
+            }
+            wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
+                self.acquire_retries = 0;
+                (tex, true)
             }
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 let outcome = step_acquire_retry(&mut self.acquire_retries);
-                if outcome == RenderOutcome::RetryRedraw {
-                    self.reconfigure_surface(w, h);
-                }
+                self.reconfigure_surface(w, h);
                 return outcome;
             }
-            wgpu::CurrentSurfaceTexture::Timeout
-            | wgpu::CurrentSurfaceTexture::Occluded
-            | wgpu::CurrentSurfaceTexture::Validation => {
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                self.acquire_retries = 0;
+                return RenderOutcome::Occluded;
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Validation => {
+                self.acquire_retries = 0;
                 return RenderOutcome::Skipped;
             }
         };
@@ -507,6 +518,9 @@ impl WindowRenderer {
         self.compositor.render(&self.gpu, target, &compose);
         self.window.pre_present_notify();
         self.gpu.queue.present(surface_tex);
+        if suboptimal {
+            self.reconfigure_next = true;
+        }
         RenderOutcome::Presented
     }
 }
@@ -516,6 +530,9 @@ fn step_acquire_retry(retries: &mut u8) -> RenderOutcome {
         *retries += 1;
         RenderOutcome::RetryRedraw
     } else {
+        // Reset retry counter after yielding to backoff so recovery never latches permanently
+        // across VT switches or GPU resets.
+        *retries = 0;
         RenderOutcome::Skipped
     }
 }
@@ -525,12 +542,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn acquire_retry_bound_stops_after_max_retries() {
+    fn acquire_retry_bound_stops_after_max_retries_and_resets_for_recovery() {
         let mut retries = 0u8;
         assert_eq!(step_acquire_retry(&mut retries), RenderOutcome::RetryRedraw);
         assert_eq!(step_acquire_retry(&mut retries), RenderOutcome::RetryRedraw);
         assert_eq!(step_acquire_retry(&mut retries), RenderOutcome::Skipped);
-        assert_eq!(retries, MAX_ACQUIRE_RETRIES);
+        assert_eq!(
+            retries, 0,
+            "counter resets so next backoff cycle can recover"
+        );
+        assert_eq!(step_acquire_retry(&mut retries), RenderOutcome::RetryRedraw);
     }
 
     #[test]

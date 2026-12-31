@@ -277,6 +277,7 @@ pub struct SurfaceTestHarness<S: AppSurface> {
     pub last_frame: Option<SurfaceFrame>,
     pub last_actions: Vec<SurfaceAction>,
     pub all_actions: Vec<SurfaceAction>,
+    pub pause_when_unfocused: Option<bool>,
     theme_state: ThemeState,
     wake_count: Arc<AtomicUsize>,
     pointer: (f32, f32),
@@ -340,6 +341,7 @@ impl<S: AppSurface> SurfaceTestHarness<S> {
             last_frame: None,
             last_actions: Vec::new(),
             all_actions: Vec::new(),
+            pause_when_unfocused: None,
             theme_state,
             wake_count,
             pointer: (0.0, 0.0),
@@ -408,11 +410,17 @@ impl<S: AppSurface> SurfaceTestHarness<S> {
 
         let mut theme_changed = false;
         for act in actions {
-            if let SurfaceAction::SetThemePreference { pref } = act {
-                if self.theme_state.set_preference(pref) {
-                    self.sync_env_theme();
-                    theme_changed = true;
+            match act {
+                SurfaceAction::SetThemePreference { pref } => {
+                    if self.theme_state.set_preference(pref) {
+                        self.sync_env_theme();
+                        theme_changed = true;
+                    }
                 }
+                SurfaceAction::SetPauseWhenUnfocused { pause } => {
+                    self.pause_when_unfocused = Some(pause);
+                }
+                _ => {}
             }
         }
         if theme_changed {
@@ -563,15 +571,30 @@ impl<S: AppSurface> SurfaceTestHarness<S> {
         self.deliver(SurfaceEvent::Visibility { visible })
     }
 
-    /// Update the active theme in [`Self::env`] and deliver [`SurfaceEvent::ThemeChanged`].
+    /// Update the active theme in [`Self::env`] (and synchronized internal [`ThemeState`]) and
+    /// deliver [`SurfaceEvent::ThemeChanged`].
     pub fn set_theme(
         &mut self,
         theme: ResolvedTheme,
         desktop_theme_name: impl Into<String>,
         pref: ThemePreference,
     ) -> &SurfaceFrameReport {
+        let desktop_name = desktop_theme_name.into();
+        let base =
+            DesktopThemeBase::from_preset_name(&desktop_name).unwrap_or_else(|| DesktopThemeBase {
+                preset_name: desktop_name.clone(),
+                tokens: theme.tokens.clone(),
+                clear_color: theme.clear_color,
+                font_family: None,
+                font_weight: None,
+            });
+        let _ = self.theme_state.set_desktop_base(base);
+        let _ = self.theme_state.set_preference(pref.clone());
+        let _ = self
+            .theme_state
+            .set_char_aspect(self.env.font.mono_char_aspect);
         self.env.theme = theme;
-        self.env.desktop_theme_name = desktop_theme_name.into();
+        self.env.desktop_theme_name = desktop_name;
         self.env.theme_pref = pref;
         self.deliver(SurfaceEvent::ThemeChanged)
     }

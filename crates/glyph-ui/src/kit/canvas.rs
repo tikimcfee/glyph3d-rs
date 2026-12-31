@@ -8,8 +8,10 @@ use crate::draw::{
 use crate::kit::frame::FrameCtx;
 use crate::kit::style::PillStyle;
 use crate::layout::clean_non_neg;
-use crate::plugin_wire::{MAX_PLUGIN_CORNER_MASK, MAX_PLUGIN_FONT_PX, MIN_PLUGIN_FONT_PX};
-use crate::scroll::paint_scrollbar;
+use crate::plugin_wire::{
+    is_forbidden_hit_id_char, MAX_PLUGIN_CORNER_MASK, MAX_PLUGIN_FONT_PX, MIN_PLUGIN_FONT_PX,
+};
+use crate::scroll::{paint_scrollbar, ScrollbarGeom, ScrollbarMetrics, SCROLLBAR_WIDTH_PX};
 use crate::surface::GrantedCapabilities;
 use crate::text_measure::TextStyle;
 use crate::theme::{Color, ThemeTokens};
@@ -241,8 +243,31 @@ impl<'a> Canvas<'a> {
 
     /// Draw a soft drop shadow under a floating card (automatically skipped when
     /// `!caps.render.shadows`, e.g. e-ink or constrained remote targets).
+    ///
+    /// When called inside an active [`Self::with_clip`], emits a clipped translucent backdrop rect
+    /// inside the active clip region instead of pushing an unclipped [`crate::UiShadow`] so the
+    /// shadow never escapes enclosing clips.
     pub fn shadow(&mut self, rect: [f32; 4], color: Color, radius: f32, blur: f32, z: f32) {
         if !self.caps.render.shadows {
+            return;
+        }
+        if let Some(clip) = self.clip_stack.last() {
+            if rect.iter().any(|v| !v.is_finite()) || rect[2] <= 0.0 || rect[3] <= 0.0 {
+                return;
+            }
+            let spread = (clean_non_neg(blur) * 0.25).min(8.0);
+            let expanded = [
+                rect[0] - spread,
+                rect[1] - spread,
+                rect[2] + spread * 2.0,
+                rect[3] + spread * 2.0,
+            ];
+            let Some(clipped) = intersect_rects(expanded, clip.rect) else {
+                return;
+            };
+            let mut c = clean_color(color.0);
+            c[3] *= 0.65;
+            let _ = self.flat(clipped, Color(c), clean_non_neg(radius), clean_finite(z));
             return;
         }
         self.dl.push_shadow(
@@ -553,7 +578,7 @@ impl<'a> Canvas<'a> {
 
     /// Register a hit box clipped to the active clip region (if any) and surface bounds.
     pub fn hit(&mut self, id: &str, rect: [f32; 4]) {
-        if id.is_empty() || id.chars().any(char::is_control) {
+        if id.is_empty() || id.chars().any(is_forbidden_hit_id_char) {
             return;
         }
         if let Some(clip) = self.clip_stack.last() {
@@ -567,16 +592,46 @@ impl<'a> Canvas<'a> {
     }
 
     /// Paint a slim scrollbar thumb for a scrollable viewport.
+    ///
+    /// Routes through the active clip region when called inside [`Self::with_clip`] (e.g. a
+    /// nested `ScrollBox`) so the scrollbar thumb never escapes an enclosing clip.
     pub fn paint_scrollbar(&mut self, viewport: [f32; 4], content_h: f32, view_top: f32, z: f32) {
-        let bounds = self.dl.size;
-        paint_scrollbar(
-            &mut self.dl,
-            viewport,
-            content_h,
-            view_top,
-            bounds,
-            self.theme,
-            clean_finite(z),
+        let z_clean = clean_finite(z);
+        if self.clip_stack.is_empty() {
+            let bounds = self.dl.size;
+            paint_scrollbar(
+                &mut self.dl,
+                viewport,
+                content_h,
+                view_top,
+                bounds,
+                self.theme,
+                z_clean,
+            );
+            return;
+        }
+        if !viewport[2].is_finite()
+            || !viewport[3].is_finite()
+            || viewport[2] <= SCROLLBAR_WIDTH_PX + 4.0
+            || viewport[3] < 12.0
+        {
+            return;
+        }
+        let metrics = ScrollbarMetrics {
+            pad_y: ScrollbarMetrics::STAGE.pad_y.min(viewport[3] * 0.15),
+            ..ScrollbarMetrics::STAGE
+        };
+        let Some(g) =
+            ScrollbarGeom::compute(viewport[1], viewport[3], content_h, view_top, metrics)
+        else {
+            return;
+        };
+        let thumb_x = viewport[0] + viewport[2] - SCROLLBAR_WIDTH_PX - 2.0;
+        let _ = self.flat(
+            [thumb_x, g.thumb_y, SCROLLBAR_WIDTH_PX, g.thumb_h],
+            self.theme.text_muted.with_alpha(0.42),
+            SCROLLBAR_WIDTH_PX * 0.5,
+            z_clean,
         );
     }
 

@@ -182,6 +182,8 @@ pub enum SurfaceAction {
     OpenUri { uri: String },
     /// User changed theme preference (e.g. in SettingsModal); host persists/resolves & pushes ThemeUpdate.
     SetThemePreference { pref: ThemePreference },
+    /// User toggled unfocused background-poller pause (e.g. in SettingsModal); host persists per-app pref.
+    SetPauseWhenUnfocused { pause: bool },
     /// Stage 4d opt-in WGSL fragment shader registration (only if `custom_shader.supported`).
     RegisterShader(CustomShaderDef),
     UnregisterShader { id: ShaderId },
@@ -443,7 +445,7 @@ Lives in `glyph-ui/src/kit/` (planned Stage 1b, re-exported via `pub mod kit;`).
   - Translates `SurfaceEvent` → `GlyphApp` callbacks (`PointerButton::click_count >= 2` → `is_double`; `Key { pressed: true }` → `kit::KeyInput`; `Scroll` → `ScrollInput`; `Focus` → updates registered `FocusPoller`s + `app.on_focus`; `Wake` → drains worker channel).
   - Inside `render(&mut self, env)`, constructs `FrameCtx` from `env`, builds `BuiltFrame`, calls `app.sync_layout(&built.layout)`, and emits `SurfaceFrame { main, overlay: modal, clear_color: Some(env.theme.clear_color), wake }`.
 - **Standalone host crate (`glyph-app`, `[NEW]` in Stage 2; `default = ["windowed", "cli"]`, `--no-default-features` headless):**
-  - **One unified runner:** `glyph_app::run_surface(Box<dyn AppSurface>, &HostCliArgs)` drives the `winit 0.30` (`ControlFlow::Wait`) + `wgpu 30` (`StageCompositor`) event loop, Wayland `app_id` / X11 `WM_CLASS`, IME, 360 ms double-click, live `WindowRenderer::reload_font` + `char_aspect` re-stamp, and single-pass headless `--capture <out.png>`. `glyph_app::run(app: impl GlyphApp, cli)` is simply `run_surface(Box::new(KitSurface::new(app, cli)), cli)`.
+  - **One unified runner:** `glyph_app::run_surface(Box<dyn AppSurface>, &HostCliArgs)` drives the `winit 0.30` (`ControlFlow::Wait`) + `wgpu 30` (`StageCompositor`) event loop, Wayland `app_id` / X11 `WM_CLASS`, IME, 360 ms double-click, live `WindowRenderer::reload_font` + `char_aspect` re-stamp, and single-pass headless `--capture <out.png>`. `glyph_app::run(app: impl GlyphApp + 'static, cli)` wraps `KitSurface::with_fixture(app, cli.fixture)` (restoring persisted `pause_when_unfocused` when `!cli.fixture`) directly into `run_surface`.
   - **`HostCliArgs` (`clap::Args` mixin):** `--size <WxH>`, `--theme <preset>`, `--fixture` (`HostCliArgs::fixture_default()`), `--capture <PNG>`.
   - **Reusable workers (`glyph_app::workers`):** `FocusPoller` (blocks on `mpsc::recv()` when paused = 0% CPU; auto-controlled by `HostCtx::register_poller`) and `ConfigFileWatch` (synchronous `(mtime, len)` tracker for app config files).
   - **Canonical template (`glyph-app/examples/hello_app.rs`):** ~95-LOC complete app with `RowCursor`, `ConfirmButton`, `TextInput`, bottom-anchored `ScrollBox`, `SettingsModal`, `--capture`, and `AppTestHarness` strict + two-tier contrast test.

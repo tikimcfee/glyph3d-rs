@@ -380,6 +380,21 @@ fn validate_text(t: &UiText, label: &str, budget: &mut FrameBudget) -> Result<()
     Ok(())
 }
 
+/// Rejects control characters and invisible/bidi/line-separator format characters in hit-box IDs.
+#[inline]
+pub(crate) fn is_forbidden_hit_id_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
 fn validate_layer(dl: &UiDrawList, budget: &mut FrameBudget, layer: &str) -> Result<(), String> {
     let (w, h) = dl.size;
     if !w.is_finite()
@@ -467,15 +482,18 @@ fn validate_layer(dl: &UiDrawList, budget: &mut FrameBudget, layer: &str) -> Res
         }
     }
     for (idx, h) in dl.hit_boxes.iter().enumerate() {
+        if h.id.is_empty() {
+            return Err(format!("{layer}.hit_box[{idx}] id must not be empty"));
+        }
         if h.id.len() > MAX_PLUGIN_HIT_ID_BYTES {
             return Err(format!(
                 "{layer}.hit_box[{idx}] id length {} exceeds cap {MAX_PLUGIN_HIT_ID_BYTES}",
                 h.id.len()
             ));
         }
-        if h.id.chars().any(char::is_control) {
+        if h.id.chars().any(is_forbidden_hit_id_char) {
             return Err(format!(
-                "{layer}.hit_box[{idx}] id contains non-printable control character"
+                "{layer}.hit_box[{idx}] id contains non-printable control or format character"
             ));
         }
         if h.rect
@@ -1011,8 +1029,21 @@ mod tests {
         combined_hits.overlay.as_mut().unwrap().hit_boxes = vec![hb; MAX_PLUGIN_HIT_BOXES / 2 + 1];
         assert!(validate_surface_frame(&combined_hits).is_err());
 
-        // 6. Control chars in UiHitBox::id rejected.
-        for bad_id in ["btn\0x", "btn\nnewline", "btn\x1besc", "btn\t"] {
+        // 6. Empty, control, and invisible/bidi format chars in UiHitBox::id rejected.
+        for bad_id in [
+            "",
+            "btn\0x",
+            "btn\nnewline",
+            "btn\x1besc",
+            "btn\t",
+            "btn\u{200B}zwsp",
+            "btn\u{200F}rlm",
+            "btn\u{2028}lsep",
+            "btn\u{2029}psep",
+            "btn\u{202E}rlo",
+            "btn\u{2066}lri",
+            "btn\u{FEFF}bom",
+        ] {
             let mut f = SurfaceFrame {
                 main: valid(),
                 ..SurfaceFrame::default()
@@ -1020,7 +1051,7 @@ mod tests {
             f.main.hit_boxes[0].id = bad_id.into();
             assert!(
                 validate_surface_frame(&f).is_err(),
-                "must reject control char in hit id {bad_id:?}"
+                "must reject invalid hit id {bad_id:?}"
             );
         }
 

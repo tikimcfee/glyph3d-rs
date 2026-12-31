@@ -174,22 +174,28 @@ impl Canvas<'_> {
                 );
             }
 
-            let thumb_d = (track_h + 6.0).clamp(8.0, 14.0).min(track_band_h);
-            let thumb_cx = track_x + track_w * norm;
-            let thumb_x = (thumb_cx - thumb_d * 0.5).clamp(track_x, track_x + track_w - thumb_d);
-            let thumb_y = track_y + (track_h - thumb_d) * 0.5;
-            let _ = self.boxed(
-                [thumb_x, thumb_y, thumb_d, thumb_d],
-                BUTTON_INK_LIGHT,
-                if active || hovered {
-                    self.theme.accent
-                } else {
-                    self.theme.border_subtle
-                },
-                1.5,
-                thumb_d * 0.5,
-                z::CONTROL + 0.05,
-            );
+            let thumb_d = (track_h + 6.0)
+                .clamp(8.0, 14.0)
+                .min(track_band_h)
+                .min(track_w);
+            if thumb_d > 0.5 && track_w > 1.0 {
+                let thumb_cx = track_x + track_w * norm;
+                let max_x = (track_x + track_w - thumb_d).max(track_x);
+                let thumb_x = (thumb_cx - thumb_d * 0.5).clamp(track_x, max_x);
+                let thumb_y = track_y + (track_h - thumb_d) * 0.5;
+                let _ = self.boxed(
+                    [thumb_x, thumb_y, thumb_d, thumb_d],
+                    BUTTON_INK_LIGHT,
+                    if active || hovered {
+                        self.theme.accent
+                    } else {
+                        self.theme.border_subtle
+                    },
+                    1.5,
+                    thumb_d * 0.5,
+                    z::CONTROL + 0.05,
+                );
+            }
         }
 
         Some(r)
@@ -551,11 +557,15 @@ impl Canvas<'_> {
                     sem.success
                 };
                 let marker_rect = if vertical {
-                    let py = (iy + ih * (1.0 - p) - 1.0).clamp(iy, iy + ih - 2.0);
-                    [ix, py, iw, 2.0_f32.min(ih)]
+                    let mh = 2.0_f32.min(ih);
+                    let max_y = (iy + ih - mh).max(iy);
+                    let py = (iy + ih * (1.0 - p) - mh * 0.5).clamp(iy, max_y);
+                    [ix, py, iw, mh]
                 } else {
-                    let px = (ix + iw * p - 1.0).clamp(ix, ix + iw - 2.0);
-                    [px, iy, 2.0_f32.min(iw), ih]
+                    let mw = 2.0_f32.min(iw);
+                    let max_x = (ix + iw - mw).max(ix);
+                    let px = (ix + iw * p - mw * 0.5).clamp(ix, max_x);
+                    [px, iy, mw, ih]
                 };
                 let _ = self.flat(marker_rect, peak_col, 0.5, z::CONTROL + 0.05);
             }

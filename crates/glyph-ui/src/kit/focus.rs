@@ -104,10 +104,18 @@ pub enum TextEditAction {
 ///
 /// Leaves `Escape`, `Enter`, and `Tab` to the caller so apps control submit, cancel, and tab
 /// cycling directly. AltGr / macOS Option safe: accepts printable non-control `key.text` whenever
-/// `!key.mods.primary()`, and supports `Ctrl+W`, `Ctrl+Backspace`, and `Alt+Backspace`.
+/// `!key.mods.primary()` OR when Windows AltGr arrives as `ctrl && alt && !super_key` with
+/// printable text, and supports `Ctrl+W`, `Ctrl+Backspace`, and `Alt+Backspace`.
 #[must_use]
 pub fn translate_text_edit_key(key: &KeyInput) -> Option<TextEditAction> {
-    if key.mods.primary() {
+    let is_windows_altgr = key.mods.ctrl
+        && key.mods.alt
+        && !key.mods.super_key
+        && key
+            .text
+            .as_deref()
+            .is_some_and(|t| !t.is_empty() && t.chars().any(|c| !c.is_control()));
+    if key.mods.primary() && !is_windows_altgr {
         return match &key.logical_key {
             LogicalKey::Character(c) if c.eq_ignore_ascii_case("w") => {
                 Some(TextEditAction::DeleteWord)

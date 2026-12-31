@@ -11,6 +11,7 @@ use crate::kit::focus::{KeyInput, KeyOutcome};
 use crate::kit::frame::{BuiltFrame, FrameCtx};
 use crate::kit::scroll_box::ScrollInput;
 use crate::kit::settings_modal::SettingsAction;
+use crate::scroll::DEFAULT_LINE_HEIGHT_PX;
 use crate::surface::{
     AppSurface, CapabilityRequest, KeyMods, SurfaceAction, SurfaceButton, SurfaceDescriptor,
     SurfaceEnv, SurfaceEvent, SurfaceFrame, SurfaceScrollUnit, SurfaceStep, WakeHandle,
@@ -259,6 +260,10 @@ impl<E: Send + 'static> HostCtx<E> {
             SettingsAction::TogglePauseUnfocused => {
                 self.pause_when_unfocused = !self.pause_when_unfocused;
                 self.sync_pollers();
+                self.pending_actions
+                    .push(SurfaceAction::SetPauseWhenUnfocused {
+                        pause: self.pause_when_unfocused,
+                    });
                 None
             }
             SettingsAction::ExtraHit(extra_id) => Some(extra_id),
@@ -327,6 +332,24 @@ pub trait GlyphApp: Send {
     }
     fn step_animations(&mut self, _dt_secs: f32) -> bool {
         false
+    }
+    /// Snap any in-flight finite ease animations (such as smooth wheel scroll eases) immediately
+    /// to their target when focus is lost so unfocused surfaces stay at strict 0 Hz idle without
+    /// leaving a scroll halfway settled.
+    fn snap_animations(&mut self) -> bool {
+        if !self.is_animating() {
+            return false;
+        }
+        let mut changed = false;
+        for _ in 0..8 {
+            if self.step_animations(0.1) {
+                changed = true;
+            }
+            if !self.is_animating() {
+                break;
+            }
+        }
+        changed || !self.is_animating()
     }
     fn sync_layout(&mut self, _layout: &Self::Layout) {}
     fn build_frame(&self, ctx: &FrameCtx<'_>) -> BuiltFrame<Self::Layout>;
@@ -589,8 +612,10 @@ impl<A: GlyphApp> AppSurface for KitSurface<A> {
                 self.host.focused = focused;
                 self.host.sync_pollers();
                 if !focused {
-                    self.host.requested_wake = WakeRequest::Idle;
                     if self.finish_active_drag(None, None) {
+                        dirty = true;
+                    }
+                    if self.app.snap_animations() {
                         dirty = true;
                     }
                 }
@@ -600,7 +625,9 @@ impl<A: GlyphApp> AppSurface for KitSurface<A> {
             }
             SurfaceEvent::Visibility { visible } => {
                 if !visible {
-                    self.host.requested_wake = WakeRequest::Idle;
+                    if self.finish_active_drag(None, None) {
+                        dirty = true;
+                    }
                 } else {
                     dirty = true;
                 }
@@ -704,6 +731,7 @@ impl<A: GlyphApp> AppSurface for KitSurface<A> {
             SurfaceEvent::Scroll {
                 x,
                 y,
+                dx,
                 dy,
                 unit,
                 timestamp_ms,
@@ -711,10 +739,22 @@ impl<A: GlyphApp> AppSurface for KitSurface<A> {
                 ..
             } => {
                 let hit_id = hit_test_boxes(&self.last_hit_boxes, x, y);
+                // On macOS, Shift+wheel arrives on the horizontal axis (`dx`).
+                let effective_dy =
+                    if mods.shift && dy.abs() < f32::EPSILON && dx.abs() > f32::EPSILON {
+                        dx
+                    } else {
+                        dy
+                    };
+                // While unfocused, snap discrete wheel ticks directly to pixels so unfocused
+                // scrolling completes in one frame while honoring strict 0 Hz idle.
                 let delta = match unit {
-                    SurfaceScrollUnit::Pixels => ScrollInput::Pixel(dy),
+                    SurfaceScrollUnit::Pixels => ScrollInput::Pixel(effective_dy),
+                    SurfaceScrollUnit::Lines if !env.focused => {
+                        ScrollInput::Pixel(effective_dy * DEFAULT_LINE_HEIGHT_PX)
+                    }
                     SurfaceScrollUnit::Lines => ScrollInput::Line {
-                        lines: dy,
+                        lines: effective_dy,
                         now_ms: timestamp_ms,
                     },
                 };

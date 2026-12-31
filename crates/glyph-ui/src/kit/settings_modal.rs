@@ -130,15 +130,32 @@ pub fn build_settings_modal(
     theme: &ThemeTokens,
     viewport: (f32, f32),
 ) -> UiDrawList {
-    let w = viewport.0.max(320.0);
-    let h = viewport.1.max(240.0);
+    let w = if viewport.0.is_finite() && viewport.0 > 0.0 {
+        viewport.0
+    } else {
+        320.0
+    };
+    let h = if viewport.1.is_finite() && viewport.1 > 0.0 {
+        viewport.1
+    } else {
+        240.0
+    };
     let sem = SemanticColors::from_theme(theme);
     let mut canvas = Canvas::new((w, h), theme)
         .with_hover(view.hovered_hit)
         .with_caps(view.caps);
 
-    let card_w = (w - 48.0).clamp(440.0, 660.0).min((w - 16.0).max(280.0));
-    let cols = if card_w >= 540.0 { 4 } else { 3 };
+    let max_card_w = (w - 16.0).max(1.0).min(w);
+    let card_w = (w - 48.0)
+        .clamp(440.0_f32.min(max_card_w), 660.0_f32.min(max_card_w))
+        .min(max_card_w);
+    let cols = if card_w >= 540.0 {
+        4
+    } else if card_w >= 300.0 {
+        3
+    } else {
+        2
+    };
     let theme_rows = THEME_PRESETS.len().div_ceil(cols);
     let theme_grid_h = (theme_rows as f32) * 28.0 + (theme_rows.saturating_sub(1) as f32) * 6.0;
 
@@ -162,7 +179,8 @@ pub fn build_settings_modal(
 
     // Header (40) + pad (14) + mode strip (48) + grid + gap + behavior + shortcuts + bottom pad
     let desired_h = 40.0 + 16.0 + 50.0 + theme_grid_h + 14.0 + behavior_h + shortcuts_h + 22.0;
-    let card_h = desired_h.min((h - 28.0).max(200.0));
+    let max_card_h = (h - 28.0).max(1.0).min(h);
+    let card_h = desired_h.min(max_card_h);
 
     let title = format!("Settings · {}", view.app_title);
     let geom = canvas.modal_shell_with_footer(

@@ -40,6 +40,9 @@ const MAX_INLINE_TEXT_BYTES: usize = 32 * 1024;
 const MIN_AFTER_MS: u32 = 1;
 /// Maximum clamped `AfterMs` timer interval (`60 s`).
 const MAX_AFTER_MS: u32 = 60_000;
+/// Bounded backoff after swapchain acquire returns `Skipped` (prevents 100% CPU busy loops while
+/// allowing automatic recovery after VT switch / GPU reset without requiring a window resize).
+const SWAPCHAIN_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 enum RunnerEvent {
@@ -159,6 +162,7 @@ pub fn run_surface(mut surface: Box<dyn AppSurface>, cli: &HostCliArgs) -> Resul
         configure_serial: 0,
         metrics_gen: 1,
         timer_deadline: None,
+        swapchain_retry_at: None,
         last_tick_at: None,
         last_anim_tick: None,
         current_cursor: CursorIcon::Default,
@@ -167,8 +171,9 @@ pub fn run_surface(mut surface: Box<dyn AppSurface>, cli: &HostCliArgs) -> Resul
         startup_error: None,
     };
 
-    event_loop.run_app(&mut runner)?;
+    let run_res = event_loop.run_app(&mut runner);
     runner.ensure_detached();
+    run_res?;
     if let Some(err) = runner.startup_error {
         return Err(err);
     }
@@ -218,6 +223,7 @@ struct SurfaceRunner {
     configure_serial: u64,
     metrics_gen: u32,
     timer_deadline: Option<Instant>,
+    swapchain_retry_at: Option<Instant>,
     last_tick_at: Option<Instant>,
     last_anim_tick: Option<Instant>,
     current_cursor: CursorIcon,
@@ -253,10 +259,23 @@ impl SurfaceRunner {
         self.env.font.base_font_px = self.env.theme.tokens.font_px;
     }
 
+    fn sync_control_flow(&self, event_loop: &ActiveEventLoop) {
+        if self.env.visible {
+            if let Some(deadline) = earliest_deadline(self.timer_deadline, self.swapchain_retry_at)
+            {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                return;
+            }
+        }
+        event_loop.set_control_flow(ControlFlow::Wait);
+    }
+
     fn apply_wake_request(&mut self, event_loop: &ActiveEventLoop, wake: WakeRequest) {
         if !self.env.visible {
             self.timer_deadline = None;
+            self.swapchain_retry_at = None;
             self.last_anim_tick = None;
+            self.last_tick_at = None;
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
@@ -264,21 +283,23 @@ impl SurfaceRunner {
             WakeRequest::Idle => {
                 self.timer_deadline = None;
                 self.last_anim_tick = None;
-                event_loop.set_control_flow(ControlFlow::Wait);
+                self.last_tick_at = None;
+                self.sync_control_flow(event_loop);
             }
             WakeRequest::AfterMs { ms } => {
-                let delay = clamp_after_ms(ms);
                 let now = Instant::now();
-                let deadline = now + delay;
+                let deadline = merge_timer_deadline(self.timer_deadline, now, ms);
                 self.timer_deadline = Some(deadline);
                 self.last_tick_at.get_or_insert(now);
                 self.last_anim_tick = None;
-                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                self.sync_control_flow(event_loop);
             }
             WakeRequest::NextFrame => {
                 self.timer_deadline = None;
-                event_loop.set_control_flow(ControlFlow::Wait);
-                self.request_redraw();
+                self.sync_control_flow(event_loop);
+                if self.swapchain_retry_at.is_none() {
+                    self.request_redraw();
+                }
             }
         }
     }
@@ -336,6 +357,17 @@ impl SurfaceRunner {
                         need_redraw = true;
                     }
                 }
+                SurfaceAction::SetPauseWhenUnfocused { pause } => {
+                    self.prefs.pause_when_unfocused = pause;
+                    if !self.fixture {
+                        if let Err(e) = save_app_prefs(&self.desc.app_id, &self.prefs) {
+                            log::warn!(
+                                "glyph-app: failed to persist per-app prefs for {}: {e}",
+                                self.desc.app_id
+                            );
+                        }
+                    }
+                }
                 SurfaceAction::RequestClose => {
                     self.shutdown(event_loop);
                     return;
@@ -368,28 +400,34 @@ impl SurfaceRunner {
         self.handle_step(event_loop, step);
     }
 
-    fn maybe_fire_after_ms_timer(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(deadline) = self.timer_deadline else {
-            return;
-        };
+    fn maybe_fire_timers(&mut self, event_loop: &ActiveEventLoop) {
         if !self.env.visible || self.shutting_down || !self.attached {
             self.timer_deadline = None;
+            self.swapchain_retry_at = None;
+            self.last_tick_at = None;
             return;
         }
         let now = Instant::now();
-        if now < deadline {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
-            return;
+        if let Some(retry_at) = self.swapchain_retry_at {
+            if now >= retry_at {
+                self.swapchain_retry_at = None;
+                self.request_redraw();
+            }
         }
-        self.timer_deadline = None;
-        let dt_secs = self
-            .last_tick_at
-            .map_or(0.016, |prev| {
-                now.saturating_duration_since(prev).as_secs_f32()
-            })
-            .clamp(1e-4, 60.0);
-        self.last_tick_at = Some(now);
-        self.deliver(event_loop, SurfaceEvent::Tick { dt_secs });
+        if let Some(deadline) = self.timer_deadline {
+            if now >= deadline {
+                self.timer_deadline = None;
+                let dt_secs = self
+                    .last_tick_at
+                    .map_or(0.016, |prev| {
+                        now.saturating_duration_since(prev).as_secs_f32()
+                    })
+                    .clamp(1e-4, 60.0);
+                self.last_tick_at = Some(now);
+                self.deliver(event_loop, SurfaceEvent::Tick { dt_secs });
+            }
+        }
+        self.sync_control_flow(event_loop);
     }
 
     fn handle_desktop_theme_update(
@@ -447,7 +485,9 @@ impl SurfaceRunner {
         }
         self.shutting_down = true;
         self.timer_deadline = None;
+        self.swapchain_retry_at = None;
         self.last_anim_tick = None;
+        self.last_tick_at = None;
         self.ensure_detached();
         event_loop.exit();
     }
@@ -466,7 +506,7 @@ impl SurfaceRunner {
 impl ApplicationHandler<RunnerEvent> for SurfaceRunner {
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
-            self.maybe_fire_after_ms_timer(event_loop);
+            self.maybe_fire_timers(event_loop);
         }
     }
 
@@ -572,7 +612,9 @@ impl ApplicationHandler<RunnerEvent> for SurfaceRunner {
                     self.deliver(event_loop, SurfaceEvent::Visibility { visible });
                     if !visible {
                         self.timer_deadline = None;
+                        self.swapchain_retry_at = None;
                         self.last_anim_tick = None;
+                        self.last_tick_at = None;
                         event_loop.set_control_flow(ControlFlow::Wait);
                     } else {
                         self.request_redraw();
@@ -788,30 +830,47 @@ impl ApplicationHandler<RunnerEvent> for SurfaceRunner {
                 let frame_wake = frame.wake;
                 self.last_frame = Some(frame);
 
-                if outcome == RenderOutcome::RetryRedraw {
-                    self.last_anim_tick = (frame_wake == WakeRequest::NextFrame).then_some(now);
-                    self.request_redraw();
-                } else {
-                    match frame_wake {
-                        WakeRequest::NextFrame if self.env.visible => {
-                            self.last_anim_tick = Some(now);
-                            self.timer_deadline = None;
-                            event_loop.set_control_flow(ControlFlow::Wait);
-                            self.request_redraw();
-                        }
-                        WakeRequest::AfterMs { ms } if self.env.visible => {
-                            self.last_anim_tick = None;
-                            if self.timer_deadline.is_none() {
-                                let deadline = now + clamp_after_ms(ms);
-                                self.timer_deadline = Some(deadline);
-                                self.last_tick_at = Some(now);
-                                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                match outcome {
+                    RenderOutcome::RetryRedraw => {
+                        self.swapchain_retry_at = None;
+                        self.last_anim_tick = (frame_wake == WakeRequest::NextFrame).then_some(now);
+                        self.request_redraw();
+                    }
+                    RenderOutcome::Occluded => {
+                        // Surface is fully covered: do not spin redraws; wait for OS wakeup.
+                        self.swapchain_retry_at = None;
+                        self.last_anim_tick = None;
+                        self.sync_control_flow(event_loop);
+                    }
+                    RenderOutcome::Skipped => {
+                        // Bounded 100ms backoff prevents 100% CPU busy loops while recovering
+                        // automatically after VT switch / GPU reset without requiring a resize.
+                        self.last_anim_tick = None;
+                        self.swapchain_retry_at = Some(now + SWAPCHAIN_RETRY_BACKOFF);
+                        self.sync_control_flow(event_loop);
+                    }
+                    RenderOutcome::Presented => {
+                        self.swapchain_retry_at = None;
+                        match frame_wake {
+                            WakeRequest::NextFrame if self.env.visible => {
+                                self.last_anim_tick = Some(now);
+                                self.timer_deadline = None;
+                                self.sync_control_flow(event_loop);
+                                self.request_redraw();
                             }
-                        }
-                        _ => {
-                            self.last_anim_tick = None;
-                            self.timer_deadline = None;
-                            event_loop.set_control_flow(ControlFlow::Wait);
+                            WakeRequest::AfterMs { ms } if self.env.visible => {
+                                self.last_anim_tick = None;
+                                let deadline = merge_timer_deadline(self.timer_deadline, now, ms);
+                                self.timer_deadline = Some(deadline);
+                                self.last_tick_at.get_or_insert(now);
+                                self.sync_control_flow(event_loop);
+                            }
+                            _ => {
+                                self.last_anim_tick = None;
+                                self.timer_deadline = None;
+                                self.last_tick_at = None;
+                                self.sync_control_flow(event_loop);
+                            }
                         }
                     }
                 }
@@ -821,19 +880,28 @@ impl ApplicationHandler<RunnerEvent> for SurfaceRunner {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        self.maybe_fire_after_ms_timer(event_loop);
-        if self.env.visible {
-            if let Some(deadline) = self.timer_deadline {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
-                return;
-            }
-        }
-        event_loop.set_control_flow(ControlFlow::Wait);
+        self.maybe_fire_timers(event_loop);
     }
 }
 
 fn clamp_after_ms(ms: u32) -> Duration {
     Duration::from_millis(u64::from(ms.clamp(MIN_AFTER_MS, MAX_AFTER_MS)))
+}
+
+fn merge_timer_deadline(existing: Option<Instant>, now: Instant, ms: u32) -> Instant {
+    let candidate = now + clamp_after_ms(ms);
+    match existing {
+        Some(prev) => prev.min(candidate),
+        None => candidate,
+    }
+}
+
+fn earliest_deadline(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
 }
 
 fn should_forward_pointer_move(
@@ -1053,9 +1121,26 @@ mod tests {
     }
 
     #[test]
-    fn after_ms_timer_clamps_to_protocol_bounds() {
+    fn after_ms_timer_clamps_and_preserves_earlier_deadline_under_continuous_input() {
         assert_eq!(clamp_after_ms(0), Duration::from_millis(1));
         assert_eq!(clamp_after_ms(100), Duration::from_millis(100));
         assert_eq!(clamp_after_ms(999_999), Duration::from_millis(60_000));
+
+        // H1: continuous input re-emitting AfterMs{100} every 8ms must NEVER push out the
+        // earlier deadline; a shorter AfterMs{20} pulls it earlier.
+        let t0 = Instant::now();
+        let d0 = merge_timer_deadline(None, t0, 100);
+        let d1 = merge_timer_deadline(Some(d0), t0 + Duration::from_millis(8), 100);
+        assert_eq!(
+            d1, d0,
+            "continuous events must not push out earlier deadline"
+        );
+        let d2 = merge_timer_deadline(Some(d1), t0 + Duration::from_millis(16), 20);
+        assert_eq!(d2, t0 + Duration::from_millis(36));
+
+        assert_eq!(earliest_deadline(Some(d0), Some(d2)), Some(d2));
+        assert_eq!(earliest_deadline(Some(d0), None), Some(d0));
+        assert_eq!(earliest_deadline(None, Some(d2)), Some(d2));
+        assert_eq!(earliest_deadline(None, None), None);
     }
 }

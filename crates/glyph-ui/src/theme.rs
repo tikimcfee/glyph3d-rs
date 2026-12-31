@@ -997,9 +997,6 @@ impl ThemePatch {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum ThemePreference {
-    /// Follow the desktop base theme verbatim.
-    #[default]
-    FollowDesktop,
     /// Follow the desktop base theme, then overlay a sparse per-app identity patch.
     FollowWithPatch {
         #[serde(default)]
@@ -1011,6 +1008,11 @@ pub enum ThemePreference {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         patch: Option<ThemePatch>,
     },
+    /// Follow the desktop base theme verbatim (also serves as forward-compatible fallback for
+    /// unknown `mode` tags from newer producers).
+    #[default]
+    #[serde(other)]
+    FollowDesktop,
 }
 
 impl ThemePreference {
@@ -1906,5 +1908,17 @@ mod tests {
                 patch: None,
             }
         );
+    }
+
+    #[test]
+    fn theme_preference_unknown_mode_falls_back_to_follow_desktop() {
+        let parsed: ThemePreference =
+            serde_json::from_str(r#"{"mode":"follow_system"}"#).expect("unknown mode decodes");
+        assert_eq!(parsed, ThemePreference::FollowDesktop);
+
+        let with_extra: ThemePreference =
+            serde_json::from_str(r#"{"mode":"future_adaptive","extra":42}"#)
+                .expect("unknown mode with extra keys decodes");
+        assert_eq!(with_extra, ThemePreference::FollowDesktop);
     }
 }

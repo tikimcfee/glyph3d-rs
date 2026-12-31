@@ -488,6 +488,11 @@ pub enum SurfaceAction {
     SetThemePreference {
         pref: ThemePreference,
     },
+    /// User toggled unfocused background-poller pause (e.g. in SettingsModal); host persists
+    /// per-app preference when not in fixture mode.
+    SetPauseWhenUnfocused {
+        pause: bool,
+    },
     /// Stage 4d opt-in WGSL fragment shader registration (only if `custom_shader.supported`).
     RegisterShader(CustomShaderDef),
     UnregisterShader {
