@@ -13,6 +13,12 @@ THIRD-PARTY NOTICES FOR `glyph-ui`
    `tape.blood`).
    SPDX-License-Identifier: MIT
 
+3. Retained SoA Layout Slab and `col_rev`/`row_rev` Subtree Memoization
+   (`src/slab/`: `mod.rs`, `storage.rs`, `layout.rs`, `memo.rs`)
+   Adapted from `anomalyco/blood` (`pkg/ui/slab/`: `slab.blood`,
+   `layout.blood`, `memo.blood`, `memo_layout.blood`).
+   SPDX-License-Identifier: MIT
+
 MIT License
 
 Copyright (c) 2026 Anomaly
