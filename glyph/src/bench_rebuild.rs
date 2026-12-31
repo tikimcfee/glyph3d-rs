@@ -7,7 +7,7 @@
 //! - `cold`: fresh target dir (`compiled_units >= 1`, captures baseline `.rmeta` SHA-256)
 //! - `noop`: repeated zero-edit builds (`compiled_units == 0`, SHA-256 == baseline)
 //! - `wt_cow`: copy-on-write worktree + target clone with `incremental/` stripped (`fresh_units > 0`
-//!   and external dependency hit ratio `>= 0.80`)
+//!   and overall fresh/total unit hit ratio `>= 0.80`)
 //! - `edit_leaf` / `revert_leaf`: unique non-inline probe appended to `crates/glyph-layout/src/lib.rs`
 //!   (`compiled_units >= 1`, SHA-256 changes on edit and matches baseline byte-for-byte on revert)
 //! - `edit_mid` / `revert_mid`: unique non-inline probe appended to `crates/glyph-text/src/lib.rs`
@@ -75,7 +75,7 @@ pub struct BenchRebuildArgs {
     pub max_regression_pct: f64,
     /// Minimum absolute median wall-time increase in ms required to flag a regression (finite,
     /// `>= 0.0`).
-    #[arg(long, default_value_t = 50.0, value_name = "MS")]
+    #[arg(long, default_value_t = 20.0, value_name = "MS")]
     pub noise_floor_ms: f64,
     /// Exit 1 on regression, missing scenario, or contract failure.
     #[arg(long)]
@@ -130,6 +130,8 @@ pub struct CompareReport {
     pub max_regression_pct: f64,
     pub noise_floor_ms: f64,
     pub passed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub failures: Vec<String>,
     pub rows: Vec<CompareRow>,
 }
@@ -375,6 +377,7 @@ pub fn compare_reports(
     noise_floor_ms: f64,
 ) -> CompareReport {
     let mut failures = Vec::new();
+    let mut warnings = Vec::new();
     if base.schema != BENCH_REBUILD_SCHEMA {
         failures.push(format!(
             "unsupported baseline schema {} (expected {BENCH_REBUILD_SCHEMA})",
@@ -385,6 +388,30 @@ pub fn compare_reports(
         failures.push(format!(
             "unsupported candidate schema {} (expected {BENCH_REBUILD_SCHEMA})",
             cand.schema
+        ));
+    }
+    if base.repo != cand.repo {
+        failures.push(format!(
+            "report repo mismatch: baseline `{}` vs candidate `{}`",
+            base.repo, cand.repo
+        ));
+    }
+    if base.slice != cand.slice {
+        failures.push(format!(
+            "report slice mismatch: baseline `{}` vs candidate `{}`",
+            base.slice, cand.slice
+        ));
+    }
+    if base.rustc_version != cand.rustc_version {
+        warnings.push(format!(
+            "rustc_version differs: baseline `{}` vs candidate `{}`",
+            base.rustc_version, cand.rustc_version
+        ));
+    }
+    if base.runs != cand.runs {
+        warnings.push(format!(
+            "measured runs differ: baseline {} vs candidate {}",
+            base.runs, cand.runs
         ));
     }
     if !base.all_ok {
@@ -431,6 +458,26 @@ pub fn compare_reports(
             });
             continue;
         };
+
+        if !base_row.median_wall_ms.is_finite()
+            || base_row.median_wall_ms < 0.0
+            || !cand_row.median_wall_ms.is_finite()
+            || cand_row.median_wall_ms < 0.0
+        {
+            failures.push(format!(
+                "invalid median_wall_ms in `{}`: base={}, cand={}",
+                base_row.scenario, base_row.median_wall_ms, cand_row.median_wall_ms
+            ));
+            rows.push(CompareRow {
+                scenario: base_row.scenario.clone(),
+                base_median_ms: base_row.median_wall_ms,
+                cand_median_ms: Some(cand_row.median_wall_ms),
+                delta_ms: None,
+                delta_pct: None,
+                status: "invalid".to_owned(),
+            });
+            continue;
+        }
 
         let delta_ms = round2(cand_row.median_wall_ms - base_row.median_wall_ms);
         let delta_pct = if base_row.median_wall_ms > 0.0 {
@@ -486,6 +533,7 @@ pub fn compare_reports(
         max_regression_pct,
         noise_floor_ms,
         passed: failures.is_empty(),
+        warnings,
         failures,
         rows,
     }
@@ -1067,6 +1115,12 @@ fn format_compare_table(cmp: &CompareReport) -> String {
             row.scenario, row.base_median_ms, cand, delta, pct, row.status
         ));
     }
+    if !cmp.warnings.is_empty() {
+        out.push_str("\nWarnings:\n");
+        for w in &cmp.warnings {
+            out.push_str(&format!("  - {w}\n"));
+        }
+    }
     if !cmp.failures.is_empty() {
         out.push_str("\nGate failures:\n");
         for f in &cmp.failures {
@@ -1234,11 +1288,13 @@ mod tests {
             "\n",
             r#"{"reason":"compiler-artifact","fresh":true,"target":{"name":"rayon","kind":["lib"]},"filenames":["/t/librayon.rlib"]}"#,
             "\n",
-            r#"{"reason":"compiler-artifact","fresh":false,"target":{"name":"glyph_text","kind":["lib"]},"filenames":["/t/libglyph_text.rlib","/t/libglyph_text.rmeta"]}"#,
+            // Missing `"fresh"` defaults to `false` (counts as compiled, not fresh).
+            r#"{"reason":"compiler-artifact","target":{"name":"glyph_text","kind":["lib"]},"filenames":["/t/libglyph_text.rlib","/t/libglyph_text.rmeta"]}"#,
             "\n",
             r#"{"reason":"compiler-artifact","fresh":false,"target":{"name":"glyph_layout","kind":["lib"]},"filenames":["/t/libglyph_layout.rlib","/t/libglyph_layout.rmeta"]}"#,
             "\n",
-            r#"{"reason":"compiler-artifact","fresh":false,"target":{"name":"glyph-layout","kind":["custom-build"]},"filenames":["/t/build-script-build"]}"#,
+            // `custom-build` carrying a `.rmeta` must be ignored by the target `kind` filter.
+            r#"{"reason":"compiler-artifact","fresh":false,"target":{"name":"glyph-layout","kind":["custom-build"]},"filenames":["/t/build-script-build","/t/build_script.rmeta"]}"#,
             "\n",
             r#"{"reason":"build-finished","success":true}"#,
             "\n",
@@ -1275,23 +1331,24 @@ mod tests {
 
         // Within both thresholds and noise floor: PASS.
         // - `cold`: +100ms is +10% (<= 15%) -> ok
-        // - `noop`: 40 -> 70ms is +75% (> 15%), but +30ms <= 50ms noise floor -> ok
+        // - `noop`: 40 -> 55ms is +37.5% (> 15%), but +15ms <= 20ms noise floor -> ok
         // - `edit_leaf`: 200 -> 120ms is -40% and -80ms -> improved
         let ok_cand = sample_report(
             vec![
                 sample_row("cold", 1100.0, true),
-                sample_row("noop", 70.0, true),
+                sample_row("noop", 55.0, true),
                 sample_row("edit_leaf", 120.0, true),
             ],
             true,
         );
-        let cmp = compare_reports(&base, &ok_cand, 15.0, 50.0);
+        let cmp = compare_reports(&base, &ok_cand, 15.0, 20.0);
         assert!(cmp.passed, "{cmp:?}");
+        assert!(cmp.warnings.is_empty());
         assert_eq!(cmp.rows[0].status, "ok");
         assert_eq!(cmp.rows[1].status, "ok");
         assert_eq!(cmp.rows[2].status, "improved");
 
-        // Exceeds BOTH percent (>15%) AND noise floor (>50ms): REGRESSED.
+        // Exceeds BOTH percent (>15%) AND noise floor (>20ms): REGRESSED.
         let reg_cand = sample_report(
             vec![
                 sample_row("cold", 1200.0, true), // +200ms (+20%) -> regressed
@@ -1300,7 +1357,7 @@ mod tests {
             ],
             true,
         );
-        let cmp = compare_reports(&base, &reg_cand, 15.0, 50.0);
+        let cmp = compare_reports(&base, &reg_cand, 15.0, 20.0);
         assert!(!cmp.passed);
         assert_eq!(cmp.rows[0].status, "regressed");
         assert!(cmp
@@ -1308,9 +1365,49 @@ mod tests {
             .iter()
             .any(|f| f.contains("regression in `cold`")));
 
+        // Zero baseline: 0 -> 0 passes with delta_pct=0.0; 0 -> 25ms (> 20ms floor) regresses.
+        let zero_base = sample_report(vec![sample_row("noop", 0.0, true)], true);
+        let zero_same = sample_report(vec![sample_row("noop", 0.0, true)], true);
+        let cmp = compare_reports(&zero_base, &zero_same, 15.0, 20.0);
+        assert!(cmp.passed, "{cmp:?}");
+        assert_eq!(cmp.rows[0].delta_pct, Some(0.0));
+        assert_eq!(cmp.rows[0].status, "ok");
+        let zero_slow = sample_report(vec![sample_row("noop", 25.0, true)], true);
+        let cmp = compare_reports(&zero_base, &zero_slow, 15.0, 20.0);
+        assert!(!cmp.passed);
+        assert_eq!(cmp.rows[0].delta_pct, None);
+        assert_eq!(cmp.rows[0].status, "regressed");
+
+        // Repo/slice mismatches and negative medians fail; rustc_version mismatch warns only.
+        let mut wrong_repo = ok_cand.clone();
+        wrong_repo.repo = "other-repo".to_owned();
+        assert!(!compare_reports(&base, &wrong_repo, 15.0, 20.0).passed);
+
+        let mut wrong_slice = ok_cand.clone();
+        wrong_slice.slice = "other-slice".to_owned();
+        assert!(!compare_reports(&base, &wrong_slice, 15.0, 20.0).passed);
+
+        let neg_cand = sample_report(
+            vec![
+                sample_row("cold", -5.0, true),
+                sample_row("noop", 40.0, true),
+                sample_row("edit_leaf", 200.0, true),
+            ],
+            true,
+        );
+        let cmp = compare_reports(&base, &neg_cand, 15.0, 20.0);
+        assert!(!cmp.passed);
+        assert_eq!(cmp.rows[0].status, "invalid");
+
+        let mut diff_rustc = ok_cand.clone();
+        diff_rustc.rustc_version = "rustc 1.103.0-nightly".to_owned();
+        let cmp = compare_reports(&base, &diff_rustc, 15.0, 20.0);
+        assert!(cmp.passed, "{cmp:?}");
+        assert!(cmp.warnings.iter().any(|w| w.contains("rustc_version")));
+
         // Missing scenario row fails gate.
         let missing_cand = sample_report(vec![sample_row("cold", 1000.0, true)], true);
-        let cmp = compare_reports(&base, &missing_cand, 15.0, 50.0);
+        let cmp = compare_reports(&base, &missing_cand, 15.0, 20.0);
         assert!(!cmp.passed);
         assert_eq!(cmp.rows[1].status, "missing");
         assert!(cmp
@@ -1327,7 +1424,7 @@ mod tests {
             ],
             false,
         );
-        let cmp = compare_reports(&base, &bad_contract, 15.0, 50.0);
+        let cmp = compare_reports(&base, &bad_contract, 15.0, 20.0);
         assert!(!cmp.passed);
         assert_eq!(cmp.rows[1].status, "contract_fail");
         assert!(cmp.failures.iter().any(|f| f.contains("all_ok=false")));
@@ -1380,7 +1477,7 @@ mod tests {
             compare: None,
             candidate: None,
             max_regression_pct: 15.0,
-            noise_floor_ms: 50.0,
+            noise_floor_ms: 20.0,
             fail_on_regression: false,
             skip_wt_cow: false,
             keep_work: false,
@@ -1403,7 +1500,7 @@ mod tests {
         assert!(validate_args(&args).is_err());
         args.noise_floor_ms = -1.0;
         assert!(validate_args(&args).is_err());
-        args.noise_floor_ms = 50.0;
+        args.noise_floor_ms = 20.0;
 
         args.candidate = Some(PathBuf::from("cand.json"));
         assert!(validate_args(&args).is_err());

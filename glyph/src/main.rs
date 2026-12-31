@@ -867,7 +867,11 @@ mod tests {
         assert!(parse(&["glyph", "dist", "--check"]).is_err());
         assert!(parse(&["glyph", "dist", "--bin", "stagectl", "--check", "a"]).is_err());
         assert!(parse(&["glyph", "dist", "--pgo", "--check", "a"]).is_err());
-        assert!(parse(&["glyph", "dist", "--portable", "--check", "a"]).is_err());
+        let Ok(Cmd::Dist(check_portable)) = parse(&["glyph", "dist", "--portable", "--check", "a"])
+        else {
+            panic!("`--portable` combines with `--check`");
+        };
+        assert!(check_portable.portable && check_portable.check == [PathBuf::from("a")]);
         assert!(parse(&["glyph", "install", "--pgo"]).is_ok());
         assert!(parse(&["glyph", "install", "--pgo", "--fast"]).is_err());
         assert!(parse(&["glyph", "install", "--pgo", "--no-build"]).is_err());

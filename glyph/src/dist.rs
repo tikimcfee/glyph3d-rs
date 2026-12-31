@@ -49,13 +49,14 @@ pub struct DistArgs {
     /// Binary to build; repeat for several (default: glyph3d-stage, stagectl, g3d-stage and g3d-desk).
     #[arg(long = "bin", value_name = "NAME", conflicts_with = "check")]
     pub bins: Vec<String>,
-    /// Build with 2-stage LLVM Profile-Guided Optimization (instrument -> headless CPU train ->
+    /// Build with 3-stage LLVM Profile-Guided Optimization (instrument -> headless CPU train ->
     /// llvm-profdata merge -> profile-use dist build).
     #[arg(long, conflicts_with = "check")]
     pub pgo: bool,
     /// Enforce portable Linux `x86_64` ISA (`<= x86-64-v2`): prefer `ld.lld` over host Wild/ld.bfd
     /// and verify no `x86-64-v3`/`x86-64-v4` `GNU_PROPERTY_X86_ISA_1_NEEDED` note is emitted.
-    #[arg(long, conflicts_with = "check")]
+    /// With `--check`, also runs the ISA guard on the given files.
+    #[arg(long)]
     pub portable: bool,
     /// Build nothing: read these files and exit 1 if one names this machine's home
     /// directory or this checkout.
@@ -120,14 +121,31 @@ fn pgo_rustflags(base: &[String], profile_flag: &str, path: &Path) -> Vec<String
     flags
 }
 
-/// Appends `-C link-arg=--ld-path=<ld.lld>` after `base` when `ld_lld` is `Some`, overriding
-/// a host `~/.cargo/config.toml` `Wild` linker while preserving `--jobs-frontend` and every
-/// `--remap-path-prefix` flag.
-pub fn portable_linux_x86_64_rustflags(base: &[String], ld_lld: Option<&Path>) -> Vec<String> {
+/// Appends portable `ld.lld` linker flags after `base` when `ld_lld` is `Some`.
+///
+/// Cargo joins a host's `target.<triple>.rustflags` BEFORE `target.'cfg(all())'.rustflags`:
+/// - When both `clang` and `ld_lld` are available, emitting `-C linker=<clang>` and
+///   `-C link-arg=--ld-path=<ld.lld>` ensures clang is the linker driver (even on gcc-default
+///   hosts) and takes our final `--ld-path=` over any host `Wild` `--ld-path=`, while preserving
+///   `--jobs-frontend` and every `--remap-path-prefix` flag.
+/// - When `clang` is absent and only `ld_lld` is available, emitting `-C link-arg=-fuse-ld=lld`
+///   selects LLD through the default gcc driver (`--ld-path=` is clang-only).
+pub fn portable_linux_x86_64_rustflags(
+    base: &[String],
+    clang: Option<&Path>,
+    ld_lld: Option<&Path>,
+) -> Vec<String> {
     let mut flags = base.to_vec();
-    if let Some(p) = ld_lld {
-        flags.push("-C".to_owned());
-        flags.push(format!("link-arg=--ld-path={}", p.display()));
+    if let Some(lld) = ld_lld {
+        if let Some(cc) = clang {
+            flags.push("-C".to_owned());
+            flags.push(format!("linker={}", cc.display()));
+            flags.push("-C".to_owned());
+            flags.push(format!("link-arg=--ld-path={}", lld.display()));
+        } else {
+            flags.push("-C".to_owned());
+            flags.push("link-arg=-fuse-ld=lld".to_owned());
+        }
     }
     flags
 }
@@ -203,32 +221,34 @@ fn scan_gnu_properties_forbidden_isa(desc: &[u8]) -> u32 {
     forbidden
 }
 
-fn scan_pt_note_forbidden_isa(seg: &[u8], align: usize) -> u32 {
+fn scan_pt_note_forbidden_isa(seg: &[u8], align: usize) -> Result<u32, String> {
     let mut forbidden = 0u32;
     let mut pos = 0usize;
     while pos.checked_add(12).is_some_and(|end| end <= seg.len()) {
-        let Some(namesz) = read_u32_le(seg, pos).and_then(|v| usize::try_from(v).ok()) else {
-            break;
-        };
-        let Some(descsz) = read_u32_le(seg, pos + 4).and_then(|v| usize::try_from(v).ok()) else {
-            break;
-        };
+        let namesz = read_u32_le(seg, pos)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| format!("malformed PT_NOTE header at offset {pos}"))?;
+        let descsz = read_u32_le(seg, pos + 4)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| format!("malformed PT_NOTE header at offset {pos}"))?;
         let ntype = read_u32_le(seg, pos + 8).unwrap_or(0);
-        let Some(name_start) = pos.checked_add(12) else {
-            break;
-        };
-        let Some(name_end) = name_start.checked_add(namesz) else {
-            break;
-        };
-        let Some(desc_start) = align_up(name_end, align) else {
-            break;
-        };
-        let Some(desc_end) = desc_start.checked_add(descsz) else {
-            break;
-        };
-        if desc_end > seg.len() {
+        if namesz == 0 && descsz == 0 && ntype == 0 {
             break;
         }
+        let name_start = pos
+            .checked_add(12)
+            .ok_or_else(|| format!("PT_NOTE offset overflow at {pos}"))?;
+        let name_end = name_start
+            .checked_add(namesz)
+            .filter(|&end| end <= seg.len())
+            .ok_or_else(|| format!("truncated PT_NOTE name at offset {pos}"))?;
+        let desc_start = align_up(name_end, align)
+            .filter(|&start| start <= seg.len())
+            .ok_or_else(|| format!("truncated PT_NOTE name padding at offset {pos}"))?;
+        let desc_end = desc_start
+            .checked_add(descsz)
+            .filter(|&end| end <= seg.len())
+            .ok_or_else(|| format!("truncated PT_NOTE descriptor at offset {pos}"))?;
         if ntype == NT_GNU_PROPERTY_TYPE_0 && &seg[name_start..name_end] == b"GNU\0" {
             forbidden |= scan_gnu_properties_forbidden_isa(&seg[desc_start..desc_end]);
         }
@@ -240,14 +260,15 @@ fn scan_pt_note_forbidden_isa(seg: &[u8], align: usize) -> u32 {
         }
         pos = next;
     }
-    forbidden
+    Ok(forbidden)
 }
 
 /// Pure-Rust, bounds-checked ELF64 `PT_NOTE` guard ensuring a Linux `x86_64` binary does not
 /// declare `x86-64-v3` or `x86-64-v4` in `GNU_PROPERTY_X86_ISA_1_NEEDED`.
 ///
 /// Non-ELF, non-ELF64, non-LSB, and non-`EM_X86_64` inputs (e.g. macOS Mach-O or `aarch64` ELFs)
-/// return `Ok(())` untouched; truncated or malformed headers never panic.
+/// return `Ok(())` untouched; truncated or malformed `EM_X86_64` program headers or `PT_NOTE`
+/// segments fail closed with `Err` and never panic.
 pub fn check_portable_x86_64_isa(bytes: &[u8]) -> Result<(), String> {
     if bytes.len() < 64 || bytes[0..4] != ELF_MAGIC {
         return Ok(());
@@ -258,46 +279,57 @@ pub fn check_portable_x86_64_isa(bytes: &[u8]) -> Result<(), String> {
     if read_u16_le(bytes, 18) != Some(EM_X86_64) {
         return Ok(());
     }
-    let Some(phoff) = read_u64_le(bytes, 32).and_then(|v| usize::try_from(v).ok()) else {
-        return Ok(());
-    };
+    let phoff_raw = read_u64_le(bytes, 32).unwrap_or(0);
     let phentsize = read_u16_le(bytes, 54).unwrap_or(0) as usize;
     let phnum = read_u16_le(bytes, 56).unwrap_or(0) as usize;
-    if phoff == 0 || phentsize < 56 || phnum == 0 {
+    if phoff_raw == 0 || phnum == 0 {
         return Ok(());
     }
+    if phentsize < 56 {
+        return Err(format!(
+            "malformed ELF64 x86_64 program header entry size ({phentsize} < 56)"
+        ));
+    }
+    let phoff = usize::try_from(phoff_raw)
+        .map_err(|_| format!("ELF64 x86_64 e_phoff ({phoff_raw}) overflows usize"))?;
+    let ph_table_end = phnum
+        .checked_mul(phentsize)
+        .and_then(|sz| phoff.checked_add(sz))
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(|| {
+            format!(
+                "truncated ELF64 x86_64 program header table (phoff={phoff}, phnum={phnum}, \
+                 phentsize={phentsize}, len={})",
+                bytes.len()
+            )
+        })?;
+    let _ = ph_table_end;
 
     let mut forbidden_mask = 0u32;
     for i in 0..phnum {
-        let Some(hdr_off) = i.checked_mul(phentsize).and_then(|d| phoff.checked_add(d)) else {
-            break;
-        };
-        let Some(hdr_end) = hdr_off.checked_add(56) else {
-            break;
-        };
-        if hdr_end > bytes.len() {
-            break;
-        }
+        let hdr_off = phoff + i * phentsize;
         if read_u32_le(bytes, hdr_off) != Some(PT_NOTE) {
             continue;
         }
-        let Some(seg_off) = read_u64_le(bytes, hdr_off + 8).and_then(|v| usize::try_from(v).ok())
-        else {
-            continue;
-        };
-        let Some(seg_sz) = read_u64_le(bytes, hdr_off + 32).and_then(|v| usize::try_from(v).ok())
-        else {
-            continue;
-        };
-        let p_align = read_u64_le(bytes, hdr_off + 48).unwrap_or(4);
-        let Some(seg_end) = seg_off
+        let seg_off_raw = read_u64_le(bytes, hdr_off + 8).unwrap_or(0);
+        let seg_sz_raw = read_u64_le(bytes, hdr_off + 32).unwrap_or(0);
+        let seg_off = usize::try_from(seg_off_raw)
+            .map_err(|_| format!("PT_NOTE[{i}] offset ({seg_off_raw}) overflows usize"))?;
+        let seg_sz = usize::try_from(seg_sz_raw)
+            .map_err(|_| format!("PT_NOTE[{i}] size ({seg_sz_raw}) overflows usize"))?;
+        let seg_end = seg_off
             .checked_add(seg_sz)
             .filter(|&end| end <= bytes.len())
-        else {
-            continue;
-        };
+            .ok_or_else(|| {
+                format!(
+                    "truncated ELF64 x86_64 PT_NOTE[{i}] segment (offset={seg_off}, \
+                     size={seg_sz}, len={})",
+                    bytes.len()
+                )
+            })?;
+        let p_align = read_u64_le(bytes, hdr_off + 48).unwrap_or(4);
         let align = if p_align == 8 { 8 } else { 4 };
-        forbidden_mask |= scan_pt_note_forbidden_isa(&bytes[seg_off..seg_end], align);
+        forbidden_mask |= scan_pt_note_forbidden_isa(&bytes[seg_off..seg_end], align)?;
     }
 
     if forbidden_mask != 0 {
@@ -310,8 +342,9 @@ pub fn check_portable_x86_64_isa(bytes: &[u8]) -> Result<(), String> {
         }
         return Err(format!(
             "requires non-portable GNU_PROPERTY_X86_ISA_1_NEEDED level(s): {} \
-             (mask 0x{forbidden_mask:x}); hint: link with ld.lld (e.g. `cargo glyph dist --portable`) \
-             because Wild/ld.bfd propagate host CRT ISA property notes",
+             (mask 0x{forbidden_mask:x}); hint: ensure `ld.lld` is on PATH or link with \
+             `-C linker=clang -C link-arg=--ld-path=/usr/bin/ld.lld` (or `rust-lld`) because \
+             Wild/ld.bfd propagate host CRT ISA property notes",
             levels.join(", ")
         ));
     }
@@ -684,8 +717,11 @@ pub fn build_opts(
     let enforce_portable_isa =
         portable_isa && cfg!(all(target_os = "linux", target_arch = "x86_64"));
     if enforce_portable_isa {
-        let ld_lld = find_executable_in_path("ld.lld", std::env::var_os("PATH").as_deref());
-        base_flags = portable_linux_x86_64_rustflags(&base_flags, ld_lld.as_deref());
+        let path_env = std::env::var_os("PATH");
+        let clang = find_executable_in_path("clang", path_env.as_deref());
+        let ld_lld = find_executable_in_path("ld.lld", path_env.as_deref());
+        base_flags =
+            portable_linux_x86_64_rustflags(&base_flags, clang.as_deref(), ld_lld.as_deref());
     }
 
     let built = if pgo {
@@ -847,7 +883,13 @@ pub fn run_dist(args: DistArgs) -> ExitCode {
             }
         })
     } else {
-        check_files(&args.check, &host_machine_paths(&repo))
+        check_files(&args.check, &host_machine_paths(&repo)).and_then(|()| {
+            if args.portable {
+                check_portable_x86_64_isa_files(&args.check)
+            } else {
+                Ok(())
+            }
+        })
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -1061,14 +1103,13 @@ mod tests {
         assert_eq!(dist_profile_label(&dir.0, "dist"), "dist");
     }
 
-    /// Synthesizes a minimal valid ELF64 LSB binary carrying one `PT_NOTE` segment with `p_align`
-    /// and the supplied raw note payload.
-    fn synthetic_elf64(e_machine: u16, p_align: u64, note_segment: &[u8]) -> Vec<u8> {
+    /// Synthesizes a minimal valid ELF64 LSB binary carrying the supplied `(p_type, p_align,
+    /// payload)` program segments.
+    fn synthetic_elf64_segments(e_machine: u16, segments: &[(u32, u64, &[u8])]) -> Vec<u8> {
         let phoff: u64 = 64;
         let phentsize: u16 = 56;
-        let phnum: u16 = 1;
-        let seg_off: u64 = phoff + u64::from(phentsize);
-        let mut buf = vec![0u8; seg_off as usize + note_segment.len()];
+        let phnum = u16::try_from(segments.len()).expect("phnum fits u16");
+        let mut buf = vec![0u8; phoff as usize + segments.len() * usize::from(phentsize)];
         buf[0..4].copy_from_slice(&ELF_MAGIC);
         buf[4] = ELFCLASS64;
         buf[5] = ELFDATA2LSB;
@@ -1078,15 +1119,24 @@ mod tests {
         buf[54..56].copy_from_slice(&phentsize.to_le_bytes());
         buf[56..58].copy_from_slice(&phnum.to_le_bytes());
 
-        let ph = phoff as usize;
-        buf[ph..ph + 4].copy_from_slice(&PT_NOTE.to_le_bytes());
-        buf[ph + 8..ph + 16].copy_from_slice(&seg_off.to_le_bytes());
-        let seg_len = note_segment.len() as u64;
-        buf[ph + 32..ph + 40].copy_from_slice(&seg_len.to_le_bytes());
-        buf[ph + 40..ph + 48].copy_from_slice(&seg_len.to_le_bytes());
-        buf[ph + 48..ph + 56].copy_from_slice(&p_align.to_le_bytes());
-        buf[seg_off as usize..].copy_from_slice(note_segment);
+        for (i, &(p_type, p_align, payload)) in segments.iter().enumerate() {
+            let seg_off = buf.len() as u64;
+            let seg_len = payload.len() as u64;
+            buf.extend_from_slice(payload);
+            let ph = phoff as usize + i * usize::from(phentsize);
+            buf[ph..ph + 4].copy_from_slice(&p_type.to_le_bytes());
+            buf[ph + 8..ph + 16].copy_from_slice(&seg_off.to_le_bytes());
+            buf[ph + 32..ph + 40].copy_from_slice(&seg_len.to_le_bytes());
+            buf[ph + 40..ph + 48].copy_from_slice(&seg_len.to_le_bytes());
+            buf[ph + 48..ph + 56].copy_from_slice(&p_align.to_le_bytes());
+        }
         buf
+    }
+
+    /// Synthesizes a minimal valid ELF64 LSB binary carrying one `PT_NOTE` segment with `p_align`
+    /// and the supplied raw note payload.
+    fn synthetic_elf64(e_machine: u16, p_align: u64, note_segment: &[u8]) -> Vec<u8> {
+        synthetic_elf64_segments(e_machine, &[(PT_NOTE, p_align, note_segment)])
     }
 
     /// Encodes one `NT_GNU_PROPERTY_TYPE_0` note with the given `(pr_type, data)` entries.
@@ -1165,13 +1215,15 @@ mod tests {
         assert_eq!(check_portable_x86_64_isa(b"\xcf\xfa\xed\xfehello"), Ok(()));
         assert_eq!(check_portable_x86_64_isa(b"#!/bin/sh\necho ok\n"), Ok(()));
 
-        // Truncated / malformed ELF64 headers and crafted huge offsets never panic.
+        // Truncated / malformed ELF64 headers and crafted huge offsets never panic and fail closed.
         let mut full = synthetic_elf64(EM_X86_64, 8, &v34_note);
         for cut in 0..full.len() {
             let _ = check_portable_x86_64_isa(&full[..cut]);
         }
+        // Truncating inside a PT_NOTE segment fails closed rather than silently passing.
+        assert!(check_portable_x86_64_isa(&full[..full.len() - 4]).is_err());
         full[32..40].copy_from_slice(&u64::MAX.to_le_bytes()); // overflowing e_phoff
-        assert_eq!(check_portable_x86_64_isa(&full), Ok(()));
+        assert!(check_portable_x86_64_isa(&full).is_err());
 
         // File-batch helper checks multiple files and reports offending paths.
         let dir = crate::payload::Scratch::new("dist-isa-files");
@@ -1189,19 +1241,105 @@ mod tests {
     }
 
     #[test]
-    fn portable_linux_x86_64_rustflags_appends_ld_lld_after_base_flags() {
+    fn portable_x86_64_isa_guard_handles_alignment_names_and_multi_phdr() {
+        let v4_note = gnu_property_note(&[(GNU_PROPERTY_X86_ISA_1_NEEDED, &0x8u32.to_le_bytes())]);
+
+        // Build-id note (descsz=20, 4-aligned but NOT 8-aligned) ahead of a v4 property note:
+        // distinguishes p_align=4 vs p_align=8 note stepping (kills hardcoded align=8 or align=4).
+        let build_id_raw = |pad_to_8: bool| {
+            let mut seg = Vec::new();
+            seg.extend_from_slice(&4u32.to_le_bytes()); // namesz ("GNU\0")
+            seg.extend_from_slice(&20u32.to_le_bytes()); // descsz (SHA-1 build-id = 20 bytes)
+            seg.extend_from_slice(&3u32.to_le_bytes()); // NT_GNU_BUILD_ID
+            seg.extend_from_slice(b"GNU\0");
+            seg.extend_from_slice(&[0xab; 20]);
+            if pad_to_8 {
+                seg.extend_from_slice(&[0u8; 4]); // 36 -> 40 for p_align=8
+            }
+            seg.extend_from_slice(&v4_note);
+            seg
+        };
+        let err4 = check_portable_x86_64_isa(&synthetic_elf64(EM_X86_64, 4, &build_id_raw(false)))
+            .unwrap_err();
+        assert!(err4.contains("x86-64-v4"), "{err4}");
+        let err8 = check_portable_x86_64_isa(&synthetic_elf64(EM_X86_64, 8, &build_id_raw(true)))
+            .unwrap_err();
+        assert!(err8.contains("x86-64-v4"), "{err8}");
+
+        // Property entries inside ELF64 NT_GNU_PROPERTY_TYPE_0 are 8-byte aligned: a 4-byte
+        // preceding property pads 12 -> 16 bytes before the v4 ISA property (kills 4-byte pad).
+        let two_props = gnu_property_note(&[
+            (0xc000_0002, &3u32.to_le_bytes()), // 8 hdr + 4 data = 12, padded to 16
+            (GNU_PROPERTY_X86_ISA_1_NEEDED, &0x8u32.to_le_bytes()),
+        ]);
+        let err_prop =
+            check_portable_x86_64_isa(&synthetic_elf64(EM_X86_64, 8, &two_props)).unwrap_err();
+        assert!(err_prop.contains("x86-64-v4"), "{err_prop}");
+
+        // Non-GNU note sharing ntype=5 (NT_GNU_PROPERTY_TYPE_0) must be ignored (kills dropping
+        // the `== b"GNU\0"` name check).
+        let mut foreign_note = v4_note.clone();
+        foreign_note[12..16].copy_from_slice(b"FOO\0");
+        assert_eq!(
+            check_portable_x86_64_isa(&synthetic_elf64(EM_X86_64, 8, &foreign_note)),
+            Ok(())
+        );
+
+        // Multi-segment ELF64 (PT_LOAD + ABI PT_NOTE + second PT_NOTE carrying v4, matching
+        // ld.bfd's layout; kills scanning only the first program header).
+        let mut abi_note = Vec::new();
+        abi_note.extend_from_slice(&4u32.to_le_bytes());
+        abi_note.extend_from_slice(&16u32.to_le_bytes());
+        abi_note.extend_from_slice(&1u32.to_le_bytes());
+        abi_note.extend_from_slice(b"GNU\0");
+        abi_note.extend_from_slice(&[0u8; 16]);
+        let multi = synthetic_elf64_segments(
+            EM_X86_64,
+            &[
+                (1 /* PT_LOAD */, 4096, &[0u8; 16]),
+                (PT_NOTE, 4, &abi_note),
+                (PT_NOTE, 8, &v4_note),
+            ],
+        );
+        let err_multi = check_portable_x86_64_isa(&multi).unwrap_err();
+        assert!(err_multi.contains("x86-64-v4"), "{err_multi}");
+    }
+
+    #[test]
+    fn portable_linux_x86_64_rustflags_handles_clang_gcc_and_missing_lld() {
         let base = dist_rustflags(
             Some(Path::new("/home/user")),
             None,
             None,
             Path::new("/home/user/src/glyph3d"),
         );
-        assert_eq!(portable_linux_x86_64_rustflags(&base, None), base);
-        let with_lld = portable_linux_x86_64_rustflags(&base, Some(Path::new("/usr/bin/ld.lld")));
-        assert_eq!(&with_lld[..base.len()], base.as_slice());
+        assert_eq!(portable_linux_x86_64_rustflags(&base, None, None), base);
         assert_eq!(
-            &with_lld[base.len()..],
-            ["-C", "link-arg=--ld-path=/usr/bin/ld.lld"]
+            portable_linux_x86_64_rustflags(&base, Some(Path::new("/usr/bin/clang")), None),
+            base
         );
+
+        // Both clang and ld.lld: explicit clang driver + --ld-path override.
+        let with_clang_lld = portable_linux_x86_64_rustflags(
+            &base,
+            Some(Path::new("/usr/bin/clang")),
+            Some(Path::new("/usr/bin/ld.lld")),
+        );
+        assert_eq!(&with_clang_lld[..base.len()], base.as_slice());
+        assert_eq!(
+            &with_clang_lld[base.len()..],
+            [
+                "-C",
+                "linker=/usr/bin/clang",
+                "-C",
+                "link-arg=--ld-path=/usr/bin/ld.lld",
+            ]
+        );
+
+        // GCC-only host (ld.lld without clang): uses gcc-compatible -fuse-ld=lld.
+        let gcc_lld =
+            portable_linux_x86_64_rustflags(&base, None, Some(Path::new("/usr/bin/ld.lld")));
+        assert_eq!(&gcc_lld[..base.len()], base.as_slice());
+        assert_eq!(&gcc_lld[base.len()..], ["-C", "link-arg=-fuse-ld=lld"]);
     }
 }
