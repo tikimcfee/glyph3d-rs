@@ -175,7 +175,8 @@
 # 2966 -> 2858 on purpose: Remove JIT live-guest stack while preserving 3 Stage shared-atlas GPU tests (-108)
 # 2907 -> 2908 set: t729: Cargo 1.100+ Build Dir Layout v2 dep-info unit test (glyph3d-rs-check job 3030: 2908 passed)
 # 2908 -> 2953 set: t733: Track C Blood Wave 3A (SoA UiSlab + 0-alloc HUD), 3B (0-alloc fzf Gotoh), 3D (.gitignore walker) (glyph3d-rs-check job 3038: 2953 passed)
-test_floor = 2953
+# 2953 -> 3011 set: PROTOCOL.md Stage 1+2 (glyph_ui::surface, glyph_ui::kit, crates/glyph-app, hello_app): +58 tests, 10/10 golden render byte-equal
+test_floor = 3011
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # golden render, and each kind = "cmd"
