@@ -424,25 +424,33 @@ impl Canvas<'_> {
         }
 
         let max_cols = t.cols_in(inner_w, self.small_px).max(1);
-        let chars: Vec<char> = value.chars().collect();
-        let caret = state.cursor_chars().min(chars.len());
-
-        let mut start = 0usize;
-        let mut prefix_cols: usize = chars[..caret]
-            .iter()
-            .map(|ch| {
-                let mut buf = [0u8; 4];
-                display_width(ch.encode_utf8(&mut buf))
-            })
-            .sum();
-        while prefix_cols + 1 > max_cols && start < caret {
+        let target_caret_chars = state.cursor_chars();
+        let mut caret_byte = value.len();
+        let mut prefix_cols = 0usize;
+        for (seen_chars, (byte_idx, ch)) in value.char_indices().enumerate() {
+            if seen_chars == target_caret_chars {
+                caret_byte = byte_idx;
+                break;
+            }
             let mut buf = [0u8; 4];
-            prefix_cols =
-                prefix_cols.saturating_sub(display_width(chars[start].encode_utf8(&mut buf)));
-            start += 1;
+            prefix_cols += display_width(ch.encode_utf8(&mut buf));
         }
-        let visible_slice: String = chars[start..].iter().collect();
-        let clipped = truncate_with_ellipsis(&visible_slice, max_cols);
+
+        let mut start_byte = 0usize;
+        if prefix_cols >= max_cols {
+            for (byte_idx, ch) in value[..caret_byte].char_indices() {
+                start_byte = byte_idx;
+                if prefix_cols < max_cols {
+                    break;
+                }
+                let mut buf = [0u8; 4];
+                prefix_cols = prefix_cols.saturating_sub(display_width(ch.encode_utf8(&mut buf)));
+                start_byte = byte_idx + ch.len_utf8();
+            }
+        }
+
+        let visible_slice = &value[start_byte..];
+        let clipped = truncate_with_ellipsis(visible_slice, max_cols);
 
         self.text(
             [tx, ty],
@@ -454,8 +462,8 @@ impl Canvas<'_> {
         );
 
         if focused {
-            let before_caret: String = chars[start..caret].iter().collect();
-            let caret_offset = t.text_width(&before_caret, self.small_px);
+            let before_caret = &value[start_byte..caret_byte];
+            let caret_offset = t.text_width(before_caret, self.small_px);
             let caret_x = (tx + caret_offset).min(r[0] + r[2] - pad_x - 1.5);
             let caret_h = (r[3] - 10.0).max(10.0).min(r[3] - 2.0);
             let caret_y = r[1] + (r[3] - caret_h) * 0.5;

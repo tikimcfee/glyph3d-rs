@@ -158,7 +158,6 @@ pub fn run_surface(mut surface: Box<dyn AppSurface>, cli: &HostCliArgs) -> Resul
         frame_seq: 0,
         configure_serial: 0,
         metrics_gen: 1,
-        wake_request: WakeRequest::Idle,
         timer_deadline: None,
         last_tick_at: None,
         last_anim_tick: None,
@@ -218,7 +217,6 @@ struct SurfaceRunner {
     frame_seq: u32,
     configure_serial: u64,
     metrics_gen: u32,
-    wake_request: WakeRequest,
     timer_deadline: Option<Instant>,
     last_tick_at: Option<Instant>,
     last_anim_tick: Option<Instant>,
@@ -257,13 +255,11 @@ impl SurfaceRunner {
 
     fn apply_wake_request(&mut self, event_loop: &ActiveEventLoop, wake: WakeRequest) {
         if !self.env.visible {
-            self.wake_request = WakeRequest::Idle;
             self.timer_deadline = None;
             self.last_anim_tick = None;
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
-        self.wake_request = wake;
         match wake {
             WakeRequest::Idle => {
                 self.timer_deadline = None;

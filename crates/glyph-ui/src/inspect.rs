@@ -432,6 +432,13 @@ impl<S: AppSurface> SurfaceTestHarness<S> {
         }
     }
 
+    fn hit_id_at(&self, x: f32, y: f32) -> Option<String> {
+        self.last_frame
+            .as_ref()
+            .and_then(|f| f.hit_test(x, y))
+            .map(str::to_owned)
+    }
+
     /// Translate and step a single [`UiEvent`] through the surface.
     pub fn step_ui_event(&mut self, event: &UiEvent) {
         match event {
@@ -445,11 +452,7 @@ impl<S: AppSurface> SurfaceTestHarness<S> {
             }
             UiEvent::PointerMove { x, y } => {
                 self.pointer = (*x, *y);
-                let hit_id = self
-                    .last_frame
-                    .as_ref()
-                    .and_then(|f| f.hit_test(*x, *y))
-                    .map(str::to_owned);
+                let hit_id = self.hit_id_at(*x, *y);
                 let _ = self.deliver(SurfaceEvent::PointerMove {
                     x: *x,
                     y: *y,
@@ -462,11 +465,7 @@ impl<S: AppSurface> SurfaceTestHarness<S> {
                 self.pointer = (*x, *y);
                 let btn = map_pointer_button(*button);
                 let click_count = self.next_click_count(btn, (*x, *y));
-                let hit_id = self
-                    .last_frame
-                    .as_ref()
-                    .and_then(|f| f.hit_test(*x, *y))
-                    .map(str::to_owned);
+                let hit_id = self.hit_id_at(*x, *y);
                 let _ = self.deliver(SurfaceEvent::PointerButton {
                     button: btn,
                     pressed: true,
@@ -481,11 +480,7 @@ impl<S: AppSurface> SurfaceTestHarness<S> {
             UiEvent::PointerUp { x, y, button } => {
                 self.pointer = (*x, *y);
                 let btn = map_pointer_button(*button);
-                let hit_id = self
-                    .last_frame
-                    .as_ref()
-                    .and_then(|f| f.hit_test(*x, *y))
-                    .map(str::to_owned);
+                let hit_id = self.hit_id_at(*x, *y);
                 let _ = self.deliver(SurfaceEvent::PointerButton {
                     button: btn,
                     pressed: false,
@@ -716,17 +711,11 @@ impl<S: AppSurface> SurfaceTestHarness<S> {
     }
 
     fn reaudit_latest(&mut self) {
-        if let (Some(frame), Some(report)) = (&self.last_frame, self.reports.last_mut()) {
-            let effective_clear = frame.clear_color.unwrap_or(self.env.theme.clear_color);
-            let cfg = self
-                .audit_config
-                .for_theme(&self.env.theme.tokens)
-                .with_canvas_bg(effective_clear);
-            report.main_warnings.clear();
-            audit_draw_list(&frame.main, &cfg, &mut report.main_warnings);
-            report.overlay_warnings.clear();
-            if let Some(ov) = &frame.overlay {
-                audit_draw_list(ov, &cfg, &mut report.overlay_warnings);
+        if let Some(frame) = self.last_frame.as_ref() {
+            let (main_warnings, overlay_warnings) = self.audit_frame(frame);
+            if let Some(report) = self.reports.last_mut() {
+                report.main_warnings = main_warnings;
+                report.overlay_warnings = overlay_warnings;
             }
         }
     }

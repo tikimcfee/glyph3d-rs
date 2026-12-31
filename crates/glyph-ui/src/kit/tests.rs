@@ -1953,3 +1953,81 @@ fn host_ctx_settings_actions_paste_quit_and_pointer_leave_during_drag() {
     assert!(h.last_actions.contains(&SurfaceAction::RequestClose));
     h.assert_clean();
 }
+
+#[test]
+fn text_input_multibyte_utf8_and_cjk_caret_scrolling_stays_in_bounds() {
+    let theme = ThemeTokens::dark();
+    let sample = "café·日本語テスト·🚀·omega";
+    let char_count = sample.chars().count();
+    let rect = [12.0, 12.0, 110.0, 30.0];
+    let audit_cfg = AuditConfig::strict()
+        .for_theme(&theme)
+        .with_canvas_bg(THEME_PRESETS[0].clear_color)
+        .with_contrast_audit();
+
+    let mut state = TextInputState::with_text(sample);
+    // Walk the caret across every char position (from end back to 0) to cover start, middle,
+    // CJK wide-char boundaries, emoji boundaries, and end scrolling.
+    for step in 0..=char_count {
+        let mut c = Canvas::new((240.0, 80.0), &theme);
+        let _ = c.flat(
+            [0.0, 0.0, 240.0, 80.0],
+            Color(THEME_PRESETS[0].clear_color),
+            0.0,
+            z::BG,
+        );
+        let drawn = c
+            .text_input(rect, "inp:utf8", &state, "placeholder", true)
+            .expect("text_input renders");
+        let dl = c.finish();
+
+        // Exactly one text run + caret bar inside the box.
+        assert_eq!(
+            dl.texts.len(),
+            1,
+            "step {step} should emit one visible text run"
+        );
+        let text_run = &dl.texts[0];
+        let caret_rect = dl
+            .rects
+            .iter()
+            .find(|r| (r.rect[2] - 1.5).abs() < 1e-3 && r.fill == theme.accent.0)
+            .expect("focused text_input must emit accent caret");
+        assert!(
+            caret_rect.rect[0] >= drawn[0] + 8.5
+                && caret_rect.rect[0] + caret_rect.rect[2] <= drawn[0] + drawn[2] - 8.5,
+            "step {step} caret x={} out of inner rect {:?}",
+            caret_rect.rect[0],
+            drawn
+        );
+        if step == 0 {
+            // Caret at end of long multi-byte string: view must have scrolled past the prefix.
+            assert!(
+                !text_run.text.starts_with("café"),
+                "scrolled end view should drop leading prefix, got {:?}",
+                text_run.text
+            );
+            assert!(
+                text_run.text.contains("omega"),
+                "scrolled end view should include trailing suffix, got {:?}",
+                text_run.text
+            );
+        } else if step == char_count {
+            // Caret back at 0: view starts at the beginning of the string.
+            assert!(
+                text_run.text.starts_with("café"),
+                "home view should start with prefix, got {:?}",
+                text_run.text
+            );
+        }
+
+        let mut warnings = Vec::new();
+        audit_draw_list(&dl, &audit_cfg, &mut warnings);
+        assert!(
+            warnings.is_empty(),
+            "step {step} audit warnings: {warnings:?}"
+        );
+
+        let _ = state.move_left();
+    }
+}

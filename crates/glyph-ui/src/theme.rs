@@ -1446,16 +1446,17 @@ impl ThemeState {
     }
 
     /// Advance to the next built-in preset in [`THEME_PRESETS`] as a pinned preset preference,
-    /// returning the newly active preset name.
+    /// preserving any active [`ThemePatch`] and returning the newly active preset name.
     pub fn cycle_preset(&mut self) -> &str {
         let cur_idx = THEME_PRESETS
             .iter()
             .position(|p| p.name.eq_ignore_ascii_case(&self.active.preset_name))
             .unwrap_or(0);
         let next = THEME_PRESETS[(cur_idx + 1) % THEME_PRESETS.len()].name;
+        let patch = self.pref.patch().cloned();
         self.set_preference(ThemePreference::Preset {
             name: next.to_owned(),
-            patch: None,
+            patch,
         });
         &self.active.preset_name
     }
@@ -1854,5 +1855,56 @@ mod tests {
         let after = st.cycle_preset().to_owned();
         assert_ne!(before, after);
         assert_eq!(st.tokens().char_aspect, 0.58);
+    }
+
+    #[test]
+    fn cycle_preset_preserves_active_theme_patch() {
+        let emerald = Color::rgb_hex(0x34d399, 1.0);
+        let patch = ThemePatch::accent(emerald);
+
+        // 1. Cycling from FollowWithPatch preserves the app's ThemePatch onto the next preset.
+        let mut st = ThemeState::from_desktop_and_pref(
+            DesktopThemeBase::builtin_dark(),
+            ThemePreference::FollowWithPatch {
+                patch: patch.clone(),
+            },
+        );
+        assert_eq!(st.active_theme_name(), "dark");
+        let next1 = st.cycle_preset().to_owned();
+        assert_eq!(next1, THEME_PRESETS[1].name);
+        assert_eq!(st.tokens().accent, emerald);
+        assert_eq!(
+            st.preference(),
+            &ThemePreference::Preset {
+                name: next1.clone(),
+                patch: Some(patch.clone()),
+            }
+        );
+
+        // 2. Cycling again from a patched Preset keeps preserving the ThemePatch.
+        let next2 = st.cycle_preset().to_owned();
+        assert_eq!(next2, THEME_PRESETS[2].name);
+        assert_eq!(st.tokens().accent, emerald);
+        assert_eq!(
+            st.preference(),
+            &ThemePreference::Preset {
+                name: next2,
+                patch: Some(patch),
+            }
+        );
+
+        // 3. Cycling from FollowDesktop (no patch) keeps patch: None.
+        let mut plain = ThemeState::from_desktop_and_pref(
+            DesktopThemeBase::builtin_dark(),
+            ThemePreference::FollowDesktop,
+        );
+        let plain_next = plain.cycle_preset().to_owned();
+        assert_eq!(
+            plain.preference(),
+            &ThemePreference::Preset {
+                name: plain_next,
+                patch: None,
+            }
+        );
     }
 }
