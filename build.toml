@@ -177,7 +177,8 @@
 # 2908 -> 2953 set: t733: Track C Blood Wave 3A (SoA UiSlab + 0-alloc HUD), 3B (0-alloc fzf Gotoh), 3D (.gitignore walker) (glyph3d-rs-check job 3038: 2953 passed)
 # 2953 -> 3011 set: PROTOCOL.md Stage 1+2 (glyph_ui::surface, glyph_ui::kit, crates/glyph-app, hello_app): +58 tests, 10/10 golden render byte-equal
 # 3011 -> 3014 set: t741: Track B crate diet (png_io, trimmed wgpu/winit, zero-wgpu foundation, codecs; 10/10 golden PNGs byte-equal, 3014 passed)
-test_floor = 3014
+# 3014 -> 3019 set: t743: opt-in 3-stage LLVM PGO (--pgo) for glyph dist/install/bundle + glyph-pgo-train (+5 tests, job 3069: 3019 passed)
+test_floor = 3019
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # golden render, and each kind = "cmd"
