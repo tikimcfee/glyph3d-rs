@@ -16,16 +16,6 @@ use super::controller::{CommandPalette, RenamePrompt};
 /// What the empty query row says: the prefixes it knows.
 pub const PALETTE_PLACEHOLDER: &str = "Search commands, @agents, #workspaces, /repos, > run";
 
-fn score_catalog_match(
-    query_lower: &str,
-    words: &[String],
-    label: &str,
-    category: PaletteCategory,
-    extra_blob: Option<&str>,
-) -> Option<i32> {
-    crate::fuzzy::score_catalog_entry(query_lower, words, label, category.label(), extra_blob)
-}
-
 #[derive(Clone, Debug)]
 pub(super) enum ResolvedAction {
     Execute {
@@ -122,14 +112,18 @@ impl CommandPalette {
         scope: PaletteScope,
         out: &mut Vec<ResolvedRow>,
     ) {
-        let q_lower = query_str.trim().to_lowercase();
-        let words: Vec<String> = q_lower.split_whitespace().map(str::to_owned).collect();
+        let mut scratch = crate::fuzzy::FuzzyScratch::new();
+        scratch.prepare_query(
+            query_str,
+            crate::fuzzy::QueryMode::Fuzzy,
+            crate::fuzzy::CaseMode::Insensitive,
+        );
         let mut scored: Vec<(i32, usize, ResolvedRow)> = Vec::new();
         for (ord, (c, cat, blob)) in self.catalog.all_items().into_iter().enumerate() {
             if !scope_admits(scope, cat, self.catalog.is_recent(&c.label)) {
                 continue;
             }
-            if let Some(score) = score_catalog_match(&q_lower, &words, &c.label, cat, blob) {
+            if let Some(score) = scratch.score_prepared_catalog(&c.label, cat.label(), blob) {
                 scored.push((score, ord, ResolvedRow::command(c, cat)));
             }
         }
