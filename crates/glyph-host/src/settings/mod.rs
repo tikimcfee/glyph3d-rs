@@ -5,6 +5,7 @@
 //! scrolling via [`ScrollState`], live keybinding recording via [`LiveKeyRecorder`], typed
 //! property editing, per-item/tab/global resets, and atomic Save via [`StageLiveConfig`].
 
+use std::cell::RefCell;
 use std::path::Path;
 
 use glam::Vec2;
@@ -214,6 +215,7 @@ pub struct SettingsWindow {
     status_text: String,
     status_tone: SettingsStatusTone,
     last_draw: Option<UiDrawList>,
+    fuzzy_scratch: RefCell<FuzzyScratch>,
 }
 
 impl Default for SettingsWindow {
@@ -245,6 +247,7 @@ impl SettingsWindow {
             status_text: String::new(),
             status_tone: SettingsStatusTone::Muted,
             last_draw: None,
+            fuzzy_scratch: RefCell::new(FuzzyScratch::new()),
         }
     }
 

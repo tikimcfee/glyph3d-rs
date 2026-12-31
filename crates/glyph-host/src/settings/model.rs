@@ -93,8 +93,8 @@ impl SettingsWindow {
 
     fn score_keybind_action(
         action: KeybindAction,
-        query: &str,
         keybinds: &KeybindRegistry,
+        scratch: &mut FuzzyScratch,
     ) -> Option<i32> {
         let display = keybinds.display_for(action);
         let canonical = keybinds
@@ -104,58 +104,71 @@ impl SettingsWindow {
             .primary_chord(action)
             .map_or_else(String::new, |c| c.format_display_for(true));
         let aliases = keybinds.alias_chords(action);
-        let alias_display = aliases
-            .iter()
-            .map(|c| c.format_display())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let alias_canonical = aliases
-            .iter()
-            .map(|c| c.format_canonical())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut fields = vec![
-            (action.label(), 600, MatchMode::Fuzzy),
-            (display.as_str(), 580, MatchMode::Fuzzy),
-            (canonical.as_str(), 540, MatchMode::Fuzzy),
-            (mac_display.as_str(), 520, MatchMode::Fuzzy),
-            (alias_display.as_str(), 440, MatchMode::Fuzzy),
-            (alias_canonical.as_str(), 420, MatchMode::Fuzzy),
-            (action.id(), 400, MatchMode::Fuzzy),
-            (action.group(), 260, MatchMode::Fuzzy),
-            (action.description(), 160, MatchMode::Substring),
-        ];
+        let alias_display = if aliases.is_empty() {
+            String::new()
+        } else {
+            aliases
+                .iter()
+                .map(|c| c.format_display())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let alias_canonical = if aliases.is_empty() {
+            String::new()
+        } else {
+            aliases
+                .iter()
+                .map(|c| c.format_canonical())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut fields = [("", 0, MatchMode::Fuzzy); 12];
+        fields[0] = (action.label(), 600, MatchMode::Fuzzy);
+        fields[1] = (display.as_str(), 580, MatchMode::Fuzzy);
+        fields[2] = (canonical.as_str(), 540, MatchMode::Fuzzy);
+        fields[3] = (mac_display.as_str(), 520, MatchMode::Fuzzy);
+        fields[4] = (alias_display.as_str(), 440, MatchMode::Fuzzy);
+        fields[5] = (alias_canonical.as_str(), 420, MatchMode::Fuzzy);
+        fields[6] = (action.id(), 400, MatchMode::Fuzzy);
+        fields[7] = (action.group(), 260, MatchMode::Fuzzy);
+        fields[8] = (action.description(), 160, MatchMode::Substring);
+        let mut len = 9;
         for &tag in SettingsTab::Keybindings.category_tags() {
-            fields.push((tag, 120, MatchMode::CategoryPrefix));
+            fields[len] = (tag, 120, MatchMode::CategoryPrefix);
+            len += 1;
         }
-        score_search_fields(query, &fields)
+        scratch.score_prepared_fields(&fields[..len])
     }
 
-    fn score_property(prop: &'static Setting, query: &str, view: &StageLiveConfig) -> Option<i32> {
+    fn score_property(
+        prop: &'static Setting,
+        view: &StageLiveConfig,
+        scratch: &mut FuzzyScratch,
+    ) -> Option<i32> {
         let value_text = prop.search_value_text(view);
-        let mut fields = vec![
-            (prop.label, 600, MatchMode::Fuzzy),
-            (prop.key, 540, MatchMode::Fuzzy),
-            (value_text.as_str(), 260, MatchMode::Fuzzy),
-            (prop.section, 200, MatchMode::Substring),
-            (prop.description, 160, MatchMode::Substring),
-        ];
+        let mut fields = [("", 0, MatchMode::Fuzzy); 8];
+        fields[0] = (prop.label, 600, MatchMode::Fuzzy);
+        fields[1] = (prop.key, 540, MatchMode::Fuzzy);
+        fields[2] = (value_text.as_str(), 260, MatchMode::Fuzzy);
+        fields[3] = (prop.section, 200, MatchMode::Substring);
+        fields[4] = (prop.description, 160, MatchMode::Substring);
+        let mut len = 5;
         for &tag in prop.tab.category_tags() {
-            fields.push((tag, 220, MatchMode::CategoryPrefix));
+            fields[len] = (tag, 220, MatchMode::CategoryPrefix);
+            len += 1;
         }
-        score_search_fields(query, &fields)
+        scratch.score_prepared_fields(&fields[..len])
     }
 
     fn matched_keybinds_ranked(
-        &self,
-        query: &str,
         keybinds: &KeybindRegistry,
+        scratch: &mut FuzzyScratch,
     ) -> Vec<(i32, usize, KeybindAction)> {
         let mut hits: Vec<(i32, usize, KeybindAction)> = KeybindAction::ALL
             .into_iter()
             .enumerate()
             .filter_map(|(idx, action)| {
-                Self::score_keybind_action(action, query, keybinds).map(|s| (s, idx, action))
+                Self::score_keybind_action(action, keybinds, scratch).map(|s| (s, idx, action))
             })
             .collect();
         hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -163,15 +176,14 @@ impl SettingsWindow {
     }
 
     fn matched_props_ranked(
-        &self,
         tab: SettingsTab,
-        query: &str,
         view: &StageLiveConfig,
+        scratch: &mut FuzzyScratch,
     ) -> Vec<(i32, usize, &'static Setting)> {
         let mut hits: Vec<(i32, usize, &'static Setting)> = Setting::for_tab(tab)
             .enumerate()
             .filter_map(|(idx, prop)| {
-                Self::score_property(prop, query, view).map(|s| (s, idx, prop))
+                Self::score_property(prop, view, scratch).map(|s| (s, idx, prop))
             })
             .collect();
         hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -214,11 +226,17 @@ impl SettingsWindow {
         let total_searchable = SettingsTab::total_searchable_count();
 
         let (tabs, pane, active_title, active_subtitle, match_count) = if searching {
-            let kb_hits = self.matched_keybinds_ranked(query, keybinds);
-            let color_hits = self.matched_props_ranked(SettingsTab::Colors, query, &view);
-            let font_hits = self.matched_props_ranked(SettingsTab::Fonts, query, &view);
-            let geom_hits = self.matched_props_ranked(SettingsTab::Geometry, query, &view);
-            let behav_hits = self.matched_props_ranked(SettingsTab::Behavior, query, &view);
+            let (kb_hits, color_hits, font_hits, geom_hits, behav_hits) = {
+                let mut scratch = self.fuzzy_scratch.borrow_mut();
+                scratch.prepare_query(query, QueryMode::Fuzzy, CaseMode::Insensitive);
+                (
+                    Self::matched_keybinds_ranked(keybinds, &mut scratch),
+                    Self::matched_props_ranked(SettingsTab::Colors, &view, &mut scratch),
+                    Self::matched_props_ranked(SettingsTab::Fonts, &view, &mut scratch),
+                    Self::matched_props_ranked(SettingsTab::Geometry, &view, &mut scratch),
+                    Self::matched_props_ranked(SettingsTab::Behavior, &view, &mut scratch),
+                )
+            };
 
             let tab_counts = [
                 (SettingsTab::Keybindings, kb_hits.len()),

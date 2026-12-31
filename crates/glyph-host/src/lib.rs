@@ -20,7 +20,8 @@ mod drag;
 mod examples_tests;
 mod fleet_bridge;
 mod fleet_spawn;
-mod fuzzy;
+#[doc(hidden)]
+pub mod fuzzy;
 mod guide;
 mod input;
 mod keybinds;
