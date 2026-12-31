@@ -351,6 +351,30 @@ fn warm_slab_full_and_memoized_dirty_leaf_solve_are_strictly_zero_alloc() {
 
     // Keep `left_id` exercised to verify untouched sibling still holds exact cached rect.
     assert!(slab.rect(left_id).is_some());
+
+    // 6. Warm `clear()` + re-populate stays strictly zero-alloc and invalidates recycled handles.
+    let mut clear_slab = UiSlab::with_capacity(8);
+    let a = clear_slab.spawn("node_a", Walk::fixed(40.0, 20.0));
+    assert!(clear_slab.remove(a));
+    let b = clear_slab.spawn("node_b", Walk::fixed(40.0, 20.0));
+    let d = clear_slab.spawn("node_d", Walk::fixed(60.0, 20.0));
+    assert!(clear_slab.add_child(b, d));
+    clear_slab.solve(b, (200.0, 100.0));
+
+    let (c, e) = assert_zero_allocs("UiSlab::clear+repopulate(warm)", || {
+        clear_slab.clear();
+        let c = clear_slab.spawn("node_c", Walk::fixed(40.0, 20.0));
+        let e = clear_slab.spawn("node_e", Walk::fixed(60.0, 20.0));
+        clear_slab.add_child(c, e);
+        black_box(clear_slab.solve(c, (200.0, 100.0)));
+        (c, e)
+    });
+    assert_ne!(b, c);
+    assert_ne!(d, e);
+    assert!(!clear_slab.is_alive(b));
+    assert_eq!(clear_slab.name(b), None);
+    assert_eq!(clear_slab.name(c), Some("node_c"));
+    assert_eq!(clear_slab.name(e), Some("node_e"));
 }
 
 #[test]
@@ -447,6 +471,90 @@ fn warm_reusable_draw_list_geometry_and_clips_are_strictly_zero_alloc() {
     assert!(dl.rects.capacity() >= rect_cap);
     assert!(dl.shadows.capacity() >= shadow_cap);
     assert_eq!(dl.size, (640.0, 480.0));
+}
+
+#[test]
+fn warm_reusable_draw_list_truncates_shrinking_clips_and_clipped_texts_zero_alloc() {
+    let mut dl = UiDrawList::new(640.0, 480.0);
+
+    // Frame 0 (cold warm-up): 3 clip regions, each with 2 clipped rects and 3 clipped texts.
+    {
+        let mut w = dl.reuse_writer(640.0, 480.0);
+        for clip_idx in 0..3usize {
+            let y0 = 16.0 + clip_idx as f32 * 140.0;
+            w.push_clip_with([16.0, y0, 608.0, 124.0], |cw| {
+                cw.reserve(2, 3);
+                for r in 0..2usize {
+                    cw.push_rect(UiRect {
+                        rect: [24.0, y0 + 8.0 + r as f32 * 40.0, 592.0, 32.0],
+                        fill: [0.14, 0.14, 0.2, 1.0],
+                        border: [0.0; 4],
+                        border_width: 0.0,
+                        radius: 4.0,
+                        corners: 0,
+                        z: 0.1,
+                    });
+                }
+                for row in 0..3usize {
+                    cw.push_text_fmt(
+                        [32.0, y0 + 12.0 + row as f32 * 24.0],
+                        [0.95, 0.95, 1.0, 1.0],
+                        12.0,
+                        Some(560.0),
+                        0.2,
+                        format_args!("Clip #{clip_idx} row #{row} (warm full frame)"),
+                    );
+                }
+            });
+        }
+        w.finish();
+    }
+    assert_eq!(dl.clips.len(), 3);
+    for clip in &dl.clips {
+        assert_eq!(clip.rects.len(), 2);
+        assert_eq!(clip.texts.len(), 3);
+    }
+
+    // Frame 1 (warm shrink): 1 clip region with 1 clipped rect and 1 clipped text -> 0 allocs.
+    // Verifies both `UiDrawListWriter` clip-tail truncation and `UiClipWriter` text-tail truncation.
+    assert_zero_allocs("UiDrawList::reuse_writer(shrink_3_clips_to_1)", || {
+        let mut w = dl.reuse_writer(640.0, 480.0);
+        w.push_clip_with([16.0, 16.0, 608.0, 80.0], |cw| {
+            cw.push_rect(UiRect {
+                rect: [24.0, 24.0, 592.0, 32.0],
+                fill: [0.2, 0.2, 0.28, 1.0],
+                border: [0.0; 4],
+                border_width: 0.0,
+                radius: 4.0,
+                corners: 0,
+                z: 0.1,
+            });
+            cw.push_text_fmt(
+                [32.0, 28.0],
+                [1.0; 4],
+                12.0,
+                Some(560.0),
+                0.2,
+                format_args!("Clip #0 row #0 (shrunk)"),
+            );
+        });
+        w.finish();
+    });
+    assert_eq!(dl.clips.len(), 1, "surplus clip regions must be truncated");
+    assert_eq!(dl.clips[0].rects.len(), 1);
+    assert_eq!(
+        dl.clips[0].texts.len(),
+        1,
+        "surplus clipped texts inside reused clip region must be truncated"
+    );
+    assert_eq!(dl.clips[0].texts[0].text, "Clip #0 row #0 (shrunk)");
+
+    // Frame 2 (warm shrink to 0 clips): 0 allocs and empty clip list.
+    assert_zero_allocs("UiDrawList::reuse_writer(shrink_1_clip_to_0)", || {
+        let w = dl.reuse_writer(640.0, 480.0);
+        w.finish();
+    });
+    assert!(dl.clips.is_empty(), "shrinking to 0 clips must clear clips");
 }
 
 #[test]

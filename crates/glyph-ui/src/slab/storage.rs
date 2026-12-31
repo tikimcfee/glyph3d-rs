@@ -187,11 +187,12 @@ pub(crate) fn walk_bits_eq(a: Walk, b: Walk) -> bool {
 #[derive(Clone, Debug)]
 pub struct UiSlab {
     // Identity & slot lifecycle
+    // `generation` keeps per-slot counters across `clear()` (length == high-water slot count) so
+    // recycled slots can never alias handles issued before a `clear()`.
     pub(crate) generation: Vec<u16>,
     pub(crate) flags: Vec<u8>,
     pub(crate) free_list: Vec<u32>,
     pub(crate) live_count: usize,
-    pub(crate) clear_epoch: u16,
 
     // Packed UTF-8 node names (Blood `Decl.bytes` + `text_at`/`text_len` pattern)
     pub(crate) name_bytes: Vec<u8>,
@@ -229,6 +230,10 @@ pub struct UiSlab {
     pub(crate) row_rev: Vec<u64>,
     pub(crate) solved_col_rev: Vec<u64>,
     pub(crate) solved_row_rev: Vec<u64>,
+    /// Caller-owned container revision stamped by `sync_col_rev` / `sync_row_rev` (kept separate
+    /// from internal structural `col_rev`/`row_rev` counters so internal mutators cannot alias
+    /// with a caller's next revision).
+    pub(crate) sync_rev: Vec<u64>,
     pub(crate) dirty: Vec<DirtyFlags>,
 
     // Reusable solver & removal scratch buffers (0-alloc on warm solves)
@@ -262,7 +267,6 @@ impl UiSlab {
             flags: Vec::with_capacity(nodes),
             free_list: Vec::new(),
             live_count: 0,
-            clear_epoch: 1,
             name_bytes: Vec::with_capacity(nodes.saturating_mul(12)),
             name_at: Vec::with_capacity(nodes),
             name_len: Vec::with_capacity(nodes),
@@ -290,6 +294,7 @@ impl UiSlab {
             row_rev: Vec::with_capacity(nodes),
             solved_col_rev: Vec::with_capacity(nodes),
             solved_row_rev: Vec::with_capacity(nodes),
+            sync_rev: Vec::with_capacity(nodes),
             dirty: Vec::with_capacity(nodes),
             scratch_fill_slots: Vec::with_capacity(scratch),
             scratch_fill_items: Vec::with_capacity(scratch),
@@ -302,11 +307,15 @@ impl UiSlab {
 
     /// Clear all live nodes while retaining every backing column and scratch capacity for reuse.
     ///
-    /// Previously issued [`NodeId`] handles are invalidated by advancing the slab's generation
-    /// epoch.
+    /// Previously issued [`NodeId`] handles are invalidated by advancing every live slot's
+    /// persistent generation counter (slots already on `free_list` had their generation bumped on
+    /// removal), ensuring no handle issued before `clear()` can alias a slot allocated afterwards.
     pub fn clear(&mut self) {
-        self.clear_epoch = next_generation(self.clear_epoch);
-        self.generation.clear();
+        for (slot, &flag) in self.flags.iter().enumerate() {
+            if (flag & FLAG_ALIVE) != 0 {
+                self.generation[slot] = next_generation(self.generation[slot]);
+            }
+        }
         self.flags.clear();
         self.free_list.clear();
         self.live_count = 0;
@@ -337,6 +346,7 @@ impl UiSlab {
         self.row_rev.clear();
         self.solved_col_rev.clear();
         self.solved_row_rev.clear();
+        self.sync_rev.clear();
         self.dirty.clear();
     }
 
@@ -358,14 +368,14 @@ impl UiSlab {
     #[inline]
     #[must_use]
     pub fn slot_count(&self) -> usize {
-        self.generation.len()
+        self.flags.len()
     }
 
     /// Resolve a generational [`NodeId`] to its dense slot index if it is currently live.
     #[inline]
     pub(crate) fn resolve(&self, id: NodeId) -> Option<usize> {
         let idx = id.index();
-        if idx < self.generation.len()
+        if idx < self.flags.len()
             && (self.flags[idx] & FLAG_ALIVE) != 0
             && self.generation[idx] == id.generation()
         {
@@ -461,18 +471,23 @@ impl UiSlab {
             self.row_rev[idx] = 0;
             self.solved_col_rev[idx] = 0;
             self.solved_row_rev[idx] = 0;
+            self.sync_rev[idx] = 0;
             self.dirty[idx] = init_dirty;
             self.live_count += 1;
             return self.handle_of(idx);
         }
 
-        let idx = self.generation.len();
+        let idx = self.flags.len();
         assert!(
             idx <= NodeId::INDEX_MASK as usize,
             "UiSlab node slot capacity (2^20 - 1) exceeded"
         );
-        let generation = self.clear_epoch;
-        self.generation.push(generation);
+        let generation = if idx < self.generation.len() {
+            self.generation[idx]
+        } else {
+            self.generation.push(1);
+            1
+        };
         self.flags.push(init_flags);
         self.name_at.push(name_at);
         self.name_len.push(name_len);
@@ -500,6 +515,7 @@ impl UiSlab {
         self.row_rev.push(0);
         self.solved_col_rev.push(0);
         self.solved_row_rev.push(0);
+        self.sync_rev.push(0);
         self.dirty.push(init_dirty);
         self.live_count += 1;
         NodeId::from_parts(idx as u32, generation)
@@ -557,6 +573,7 @@ impl UiSlab {
         self.prev_sibling[child_slot] = NONE_SLOT;
         self.next_sibling[child_slot] = NONE_SLOT;
         self.child_count[p_idx] = self.child_count[p_idx].saturating_sub(1);
+        self.flags[p_idx] &= !(FLAG_MEMO_COL_READY | FLAG_MEMO_ROW_READY);
         self.col_rev[p_idx] = self.col_rev[p_idx].wrapping_add(1);
         self.row_rev[p_idx] = self.row_rev[p_idx].wrapping_add(1);
         self.mark_dirty_upward(
@@ -607,6 +624,7 @@ impl UiSlab {
             self.last_child[p_idx] = c_u32;
         }
         self.child_count[p_idx] += 1;
+        self.flags[p_idx] &= !(FLAG_MEMO_COL_READY | FLAG_MEMO_ROW_READY);
         self.col_rev[p_idx] = self.col_rev[p_idx].wrapping_add(1);
         self.row_rev[p_idx] = self.row_rev[p_idx].wrapping_add(1);
         self.mark_dirty_upward(
@@ -677,6 +695,7 @@ impl UiSlab {
             self.free_subtree_slots(c as usize);
             c = next;
         }
+        self.flags[p_idx] &= !(FLAG_MEMO_COL_READY | FLAG_MEMO_ROW_READY);
         self.col_rev[p_idx] = self.col_rev[p_idx].wrapping_add(1);
         self.row_rev[p_idx] = self.row_rev[p_idx].wrapping_add(1);
         self.mark_dirty_upward(
@@ -1004,7 +1023,7 @@ impl UiSlab {
     #[must_use]
     pub fn find_by_name(&self, target: &str) -> Option<NodeId> {
         let want = target.as_bytes();
-        for slot in 0..self.generation.len() {
+        for slot in 0..self.flags.len() {
             if (self.flags[slot] & FLAG_ALIVE) == 0 {
                 continue;
             }

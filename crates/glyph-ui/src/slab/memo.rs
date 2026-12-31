@@ -116,7 +116,8 @@ impl UiSlab {
     /// layout caches remain untouched (returning `false` for a memo hit).
     ///
     /// Otherwise old children are recycled onto the free list, container properties are updated,
-    /// `build(self, container)` populates the new children, `col_rev` is stamped to `rev`, and
+    /// `build(self, container)` populates the new children, the container's dedicated `sync_rev`
+    /// is stamped to `rev` (separate from internal structural `col_rev`/`row_rev` counters), and
     /// dirty flags propagate to ancestors (returning `true` for a rebuild).
     #[expect(
         clippy::too_many_arguments,
@@ -207,11 +208,6 @@ impl UiSlab {
             return false;
         };
         let is_col = target_flow == Flow::Column;
-        let current_rev = if is_col {
-            self.col_rev[slot]
-        } else {
-            self.row_rev[slot]
-        };
         let ready = (self.flags[slot] & ready_flag) != 0;
         let props_match = self.flow[slot] == target_flow
             && self.align[slot] == align
@@ -219,7 +215,7 @@ impl UiSlab {
             && edges_bits_eq(self.padding[slot], padding)
             && self.gap[slot].to_bits() == gap.to_bits();
 
-        if ready && current_rev == rev && props_match {
+        if ready && self.sync_rev[slot] == rev && props_match {
             return false;
         }
 
@@ -232,14 +228,15 @@ impl UiSlab {
 
         build(self, container);
 
-        // Stamp the requested user revision AFTER `build` (which calls `add_child`) so the
-        // container's `col_rev`/`row_rev` equals `rev` exactly on the next memo check while still
-        // invalidating `solved_*_rev` when needed.
+        // Stamp the caller's `sync_rev` AFTER `build` (which calls `add_child`, clearing the memo
+        // ready bits and bumping internal structural `col_rev`/`row_rev`) so internal mutators
+        // can never alias with the caller's revision space.
+        self.sync_rev[slot] = rev;
         if is_col {
-            self.col_rev[slot] = rev;
+            self.col_rev[slot] = self.col_rev[slot].wrapping_add(1);
             self.flags[slot] = (self.flags[slot] & !FLAG_MEMO_ROW_READY) | FLAG_MEMO_COL_READY;
         } else {
-            self.row_rev[slot] = rev;
+            self.row_rev[slot] = self.row_rev[slot].wrapping_add(1);
             self.flags[slot] = (self.flags[slot] & !FLAG_MEMO_COL_READY) | FLAG_MEMO_ROW_READY;
         }
         self.set_layout_valid(slot, false);

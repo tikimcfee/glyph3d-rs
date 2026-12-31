@@ -112,7 +112,7 @@ impl CommandPalette {
         scope: PaletteScope,
         out: &mut Vec<ResolvedRow>,
     ) {
-        let mut scratch = crate::fuzzy::FuzzyScratch::new();
+        let mut scratch = self.fuzzy_scratch.borrow_mut();
         scratch.prepare_query(
             query_str,
             crate::fuzzy::QueryMode::Fuzzy,

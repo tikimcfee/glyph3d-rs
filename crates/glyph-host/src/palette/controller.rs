@@ -1,5 +1,6 @@
 //! Command palette lifecycle, layout/scroll state, move-only pointer hover, and row execution.
 
+use std::cell::RefCell;
 use std::time::Instant;
 
 use glam::Vec2;
@@ -10,6 +11,7 @@ use glyph_ui::{
 };
 use winit::window::CursorIcon;
 
+use crate::fuzzy::FuzzyScratch;
 use crate::input::HostKeyCommand;
 use crate::launcher::AppEntry;
 use crate::StageModKey;
@@ -129,6 +131,8 @@ pub struct CommandPalette {
     /// The scope chosen with a chip, `Tab` or `Alt+<n>`; a typed prefix overrides it while it
     /// is there ([`Self::effective_scope`]). `All` whenever the palette opens.
     pub(super) active_scope: PaletteScope,
+    /// Reusable Gotoh DP + parsed-query scratch workspace reused across keystrokes.
+    pub(super) fuzzy_scratch: RefCell<FuzzyScratch>,
 }
 
 impl CommandPalette {
@@ -156,6 +160,7 @@ impl CommandPalette {
             catalog: PaletteCatalog::new(commands),
             prompt: None,
             active_scope: PaletteScope::All,
+            fuzzy_scratch: RefCell::new(FuzzyScratch::new()),
         }
     }
 

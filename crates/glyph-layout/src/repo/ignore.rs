@@ -641,7 +641,9 @@ fn parse_rule(raw_line: &str) -> Option<CompiledRule> {
     }
 
     let pat = &raw_line[lo..end];
-    let has_mid_slash = pat_seg_end(pat.as_bytes(), 0) < pat.len();
+    // Match git (`parse_path_pattern`): any `/` anywhere in the pattern (including inside `[...]`
+    // character classes) anchors the rule relative to its directory.
+    let has_mid_slash = pat.as_bytes().contains(&b'/');
     let mut eff_anchored = lead || has_mid_slash;
     let mut eff_pat = pat;
 
@@ -933,7 +935,16 @@ fn split_parent_name(rel: &str) -> (&str, &str) {
 }
 
 fn read_file_bounded(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    // Stat before opening (follows symlinks without blocking) so FIFOs, sockets, devices, and
+    // directories can never hang or be opened as ignore/pointer files.
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut bytes = Vec::new();
     file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > max_bytes {
@@ -1023,16 +1034,40 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    fn make_temp_dir(label: &str) -> PathBuf {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "glyph_ignore_test_{label}_{}_{id}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp test dir");
-        dir
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "glyph_ignore_test_{label}_{}_{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+    }
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TempDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     fn scope_from(base: &str, text: &str, tier: IgnoreTier) -> Arc<IgnoreScope> {
@@ -1204,6 +1239,41 @@ mod tests {
     }
 
     #[test]
+    fn gitignore_slash_inside_character_class_anchors_rule_like_git() {
+        // `[a/[z]` contains `/` inside `[...]` -> git anchors it relative to rule directory.
+        let ig1 = scope_from("", "[a/[z]\n", IgnoreTier::Gitignore);
+        assert!(ig1.is_ignored("a", false));
+        assert!(ig1.is_ignored("z", false));
+        assert!(ig1.is_ignored("a/x.rs", false));
+        assert!(!ig1.is_ignored("b/a", false));
+        assert!(!ig1.is_ignored("b/z", false));
+        assert!(!ig1.is_ignored("b/a/x.rs", false));
+
+        // `[]/[a-b]*` has literal leading `]` followed by `/` inside `[...]` -> root-anchored.
+        let ig2 = scope_from("", "[]/[a-b]*\n", IgnoreTier::Gitignore);
+        assert!(ig2.is_ignored("a.rs", false));
+        assert!(ig2.is_ignored("b.rs", false));
+        assert!(ig2.is_ignored("].rs", false));
+        assert!(ig2.is_ignored("[.rs", false));
+        assert!(!ig2.is_ignored("c/a.rs", false));
+        assert!(!ig2.is_ignored("c/b.rs", false));
+        assert!(!ig2.is_ignored("c/].rs", false));
+        assert!(!ig2.is_ignored("c/[/a.rs", false));
+
+        // `[a/b]` and `[a\/b]` are also anchored; `**/[a/[z]` strips leading `**/` and matches at any depth.
+        let ig3 = scope_from("", "[a/b]\n", IgnoreTier::Gitignore);
+        assert!(ig3.is_ignored("a", false));
+        assert!(ig3.is_ignored("b", false));
+        assert!(!ig3.is_ignored("sub/a", false));
+        assert!(!ig3.is_ignored("sub/b", false));
+
+        let ig4 = scope_from("", "**/[a/[z]\n", IgnoreTier::Gitignore);
+        assert!(ig4.is_ignored("a", false));
+        assert!(ig4.is_ignored("b/a", false));
+        assert!(ig4.is_ignored("b/z", false));
+    }
+
+    #[test]
     fn ignored_parent_dir_cannot_be_negated_back_but_wildcard_inside_can() {
         // Ignoring the directory itself prunes all descendants even if a child has `!`.
         let pruned = scope_from("", "gen/\n!gen/keep.rs\n", IgnoreTier::Gitignore);
@@ -1272,7 +1342,7 @@ mod tests {
 
     #[test]
     fn resolve_git_exclude_handles_dir_worktree_submodule_and_malformed_file() {
-        let root = make_temp_dir("git_exclude");
+        let root = TempDir::new("git_exclude");
 
         // 1. Standard `.git` directory
         let std_repo = root.join("std_repo");
@@ -1326,7 +1396,5 @@ mod tests {
         let no_git = root.join("no_git");
         std::fs::create_dir_all(&no_git).unwrap();
         assert_eq!(resolve_git_exclude_path(&no_git), None);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

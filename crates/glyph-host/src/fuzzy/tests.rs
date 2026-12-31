@@ -396,6 +396,73 @@ fn palette_catalog_scorer_supports_extended_fzf_queries_and_preserves_plain_rank
 }
 
 #[test]
+fn palette_fuzzy_tier_ranks_contiguous_word_hits_above_scattered_and_avoids_4_word_saturation() {
+    let mut scratch = FuzzyScratch::new();
+
+    // Regression probe: literal contiguous `"open"` + fuzzy `"stg"` must strictly outrank
+    // scattered `"open"` + fuzzy `"stg"`.
+    let open_settings = scratch
+        .score_catalog_entry("open stg", "Open Settings", "Apps & Stage", None)
+        .expect("Open Settings must match");
+    let ops_storage = scratch
+        .score_catalog_entry(
+            "open stg",
+            "Operations Pending Storage",
+            "Apps & Stage",
+            None,
+        )
+        .expect("Operations Pending Storage must match");
+    assert!(
+        open_settings > ops_storage,
+        "expected 'Open Settings' ({open_settings}) > 'Operations Pending Storage' ({ops_storage})"
+    );
+
+    // Even a very long scattered fuzzy word cannot outrank a contiguous substring word hit (`120`).
+    let long_contig = scratch
+        .score_catalog_entry(
+            "abcdefghijklmnop xy",
+            "abcdefghijklmnop x_z_y",
+            "Apps & Stage",
+            None,
+        )
+        .unwrap();
+    let long_scattered = scratch
+        .score_catalog_entry(
+            "abcdefghijklmnop xy",
+            "abcdefghijklm_nop x_z_y",
+            "Apps & Stage",
+            None,
+        )
+        .unwrap();
+    assert!(
+        long_contig > long_scattered,
+        "contiguous long word ({long_contig}) must beat scattered ({long_scattered})"
+    );
+
+    // 4-word query (3 substring hits + 1 fuzzy hit) must NOT saturate into a tie.
+    let four_word_tight = scratch
+        .score_catalog_entry(
+            "alpha beta gamma stg",
+            "Alpha Beta Gamma Settings",
+            "Apps & Stage",
+            None,
+        )
+        .unwrap();
+    let four_word_wide = scratch
+        .score_catalog_entry(
+            "alpha beta gamma stg",
+            "Alpha Beta Gamma Some Terrible Long Gap",
+            "Apps & Stage",
+            None,
+        )
+        .unwrap();
+    assert!(
+        four_word_tight > four_word_wide,
+        "4-word fuzzy query must not saturate: tight={four_word_tight} wide={four_word_wide}"
+    );
+}
+
+#[test]
 fn greedy_fallback_handles_long_needles_and_wide_haystacks_cleanly() {
     let mut scratch = FuzzyScratch::new();
     // Window wider than MAX_DP_HAYSTACK (4096).

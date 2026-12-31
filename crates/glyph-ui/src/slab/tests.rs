@@ -191,15 +191,171 @@ fn generational_handles_prevent_stale_access_and_recycle_slots() {
     assert!(slab.is_alive(c));
     assert!(!slab.is_alive(a));
 
-    // Clearing invalidates all handles by advancing clear_epoch.
+    // Clearing invalidates all handles by advancing every live slot's persistent generation.
     slab.clear();
     assert!(slab.is_empty());
+    assert_eq!(slab.slot_count(), 0);
     assert!(!slab.is_alive(root));
     assert!(!slab.is_alive(b));
     assert!(!slab.is_alive(c));
     let fresh = slab.spawn("fresh", Walk::fixed(10.0, 10.0));
     assert_eq!(fresh.index(), root.index());
     assert_ne!(fresh.generation(), root.generation());
+}
+
+#[test]
+fn clear_invalidates_recycled_slot_handles_without_aliasing() {
+    let mut slab = UiSlab::with_capacity(8);
+
+    // Exact regression probe: recycle slot 0 before `clear()`, then re-spawn at slot 0.
+    let a = slab.spawn("a", Walk::fixed(10.0, 10.0));
+    assert!(slab.remove(a));
+    let b = slab.spawn("b", Walk::fixed(20.0, 20.0));
+    assert_eq!(b.index(), a.index());
+    assert_ne!(b, a);
+
+    slab.clear();
+    assert!(!slab.is_alive(a));
+    assert!(!slab.is_alive(b));
+    assert_eq!(slab.name(b), None);
+
+    let c = slab.spawn("c", Walk::fixed(30.0, 30.0));
+    assert_eq!(c.index(), b.index());
+    assert_ne!(b, c);
+    assert!(!slab.is_alive(a));
+    assert!(!slab.is_alive(b));
+    assert_eq!(slab.name(b), None);
+    assert_eq!(slab.name(c), Some("c"));
+
+    // Multiple recycles + repeated clears + partial re-population must never alias prior handles.
+    let mut seen = vec![a, b, c];
+    for i in 0..8 {
+        let x = slab.spawn("x", Walk::fixed(10.0, 10.0));
+        assert!(!seen.contains(&x), "iteration {i}: stale handle aliased");
+        seen.push(x);
+        assert!(slab.remove(x));
+    }
+    let survivor = slab.spawn("survivor", Walk::fixed(12.0, 12.0));
+    assert!(!seen.contains(&survivor));
+    seen.push(survivor);
+
+    slab.clear();
+    slab.clear(); // idempotent double-clear must keep generations non-zero and valid
+    let post = slab.spawn("post", Walk::fixed(14.0, 14.0));
+    let post2 = slab.spawn("post2", Walk::fixed(16.0, 16.0));
+    assert!(!seen.contains(&post));
+    assert!(!seen.contains(&post2));
+    for old in &seen {
+        assert!(!slab.is_alive(*old));
+        assert_eq!(slab.name(*old), None);
+    }
+    assert_eq!(slab.name(post), Some("post"));
+    assert_eq!(slab.name(post2), Some("post2"));
+}
+
+#[test]
+fn sync_rev_does_not_alias_with_internal_structural_rev_bumps() {
+    let mut slab = UiSlab::with_capacity(16);
+    let root = slab.spawn_node(
+        "root",
+        Walk::fixed(400.0, 200.0),
+        Flow::Row,
+        Align::Stretch,
+        Edges::all(4.0),
+        4.0,
+        (0.0, 0.0),
+    );
+    let col = slab.spawn("col", Walk::fixed(180.0, 192.0));
+    let row = slab.spawn("row", Walk::fill());
+    slab.add_child(root, col);
+    slab.add_child(root, row);
+
+    let mut col_builds = 0usize;
+    assert!(slab.sync_col_rev(
+        col,
+        5,
+        Walk::fixed(180.0, 192.0),
+        Align::Start,
+        Edges::default(),
+        4.0,
+        |s, p| {
+            col_builds += 1;
+            let c = s.spawn("v5", Walk::fixed(80.0, 20.0));
+            s.add_child(p, c);
+        },
+    ));
+    assert_eq!(col_builds, 1);
+
+    // Internal mutator bumps `col_rev` from 5 -> 6, which must NEVER alias caller's next `rev = 6`.
+    assert!(slab.set_intrinsic(col, 0.0, 9.0));
+    assert!(slab.sync_col_rev(
+        col,
+        6,
+        Walk::fixed(180.0, 192.0),
+        Align::Start,
+        Edges::default(),
+        4.0,
+        |s, p| {
+            col_builds += 1;
+            let c = s.spawn("v6", Walk::fixed(80.0, 24.0));
+            s.add_child(p, c);
+        },
+    ));
+    assert_eq!(col_builds, 2);
+    assert!(slab.find_by_name("v6").is_some());
+    assert!(slab.find_by_name("v5").is_none());
+
+    // Same probe on `sync_row_rev` with horizontal `set_intrinsic` bump.
+    let mut row_builds = 0usize;
+    assert!(slab.sync_row_rev(
+        row,
+        5,
+        Walk::fill(),
+        Align::Center,
+        Edges::default(),
+        4.0,
+        |s, p| {
+            row_builds += 1;
+            let c = s.spawn("r5", Walk::fixed(40.0, 20.0));
+            s.add_child(p, c);
+        },
+    ));
+    assert!(slab.set_intrinsic(row, 9.0, 0.0));
+    assert!(slab.sync_row_rev(
+        row,
+        6,
+        Walk::fill(),
+        Align::Center,
+        Edges::default(),
+        4.0,
+        |s, p| {
+            row_builds += 1;
+            let c = s.spawn("r6", Walk::fixed(50.0, 20.0));
+            s.add_child(p, c);
+        },
+    ));
+    assert_eq!(row_builds, 2);
+    assert!(slab.find_by_name("r6").is_some());
+
+    // External child-list mutation also invalidates a subsequent same-rev sync cleanly.
+    let rogue = slab.spawn("rogue", Walk::fixed(10.0, 10.0));
+    assert!(slab.add_child(col, rogue));
+    assert!(slab.sync_col_rev(
+        col,
+        6,
+        Walk::fixed(180.0, 192.0),
+        Align::Start,
+        Edges::default(),
+        4.0,
+        |s, p| {
+            col_builds += 1;
+            let c = s.spawn("v6_rebuilt", Walk::fixed(80.0, 24.0));
+            s.add_child(p, c);
+        },
+    ));
+    assert_eq!(col_builds, 3);
+    assert!(slab.find_by_name("rogue").is_none());
+    assert!(slab.find_by_name("v6_rebuilt").is_some());
 }
 
 #[test]

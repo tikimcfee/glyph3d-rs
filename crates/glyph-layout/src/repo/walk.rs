@@ -245,15 +245,27 @@ fn walk_dir_task<'scope>(
             if ctx.respect_gitignore {
                 match name {
                     ".git" => {
-                        has_git = true;
+                        if let Ok(ft) = entry.file_type() {
+                            if ft.is_dir() || ft.is_file() || ft.is_symlink() {
+                                has_git = true;
+                            }
+                        }
                         continue;
                     }
                     ".gitignore" => {
-                        has_gitignore = true;
+                        if let Ok(ft) = entry.file_type() {
+                            if ft.is_file() || ft.is_symlink() {
+                                has_gitignore = true;
+                            }
+                        }
                         continue;
                     }
                     ".ignore" => {
-                        has_ignore = true;
+                        if let Ok(ft) = entry.file_type() {
+                            if ft.is_file() || ft.is_symlink() {
+                                has_ignore = true;
+                            }
+                        }
                         continue;
                     }
                     _ => {}
@@ -672,16 +684,40 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    fn make_temp_dir(label: &str) -> PathBuf {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "glyph_walk_test_{label}_{}_{id}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp test dir");
-        dir
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "glyph_walk_test_{label}_{}_{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+    }
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TempDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
@@ -714,7 +750,7 @@ mod tests {
 
     #[test]
     fn walk_repo_with_limits_enforces_dir_file_byte_and_not_dir_bounds() {
-        let root = make_temp_dir("bounds");
+        let root = TempDir::new("bounds");
         std::fs::create_dir_all(root.join("a/b")).unwrap();
         std::fs::create_dir_all(root.join("target")).unwrap(); // skipped by SKIP_DIRS
         std::fs::write(root.join("target/ignored.rs"), "fn ignored() {}\n").unwrap();
@@ -801,8 +837,6 @@ mod tests {
         assert_eq!(ok.dirs_visited, 3);
         assert_eq!(ok.files.len(), 3);
         assert_eq!(ok.skipped_non_utf8, 1);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -827,7 +861,7 @@ mod tests {
 
     #[test]
     fn parallel_walk_is_deterministic_across_branching_dirs_and_mixed_case_exts() {
-        let root = make_temp_dir("parallel_det");
+        let root = TempDir::new("parallel_det");
         for d in [
             "alpha/sub1",
             "alpha/sub2",
@@ -872,13 +906,11 @@ mod tests {
             assert_eq!(b_paths, expected);
             assert_eq!(b.dirs_visited, w.dirs_visited);
         }
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn walk_repo_respects_gitignore_nested_dot_ignore_and_git_exclude() {
-        let root = make_temp_dir("gitignore_full");
+        let root = TempDir::new("gitignore_full");
         for d in [
             ".git/info",
             "excluded_dir/deep",
@@ -1025,13 +1057,11 @@ mod tests {
         .expect("unfiltered walk succeeds");
         assert_eq!(unfiltered.files.len(), files.len());
         assert_eq!(unfiltered.dirs_visited, 17);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn walk_repo_prunes_ignored_dir_and_descends_negated_dir_before_limits() {
-        let root = make_temp_dir("dir_pruning");
+        let root = TempDir::new("dir_pruning");
         std::fs::create_dir_all(root.join("pruned_gen/sub1/sub2")).unwrap();
         std::fs::create_dir_all(root.join("reopened_gen")).unwrap();
         std::fs::write(root.join("root.rs"), "fn root() {}\n").unwrap();
@@ -1069,13 +1099,11 @@ mod tests {
         let paths: Vec<&str> = walked.files.iter().map(|f| f.rel_path.as_str()).collect();
         assert_eq!(paths, vec!["reopened_gen/keep.rs", "root.rs"]);
         assert_eq!(walked.dirs_visited, 2);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn walk_repo_handles_worktree_git_file_non_git_dir_and_symlinks() {
-        let root = make_temp_dir("worktree_and_symlinks");
+        let root = TempDir::new("worktree_and_symlinks");
 
         // Linked worktree layout: common .git dir + worktree .git pointer file.
         let common_git = root.join("main/.git");
@@ -1115,8 +1143,6 @@ mod tests {
         let w2 = walk_repo(&non_git);
         let paths2: Vec<&str> = w2.files.iter().map(|f| f.rel_path.as_str()).collect();
         assert_eq!(paths2, vec!["kept.rs"]);
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1157,7 +1183,7 @@ mod tests {
 
     #[test]
     fn parallel_walk_determinism_with_nested_gitignores() {
-        let root = make_temp_dir("parallel_nested_ig");
+        let root = TempDir::new("parallel_nested_ig");
         std::fs::write(root.join(".gitignore"), "*.tmp\n*.txt\n").unwrap();
         for branch in 0..8 {
             let bdir = root.join(format!("branch_{branch}"));
@@ -1187,31 +1213,183 @@ mod tests {
             assert_eq!(paths, baseline_paths);
             assert_eq!(run.dirs_visited, baseline.dirs_visited);
         }
+    }
 
-        let _ = std::fs::remove_dir_all(&root);
+    #[cfg(unix)]
+    #[test]
+    fn walk_repo_skips_fifo_ignore_and_git_pointer_files_without_blocking() {
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = TempDir::new("fifo_no_hang");
+        let fifo_gitignore = root.join(".gitignore");
+        let status = match Command::new("mkfifo").arg(&fifo_gitignore).status() {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => panic!("failed to invoke mkfifo: {e}"),
+        };
+        assert!(status.success(), "mkfifo .gitignore failed");
+
+        // Also cover symlinked `.ignore` -> FIFO and a `.git` worktree pointer whose `commondir`
+        // and `info/exclude` are FIFOs, plus a directory named `.gitignore` in a subdir.
+        let hidden_fifo = root.join("pipe_target");
+        assert!(Command::new("mkfifo")
+            .arg(&hidden_fifo)
+            .status()
+            .unwrap()
+            .success());
+        symlink(&hidden_fifo, root.join(".ignore")).unwrap();
+
+        let fake_gitdir = root.join("wt_gitdir");
+        std::fs::create_dir_all(fake_gitdir.join("info")).unwrap();
+        assert!(Command::new("mkfifo")
+            .arg(fake_gitdir.join("commondir"))
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("mkfifo")
+            .arg(fake_gitdir.join("info/exclude"))
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(
+            root.join(".git"),
+            format!("gitdir: {}\n", fake_gitdir.display()),
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(root.join("sub/.gitignore")).unwrap();
+        std::fs::write(root.join("keep.rs"), "fn keep() {}\n").unwrap();
+        std::fs::write(root.join("sub/also.rs"), "fn also() {}\n").unwrap();
+
+        let walk_path = root.to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = walk_repo(&walk_path);
+            let _ = tx.send(res);
+        });
+
+        let walked = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("walk_repo hung on FIFO .gitignore/.ignore/commondir/info/exclude");
+        handle.join().expect("walk worker panicked");
+
+        let paths: Vec<&str> = walked.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(paths, vec!["keep.rs", "sub/also.rs"]);
+    }
+
+    #[test]
+    fn walk_repo_anchors_slash_inside_character_classes_like_git() {
+        let root = TempDir::new("bracket_slash_anchor");
+
+        // 1. `[a/[z]` contains `/` inside `[...]` -> root-anchored: prunes `a/`, keeps `b/a/x.rs`.
+        let r1 = root.join("case1");
+        for d in ["a", "b/a"] {
+            std::fs::create_dir_all(r1.join(d)).unwrap();
+        }
+        std::fs::write(r1.join(".gitignore"), "[a/[z]\n").unwrap();
+        for rel in ["a/x.rs", "b/a/x.rs", "keep.rs"] {
+            std::fs::write(r1.join(rel), "fn f() {}\n").unwrap();
+        }
+        let w1 = walk_repo(&r1);
+        let p1: Vec<&str> = w1.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(p1, vec!["b/a/x.rs", "keep.rs"]);
+
+        // 2. `[]/[a-b]*` has literal leading `]` and `/` inside `[...]` -> root-anchored:
+        //    ignores root `a.rs`/`b.rs`/`].rs`/`[.rs`, keeps nested `c/...`.
+        let r2 = root.join("case2");
+        std::fs::create_dir_all(r2.join("c/[")).unwrap();
+        std::fs::write(r2.join(".gitignore"), "[]/[a-b]*\n").unwrap();
+        for rel in [
+            "a.rs", "b.rs", "].rs", "[.rs", "c/a.rs", "c/b.rs", "c/].rs", "c/[/a.rs", "keep.rs",
+        ] {
+            std::fs::write(r2.join(rel), "fn f() {}\n").unwrap();
+        }
+        let w2 = walk_repo(&r2);
+        let p2: Vec<&str> = w2.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(
+            p2,
+            vec!["c/[/a.rs", "c/].rs", "c/a.rs", "c/b.rs", "keep.rs"]
+        );
     }
 
     #[test]
     fn walk_repo_workspace_sanity_is_sorted_and_excludes_gitignored_paths() {
         let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let walked = walk_repo(&workspace_root);
-        assert!(!walked.files.is_empty());
+        let root_gitignore = std::fs::read_to_string(workspace_root.join(".gitignore"))
+            .expect("read workspace root .gitignore");
+
+        // Self-contained checkout mirroring the real workspace `.gitignore` so the ignore
+        // assertions actively exercise the ignore engine regardless of working-tree state.
+        let root = TempDir::new("workspace_gitignore_sanity");
+        for d in [
+            ".git",
+            "crates/glyph-layout/src",
+            "native",
+            "target/debug",
+            "out",
+        ] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join(".gitignore"), &root_gitignore).unwrap();
+        std::fs::write(root.join("launch_config.toml"), "local = true\n").unwrap();
+        std::fs::write(root.join("native/launch_config.toml"), "local = true\n").unwrap();
+        std::fs::write(root.join("launch_config.example.toml"), "example = true\n").unwrap();
+        std::fs::write(
+            root.join("crates/glyph-layout/src/lib.rs"),
+            "pub fn ok() {}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("target/debug/gen.rs"), "fn gen() {}\n").unwrap();
+        std::fs::write(root.join(".git/config.toml"), "git = true\n").unwrap();
+
+        let respected = walk_repo(&root);
+        let paths: Vec<&str> = respected
+            .files
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                "crates/glyph-layout/src/lib.rs",
+                "launch_config.example.toml",
+            ],
+            "workspace .gitignore must exclude launch_config.toml & native/launch_config.toml"
+        );
         assert!(
-            walked
+            respected
                 .files
                 .windows(2)
                 .all(|w| w[0].rel_path < w[1].rel_path),
             "walked files must be strictly sorted by relative path"
         );
-        assert!(
-            walked
-                .files
-                .iter()
-                .all(|f| f.rel_path != "launch_config.toml"
-                    && f.rel_path != "native/launch_config.toml"
-                    && !f.rel_path.starts_with("target/")
-                    && !f.rel_path.starts_with(".git/")),
-            "gitignored and SKIP_DIRS paths must not appear in workspace walk"
+
+        // Counterfactual: disabling `respect_gitignore` surfaces the gitignored files (proving
+        // the ignore engine — not SKIP_DIRS or missing files — filtered them out).
+        let unfiltered = walk_repo_with_options(
+            &root,
+            RepoWalkOptions {
+                limits: None,
+                respect_gitignore: false,
+            },
+        )
+        .expect("unfiltered walk succeeds");
+        let unfiltered_paths: Vec<&str> = unfiltered
+            .files
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .collect();
+        assert_eq!(
+            unfiltered_paths,
+            vec![
+                "crates/glyph-layout/src/lib.rs",
+                "launch_config.example.toml",
+                "launch_config.toml",
+                "native/launch_config.toml",
+            ]
         );
     }
 }

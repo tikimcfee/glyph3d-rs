@@ -671,8 +671,7 @@ impl QueryBufs {
                 fuzzy_sum += 120;
             } else if t.char_len >= 2 {
                 if let Some(raw_dp) = dp.score(w, label, t.fold, None) {
-                    let norm = normalize_gotoh_tier(raw_dp);
-                    fuzzy_sum += norm / 4 - (lbl_chars / 3).min(40);
+                    fuzzy_sum += normalize_catalog_fuzzy_word(raw_dp) - (lbl_chars / 3).min(40);
                 } else {
                     all_label_fuzzy = false;
                     break;
@@ -683,7 +682,7 @@ impl QueryBufs {
             }
         }
         if all_label_fuzzy {
-            return Some(1_100 + fuzzy_sum.clamp(-200, 500));
+            return Some(1_100 + fuzzy_sum.clamp(-200, 700));
         }
 
         // Zero-alloc category + app metadata / keyword search (e.g. "fleet", "app fire", "browser").
@@ -718,11 +717,21 @@ impl QueryBufs {
     }
 }
 
-/// Map raw Gotoh DP score into the `1..=2_500` fuzzy tier (strictly below the `3_500..=4_000`
-/// arbitrary substring tier while preserving monotonic ranking even for wide gaps).
+/// Map raw Gotoh DP score into the `1..=2_500` multi-field fuzzy tier (strictly below the
+/// `3_450..=4_000` arbitrary substring tier while preserving monotonic ranking even for wide gaps).
 #[inline]
 pub(super) fn normalize_gotoh_tier(raw: i32) -> i32 {
     raw.saturating_add(500).clamp(1, 2_500)
+}
+
+/// Scale a raw Gotoh DP score for a single word inside [`QueryBufs::score_catalog`]'s fuzzy tier.
+///
+/// Strictly capped below a contiguous word substring hit (`120`) without adding a constant bias,
+/// so a scattered subsequence match can never outrank a contiguous word hit and multi-word
+/// queries retain headroom before the tier ceiling (`1_100 + 700 = 1_800 < 1_850` substring min).
+#[inline]
+fn normalize_catalog_fuzzy_word(raw: i32) -> i32 {
+    (raw / 4).clamp(-60, 100)
 }
 
 #[inline]
