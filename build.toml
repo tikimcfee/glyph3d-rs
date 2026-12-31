@@ -173,7 +173,7 @@
 # 2886 -> 2941 set: t715 Stage Wave 1: Pane Z-Stacks + live Agent Chat/Transcript layer
 # 2941 -> 2966 set: t717 Stage Wave 1.1: Agent Chat polish (multiline editor, Fleet/Sys filters, anchored reveal anim, text selection/copy, jump pill)
 # 2966 -> 2858 on purpose: Remove JIT live-guest stack while preserving 3 Stage shared-atlas GPU tests (-108)
-test_floor = 2858
+test_floor = 2907
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # golden render, and each kind = "cmd"
