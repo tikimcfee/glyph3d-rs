@@ -233,12 +233,28 @@ pub fn host_machine_paths(repo: &Path) -> Vec<PathBuf> {
     )
 }
 
+/// Extra cargo feature args for a `dist` build on `host`.
+///
+/// Linux `aarch64` hosts (e.g. mobile/tablet Adreno/Freedreno GPUs without a Vulkan ICD) opt into
+/// `glyph-host/gles` so `wgpu`'s GLES 3.1 backend is compiled in; desktop builds omit GLES.
+pub fn dist_extra_features(host: Option<&str>) -> &'static [&'static str] {
+    if host == Some("aarch64-unknown-linux-gnu") {
+        &["--features", "glyph-host/gles"]
+    } else {
+        &[]
+    }
+}
+
 /// Builds `bins` in the dist profile with [`dist_rustflags`], then checks each against
 /// [`machine_paths`]. Returns where they are.
 pub fn build(repo: &Path, bins: &[String]) -> Result<Vec<PathBuf>, String> {
     let home = home_dir();
     let cargo_home = env_path("CARGO_HOME");
     let tc = toolchain(repo);
+    let host = rustc_verbose(repo)
+        .as_deref()
+        .and_then(|text| rustc_field(text, "host"))
+        .map(str::to_owned);
     let flags = dist_rustflags(home.as_deref(), cargo_home.as_deref(), tc.as_ref(), repo);
     let mut cmd = Command::new("cargo");
     cmd.current_dir(repo)
@@ -256,6 +272,7 @@ pub fn build(repo: &Path, bins: &[String]) -> Result<Vec<PathBuf>, String> {
             "-p",
             "glyph-desk",
         ])
+        .args(dist_extra_features(host.as_deref()))
         .args(bins.iter().map(|bin| format!("--bin={bin}")))
         .arg("--config")
         .arg(format!(
@@ -360,6 +377,13 @@ mod tests {
         assert_eq!(rustc_field("hostile: x\n", "host"), None);
         assert_eq!(rustc_field("rustc 1.98.0\nrelease: \n", "release"), None);
         assert_eq!(rustc_field("no such line", "release"), None);
+        assert_eq!(
+            dist_extra_features(Some("aarch64-unknown-linux-gnu")),
+            &["--features", "glyph-host/gles"]
+        );
+        assert!(dist_extra_features(Some("x86_64-unknown-linux-gnu")).is_empty());
+        assert!(dist_extra_features(Some("aarch64-apple-darwin")).is_empty());
+        assert!(dist_extra_features(None).is_empty());
         // The sources' own name: the commit hash, and the release for a toolchain built
         // without one.
         assert_eq!(toolchain_id(text), Some("abcdef1234"));

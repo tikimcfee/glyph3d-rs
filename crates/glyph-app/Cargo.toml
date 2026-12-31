@@ -20,6 +20,8 @@ windowed = [
     "glyph-gpu/wgpu",
     "glyph-compose/wgpu",
 ]
+# Opt-in OpenGL ES 3.1 backend (e.g. Linux ARM64 Adreno/Freedreno devices).
+gles = ["windowed", "wgpu?/gles", "glyph-gpu/gles", "glyph-compose/gles"]
 cli = ["dep:clap"]
 
 [dependencies]
@@ -32,7 +34,7 @@ toml = "1.1"
 
 clap = { version = "4", features = ["derive", "env"], optional = true }
 winit = { version = "0.30", optional = true }
-wgpu = { version = "30", optional = true }
+wgpu = { workspace = true, optional = true }
 glam = { version = "0.33", features = ["debug-glam-assert"], optional = true }
 png = { workspace = true, optional = true }
 pollster = { version = "0.4", optional = true }

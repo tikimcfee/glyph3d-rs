@@ -20,6 +20,8 @@ wgpu = [
     "glyph-gpu/wgpu",
     "glyph-text/wgpu",
 ]
+# Opt-in OpenGL ES 3.1 backend (e.g. Linux ARM64 Adreno/Freedreno devices).
+gles = ["wgpu", "wgpu?/gles", "glyph-gpu/gles"]
 
 [dependencies]
 glyph-wm = { path = "../glyph-wm" }
@@ -37,7 +39,7 @@ glam = { version = "0.33", features = ["debug-glam-assert"] }
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 naga = { version = "30", features = ["wgsl-in"], optional = true }
-wgpu = { version = "30", optional = true }
+wgpu = { workspace = true, optional = true }
 pollster = { version = "0.4", optional = true }
 
 [target.'cfg(unix)'.dependencies]

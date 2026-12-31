@@ -22,7 +22,7 @@ default = ["wgpu"]
 wgpu = ["dep:wgpu"]
 
 [dependencies]
-wgpu = { version = "30", optional = true }
+wgpu = { workspace = true, optional = true }
 bytemuck = { version = "1", features = ["derive"] }
 encase = "0.12"
 rayon = "1.10"

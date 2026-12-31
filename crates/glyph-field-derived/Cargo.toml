@@ -14,7 +14,7 @@ wgpu = ["dep:wgpu", "glyph-field/wgpu"]
 
 [dependencies]
 glyph-field = { path = "../glyph-field", default-features = false }
-wgpu = { version = "30", optional = true }
+wgpu = { workspace = true, optional = true }
 bytemuck = { version = "1", features = ["derive"] }
 encase = "0.12"
 half = "2.7"

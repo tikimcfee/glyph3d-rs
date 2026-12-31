@@ -14,8 +14,8 @@ description = "The glyph3d renderer: whole repositories laid out as text in 3D, 
 path = "src/lib.rs"
 
 [dependencies]
-# Latest stable wgpu (v30.x). Let cargo resolve within the major line.
-wgpu = { version = "30", optional = true }
+# Latest stable wgpu (v30.x), backend features trimmed via workspace root.
+wgpu = { workspace = true, optional = true }
 # Foundation text metrics, fold, codepoint trie, Slug/emoji atlas, and float tables.
 glyph-text = { path = "../crates/glyph-text", default-features = false, features = ["clap"] }
 # Settings schema, defaults.toml, library enums, and runtime override hook.
@@ -57,12 +57,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # offscreen never touches it). egui-wgpu WITHOUT its `winit` feature — that
 # pulls in Painter, which owns the surface and clears the frame; we own the
 # surface/event loop/present and drive egui_wgpu::Renderer directly.
-# egui-wgpu depends on wgpu 30 with default-features = false, so our own wgpu
-# entry keeps sole control of backend selection and the tree unifies to one
-# wgpu (verified by `cargo tree -i wgpu`). egui 0.36 MSRV is rustc 1.95.
+# Disable egui-wgpu's default features (`wgpu/default`, `wgpu/webgl`) so our
+# workspace wgpu entry keeps sole control of backend selection.
 egui = { version = "0.36", optional = true }
 egui-winit = { version = "0.36", optional = true }
-egui-wgpu = { version = "0.36", optional = true }
+egui-wgpu = { version = "0.36", default-features = false, features = ["macos-window-resize-jitter-fix"], optional = true }
 # C27 (2026-10-10): the terminal launcher (`--launcher`, `src/launcher/`),
 # moved here from the build tool. Same versions the tool used, so the
 # lockfile resolves nothing new.
@@ -80,6 +79,8 @@ default = ["wgpu", "windowed", "egui-ui", "launcher"]
 # the frames with its own renderer; the binary then refuses to render.
 # `--no-default-features` is that build, with no wgpu, winit or egui in its tree.
 wgpu = ["dep:wgpu", "dep:pollster", "glyph-text/wgpu", "glyph-config/wgpu", "glyph-gpu/wgpu", "glyph-engine/wgpu", "glyph-field/wgpu", "glyph-field-derived/wgpu"]
+# Opt-in OpenGL ES 3.1 backend (e.g. Linux ARM64 Adreno/Freedreno devices).
+gles = ["wgpu", "wgpu?/gles", "glyph-gpu/gles", "glyph-engine/gles"]
 # The window: `windowed/` and winit (2026-10-26). Off, there is no window
 # (the binary refuses a windowed run).
 windowed = ["wgpu", "dep:winit"]
