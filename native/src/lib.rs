@@ -1,6 +1,8 @@
 //! glyph3d-native library — CLI, launch config, TUI launcher, windowed host,
 //! and the documented facade linked by `experiments/`.
 
+#![recursion_limit = "256"]
+
 pub mod agent_transcript;
 pub mod cli;
 pub mod launch_config;

@@ -1591,8 +1591,13 @@ impl AgentChatProvider {
         }
         let mut out = String::new();
         let mut prev_block = None;
-        for idx in lo_i..=hi_i {
-            let line = &self.last_selectable_lines[idx];
+        for (idx, line) in self
+            .last_selectable_lines
+            .iter()
+            .enumerate()
+            .take(hi_i + 1)
+            .skip(lo_i)
+        {
             if let Some(prev) = prev_block {
                 if prev != line.block_id {
                     out.push_str("\n\n");

@@ -262,10 +262,9 @@ fn hud_layer_bounds(
         if t.font_px <= 0.0 || t.text.is_empty() {
             continue;
         }
-        let w = metrics.map_or_else(
-            || t.text.len() as f32 * t.font_px,
-            |m| m.measure(&t.text, t.font_px),
-        );
+        let w = metrics.map_or(t.text.len() as f32 * t.font_px, |m| {
+            m.measure(&t.text, t.font_px)
+        });
         let w = t.max_width.map_or(w, |mw| w.min(mw));
         min_x = min_x.min(ox + t.pos[0] - 2.0);
         max_x = max_x.max(ox + t.pos[0] + w + 2.0);

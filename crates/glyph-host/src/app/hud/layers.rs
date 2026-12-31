@@ -141,10 +141,11 @@ impl StageApp {
             }
             let mut layer_rect = placed.rect;
             let dl = if hud_ids.is_some_and(|ids| ids.dock == placed.id) {
-                let (open_t, drawer_anim) = self.dock_for(output_id).map_or_else(
-                    || (if dock_cfg.collapsed { 0.0 } else { 1.0 }, false),
-                    |d| (d.drawer_open_progress(), d.is_drawer_animating()),
-                );
+                let (open_t, drawer_anim) = self
+                    .dock_for(output_id)
+                    .map_or((if dock_cfg.collapsed { 0.0 } else { 1.0 }, false), |d| {
+                        (d.drawer_open_progress(), d.is_drawer_animating())
+                    });
                 let drawer_frame = crate::dock::dock_drawer_frame(
                     dock_cfg.side,
                     dock_cfg.width,

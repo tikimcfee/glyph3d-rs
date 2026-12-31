@@ -300,13 +300,11 @@ impl<'a> Restore<'a> {
         win.flags.floating = true;
         win.flags.float_pinned = saved_pinned;
         let wanted = saved_rect.or(win.floating_rect);
-        let (w, h) = wanted.map_or_else(
-            || {
-                (
-                    area.width * FLOAT_DEFAULT_WIDTH_SHARE,
-                    area.height * FLOAT_DEFAULT_HEIGHT_SHARE,
-                )
-            },
+        let (w, h) = wanted.map_or(
+            (
+                area.width * FLOAT_DEFAULT_WIDTH_SHARE,
+                area.height * FLOAT_DEFAULT_HEIGHT_SHARE,
+            ),
             |r| (r.width, r.height),
         );
         let (w, h) = WmState::fit_floating_size(win.constraints, w, h, out_size, titlebar_height);

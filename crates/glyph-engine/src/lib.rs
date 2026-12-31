@@ -5,6 +5,8 @@
 //! [`SceneChoice`]) and, under `wgpu`, the offscreen driver ([`offscreen`]). It sits above the
 //! foundation crates and `agent-scene`, and below the CLI, the launch config and the windows.
 
+#![recursion_limit = "256"]
+
 use std::path::PathBuf;
 #[cfg(feature = "wgpu")]
 use std::sync::{Arc, Mutex};

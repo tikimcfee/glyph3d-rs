@@ -27,12 +27,12 @@ where
     if space.is_folded() {
         out.push_str("    %% representative-only (symmetry folded)\n");
     }
-    for i in 0..space.states.len() {
-        let lbl = sanitize_label(&state_label(&space.states[i]));
+    for (i, state) in space.states.iter().enumerate() {
+        let lbl = sanitize_label(&state_label(state));
         out.push_str(&format!("    s{i} : {lbl}\n"));
     }
-    for i in 0..space.states.len() {
-        if matches!(space.arrivals[i], Arrival::Root) {
+    for (i, arrival) in space.arrivals.iter().enumerate().take(space.states.len()) {
+        if matches!(arrival, Arrival::Root) {
             out.push_str(&format!("    [*] --> s{i}\n"));
         }
     }

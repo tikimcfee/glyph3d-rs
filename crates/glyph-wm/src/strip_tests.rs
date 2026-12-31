@@ -771,8 +771,8 @@ fn vertical_split_on_scrolled_strip_subdivides_only_visible_group_with_zero_jump
     assert_eq!(s.columns[0].width, ColumnWidth::Proportion(0.5));
     assert_eq!(s.columns[1].width, ColumnWidth::Proportion(0.5));
     // Visible group cols 2, 3, 4 subdivide equally to 1/3 each inside [990..1990] with zero jump!
-    for idx in 2..=4 {
-        assert_eq!(s.columns[idx].width, ColumnWidth::Proportion(1.0 / 3.0));
+    for col in &s.columns[2..=4] {
+        assert_eq!(col.width, ColumnWidth::Proportion(1.0 / 3.0));
     }
     close(s.view_target(inp, view_offset), view_offset);
     for id in [3, 4, 5] {

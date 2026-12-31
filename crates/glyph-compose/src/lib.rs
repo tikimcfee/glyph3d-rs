@@ -8,6 +8,8 @@
 //!   `stage_cells_cached.wgsl`), plus the re-exported unified `glyph_field_derived.wgsl`.
 //! - `renderer` (feature `wgpu`): [`StageCompositor`], the GPU backend.
 
+#![recursion_limit = "256"]
+
 pub mod batch;
 pub mod camera;
 pub mod damage;

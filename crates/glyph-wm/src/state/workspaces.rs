@@ -637,13 +637,11 @@ impl WmState {
                 win.flags.floating = true;
                 win.flags.float_pinned = was_float_pinned;
                 let wanted = saved_float_rect.or(win.floating_rect);
-                let (raw_w, raw_h) = wanted.map_or_else(
-                    || {
-                        (
-                            target_wa.width * FLOAT_DEFAULT_WIDTH_SHARE,
-                            target_wa.height * FLOAT_DEFAULT_HEIGHT_SHARE,
-                        )
-                    },
+                let (raw_w, raw_h) = wanted.map_or(
+                    (
+                        target_wa.width * FLOAT_DEFAULT_WIDTH_SHARE,
+                        target_wa.height * FLOAT_DEFAULT_HEIGHT_SHARE,
+                    ),
                     |r| (r.width, r.height),
                 );
                 let (w, h) = Self::fit_floating_size(

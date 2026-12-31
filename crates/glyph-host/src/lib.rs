@@ -4,6 +4,8 @@
 //! `ControlPort` socket and routes input. `app/` is the app, one file per subject;
 //! `docs/stage.md` is the guide.
 
+#![recursion_limit = "256"]
+
 mod anim;
 mod app;
 mod camera_framing;

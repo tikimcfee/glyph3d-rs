@@ -443,7 +443,7 @@ impl PumpedEvents {
     pub(super) fn extend_clipboard_from(&mut self, pending: &mut VecDeque<ClipboardWrite>) -> bool {
         let has_clipboard = !pending.is_empty();
         if has_clipboard {
-            self.clipboard_writes.extend(pending.drain(..));
+            self.clipboard_writes.append(pending);
         }
         has_clipboard
     }

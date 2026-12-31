@@ -166,12 +166,9 @@ impl Painter<'_> {
                 .min(total)
                 .max(first);
             self.begin_clip(vp, end.saturating_sub(first));
-            for idx in first..end {
+            for (idx, tab) in model.tabs.iter().enumerate().take(end).skip(first) {
                 let ty = vp[1] + SIDEBAR_PAD + idx as f32 * pitch - scroll;
-                self.tab(
-                    [vp[0] + SIDEBAR_PAD, ty, tab_w, SIDEBAR_TAB_H],
-                    &model.tabs[idx],
-                );
+                self.tab([vp[0] + SIDEBAR_PAD, ty, tab_w, SIDEBAR_TAB_H], tab);
             }
             self.end_clip();
         }

@@ -511,8 +511,7 @@ impl StageApp {
                         .iter()
                         .find(|h| !h.is_local && h.name.eq_ignore_ascii_case(host));
                     let display_host = matched.map_or_else(|| host.clone(), |h| h.name.clone());
-                    let online =
-                        matched.map_or_else(|| !matches!(state, GroupState::Down(_)), |h| h.up);
+                    let online = matched.map_or(!matches!(state, GroupState::Down(_)), |h| h.up);
                     let mkey = display_host.to_ascii_lowercase();
                     let entry = machines
                         .entry(mkey.clone())

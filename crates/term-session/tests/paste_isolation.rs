@@ -244,15 +244,15 @@ fn blocked_paste_on_one_terminal_does_not_block_other_terminals_or_kill() {
         while_blocked.push(ev);
     }
     assert!(
-        while_blocked.contains(&"paste-start:1".to_string()),
+        while_blocked.iter().any(|s| s == "paste-start:1"),
         "{while_blocked:?}"
     );
     assert!(
-        while_blocked.contains(&"key:2:b".to_string()),
+        while_blocked.iter().any(|s| s == "key:2:b"),
         "{while_blocked:?}"
     );
     assert!(
-        while_blocked.contains(&"kill:term-a".to_string()),
+        while_blocked.iter().any(|s| s == "kill:term-a"),
         "{while_blocked:?}"
     );
 

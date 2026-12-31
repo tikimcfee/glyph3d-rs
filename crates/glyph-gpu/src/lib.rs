@@ -5,6 +5,8 @@
 //! [`budget`] types/checks and [`OFFSCREEN_WIDTH`]/[`OFFSCREEN_HEIGHT`]
 //! constants compile, keeping wgpu out of the dependency tree.
 
+#![recursion_limit = "256"]
+
 pub mod budget;
 pub mod external;
 #[cfg(feature = "wgpu")]

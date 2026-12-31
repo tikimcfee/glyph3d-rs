@@ -1357,12 +1357,8 @@ fn check_screen_invariants(screen: &Screen) -> bool {
         }
         prev = Some((sp.row, sp.end_col));
     }
-    if screen.cursor.visible
-        && (screen.cursor.col >= screen.cols || screen.cursor.row >= screen.rows)
-    {
-        return false;
-    }
-    true
+    !(screen.cursor.visible
+        && (screen.cursor.col >= screen.cols || screen.cursor.row >= screen.rows))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

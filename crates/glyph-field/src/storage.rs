@@ -198,8 +198,7 @@ impl<S: SlotRecord> SlotStorage<S> {
         slots: &mut HostSlots,
     ) -> SyncStats {
         let stats = self.sync_readonly(device, queue, slots);
-        for k in 0..slots.blocks().len() {
-            let ver = self.uploaded[k];
+        for (k, &ver) in self.uploaded.iter().enumerate().take(slots.blocks().len()) {
             slots.mark_clean(k, ver);
         }
         stats

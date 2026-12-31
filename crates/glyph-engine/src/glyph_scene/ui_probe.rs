@@ -34,37 +34,6 @@ impl UiProbeState {
     }
 }
 
-#[cfg(test)]
-mod lod_order_tests {
-    use super::{keep_lod_order, LodHandle};
-
-    fn after(moved: LodHandle, detail: f32, show: f32) -> (f32, f32) {
-        let (mut d, mut s) = (detail, show);
-        keep_lod_order(moved, &mut d, &mut s);
-        (d, s)
-    }
-
-    #[test]
-    fn the_moved_handle_wins_and_the_other_yields() {
-        // Show glyphs dragged above text detail: detail follows it up.
-        assert_eq!(after(LodHandle::ShowGlyphs, 10.0, 12.0), (12.0, 12.0));
-        // Text detail dragged below show glyphs: show glyphs follows it down.
-        assert_eq!(after(LodHandle::TextDetail, 0.5, 1.0), (0.5, 0.5));
-    }
-
-    #[test]
-    fn an_ordered_set_is_untouched_whichever_handle_moved() {
-        for moved in [LodHandle::TextDetail, LodHandle::ShowGlyphs] {
-            assert_eq!(after(moved, 10.0, 1.0), (10.0, 1.0), "{moved:?}");
-            assert_eq!(
-                after(moved, 1.0, 1.0),
-                (1.0, 1.0),
-                "{moved:?} (equal is ordered)"
-            );
-        }
-    }
-}
-
 // The windowed egui Debug panel (K3) needs read-only scene state, but
 // windowed.rs holds the scene type-erased as `Box<dyn SceneLike>` and fence
 // 4 forbids trait changes. The probe is the channel: a shared cell installed
@@ -326,5 +295,36 @@ impl GlyphScene {
         }));
         self.ui_probe = Some(probe.clone());
         probe
+    }
+}
+
+#[cfg(test)]
+mod lod_order_tests {
+    use super::{keep_lod_order, LodHandle};
+
+    fn after(moved: LodHandle, detail: f32, show: f32) -> (f32, f32) {
+        let (mut d, mut s) = (detail, show);
+        keep_lod_order(moved, &mut d, &mut s);
+        (d, s)
+    }
+
+    #[test]
+    fn the_moved_handle_wins_and_the_other_yields() {
+        // Show glyphs dragged above text detail: detail follows it up.
+        assert_eq!(after(LodHandle::ShowGlyphs, 10.0, 12.0), (12.0, 12.0));
+        // Text detail dragged below show glyphs: show glyphs follows it down.
+        assert_eq!(after(LodHandle::TextDetail, 0.5, 1.0), (0.5, 0.5));
+    }
+
+    #[test]
+    fn an_ordered_set_is_untouched_whichever_handle_moved() {
+        for moved in [LodHandle::TextDetail, LodHandle::ShowGlyphs] {
+            assert_eq!(after(moved, 10.0, 1.0), (10.0, 1.0), "{moved:?}");
+            assert_eq!(
+                after(moved, 1.0, 1.0),
+                (1.0, 1.0),
+                "{moved:?} (equal is ordered)"
+            );
+        }
     }
 }

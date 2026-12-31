@@ -908,15 +908,11 @@ impl FileViewerWindow {
                 return true;
             }
         }
-        if self.search_focused
+        self.search_focused
             && (matches!(
                 code,
                 Some(KeyCode::Backspace | KeyCode::Enter | KeyCode::NumpadEnter)
             ) || matches!(logical, Key::Named(NamedKey::Backspace | NamedKey::Enter)))
-        {
-            return true;
-        }
-        false
     }
 
     /// Handle one keyboard press while the File Viewer is open.
