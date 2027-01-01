@@ -111,7 +111,10 @@ use crate::{StageModKey, StageOptions};
 
 use self::config::resolve_stage_paths_from_env;
 use self::templates::RegisteredProbe;
-use self::terminals::collect_local_agent_palette_jumps;
+use self::terminals::{
+    collect_hidden_terminal_palette_jumps, collect_open_pane_palette_jumps,
+    collect_workspace_palette_jumps,
+};
 
 /// User events waking the `winit` event loop from background threads or display VSync callbacks
 /// (zero polling).
@@ -270,6 +273,9 @@ pub struct StageApp {
     frame_ring: Option<FrameRingManager>,
     palette: CommandPalette,
     palette_layer: LayerSurfaceId,
+    /// Set when background window lifecycles or titles/app-ids change so an open palette
+    /// re-hydrates its live jump targets on the next frame tick.
+    palette_live_dirty: bool,
     /// The right-click menu (`app/context.rs`).
     context_menu: ContextMenu,
     context_menu_layer: LayerSurfaceId,
@@ -469,6 +475,7 @@ impl StageApp {
             frame_ring: None,
             palette,
             palette_layer: LayerSurfaceId(u64::MAX),
+            palette_live_dirty: false,
             context_menu: ContextMenu::default(),
             context_menu_layer: LayerSurfaceId(u64::MAX - 5),
             context_capture: None,

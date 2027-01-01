@@ -338,6 +338,7 @@ impl StageApp {
         };
         let win_id = self.wm.open_window_split(spec, split)?;
         self.providers.insert(sid, provider);
+        self.palette_live_dirty = true;
         self.mark_state_dirty();
         // A newly opened window changes `window_count` / dock lists on outputs with an expanded
         // dock even when `focus == false` (focused opens also emit `FocusChanged`).

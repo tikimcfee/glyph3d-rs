@@ -195,14 +195,18 @@ impl CommandPalette {
     /// Populate launcher application entries directly from [`AppEntry`] records, indexing
     /// display name, generic name, keywords, desktop id, and executable name for search.
     pub fn set_launcher_apps(&mut self, apps: &[AppEntry]) {
+        let prev = self.selected_command_key();
         self.catalog.set_launcher_apps(apps);
-        self.clamp_selected();
+        self.restore_selected(prev);
     }
 
-    /// Replace live dynamic commands (e.g. `"Kill: firefox (pid 1234)"`, fleet agent jumps).
-    pub fn set_dynamic_commands(&mut self, dynamic: Vec<PaletteCommand>) {
-        self.catalog.set_dynamic_commands(dynamic);
-        self.clamp_selected();
+    /// Replace live dynamic commands with optional lowercased secondary search blobs (working
+    /// directory, workspace name, terminal id/group, agent status, app id), keeping keyboard
+    /// selection anchored to the previously selected row across live refreshes.
+    pub fn set_dynamic_entries(&mut self, dynamic: Vec<(PaletteCommand, Option<String>)>) {
+        let prev = self.selected_command_key();
+        self.catalog.set_dynamic_entries(dynamic);
+        self.restore_selected(prev);
     }
 
     /// Update displayed shortcut hints on built-in commands from the active
@@ -373,8 +377,58 @@ impl CommandPalette {
         self.scroll.reset();
     }
 
-    pub(super) fn clamp_selected(&mut self) {
-        let count = self.resolve_view().rows.len();
+    pub(super) fn selected_command_key(&self) -> Option<(HostKeyCommand, String)> {
+        if !self.open || self.prompt.is_some() {
+            return None;
+        }
+        let view = self.resolve_view();
+        match view.rows.get(self.selected) {
+            Some(ResolvedRow {
+                label,
+                action: ResolvedAction::Execute { command, .. },
+                ..
+            }) => Some((command.clone(), label.clone())),
+            _ => None,
+        }
+    }
+
+    pub(super) fn restore_selected(&mut self, prev: Option<(HostKeyCommand, String)>) {
+        let view = self.resolve_view();
+        let count = view.rows.len();
+        if let Some((prev_cmd, prev_label)) = prev {
+            let cur = self.selected;
+            // Re-anchor by exact command first (survives live label updates such as title or
+            // agent status changes), picking the match closest to the previous index so browse
+            // view never yanks selection from a category row up to its Recent copy.
+            if let Some(idx) = view
+                .rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| {
+                    matches!(
+                        &row.action,
+                        ResolvedAction::Execute { command, .. } if *command == prev_cmd
+                    )
+                    .then_some(i)
+                })
+                .min_by_key(|&i| i.abs_diff(cur))
+            {
+                self.selected = idx;
+                self.hover.clamp(count);
+                return;
+            }
+            if let Some(idx) = view
+                .rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| (row.label == prev_label).then_some(i))
+                .min_by_key(|&i| i.abs_diff(cur))
+            {
+                self.selected = idx;
+                self.hover.clamp(count);
+                return;
+            }
+        }
         self.selected = self.selected.min(count.saturating_sub(1));
         self.hover.clamp(count);
     }

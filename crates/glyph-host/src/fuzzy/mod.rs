@@ -121,6 +121,13 @@ impl FuzzyScratch {
         self.query.prepare(query, query_mode, case_mode);
     }
 
+    /// Whether the most recently prepared query uses extended `fzf` syntax (`'`, `^`, `$`, `!`,
+    /// `|`, `\ `) or `QueryMode::Exact`.
+    #[must_use]
+    pub fn has_extended_syntax(&self) -> bool {
+        self.query.has_extended_syntax()
+    }
+
     /// Score a single candidate string against the previously prepared query (zero allocs warm).
     #[must_use]
     pub fn score_prepared_line(&mut self, hay: &str) -> Option<i32> {

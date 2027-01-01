@@ -112,6 +112,8 @@ pub enum HostKeyCommand {
     },
     /// Spawn a new shell inside a local or remote `ns@host` group key.
     SpawnInGroup(String),
+    /// Focus an already-open terminal or attach a detached live `g3d-termd` terminal (`<group>/<id>`).
+    AttachHiddenTerminal(String),
     /// Connect a remote desktop, media, data, or 3D scene stream (`desk://`, `media://`, `data://`, `scene://`).
     ConnectRemoteStream(String),
     /// Toggle mute on active remote desktop audio streams (`stage.desk.rt/v1`).

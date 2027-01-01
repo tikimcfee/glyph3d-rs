@@ -124,7 +124,33 @@ impl CommandPalette {
                 continue;
             }
             if let Some(score) = scratch.score_prepared_catalog(&c.label, cat.label(), blob) {
-                scored.push((score, ord, ResolvedRow::command(c, cat)));
+                // On direct label matches (>= substring tier on plain queries, or label-matched on
+                // extended fzf syntax), prefer jumping to an already-open pane or attaching a live
+                // detached terminal over launching a new copy of a similarly named app.
+                //
+                // Plain catalog tiers are >=600 pts apart (`exact`=5000, `prefix`=3800..4000,
+                // `word-boundary`=2850..3000, `substring`=1850..2000+) and label length subtracts
+                // at most 150-200 pts, so +220 / +170 overcomes realistic long window titles
+                // within the same tier without ever promoting a lower tier over a higher tier.
+                let direct_label_hit = if scratch.has_extended_syntax() {
+                    scratch.score_prepared_catalog(&c.label, "", None).is_some()
+                } else {
+                    score >= 1_850
+                };
+                let live_bonus = if direct_label_hit {
+                    match &c.command {
+                        HostKeyCommand::Wm(glyph_wm::WmAction::FocusWindow(_)) => 220,
+                        HostKeyCommand::AttachHiddenTerminal(_) => 170,
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
+                scored.push((
+                    score.saturating_add(live_bonus),
+                    ord,
+                    ResolvedRow::command(c, cat),
+                ));
             }
         }
         scored.sort_by(|a, b| {

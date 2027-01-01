@@ -262,6 +262,9 @@ impl StageApp {
             HostKeyCommand::SpawnInGroup(key) => {
                 let _ = self.spawn_in_group(&key);
             }
+            HostKeyCommand::AttachHiddenTerminal(key) => {
+                self.attach_hidden_terminal(&key);
+            }
             HostKeyCommand::ConnectRemoteStream(uri) => {
                 match self.connect_remote_stream(&uri, None) {
                     Ok(_) => {

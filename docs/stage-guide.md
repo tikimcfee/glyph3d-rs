@@ -100,7 +100,7 @@ Each output hosts a growing 2D grid of viewports (rows `1`..`9` via `Mod+1`..`9`
 
 ### Command Palette, 3D Repos & Wayland Apps
 
-- **Command Palette** (`Mod+K` or `Mod+Space`): Omnibus command launcher with interactive scope tabs (**All**, **Recent**, **@ Fleet**, **Layout**, **# View**, **/ Repos**, **> Run**). Press `Tab`/`Shift+Tab` to cycle scopes, `Alt+1`–`Alt+7` (or `Ctrl+1`–`Ctrl+7`) to jump directly to a scope, click any scope chip, or type a prefix (`@`, `#`, `/`, `>`) to filter live across built-in Stage actions, cached desktop apps (`App: ...`), running child processes (`Kill: ...`), local fleet agents, and group stops (`Stop group: ...`).
+- **Command Palette** (`Mod+K` or `Mod+Space`): Omnibus command launcher with interactive scope tabs (**All**, **Recent**, **@ Fleet**, **Layout**, **# View**, **/ Repos**, **> Run**). Press `Tab`/`Shift+Tab` to cycle scopes, `Alt+1`–`Alt+7` (or `Ctrl+1`–`Ctrl+7`) to jump directly to a scope, click any scope chip, or type a prefix (`@`, `#`, `/`, `>`) to filter live across open terminals & content panes (local/remote terminals, agent chats, 3D repos, Wayland windows, streams, tabs, floats), detached live `g3d-termd` terminals (`attach`), workspaces, local fleet agents, built-in Stage actions, cached desktop apps (`App: ...`), running child processes (`Kill: ...`), and group stops (`Stop group: ...`).
 - **Freeform palette commands**:
   - `run <command>` or `> <command>` launches an arbitrary command.
   - `repo <path>` opens a live 3D repository scene at `<path>` (`~` expands to `$HOME`).

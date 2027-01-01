@@ -196,6 +196,18 @@ impl StageApp {
         self.last_tick_phase_ms = tick_ms;
         self.last_providers_phase_ms = providers_ms;
 
+        if self.palette.is_open()
+            && (self.palette_live_dirty
+                || pump.terminals_dirty
+                || ctrl_mutated
+                || pump.repo_loads_dirty)
+        {
+            self.hydrate_palette_dynamic();
+            if let Some(pal_out) = self.modal_outputs.palette {
+                self.screens.mark_redraw(pal_out);
+            }
+        }
+
         let dirty = TickDirtyFlags {
             had_window_event,
             fleet_dirty: prelude.fleet_dirty,

@@ -177,10 +177,25 @@ pub fn command_glyph(command: &HostKeyCommand, label: &str) -> &'static str {
         HostKeyCommand::SplitTerminalVertical => "◧",
         HostKeyCommand::SplitTerminalHorizontal => "⬓",
         HostKeyCommand::OpenSpawnModal { .. } | HostKeyCommand::SpawnInGroup(_) => "◆",
+        HostKeyCommand::AttachHiddenTerminal(_) if label.starts_with("Agent:") => "◆",
+        HostKeyCommand::AttachHiddenTerminal(_) => "→",
         HostKeyCommand::ConnectRemoteStream(_) => "⇄",
         HostKeyCommand::ToggleRemoteAudioMute => "◔",
         HostKeyCommand::StopGroup(_) => "■",
         HostKeyCommand::Wm(WmAction::FocusWindow(_)) if label.starts_with("Agent:") => "◆",
+        HostKeyCommand::Wm(WmAction::FocusWindow(_)) if label.starts_with("Terminal:") => "›",
+        HostKeyCommand::Wm(WmAction::FocusWindow(_)) if label.starts_with("Chat:") => "▤",
+        HostKeyCommand::Wm(WmAction::FocusWindow(_)) if label.starts_with("Repo:") => "⎇",
+        HostKeyCommand::Wm(WmAction::FocusWindow(_))
+            if label.starts_with("Desk:") || label.starts_with("Stream:") =>
+        {
+            "⇄"
+        }
+        HostKeyCommand::Wm(WmAction::FocusWindow(_))
+            if label.starts_with("Window:") || label.starts_with("Pane:") =>
+        {
+            "▣"
+        }
         HostKeyCommand::Wm(WmAction::FocusWindow(_)) => "→",
         HostKeyCommand::Wm(WmAction::ToggleProjection) => "◐",
         HostKeyCommand::Wm(WmAction::ToggleOverview | WmAction::SwitchWorkspace(_)) => "▦",
@@ -222,13 +237,22 @@ pub fn categorize_command(command: &HostKeyCommand, label: &str) -> PaletteCateg
         | HostKeyCommand::SplitTerminalHorizontal
         | HostKeyCommand::OpenSpawnModal { .. }
         | HostKeyCommand::SpawnInGroup(_)
+        | HostKeyCommand::AttachHiddenTerminal(_)
         | HostKeyCommand::ConnectRemoteStream(_)
         | HostKeyCommand::ToggleRemoteAudioMute
         | HostKeyCommand::StopGroup(_) => PaletteCategory::FleetAndTerminals,
         HostKeyCommand::Wm(WmAction::FocusWindow(_))
-            if label.starts_with("Agent:") || label.starts_with("Jump:") =>
+            if label.starts_with("Agent:")
+                || label.starts_with("Terminal:")
+                || label.starts_with("Chat:")
+                || label.starts_with("Desk:")
+                || label.starts_with("Stream:")
+                || label.starts_with("Jump:") =>
         {
             PaletteCategory::FleetAndTerminals
+        }
+        HostKeyCommand::Wm(WmAction::FocusWindow(_)) if label.starts_with("Repo:") => {
+            PaletteCategory::ReposAndDocs
         }
         HostKeyCommand::Wm(
             WmAction::ToggleProjection
@@ -483,6 +507,8 @@ pub(super) struct PaletteCatalog {
     /// Lowercased search index parallel to `app_commands` (includes keywords/generic_name/id).
     app_search_blobs: Vec<String>,
     dynamic_commands: Vec<PaletteCommand>,
+    /// Optional lowercased search blobs parallel to `dynamic_commands` (cwd, workspace, id, kind).
+    dynamic_search_blobs: Vec<Option<String>>,
     /// Session MRU command labels (newest first, capped at [`PALETTE_MAX_RECENT`]).
     recent_labels: Vec<String>,
 }
@@ -494,6 +520,7 @@ impl PaletteCatalog {
             app_commands: Vec::new(),
             app_search_blobs: Vec::new(),
             dynamic_commands: Vec::new(),
+            dynamic_search_blobs: Vec::new(),
             recent_labels: Vec::new(),
         }
     }
@@ -552,8 +579,15 @@ impl PaletteCatalog {
         }
     }
 
-    pub(super) fn set_dynamic_commands(&mut self, dynamic: Vec<PaletteCommand>) {
-        self.dynamic_commands = dynamic;
+    pub(super) fn set_dynamic_entries(&mut self, dynamic: Vec<(PaletteCommand, Option<String>)>) {
+        self.dynamic_commands.clear();
+        self.dynamic_search_blobs.clear();
+        self.dynamic_commands.reserve(dynamic.len());
+        self.dynamic_search_blobs.reserve(dynamic.len());
+        for (cmd, blob) in dynamic {
+            self.dynamic_commands.push(cmd);
+            self.dynamic_search_blobs.push(blob);
+        }
     }
 
     pub(super) fn refresh_shortcuts(&mut self, keybinds: &crate::keybinds::KeybindRegistry) {
@@ -574,8 +608,9 @@ impl PaletteCatalog {
         for c in &self.commands {
             items.push((c, categorize_command(&c.command, &c.label), None));
         }
-        for c in &self.dynamic_commands {
-            items.push((c, categorize_command(&c.command, &c.label), None));
+        for (i, c) in self.dynamic_commands.iter().enumerate() {
+            let blob = self.dynamic_search_blobs.get(i).and_then(Option::as_deref);
+            items.push((c, categorize_command(&c.command, &c.label), blob));
         }
         for (i, c) in self.app_commands.iter().enumerate() {
             let blob = self.app_search_blobs.get(i).map(String::as_str);

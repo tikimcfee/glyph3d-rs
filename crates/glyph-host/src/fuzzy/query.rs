@@ -171,6 +171,11 @@ impl QueryBufs {
     }
 
     #[inline]
+    pub(super) fn has_extended_syntax(&self) -> bool {
+        self.has_extended_syntax
+    }
+
+    #[inline]
     fn term_str(&self, term: &InternalTerm) -> &str {
         match term.source {
             TextSource::Raw(lo, hi) => &self.query_buf[lo..hi],

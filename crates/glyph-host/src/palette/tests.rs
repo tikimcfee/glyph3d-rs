@@ -62,8 +62,9 @@ impl CommandPalette {
 
     /// Replace the cached launcher application entries (e.g. `"App: Firefox"`).
     pub(crate) fn set_app_commands(&mut self, apps: Vec<PaletteCommand>) {
+        let prev = self.selected_command_key();
         self.catalog.set_app_commands(apps);
-        self.clamp_selected();
+        self.restore_selected(prev);
     }
 
     pub(crate) fn toggle(&mut self) {
@@ -549,21 +550,27 @@ fn app_and_dynamic_commands_filter_navigate_clamp_and_execute() {
             working_dir: None,
         },
     ]);
-    p.set_dynamic_commands(vec![
-        running_app_command(&TrackedAppInfo {
-            pid: 1234,
-            name: "firefox".to_owned(),
-            argv: vec!["firefox".to_owned()],
-            launched_at_unix_ms: 1,
-            isolated_profile: None,
-            log_path: None,
-            terminating: false,
-        }),
-        PaletteCommand {
-            label: "Jump: agent-lead".to_owned(),
-            shortcut: "fleet".to_owned(),
-            command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(42))),
-        },
+    p.set_dynamic_entries(vec![
+        (
+            running_app_command(&TrackedAppInfo {
+                pid: 1234,
+                name: "firefox".to_owned(),
+                argv: vec!["firefox".to_owned()],
+                launched_at_unix_ms: 1,
+                isolated_profile: None,
+                log_path: None,
+                terminating: false,
+            }),
+            None,
+        ),
+        (
+            PaletteCommand {
+                label: "Jump: agent-lead".to_owned(),
+                shortcut: "fleet".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(42))),
+            },
+            None,
+        ),
     ]);
 
     // Keyword search finds Firefox via its indexed `generic_name`/`keywords`.
@@ -595,7 +602,7 @@ fn app_and_dynamic_commands_filter_navigate_clamp_and_execute() {
     p.handle_key(&press("ArrowUp", None));
     assert!(p.selected() > 0);
     p.set_app_commands(Vec::new());
-    p.set_dynamic_commands(Vec::new());
+    p.set_dynamic_entries(Vec::new());
     assert!(p.selected() < model_items(&p.model()).len());
 }
 
@@ -1078,11 +1085,14 @@ fn tab_walks_the_scope_row_and_alt_or_ctrl_digits_jump_into_it() {
 #[test]
 fn a_typed_prefix_shows_its_scope_until_it_is_gone() {
     let mut p = CommandPalette::new(StageModKey::Super);
-    p.set_dynamic_commands(vec![PaletteCommand {
-        label: "Agent: reviewer (build)".to_owned(),
-        shortcut: String::new(),
-        command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(9))),
-    }]);
+    p.set_dynamic_entries(vec![(
+        PaletteCommand {
+            label: "Agent: reviewer (build)".to_owned(),
+            shortcut: String::new(),
+            command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(9))),
+        },
+        None,
+    )]);
     p.open();
     assert_eq!(p.click_hit("palette:scope:view"), PaletteOutcome::Updated);
 
@@ -1283,4 +1293,359 @@ fn the_scope_row_and_scope_order_agree() {
     assert_eq!(PaletteScope::All.prev(), PaletteScope::Run);
     assert_eq!(PaletteScope::from_query("tog"), None);
     assert_eq!(PaletteScope::from_query(""), None);
+}
+
+#[test]
+fn live_pane_search_blobs_scopes_and_ranking_prefer_open_windows_over_duplicate_launches() {
+    let mut p = CommandPalette::new(StageModKey::Super);
+    p.set_app_commands(vec![PaletteCommand {
+        label: "App: machine-fleet".to_owned(),
+        shortcut: "app".to_owned(),
+        command: HostKeyCommand::LaunchApp(vec!["machine-fleet".to_owned()]),
+    }]);
+    p.set_dynamic_entries(vec![
+        (
+            PaletteCommand {
+                label: "Terminal: zsh · ~/dev/glyph3d-rs".to_owned(),
+                shortcut: "term".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(10))),
+            },
+            Some("zsh term-42 /home/user/dev/glyph3d-rs main terminal shell pane jump".to_owned()),
+        ),
+        (
+            PaletteCommand {
+                label: "Window: machine-fleet".to_owned(),
+                shortcut: "jump".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(11))),
+            },
+            Some("machine-fleet window app pane jump".to_owned()),
+        ),
+        (
+            PaletteCommand {
+                label: "Chat: reviewer".to_owned(),
+                shortcut: "chat".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(12))),
+            },
+            Some("reviewer claude chat agent transcript zstack pane jump".to_owned()),
+        ),
+        (
+            PaletteCommand {
+                label: "Repo: glyph3d-rs".to_owned(),
+                shortcut: "repo".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(13))),
+            },
+            Some("glyph3d-rs /home/user/dev/glyph3d-rs repo scene 3d pane jump".to_owned()),
+        ),
+        (
+            PaletteCommand {
+                label: "Terminal: build-shell (hidden)".to_owned(),
+                shortcut: "attach".to_owned(),
+                command: HostKeyCommand::AttachHiddenTerminal("default/7".to_owned()),
+            },
+            Some("build-shell 7 default hidden detached attach terminal".to_owned()),
+        ),
+        (
+            PaletteCommand {
+                label: "Workspace: ops (2 panes)".to_owned(),
+                shortcut: "ws".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::SwitchWorkspace(glyph_wm::WorkspaceId(2))),
+            },
+            Some("ops workspace switch jump 2 panes".to_owned()),
+        ),
+    ]);
+
+    // 1. Typing "machine-fleet" puts the already-open Window jump #1 ahead of launching App.
+    p.open();
+    type_str(&mut p, "machine-fleet");
+    let labels: Vec<String> = model_items(&p.model())
+        .into_iter()
+        .map(|(l, _)| l)
+        .collect();
+    assert_eq!(labels[0], "Window: machine-fleet");
+    assert_eq!(labels[1], "App: machine-fleet");
+    assert_eq!(
+        p.handle_key(&press("Enter", None)),
+        PaletteOutcome::Execute(HostKeyCommand::Wm(WmAction::FocusWindow(
+            glyph_wm::WindowId(11)
+        )))
+    );
+
+    // 2. Secondary search blob finds an open terminal by its termd id (not present in label).
+    p.open();
+    type_str(&mut p, "term-42");
+    assert_eq!(
+        model_items(&p.model()),
+        vec![(
+            "Terminal: zsh · ~/dev/glyph3d-rs".to_owned(),
+            "term".to_owned()
+        )]
+    );
+
+    // 3. `@` Fleet scope surfaces open Terminal, Chat, and detached hidden terminal attach.
+    p.open();
+    type_str(&mut p, "@build-shell");
+    assert_eq!(
+        p.handle_key(&press("Enter", None)),
+        PaletteOutcome::Execute(HostKeyCommand::AttachHiddenTerminal("default/7".to_owned()))
+    );
+
+    p.open();
+    type_str(&mut p, "@reviewer");
+    assert_eq!(
+        p.handle_key(&press("Enter", None)),
+        PaletteOutcome::Execute(HostKeyCommand::Wm(WmAction::FocusWindow(
+            glyph_wm::WindowId(12)
+        )))
+    );
+
+    // 4. `#` View scope finds workspaces; `/` Repos scope finds open 3D repos.
+    p.open();
+    type_str(&mut p, "#ops");
+    assert_eq!(
+        p.handle_key(&press("Enter", None)),
+        PaletteOutcome::Execute(HostKeyCommand::Wm(WmAction::SwitchWorkspace(
+            glyph_wm::WorkspaceId(2)
+        )))
+    );
+
+    p.open();
+    type_str(&mut p, "/glyph3d-rs");
+    assert_eq!(
+        p.handle_key(&press("Enter", None)),
+        PaletteOutcome::Execute(HostKeyCommand::Wm(WmAction::FocusWindow(
+            glyph_wm::WindowId(13)
+        )))
+    );
+}
+
+#[test]
+fn live_bonus_beats_long_window_titles_and_hidden_attaches_without_boosting_blob_only_hits() {
+    let mut p = CommandPalette::new(StageModKey::Super);
+    p.set_launcher_apps(&[
+        AppEntry {
+            name: "Firefox".to_owned(),
+            generic_name: None,
+            id: "firefox.desktop".to_owned(),
+            exec: vec!["firefox".to_owned()],
+            keywords: vec![],
+            terminal: false,
+            source_path: None,
+            working_dir: None,
+        },
+        AppEntry {
+            name: "Neovim".to_owned(),
+            generic_name: None,
+            id: "nvim.desktop".to_owned(),
+            exec: vec!["nvim".to_owned()],
+            keywords: vec![],
+            terminal: false,
+            source_path: None,
+            working_dir: None,
+        },
+        AppEntry {
+            name: "Foo".to_owned(),
+            generic_name: None,
+            id: "foo.desktop".to_owned(),
+            exec: vec!["foo".to_owned()],
+            keywords: vec!["xyzzy".to_owned()],
+            terminal: false,
+            source_path: None,
+            working_dir: None,
+        },
+    ]);
+    p.set_dynamic_entries(vec![
+        (
+            PaletteCommand {
+                label: "Window: Rust Programming Language — Mozilla Firefox".to_owned(),
+                shortcut: "jump".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(101))),
+            },
+            Some("firefox browser window".to_owned()),
+        ),
+        (
+            PaletteCommand {
+                label: "Terminal: neovim · ~/dev/workspace (hidden)".to_owned(),
+                shortcut: "attach".to_owned(),
+                command: HostKeyCommand::AttachHiddenTerminal("default/nv1".to_owned()),
+            },
+            Some("neovim nv1 default hidden detached attach terminal".to_owned()),
+        ),
+        (
+            PaletteCommand {
+                label: "Window: a much longer unrelated pane title".to_owned(),
+                shortcut: "jump".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(102))),
+            },
+            Some("a much longer unrelated pane title xyzzy".to_owned()),
+        ),
+    ]);
+
+    // 1. Long open window title still beats short `App: Firefox` launch entry (D3).
+    p.open();
+    type_str(&mut p, "firefox");
+    let labels: Vec<String> = model_items(&p.model())
+        .into_iter()
+        .map(|(l, _)| l)
+        .collect();
+    assert_eq!(
+        labels[0],
+        "Window: Rust Programming Language — Mozilla Firefox"
+    );
+    assert_eq!(labels[1], "App: Firefox");
+
+    // 2. Live hidden terminal attach beats duplicate `App: Neovim` launch entry.
+    p.open();
+    type_str(&mut p, "neovim");
+    let labels: Vec<String> = model_items(&p.model())
+        .into_iter()
+        .map(|(l, _)| l)
+        .collect();
+    assert_eq!(labels[0], "Terminal: neovim · ~/dev/workspace (hidden)");
+    assert_eq!(labels[1], "App: Neovim");
+
+    // 3. Blob-only match on a live window does NOT receive the live bonus: a tighter/shorter
+    //    `App: Foo` blob match stays #1 on BOTH plain (`xyzzy`, score < 1850) and extended fzf
+    //    syntax (`'xyzzy`, J6). Mutating the threshold to `>= 0` or skipping the label-hit check
+    //    would wrongly boost `Window: a much longer unrelated pane title` above `App: Foo`.
+    for query in ["xyzzy", "'xyzzy"] {
+        p.open();
+        type_str(&mut p, query);
+        let labels: Vec<String> = model_items(&p.model())
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert_eq!(
+            labels[0], "App: Foo",
+            "shorter App blob match must stay ahead of non-label live window for {query:?}: {labels:?}"
+        );
+    }
+}
+
+#[test]
+fn live_dynamic_refresh_preserves_selected_command_not_row_index() {
+    let mut p = CommandPalette::new(StageModKey::Super);
+    let w1 = glyph_wm::WindowId(1);
+    let w2 = glyph_wm::WindowId(2);
+    let w3 = glyph_wm::WindowId(3);
+    p.set_dynamic_entries(vec![
+        (
+            PaletteCommand {
+                label: "Terminal: aa1".to_owned(),
+                shortcut: "term".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(w1)),
+            },
+            None,
+        ),
+        (
+            PaletteCommand {
+                label: "Terminal: bb2".to_owned(),
+                shortcut: "term".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(w2)),
+            },
+            None,
+        ),
+    ]);
+
+    p.open();
+    type_str(&mut p, "terminal: ");
+    p.handle_key(&press("ArrowDown", None));
+    assert_eq!(p.selected(), 1);
+
+    // Live refresh inserts a row that sorts above `bb2` AND retitles `bb2`.
+    p.set_dynamic_entries(vec![
+        (
+            PaletteCommand {
+                label: "Terminal: 000".to_owned(),
+                shortcut: "term".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(w3)),
+            },
+            None,
+        ),
+        (
+            PaletteCommand {
+                label: "Terminal: aa1".to_owned(),
+                shortcut: "term".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(w1)),
+            },
+            None,
+        ),
+        (
+            PaletteCommand {
+                label: "Terminal: bb2 · updated".to_owned(),
+                shortcut: "term".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(w2)),
+            },
+            None,
+        ),
+    ]);
+
+    assert_eq!(p.selected(), 2, "selection must track WindowId(2) to row 2");
+    assert_eq!(
+        p.handle_key(&press("Enter", None)),
+        PaletteOutcome::Execute(HostKeyCommand::Wm(WmAction::FocusWindow(w2))),
+        "Enter after live refresh must execute the row the user selected, not the shifted index"
+    );
+
+    // Browse view with `Terminal: bb2 · updated` promoted into Recent (row 0) AND still listed
+    // in its category further down: navigating to the category copy and receiving a live refresh
+    // must keep selection at the category copy instead of yanking it back up to row 0 (C1).
+    p.open();
+    let items = model_items(&p.model());
+    let recent_idx = items
+        .iter()
+        .position(|(l, _)| l == "Terminal: bb2 · updated")
+        .expect("Recent copy");
+    let category_idx = items
+        .iter()
+        .rposition(|(l, _)| l == "Terminal: bb2 · updated")
+        .expect("category copy");
+    assert!(
+        category_idx > recent_idx,
+        "expected both Recent and category rows in browse view: {items:?}"
+    );
+    for _ in 0..category_idx {
+        p.handle_key(&press("ArrowDown", None));
+    }
+    assert_eq!(p.selected(), category_idx);
+
+    // Refresh with an identical dynamic list (plus a new terminal after bb2).
+    p.set_dynamic_entries(vec![
+        (
+            PaletteCommand {
+                label: "Terminal: 000".to_owned(),
+                shortcut: "term".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(w3)),
+            },
+            None,
+        ),
+        (
+            PaletteCommand {
+                label: "Terminal: aa1".to_owned(),
+                shortcut: "term".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(w1)),
+            },
+            None,
+        ),
+        (
+            PaletteCommand {
+                label: "Terminal: bb2 · updated".to_owned(),
+                shortcut: "term".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(w2)),
+            },
+            None,
+        ),
+        (
+            PaletteCommand {
+                label: "Terminal: zz9".to_owned(),
+                shortcut: "term".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(4))),
+            },
+            None,
+        ),
+    ]);
+    assert_eq!(
+        p.selected(),
+        category_idx,
+        "refresh must not yank selection from category copy up to Recent row 0"
+    );
 }

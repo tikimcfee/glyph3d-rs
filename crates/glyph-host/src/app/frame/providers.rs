@@ -548,6 +548,9 @@ impl StageApp {
                                 self.wm.set_window_constraints(win_id, c);
                             }
                         }
+                        if changes.title || changes.app_id {
+                            self.palette_live_dirty = true;
+                        }
                         if changes.any() {
                             any_changed |= self.mark_outputs_for_window_meta(
                                 win_id,
@@ -593,7 +596,7 @@ impl StageApp {
         any_changed
     }
 
-    fn unregister_provider_surface(&mut self, sid: SurfaceId) {
+    pub(in crate::app) fn unregister_provider_surface(&mut self, sid: SurfaceId) {
         let win_id = self.wm.surface_window.get(&sid).copied();
         if let Some(win_id) = win_id {
             let kill_target = self.surface_kill_target(win_id, sid);
@@ -617,5 +620,6 @@ impl StageApp {
         if let Some(win_id) = win_id {
             self.wm.dispatch(WmAction::CloseWindow(win_id));
         }
+        self.palette_live_dirty = true;
     }
 }
