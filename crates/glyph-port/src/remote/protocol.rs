@@ -175,6 +175,12 @@ pub enum RemotePacket {
     Visibility {
         visible: bool,
     },
+    /// Stage keyboard focus for this pane (Stage -> producer). A producer hosting its own seat
+    /// (e.g. a nested Wayland compositor) enters/leaves keyboard focus and releases held keys on
+    /// `focused: false`; producers without a seat ignore it.
+    Focus {
+        focused: bool,
+    },
     SetPace {
         hz: u16,
     },

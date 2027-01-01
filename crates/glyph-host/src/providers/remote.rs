@@ -93,6 +93,9 @@ pub struct RemoteStreamProvider {
     output_scale_fp8: u16,
     last_configure_serial: u64,
     last_visible_sent: Option<bool>,
+    /// Latest Stage keyboard focus for this pane, forwarded as [`RemotePacket::Focus`] on change
+    /// and replayed on (re)connect.
+    last_focus_sent: Option<bool>,
     last_pace_hz_sent: Option<u16>,
     peer_inflight_window: u16,
     peer_max_dim: u32,
@@ -143,6 +146,7 @@ impl RemoteStreamProvider {
             output_scale_fp8: DEFAULT_SCALE_FP8,
             last_configure_serial: 0,
             last_visible_sent: None,
+            last_focus_sent: None,
             last_pace_hz_sent: None,
             peer_inflight_window: DEFAULT_INFLIGHT_WINDOW_DESKTOP,
             peer_max_dim: MAX_RING_DIM,
@@ -346,6 +350,9 @@ impl RemoteStreamProvider {
                     }
                     if let Some(visible) = self.last_visible_sent {
                         self.send(RemotePacket::Visibility { visible });
+                    }
+                    if let Some(focused) = self.last_focus_sent {
+                        self.send(RemotePacket::Focus { focused });
                     }
                     if let Some(hz) = self.last_pace_hz_sent {
                         self.send(RemotePacket::SetPace { hz });
@@ -568,10 +575,17 @@ impl SurfaceProvider for RemoteStreamProvider {
                 self.connected = false;
                 self.lifecycle.mark_closed_by_compositor();
             }
-            CompositorMessage::Focus { focused: false, .. } => {
-                self.release_held_keys();
+            CompositorMessage::Focus { focused, .. } => {
+                if !focused {
+                    self.release_held_keys();
+                }
+                if self.last_focus_sent != Some(focused) {
+                    self.last_focus_sent = Some(focused);
+                    if self.connected {
+                        self.send(RemotePacket::Focus { focused });
+                    }
+                }
             }
-            CompositorMessage::Focus { focused: true, .. } => {}
         }
     }
 
@@ -1141,9 +1155,16 @@ mod tests {
             focused: false,
         });
         let blur_pkts = flush_packets(&mut p, &mut server_sock);
+        // `Focus` rides the control lane, which drains before the input lane, so the two may
+        // arrive in either order; the producer releases its own held keys on `Focus(false)`.
         assert_eq!(
-            blur_pkts,
-            vec![RemotePacket::Input {
+            blur_pkts.len(),
+            2,
+            "Focus(false) must release only still-held KeyA and forward Focus(false): {blur_pkts:?}"
+        );
+        assert!(blur_pkts.contains(&RemotePacket::Focus { focused: false }));
+        assert!(
+            blur_pkts.contains(&RemotePacket::Input {
                 event: SurfaceInput::Key {
                     key: "a".to_owned(),
                     code: Some("KeyA".to_owned()),
@@ -1152,11 +1173,33 @@ mod tests {
                     repeat: false,
                     mods: Modifiers::default(),
                 }
-            }],
-            "Focus(false) must synthetically release only still-held KeyA"
+            }),
+            "Focus(false) must synthetically release still-held KeyA: {blur_pkts:?}"
         );
 
-        // Second Focus(false) emits zero duplicate key releases.
+        // Focus(true) forwards once; a repeat is deduplicated.
+        p.handle_message(CompositorMessage::Focus {
+            surface: SurfaceId(90),
+            focused: true,
+        });
+        p.handle_message(CompositorMessage::Focus {
+            surface: SurfaceId(90),
+            focused: true,
+        });
+        assert_eq!(
+            flush_packets(&mut p, &mut server_sock),
+            vec![RemotePacket::Focus { focused: true }]
+        );
+        p.handle_message(CompositorMessage::Focus {
+            surface: SurfaceId(90),
+            focused: false,
+        });
+        assert_eq!(
+            flush_packets(&mut p, &mut server_sock),
+            vec![RemotePacket::Focus { focused: false }]
+        );
+
+        // Second Focus(false) emits zero duplicate key releases or Focus packets.
         p.handle_message(CompositorMessage::Focus {
             surface: SurfaceId(90),
             focused: false,

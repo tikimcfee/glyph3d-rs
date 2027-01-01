@@ -163,7 +163,7 @@ impl RemoteEventQueue {
 /// Priority, coalescing, bounded-control outbound queue:
 /// - `BatchAck` coalesces atomically in `pending_batch_ack` (always keeping the newest
 ///   `last_batch_seq` and any window update; never droppable, always drained first).
-/// - Control messages (`Configure`, `Visibility`, `SetPace`, `RequestFull`, `Hello`, `Ping`,
+/// - Control messages (`Configure`, `Visibility`, `Focus`, `SetPace`, `RequestFull`, `Hello`, `Ping`,
 ///   `Pong`) live in a bounded FIFO queue (`OUTBOUND_CONTROL_CAP`, with latest-wins `Pong`
 ///   coalescing) drained before input.
 /// - `Input` events live in a bounded queue (`OUTBOUND_INPUT_CAP`) that coalesces consecutive
@@ -295,6 +295,10 @@ impl OutboundState {
                     .control
                     .iter()
                     .position(|p| matches!(p, RemotePacket::Visibility { .. })),
+                RemotePacket::Focus { .. } => self
+                    .control
+                    .iter()
+                    .position(|p| matches!(p, RemotePacket::Focus { .. })),
                 RemotePacket::SetPace { .. } => self
                     .control
                     .iter()

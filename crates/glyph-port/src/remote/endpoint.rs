@@ -65,6 +65,7 @@ pub(super) fn decode_inbound_packet(
         RemotePacket::Configure { .. }
         | RemotePacket::BatchAck { .. }
         | RemotePacket::Visibility { .. }
+        | RemotePacket::Focus { .. }
         | RemotePacket::SetPace { .. }
         | RemotePacket::RequestFull { .. }
         | RemotePacket::Input { .. } => Ok(DecodedInbound::Ignore),

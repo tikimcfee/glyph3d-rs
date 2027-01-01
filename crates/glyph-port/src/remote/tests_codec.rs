@@ -25,6 +25,14 @@ fn remote_packet_without_a_kind_byte_is_rejected() {
 }
 
 #[test]
+fn focus_packet_json_shape_is_the_externally_tagged_variant() {
+    // The wire body other implementations (guests, producers in other languages) match on.
+    let mut buf = Vec::new();
+    write_packet(&mut buf, &RemotePacket::Focus { focused: false }).expect("write focus");
+    assert_eq!(&buf[4..], b"\x01{\"Focus\":{\"focused\":false}}");
+}
+
+#[test]
 fn rle4_roundtrip_empty_long_runs_and_mixed_pixels() {
     assert!(encode_rle4(&[]).is_empty());
     assert_eq!(decode_rle4(&[], 0).expect("empty decode"), Vec::<u8>::new());
@@ -297,6 +305,7 @@ fn packet_codec_roundtrips_all_variants_and_rejects_oversized_packets() {
             window: None,
         },
         RemotePacket::Visibility { visible: false },
+        RemotePacket::Focus { focused: true },
         RemotePacket::SetPace { hz: 120 },
         RemotePacket::RequestFull {
             reason: "surface_gen_mismatch".to_owned(),

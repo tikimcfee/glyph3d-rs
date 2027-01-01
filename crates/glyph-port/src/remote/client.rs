@@ -353,6 +353,11 @@ impl RemoteStreamClient {
         self.send(RemotePacket::Visibility { visible })
     }
 
+    /// Notify the remote producer whether this pane holds Stage keyboard focus.
+    pub fn send_focus(&self, focused: bool) -> bool {
+        self.send(RemotePacket::Focus { focused })
+    }
+
     /// Hint the remote producer's target presentation cadence in Hz.
     pub fn send_set_pace(&self, hz: u16) -> bool {
         self.send(RemotePacket::SetPace { hz })

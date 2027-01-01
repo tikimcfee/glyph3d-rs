@@ -4,7 +4,7 @@
 //! Packets are framed on the wire as `[len: u32 LE][kind: u8][body...]`, capped at
 //! [`MAX_REMOTE_PACKET_BYTES`]:
 //! - `kind = 0x01`: compact JSON control (`<= MAX_REMOTE_JSON_BYTES`, 64 KiB) carrying `Hello`,
-//!   `Configure`, `BatchAck`, `Visibility`, `SetPace`, `RequestFull`, `Input`, `Ping`, `Pong`,
+//!   `Configure`, `BatchAck`, `Visibility`, `Focus`, `SetPace`, `RequestFull`, `Input`, `Ping`, `Pong`,
 //!   `Close`.
 //! - `kind = 0x02`: atomic binary [`TileBatch`] (32-byte header + `rect_count` × 16-byte rect
 //!   header + payload), supporting `Raw`, `Rle4`, raw `Deflate` (level 1, zip-bomb guarded),
