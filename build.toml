@@ -180,7 +180,8 @@
 # 3014 -> 3019 set: t743: opt-in 3-stage LLVM PGO (--pgo) for glyph dist/install/bundle + glyph-pgo-train (+5 tests, job 3069: 3019 passed)
 # 3019 -> 3027 set: t744+t745: portable Linux x86_64 ELF ISA guard + ld.lld override and cargo glyph bench-rebuild harness (+8 tests, job 3077: 3027 passed)
 # 3027 -> 3034 set: t748: Stage omnibar live fuzzy search & jump across open panes, hidden terminals, and workspaces (+7 tests, job 3086: 3034 passed)
-test_floor = 3034
+# 3034 -> 3044 set: t749: Track 1 glyph-app native SurfacePort (+ macOS zero-copy IOSurface / cross-platform SHM FrameRing) embedding in Stage (+10 tests, job 3087: 3044 passed)
+test_floor = 3044
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # golden render, and each kind = "cmd"
