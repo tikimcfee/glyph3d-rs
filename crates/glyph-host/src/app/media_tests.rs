@@ -554,11 +554,11 @@ fn stage_app_generalized_gpu_fence_retires_surface_lease_only_after_submitted_wo
     app.schedule_pending_gpu_releases_with(&gpu);
 
     // Immediately after `schedule` (before the GPU callback fires via `device.poll`),
-    // `flush(None)` MUST return `(false, [])` and the slot MUST remain held at free_count == 2!
-    let (early_flushed, early_wayland) = app.gpu_retirer.flush(None);
+    // `flush(None)` MUST return `(false, empty)` and the slot MUST remain held at free_count == 2!
+    let (early_flushed, early_releases) = app.gpu_retirer.flush(None);
     assert!(
-        !early_flushed && early_wayland.is_empty(),
-        "flush(None) before GPU callback fires must return (false, [])"
+        !early_flushed && early_releases.is_empty(),
+        "flush(None) before GPU callback fires must return (false, empty)"
     );
     assert_eq!(
         pool.free_count(),

@@ -57,7 +57,7 @@ impl Rig {
         let hello = SurfacePortRequest::Hello {
             protocol_version: PROTOCOL_VERSION,
             meta: SurfaceMeta::default(),
-            ring_path: self.ring.to_string_lossy().into_owned(),
+            ring_path: Some(self.ring.to_string_lossy().into_owned()),
             width: 4,
             height: 4,
             format: PixelFormat::Bgra8,

@@ -16,8 +16,29 @@ pub enum GpuFenceToken {
         buffer_id: u32,
         commit_id: u64,
     },
+    /// Out-of-process SurfacePort zero-copy GPU surface (`IOSurface`) awaiting
+    /// `SurfacePortResponse::GpuFrameReleased`.
+    SurfacePortGpu {
+        port: glyph_wm::SurfaceId,
+        iosurface_id: u32,
+        serial: u64,
+    },
     /// Generalized surface lease (`IOSurface`, `VideoToolbox`, Vulkan Video, or custom pool).
     Lease(SurfaceLease),
+}
+
+/// Protocol-level GPU frame release notifications ready to emit after GPU work completes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RetiredGpuReleases {
+    pub wayland: Vec<(glyph_wayland::SurfaceKey, u32, u64)>,
+    pub surface_port: Vec<(glyph_wm::SurfaceId, u32, u64)>,
+}
+
+impl RetiredGpuReleases {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.wayland.is_empty() && self.surface_port.is_empty()
+    }
 }
 
 /// Queue-fence retirement tracker shared across Wayland DMA-BUFs and hardware media pools.
@@ -68,14 +89,14 @@ impl GpuFenceRetirer {
 
     /// Attach all pending retired tokens to `gpu.queue.on_submitted_work_done`, waking the host
     /// loop upon completion. When `gpu` is `None` (headless/no-GPU tests), releases `Lease`
-    /// tokens immediately and returns any `WaylandBuffer` descriptors to forward at once.
+    /// tokens immediately and returns any protocol release notifications to forward at once.
     pub fn schedule(
         &mut self,
         gpu: Option<&GpuContext>,
         wake: Arc<dyn Fn() + Send + Sync>,
-    ) -> Vec<(glyph_wayland::SurfaceKey, u32, u64)> {
+    ) -> RetiredGpuReleases {
         if self.pending.is_empty() {
-            return Vec::new();
+            return RetiredGpuReleases::default();
         }
         let batch = std::mem::take(&mut self.pending);
         if let Some(gpu) = gpu {
@@ -89,18 +110,15 @@ impl GpuFenceRetirer {
                 in_flight.fetch_sub(1, Ordering::AcqRel);
                 wake();
             });
-            Vec::new()
+            RetiredGpuReleases::default()
         } else {
             drain_tokens_releasing_leases(batch)
         }
     }
 
     /// Poll completed GPU work non-blockingly, dropping finished [`SurfaceLease`] tokens (returning
-    /// their pool slots) and returning any finished Wayland buffer releases.
-    pub fn flush(
-        &mut self,
-        gpu: Option<&GpuContext>,
-    ) -> (bool, Vec<(glyph_wayland::SurfaceKey, u32, u64)>) {
+    /// their pool slots) and returning any finished Wayland / SurfacePort buffer releases.
+    pub fn flush(&mut self, gpu: Option<&GpuContext>) -> (bool, RetiredGpuReleases) {
         if self.in_flight.load(Ordering::Acquire) > 0 {
             if let Some(gpu) = gpu {
                 let _ = gpu.device.poll(wgpu::PollType::Poll);
@@ -108,18 +126,15 @@ impl GpuFenceRetirer {
         }
         let ready = match self.completed.lock() {
             Ok(mut q) if !q.is_empty() => std::mem::take(&mut *q),
-            _ => return (false, Vec::new()),
+            _ => return (false, RetiredGpuReleases::default()),
         };
-        let wayland = drain_tokens_releasing_leases(ready);
-        (true, wayland)
+        let releases = drain_tokens_releasing_leases(ready);
+        (true, releases)
     }
 
     /// Block until every in-flight GPU work callback finishes (used on shutdown and in tests),
     /// then flush all completed tokens.
-    pub fn wait_and_flush(
-        &mut self,
-        gpu: &GpuContext,
-    ) -> (bool, Vec<(glyph_wayland::SurfaceKey, u32, u64)>) {
+    pub fn wait_and_flush(&mut self, gpu: &GpuContext) -> (bool, RetiredGpuReleases) {
         if self.in_flight.load(Ordering::Acquire) > 0 {
             let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
         }
@@ -127,21 +142,24 @@ impl GpuFenceRetirer {
     }
 }
 
-fn drain_tokens_releasing_leases(
-    tokens: Vec<GpuFenceToken>,
-) -> Vec<(glyph_wayland::SurfaceKey, u32, u64)> {
-    let mut wayland = Vec::new();
+fn drain_tokens_releasing_leases(tokens: Vec<GpuFenceToken>) -> RetiredGpuReleases {
+    let mut out = RetiredGpuReleases::default();
     for token in tokens {
         match token {
             GpuFenceToken::WaylandBuffer {
                 surface,
                 buffer_id,
                 commit_id,
-            } => wayland.push((surface, buffer_id, commit_id)),
+            } => out.wayland.push((surface, buffer_id, commit_id)),
+            GpuFenceToken::SurfacePortGpu {
+                port,
+                iosurface_id,
+                serial,
+            } => out.surface_port.push((port, iosurface_id, serial)),
             GpuFenceToken::Lease(lease) => drop(lease),
         }
     }
-    wayland
+    out
 }
 
 #[cfg(test)]
@@ -213,6 +231,11 @@ mod tests {
 
         let mut retirer = GpuFenceRetirer::new();
         retirer.push(GpuFenceToken::Lease(lease0));
+        retirer.push(GpuFenceToken::SurfacePortGpu {
+            port: glyph_wm::SurfaceId(42),
+            iosurface_id: 901,
+            serial: 7,
+        });
 
         assert_eq!(pool.free_count(), 2);
         assert_eq!(pool.leased_count(), 1);
@@ -220,12 +243,12 @@ mod tests {
         let immediate = retirer.schedule(Some(&gpu), wake);
         assert!(immediate.is_empty());
 
-        let (early_flushed, early_wayland) = retirer.flush(None);
+        let (early_flushed, early_releases) = retirer.flush(None);
         assert!(
             !early_flushed,
             "flush(None) right after schedule must return false before GPU callback fires"
         );
-        assert!(early_wayland.is_empty());
+        assert!(early_releases.is_empty());
         assert_eq!(retirer.in_flight_count(), 1);
         assert_eq!(
             pool.free_count(),
@@ -234,9 +257,13 @@ mod tests {
         );
         assert_eq!(pool.leased_count(), 1);
 
-        let (flushed, wayland) = retirer.wait_and_flush(&gpu);
+        let (flushed, releases) = retirer.wait_and_flush(&gpu);
         assert!(flushed);
-        assert!(wayland.is_empty());
+        assert!(releases.wayland.is_empty());
+        assert_eq!(
+            releases.surface_port,
+            vec![(glyph_wm::SurfaceId(42), 901, 7)]
+        );
         assert!(woken.load(Ordering::Acquire), "GPU fence must wake host");
         assert_eq!(retirer.in_flight_count(), 0);
         assert_eq!(

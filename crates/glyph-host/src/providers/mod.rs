@@ -110,7 +110,7 @@ impl PixelUploader for ExternalRingProvider {
         SurfaceProvider::take_pixel_frame(self)
     }
     fn on_cpu_presented(&mut self, frame: &PixelFrame) {
-        self.pixels_mut().mark_presented(frame);
+        self.mark_cpu_presented(frame);
     }
     fn on_cpu_failed(&mut self) {
         self.pixels_mut().cancel_pending_commit();
@@ -483,6 +483,17 @@ impl HostProvider {
                     },
                 )
                 .collect(),
+            Self::ExternalRing(r) => r
+                .take_retired_gpu()
+                .into_iter()
+                .map(
+                    |(port, iosurface_id, serial)| GpuFenceToken::SurfacePortGpu {
+                        port,
+                        iosurface_id,
+                        serial,
+                    },
+                )
+                .collect(),
             Self::RemoteMedia(m) => m
                 .take_retired_leases()
                 .into_iter()
@@ -653,6 +664,7 @@ mod tests {
             },
             serial: 1,
             ack_configure: None,
+            scale_factor: None,
         });
         let mut slot = HostProvider::ExternalRing(Box::new(ring));
         let mut seen = None;

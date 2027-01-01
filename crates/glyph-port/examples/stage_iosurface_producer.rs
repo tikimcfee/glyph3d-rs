@@ -268,7 +268,7 @@ mod macos {
         while RUNNING.load(Ordering::SeqCst) && !client.is_disconnected() {
             for msg in client.poll_responses() {
                 match msg {
-                    SurfacePortResponse::Configure { configure } => {
+                    SurfacePortResponse::Configure { configure, .. } => {
                         // Fixed-size producer: acknowledge on the next frame; the compositor
                         // anchors the window to the configured size.
                         pending_ack = Some(configure.serial.0);

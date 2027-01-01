@@ -80,7 +80,13 @@ impl PixelSurface {
     /// Queue a newly received frame (replacing any frame not yet uploaded) and schedule a commit.
     /// `ack` is the configure serial the producer acknowledged, used in [`AckMode::Explicit`].
     pub fn push_frame(&mut self, frame: PixelFrame, ack: Option<u64>) {
-        self.frame_size = Some((frame.width, frame.height));
+        self.push_frame_scaled(frame, 1.0, ack);
+    }
+
+    /// Like [`Self::push_frame`], deriving logical `committed_size` from `(width, height) / scale`
+    /// for HiDPI backing buffers (`scale > 1.0`).
+    pub fn push_frame_scaled(&mut self, frame: PixelFrame, scale: f32, ack: Option<u64>) {
+        self.frame_size = Some(logical_size_from_px(frame.width, frame.height, scale));
         self.pending = Some(frame);
         self.commit_due = true;
         if self.ack_mode == AckMode::Explicit {
@@ -95,7 +101,13 @@ impl PixelSurface {
     /// CPU frame not yet uploaded (the GPU frame is newer). The handle itself stays with the
     /// provider (`SurfaceProvider::take_gpu_surface`).
     pub fn push_gpu_frame(&mut self, width: u32, height: u32, ack: Option<u64>) {
-        self.frame_size = Some((width, height));
+        self.push_gpu_frame_scaled(width, height, 1.0, ack);
+    }
+
+    /// Like [`Self::push_gpu_frame`], deriving logical `committed_size` from `(width, height) / scale`
+    /// for HiDPI backing buffers (`scale > 1.0`).
+    pub fn push_gpu_frame_scaled(&mut self, width: u32, height: u32, scale: f32, ack: Option<u64>) {
+        self.frame_size = Some(logical_size_from_px(width, height, scale));
         self.pending = None;
         self.commit_due = true;
         if self.ack_mode == AckMode::Explicit {
@@ -283,6 +295,24 @@ impl SurfaceLifecycle {
         }
         out
     }
+}
+
+fn logical_size_from_px(width: u32, height: u32, scale: f32) -> (u32, u32) {
+    let s = if scale.is_finite() && scale > 0.0 {
+        f64::from(scale.clamp(0.25, 16.0))
+    } else {
+        1.0
+    };
+    if (s - 1.0).abs() <= 1e-4 {
+        return (width, height);
+    }
+    let lw = (f64::from(width) / s)
+        .round()
+        .clamp(1.0, f64::from(MAX_PIXEL_DIM)) as u32;
+    let lh = (f64::from(height) / s)
+        .round()
+        .clamp(1.0, f64::from(MAX_PIXEL_DIM)) as u32;
+    (lw, lh)
 }
 
 /// Round a configure's logical size to whole buffer pixels (at least 1×1).

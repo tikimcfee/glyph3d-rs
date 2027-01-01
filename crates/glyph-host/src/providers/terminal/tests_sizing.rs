@@ -214,7 +214,8 @@ fn simplified_durable_ownership_resizes_unfocused_attach_never_reverts_on_blur_a
     );
 
     // 5. `TerminalSpawner::foreign_local` preserves cwd/argv without leaking this Stage's
-    //    `GLYPH_STAGE_SOCKET` or `WAYLAND_DISPLAY` into a foreign namespace.
+    //    `GLYPH_STAGE_SOCKET`, `GLYPH_STAGE_SURFACE_SOCKET`, or `WAYLAND_DISPLAY` into a foreign
+    //    namespace, and disabling SurfacePort unsets `GLYPH_STAGE_SURFACE_SOCKET` locally.
     let mut spawner = TerminalSpawner::default();
     spawner.set_env(stage_terminal_env(
         Some("glyph-stage-123"),
@@ -222,12 +223,22 @@ fn simplified_durable_ownership_resizes_unfocused_attach_never_reverts_on_blur_a
         Some(std::path::Path::new(
             "/run/user/1000/control-live-play.sock",
         )),
+        Some(std::path::Path::new(
+            "/run/user/1000/glyph-stage-live-play-surface.sock",
+        )),
     ));
     let home_opts = spawner.local("t1".into(), None, Some("/tmp".into()));
-    assert!(home_opts
-        .env
-        .as_ref()
-        .is_some_and(|e| e.contains_key("GLYPH_STAGE_SOCKET")));
+    let home_env = home_opts.env.as_ref().expect("home local env");
+    assert_eq!(
+        home_env.get("GLYPH_STAGE_SOCKET"),
+        Some(&Some("/run/user/1000/control-live-play.sock".to_owned()))
+    );
+    assert_eq!(
+        home_env.get("GLYPH_STAGE_SURFACE_SOCKET"),
+        Some(&Some(
+            "/run/user/1000/glyph-stage-live-play-surface.sock".to_owned()
+        ))
+    );
     let foreign_opts =
         spawner.foreign_local("t2".into(), Some(vec!["sh".into()]), Some("/tmp".into()));
     assert_eq!(foreign_opts.cwd.as_deref(), Some("/tmp"));
@@ -236,6 +247,11 @@ fn simplified_durable_ownership_resizes_unfocused_attach_never_reverts_on_blur_a
         foreign_opts.env.is_none(),
         "foreign-namespace spawns must not leak this Stage's socket/Wayland env"
     );
+
+    // When SurfacePort (or ControlPort) is disabled (`None`), local env explicitly unsets them.
+    let disabled_env = stage_terminal_env(None, None, None, None);
+    assert_eq!(disabled_env.get("GLYPH_STAGE_SOCKET"), Some(&None));
+    assert_eq!(disabled_env.get("GLYPH_STAGE_SURFACE_SOCKET"), Some(&None));
 }
 
 #[test]

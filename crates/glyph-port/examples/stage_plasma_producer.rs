@@ -238,7 +238,7 @@ fn main() -> ExitCode {
 
         for resp in client.poll_responses() {
             match resp {
-                SurfacePortResponse::Configure { configure } => {
+                SurfacePortResponse::Configure { configure, .. } => {
                     let target_w = (configure.width.round() as u32).clamp(MIN_DIM, MAX_RING_DIM);
                     let target_h = (configure.height.round() as u32).clamp(MIN_DIM, MAX_RING_DIM);
                     pending_ack = Some(configure.serial.0);
@@ -286,7 +286,9 @@ fn main() -> ExitCode {
                 SurfacePortResponse::Error { message } => {
                     eprintln!("stage_plasma_producer: compositor error: {message}");
                 }
-                SurfacePortResponse::Welcome { .. } => {}
+                SurfacePortResponse::Welcome { .. }
+                | SurfacePortResponse::Visibility { .. }
+                | SurfacePortResponse::GpuFrameReleased { .. } => {}
             }
         }
 

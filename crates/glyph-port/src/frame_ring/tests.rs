@@ -293,7 +293,7 @@ fn surface_port_end_to_end_streaming_configure_input_resize_and_drop() {
     let mut client =
         SurfacePortClient::connect(&sock, meta.clone(), 8, 6, PixelFormat::Rgba8, true)
             .expect("connect client");
-    let initial_ring = client.ring_path().to_path_buf();
+    let initial_ring = client.ring_path().expect("SHM ring path").to_path_buf();
     assert!(initial_ring.exists());
 
     // 1. Server receives Connected event with matching SurfaceId.
@@ -325,6 +325,7 @@ fn surface_port_end_to_end_streaming_configure_input_resize_and_drop() {
             frame,
             serial,
             ack_configure,
+            ..
         } => {
             assert_eq!(surface, surface_id);
             assert_eq!(serial, 1);
@@ -347,7 +348,10 @@ fn surface_port_end_to_end_streaming_configure_input_resize_and_drop() {
     };
     server.send(
         surface_id,
-        SurfacePortResponse::Configure { configure: cfg },
+        SurfacePortResponse::Configure {
+            configure: cfg,
+            scale_factor: Some(2.0),
+        },
     );
     server.send(
         surface_id,
@@ -363,7 +367,13 @@ fn surface_port_end_to_end_streaming_configure_input_resize_and_drop() {
     let r1 = client
         .recv_response_timeout(Duration::from_secs(2))
         .expect("Configure response");
-    assert_eq!(r1, SurfacePortResponse::Configure { configure: cfg });
+    assert_eq!(
+        r1,
+        SurfacePortResponse::Configure {
+            configure: cfg,
+            scale_factor: Some(2.0),
+        }
+    );
     let r2 = client
         .recv_response_timeout(Duration::from_secs(2))
         .expect("Input response");
@@ -380,7 +390,7 @@ fn surface_port_end_to_end_streaming_configure_input_resize_and_drop() {
 
     // 4. Producer resizes ring, updates meta, and publishes acked frame.
     client.resize(16, 12).expect("resize ring");
-    let resized_ring = client.ring_path().to_path_buf();
+    let resized_ring = client.ring_path().expect("resized ring path").to_path_buf();
     assert_ne!(resized_ring, initial_ring);
     assert!(resized_ring.exists());
 
@@ -470,7 +480,7 @@ fn surface_port_server_rejects_symlink_ring_in_hello_and_supports_multiple_produ
     let bad_hello = SurfacePortRequest::Hello {
         protocol_version: PROTOCOL_VERSION,
         meta: SurfaceMeta::default(),
-        ring_path: link_ring.to_string_lossy().into_owned(),
+        ring_path: Some(link_ring.to_string_lossy().into_owned()),
         width: 4,
         height: 4,
         format: PixelFormat::Rgba8,

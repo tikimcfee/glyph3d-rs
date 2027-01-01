@@ -16,8 +16,9 @@ use glyph_wm::SurfaceId;
 use local_sock::{check_socket_parent, current_euid, verify_peer_uid};
 
 use super::protocol::{
-    read_line_persistent, validate_gpu_frame, write_json_line, LineRead, SurfacePortRequest,
-    SurfacePortResponse, HANDSHAKE_TIMEOUT, MAX_SURFACE_PORT_LINE_BYTES,
+    read_line_persistent, sanitize_scale_factor, validate_gpu_frame, validate_surface_dims,
+    write_json_line, LineRead, SurfacePortRequest, SurfacePortResponse, HANDSHAKE_TIMEOUT,
+    MAX_SURFACE_PORT_LINE_BYTES,
 };
 use super::ring::FrameRingWriter;
 use super::shm::{private_runtime_dir, unlink_if_same_inode};
@@ -82,11 +83,15 @@ impl ManagedRing {
     }
 }
 
-/// Producer-side helper that connects to a [`super::SurfacePortServer`], manages its private `0o600`
-/// SHM ring file, publishes frames, handles resizes, and polls compositor responses.
+/// Producer-side helper that connects to a [`super::SurfacePortServer`], manages an optional
+/// private `0o600` SHM ring file, publishes SHM or zero-copy GPU frames, handles resizes, and
+/// receives compositor responses.
 pub struct SurfacePortClient {
     surface_id: SurfaceId,
-    ring: ManagedRing,
+    ring: Option<ManagedRing>,
+    width: u32,
+    height: u32,
+    format: PixelFormat,
     premultiplied: bool,
     gpu_serial: u64,
     stream: UnixStream,
@@ -107,37 +112,130 @@ impl SurfacePortClient {
         format: PixelFormat,
         premultiplied: bool,
     ) -> Result<Self, String> {
-        let ring = ManagedRing::create(width, height, format)?;
-        let ring_path = ring.path.clone();
-        let ring_inode = ring.inode;
+        Self::connect_inner(
+            socket_path.as_ref(),
+            meta,
+            width,
+            height,
+            format,
+            premultiplied,
+            true,
+            None,
+        )
+    }
+
+    /// Like [`Self::connect`], invoking `wake` from the reader thread whenever a compositor
+    /// response arrives or the connection closes (enabling strict 0 Hz event-driven loops).
+    pub fn connect_with_wake(
+        socket_path: impl AsRef<Path>,
+        meta: SurfaceMeta,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        premultiplied: bool,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self, String> {
+        Self::connect_inner(
+            socket_path.as_ref(),
+            meta,
+            width,
+            height,
+            format,
+            premultiplied,
+            true,
+            Some(wake),
+        )
+    }
+
+    /// Connect in GPU-only mode (`ring_path: None`, allocating zero SHM ring files on disk) for
+    /// zero-copy `GpuFrameReady` producers (e.g. macOS Metal `IOSurface`). Calling
+    /// [`Self::resize`] later still creates an SHM ring transparently for clean fallback.
+    pub fn connect_gpu_only(
+        socket_path: impl AsRef<Path>,
+        meta: SurfaceMeta,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        premultiplied: bool,
+    ) -> Result<Self, String> {
+        Self::connect_inner(
+            socket_path.as_ref(),
+            meta,
+            width,
+            height,
+            format,
+            premultiplied,
+            false,
+            None,
+        )
+    }
+
+    /// Like [`Self::connect_gpu_only`], invoking `wake` whenever a compositor response arrives or
+    /// the connection closes.
+    pub fn connect_gpu_only_with_wake(
+        socket_path: impl AsRef<Path>,
+        meta: SurfaceMeta,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        premultiplied: bool,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self, String> {
+        Self::connect_inner(
+            socket_path.as_ref(),
+            meta,
+            width,
+            height,
+            format,
+            premultiplied,
+            false,
+            Some(wake),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared internal connect helper factoring SHM vs GPU-only handshake and optional wake hook"
+    )]
+    fn connect_inner(
+        socket_path: &Path,
+        meta: SurfaceMeta,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        premultiplied: bool,
+        create_shm_ring: bool,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, String> {
+        validate_surface_dims("SurfacePortClient::connect", width, height)?;
+        let ring = if create_shm_ring {
+            Some(ManagedRing::create(width, height, format)?)
+        } else {
+            None
+        };
+        let cleanup_ring = ring.as_ref().map(|r| (r.path.clone(), r.inode));
+        let ring_path = ring.as_ref().map(|r| r.path.to_string_lossy().into_owned());
 
         let connect_res = (|| -> Result<Self, String> {
             let euid = current_euid();
-            check_socket_parent(socket_path.as_ref(), euid).map_err(|e| {
-                format!(
-                    "refusing SurfacePort socket {}: {e}",
-                    socket_path.as_ref().display()
-                )
+            check_socket_parent(socket_path, euid).map_err(|e| {
+                format!("refusing SurfacePort socket {}: {e}", socket_path.display())
             })?;
-            let mut stream = UnixStream::connect(socket_path.as_ref()).map_err(|e| {
+            let mut stream = UnixStream::connect(socket_path).map_err(|e| {
                 format!(
                     "failed connecting to SurfacePort socket {}: {e}",
-                    socket_path.as_ref().display()
+                    socket_path.display()
                 )
             })?;
-            verify_peer_uid(&stream, euid).map_err(|e| {
-                format!(
-                    "refusing SurfacePort peer {}: {e}",
-                    socket_path.as_ref().display()
-                )
-            })?;
+            verify_peer_uid(&stream, euid)
+                .map_err(|e| format!("refusing SurfacePort peer {}: {e}", socket_path.display()))?;
             let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
             let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
 
             let hello = SurfacePortRequest::Hello {
                 protocol_version: PROTOCOL_VERSION,
                 meta,
-                ring_path: ring_path.to_string_lossy().into_owned(),
+                ring_path,
                 width,
                 height,
                 format,
@@ -229,15 +327,24 @@ impl SurfacePortClient {
                             if responses_tx.send(msg).is_err() {
                                 break;
                             }
+                            if let Some(ref w) = wake {
+                                w();
+                            }
                         }
                     }
                     disconnected_bg.store(true, Ordering::Release);
+                    if let Some(ref w) = wake {
+                        w();
+                    }
                 })
                 .map_err(|e| format!("failed spawning SurfacePortClient reader thread: {e}"))?;
 
             Ok(Self {
                 surface_id,
                 ring,
+                width,
+                height,
+                format,
                 premultiplied,
                 gpu_serial: 0,
                 stream,
@@ -249,7 +356,9 @@ impl SurfacePortClient {
         })();
 
         if connect_res.is_err() {
-            unlink_if_same_inode(&ring_path, ring_inode);
+            if let Some((path, inode)) = cleanup_ring {
+                unlink_if_same_inode(&path, inode);
+            }
         }
         connect_res
     }
@@ -261,22 +370,27 @@ impl SurfacePortClient {
 
     #[must_use]
     pub fn width(&self) -> u32 {
-        self.ring.writer.width()
+        self.ring.as_ref().map_or(self.width, |r| r.writer.width())
     }
 
     #[must_use]
     pub fn height(&self) -> u32 {
-        self.ring.writer.height()
+        self.ring
+            .as_ref()
+            .map_or(self.height, |r| r.writer.height())
     }
 
     #[must_use]
     pub fn format(&self) -> PixelFormat {
-        self.ring.writer.format()
+        self.ring
+            .as_ref()
+            .map_or(self.format, |r| r.writer.format())
     }
 
+    /// Active SHM ring file path, or `None` when connected in GPU-only mode (`connect_gpu_only`).
     #[must_use]
-    pub fn ring_path(&self) -> &Path {
-        &self.ring.path
+    pub fn ring_path(&self) -> Option<&Path> {
+        self.ring.as_ref().map(|r| r.path.as_path())
     }
 
     #[must_use]
@@ -292,13 +406,28 @@ impl SurfacePortClient {
         pixels: &[u8],
         ack_configure: Option<u64>,
     ) -> Result<u64, String> {
-        let (slot, serial) = self.ring.writer.write_frame(pixels)?;
+        self.publish_frame_scaled(pixels, ack_configure, None)
+    }
+
+    /// Write `pixels` into the SHM ring and notify the compositor via `FrameReady`, tagging the
+    /// frame with its backing `scale_factor` (e.g. `Some(2.0)` for HiDPI/Retina).
+    pub fn publish_frame_scaled(
+        &mut self,
+        pixels: &[u8],
+        ack_configure: Option<u64>,
+        scale_factor: Option<f32>,
+    ) -> Result<u64, String> {
+        let ring = self.ring.as_mut().ok_or_else(|| {
+            "SurfacePortClient has no open SHM ring; call resize() first".to_owned()
+        })?;
+        let (slot, serial) = ring.writer.write_frame(pixels)?;
         write_json_line(
             &mut self.stream,
             &SurfacePortRequest::FrameReady {
                 slot,
                 serial,
                 ack_configure,
+                scale_factor: sanitize_scale_factor(scale_factor),
             },
         )
         .map_err(|e| format!("failed sending FrameReady: {e}"))?;
@@ -307,7 +436,7 @@ impl SurfacePortClient {
 
     /// Publish a rendered macOS global `IOSurface` as a zero-copy GPU frame (`GpuFrameReady`).
     /// The producer keeps the surface alive and does not draw into it again until the
-    /// compositor has had a frame to sample it (a ring of surfaces, as with SHM slots).
+    /// compositor returns [`SurfacePortResponse::GpuFrameReleased`] for `(iosurface_id, serial)`.
     ///
     /// Returns the GPU frame serial sent (increasing per call).
     pub fn publish_iosurface_frame(
@@ -318,6 +447,33 @@ impl SurfacePortClient {
         format: PixelFormat,
         premultiplied: bool,
         ack_configure: Option<u64>,
+    ) -> Result<u64, String> {
+        self.publish_iosurface_frame_scaled(
+            iosurface_id,
+            width,
+            height,
+            format,
+            premultiplied,
+            ack_configure,
+            None,
+        )
+    }
+
+    /// Publish a rendered macOS global `IOSurface` as a zero-copy GPU frame (`GpuFrameReady`),
+    /// tagging the frame with its backing `scale_factor` (e.g. `Some(2.0)` for Retina).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors GpuFrameReady wire fields with explicit backing scale factor"
+    )]
+    pub fn publish_iosurface_frame_scaled(
+        &mut self,
+        iosurface_id: u32,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        premultiplied: bool,
+        ack_configure: Option<u64>,
+        scale_factor: Option<f32>,
     ) -> Result<u64, String> {
         validate_gpu_frame(iosurface_id, width, height)?;
         let serial = self.gpu_serial + 1;
@@ -331,18 +487,33 @@ impl SurfacePortClient {
                 premultiplied,
                 serial,
                 ack_configure,
+                scale_factor: sanitize_scale_factor(scale_factor),
             },
         )
         .map_err(|e| format!("failed sending GpuFrameReady: {e}"))?;
         self.gpu_serial = serial;
+        self.width = width;
+        self.height = height;
         Ok(serial)
     }
 
     /// Allocate a fresh private SHM ring with dimensions `width x height` and notify the compositor
-    /// via `ResizeRing`.
+    /// via `ResizeRing` (also upgrades a GPU-only client into SHM mode on demand).
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
+        let format = self.format();
+        self.resize_with_format(width, height, format, self.premultiplied)
+    }
+
+    /// Allocate a fresh private SHM ring with explicit `(width, height, format, premultiplied)`
+    /// and notify the compositor via `ResizeRing`.
+    pub fn resize_with_format(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        premultiplied: bool,
+    ) -> Result<(), String> {
         let new_path = next_temp_ring_path()?;
-        let format = self.ring.writer.format();
         let new_writer = FrameRingWriter::create(&new_path, width, height, format)?;
         let new_inode = new_writer.inode();
         if let Err(e) = write_json_line(
@@ -352,14 +523,28 @@ impl SurfacePortClient {
                 width,
                 height,
                 format,
-                premultiplied: self.premultiplied,
+                premultiplied,
             },
         ) {
             unlink_if_same_inode(&new_path, new_inode);
             return Err(format!("failed sending ResizeRing: {e}"));
         }
 
-        self.ring.replace(new_writer, new_path, new_inode);
+        self.width = width;
+        self.height = height;
+        self.format = format;
+        self.premultiplied = premultiplied;
+        match self.ring.as_mut() {
+            Some(ring) => ring.replace(new_writer, new_path, new_inode),
+            None => {
+                self.ring = Some(ManagedRing {
+                    writer: new_writer,
+                    path: new_path,
+                    inode: new_inode,
+                    retired: Vec::new(),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -399,6 +584,8 @@ impl Drop for SurfacePortClient {
         if let Some(handle) = self.reader_thread.take() {
             let _ = handle.join();
         }
-        self.ring.unlink_all();
+        if let Some(mut ring) = self.ring.take() {
+            ring.unlink_all();
+        }
     }
 }

@@ -19,9 +19,10 @@ use local_sock::{
 };
 
 use super::protocol::{
-    read_line_persistent, validate_gpu_frame, write_json_line, ClientOutbox, ExternalSurfaceEvent,
-    LineRead, SurfaceEventQueue, SurfacePortRequest, SurfacePortResponse, DEFAULT_SURFACE_ID_START,
-    HANDSHAKE_TIMEOUT, MAX_CONCURRENT_PRODUCERS, MAX_SURFACE_PORT_LINE_BYTES,
+    read_line_persistent, sanitize_scale_factor, validate_gpu_frame, validate_surface_dims,
+    write_json_line, ClientOutbox, ExternalSurfaceEvent, LineRead, SurfaceEventQueue,
+    SurfacePortRequest, SurfacePortResponse, DEFAULT_SURFACE_ID_START, HANDSHAKE_TIMEOUT,
+    MAX_CONCURRENT_PRODUCERS, MAX_SURFACE_PORT_LINE_BYTES,
 };
 use super::ring::FrameRingReader;
 use super::shm::RING_SLOTS;
@@ -62,13 +63,26 @@ struct ServerShared {
 
 impl ServerShared {
     fn push_event(&self, ev: ExternalSurfaceEvent) {
-        {
+        let superseded = {
             let mut q = self
                 .events
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            q.push(ev);
+            q.push(ev)
+        };
+        if let Some((surface, iosurface_id, serial)) = superseded {
+            let outbox = self
+                .clients
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&surface).cloned());
+            if let Some(outbox) = outbox {
+                outbox.push(SurfacePortResponse::GpuFrameReleased {
+                    iosurface_id,
+                    serial,
+                });
+            }
         }
         (self.wake)();
         self.events.1.notify_one();
@@ -371,7 +385,7 @@ fn open_validated_ring(
 struct HelloArgs {
     protocol_version: u32,
     meta: SurfaceMeta,
-    ring_path: String,
+    ring_path: Option<String>,
     width: u32,
     height: u32,
     format: PixelFormat,
@@ -386,6 +400,7 @@ struct GpuFrameArgs {
     premultiplied: bool,
     serial: u64,
     ack_configure: Option<u64>,
+    scale_factor: Option<f32>,
 }
 
 /// Per-connection server-side protocol state for one connected external producer.
@@ -444,8 +459,9 @@ impl ProducerSession {
                 slot,
                 serial,
                 ack_configure,
+                scale_factor,
             } => {
-                self.on_frame_ready(slot, serial, ack_configure, shared, outbox);
+                self.on_frame_ready(slot, serial, ack_configure, scale_factor, shared, outbox);
                 ControlFlow::Continue(())
             }
             SurfacePortRequest::GpuFrameReady {
@@ -456,6 +472,7 @@ impl ProducerSession {
                 premultiplied,
                 serial,
                 ack_configure,
+                scale_factor,
             } => {
                 self.on_gpu_frame_ready(
                     GpuFrameArgs {
@@ -466,6 +483,7 @@ impl ProducerSession {
                         premultiplied,
                         serial,
                         ack_configure,
+                        scale_factor,
                     },
                     shared,
                     outbox,
@@ -502,7 +520,11 @@ impl ProducerSession {
             });
             return ControlFlow::Break(());
         }
-        match open_validated_ring(&args.ring_path, args.width, args.height, args.format) {
+        let opened_ring = match args.ring_path.as_deref() {
+            Some(path) => open_validated_ring(path, args.width, args.height, args.format).map(Some),
+            None => validate_surface_dims("Hello", args.width, args.height).map(|()| None),
+        };
+        match opened_ring {
             Ok(opened) => {
                 let id = SurfaceId(shared.next_surface_id.fetch_add(1, Ordering::Relaxed));
                 if let Ok(mut map) = shared.clients.lock() {
@@ -513,7 +535,7 @@ impl ProducerSession {
                 }
                 self.surface_id = Some(id);
                 let _ = stream.set_read_timeout(None);
-                self.ring_reader = Some(opened);
+                self.ring_reader = opened;
                 self.premultiplied = args.premultiplied;
                 self.last_delivered_serial = 0;
                 outbox.push(SurfacePortResponse::Welcome {
@@ -565,12 +587,19 @@ impl ProducerSession {
         slot: usize,
         serial: u64,
         ack_configure: Option<u64>,
+        scale_factor: Option<f32>,
         shared: &ServerShared,
         outbox: &ClientOutbox,
     ) {
-        let (Some(id), Some(ring)) = (self.surface_id, self.ring_reader.as_ref()) else {
+        let Some(id) = self.surface_id else {
             outbox.push(SurfacePortResponse::Error {
                 message: "FrameReady received before Hello".to_owned(),
+            });
+            return;
+        };
+        let Some(ring) = self.ring_reader.as_ref() else {
+            outbox.push(SurfacePortResponse::Error {
+                message: "FrameReady received without an open SHM ring".to_owned(),
             });
             return;
         };
@@ -601,6 +630,7 @@ impl ProducerSession {
                         frame,
                         serial: actual_serial,
                         ack_configure: effective_ack,
+                        scale_factor: sanitize_scale_factor(scale_factor),
                     });
                 } else if let Some(ack) = ack_configure {
                     self.carried_ack = Some(self.carried_ack.map_or(ack, |prev| prev.max(ack)));
@@ -633,6 +663,10 @@ impl ProducerSession {
             if let Some(ack) = args.ack_configure {
                 self.carried_ack = Some(self.carried_ack.map_or(ack, |prev| prev.max(ack)));
             }
+            outbox.push(SurfacePortResponse::GpuFrameReleased {
+                iosurface_id: args.iosurface_id,
+                serial: args.serial,
+            });
             return;
         }
         self.last_gpu_serial = args.serial;
@@ -651,6 +685,7 @@ impl ProducerSession {
             },
             serial: args.serial,
             ack_configure: effective_ack,
+            scale_factor: sanitize_scale_factor(args.scale_factor),
         });
     }
 

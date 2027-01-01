@@ -47,13 +47,15 @@ pub fn nested_wayland_terminal_env(
 }
 
 /// Environment overrides for Stage-spawned local terminals: combines the nested Wayland toolkit
-/// environment (when `wayland_display` is active) with `GLYPH_STAGE_SOCKET` set to the active
-/// `ControlPort` socket path (or explicitly unset when `control_socket` is `None`).
+/// environment (when `wayland_display` is active) with `GLYPH_STAGE_SOCKET` (`ControlPort`) and
+/// `GLYPH_STAGE_SURFACE_SOCKET` (`SurfacePort`) set to their active socket paths (or explicitly
+/// unset when `None`).
 #[must_use]
 pub fn stage_terminal_env(
     wayland_display: Option<&str>,
     runtime_dir: Option<&std::path::Path>,
     control_socket: Option<&std::path::Path>,
+    surface_socket: Option<&std::path::Path>,
 ) -> BTreeMap<String, Option<String>> {
     let mut env = match wayland_display {
         Some(display) => nested_wayland_terminal_env(display, runtime_dir),
@@ -62,6 +64,10 @@ pub fn stage_terminal_env(
     env.insert(
         "GLYPH_STAGE_SOCKET".to_owned(),
         control_socket.map(|p| p.to_string_lossy().into_owned()),
+    );
+    env.insert(
+        "GLYPH_STAGE_SURFACE_SOCKET".to_owned(),
+        surface_socket.map(|p| p.to_string_lossy().into_owned()),
     );
     env
 }
@@ -264,8 +270,9 @@ impl TerminalSpawner {
     }
 
     /// Options for a local terminal in a *foreign* (non-home) namespace: passes `command` and
-    /// `cwd`, but omits this Stage's `WAYLAND_DISPLAY` and `GLYPH_STAGE_SOCKET` so another Stage
-    /// adopting that namespace never receives terminals pointing back at this Stage's sockets.
+    /// `cwd`, but omits this Stage's `WAYLAND_DISPLAY`, `GLYPH_STAGE_SOCKET`, and
+    /// `GLYPH_STAGE_SURFACE_SOCKET` so another Stage adopting that namespace never receives
+    /// terminals pointing back at this Stage's sockets.
     #[must_use]
     pub fn foreign_local(
         &self,

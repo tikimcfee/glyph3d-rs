@@ -793,14 +793,25 @@ impl StageApp {
             }
         }
         if let Some(gpu) = self.gpu.as_ref() {
-            let (_, wayland) = self.gpu_retirer.wait_and_flush(gpu);
-            for (surface, buffer_id, commit_id) in wayland {
+            let (_, releases) = self.gpu_retirer.wait_and_flush(gpu);
+            for (surface, buffer_id, commit_id) in releases.wayland {
                 self.wayland
                     .send(glyph_wayland::WaylandCommand::BufferDone {
                         surface,
                         buffer_id,
                         commit_id,
                     });
+            }
+            if let Some(ring) = self.frame_ring.as_ref() {
+                for (port, iosurface_id, serial) in releases.surface_port {
+                    ring.send(
+                        port,
+                        glyph_port::SurfacePortResponse::GpuFrameReleased {
+                            iosurface_id,
+                            serial,
+                        },
+                    );
+                }
             }
         } else {
             self.flush_completed_gpu_releases();

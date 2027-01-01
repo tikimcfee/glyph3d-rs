@@ -236,6 +236,9 @@ pub struct TrackedProcessRegistry {
     /// Stage's active `ControlPort` socket path, exported to launched children as
     /// `GLYPH_STAGE_SOCKET` (or explicitly removed when `None`).
     control_socket: Option<PathBuf>,
+    /// Stage's active `SurfacePort` socket path, exported to launched children as
+    /// `GLYPH_STAGE_SURFACE_SOCKET` (or explicitly removed when `None`).
+    surface_socket: Option<PathBuf>,
     #[cfg(test)]
     pub(super) reaped_in_kill: Vec<(u32, std::process::ExitStatus)>,
 }
@@ -267,6 +270,19 @@ impl TrackedProcessRegistry {
     #[must_use]
     pub fn control_socket(&self) -> Option<&Path> {
         self.control_socket.as_deref()
+    }
+
+    /// Configure the Stage `SurfacePort` socket path exported as `GLYPH_STAGE_SURFACE_SOCKET` to
+    /// launched child apps (`None` removes any inherited `GLYPH_STAGE_SURFACE_SOCKET`).
+    pub fn set_surface_socket(&mut self, socket: Option<PathBuf>) {
+        self.surface_socket = socket;
+    }
+
+    /// Active Stage `SurfacePort` socket path exported to launched apps, if any.
+    #[cfg(test)]
+    #[must_use]
+    pub fn surface_socket(&self) -> Option<&Path> {
+        self.surface_socket.as_deref()
     }
 
     fn active_log_paths(&self) -> HashSet<PathBuf> {
@@ -483,6 +499,14 @@ impl TrackedProcessRegistry {
             }
             None => {
                 cmd.env_remove("GLYPH_STAGE_SOCKET");
+            }
+        }
+        match self.surface_socket.as_deref() {
+            Some(sock) => {
+                cmd.env("GLYPH_STAGE_SURFACE_SOCKET", sock);
+            }
+            None => {
+                cmd.env_remove("GLYPH_STAGE_SURFACE_SOCKET");
             }
         }
         attach_app_stdio(&mut cmd, log_file);

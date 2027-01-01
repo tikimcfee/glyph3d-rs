@@ -256,6 +256,19 @@ impl AppLauncher {
         self.registry.control_socket()
     }
 
+    /// Set the active Stage `SurfacePort` socket path exported as `GLYPH_STAGE_SURFACE_SOCKET`
+    /// into launched child apps (`None` unsets any inherited `GLYPH_STAGE_SURFACE_SOCKET`).
+    pub fn set_surface_socket(&mut self, socket: Option<PathBuf>) {
+        self.registry.set_surface_socket(socket);
+    }
+
+    /// Active Stage `SurfacePort` socket path exported to launched apps, if any.
+    #[cfg(test)]
+    #[must_use]
+    pub fn surface_socket(&self) -> Option<&Path> {
+        self.registry.surface_socket()
+    }
+
     /// Currently loaded in-memory entries (empty until [`Self::ensure_loaded`] / [`Self::entries`]).
     #[must_use]
     pub fn cached_entries(&self) -> &[AppEntry] {
@@ -1807,14 +1820,17 @@ NoDisplay=true
         let sock = root.join("control-default.sock");
         let mut reg = TrackedProcessRegistry::new();
 
-        // 1. When set, launched children inherit GLYPH_STAGE_SOCKET.
+        // 1. When set, launched children inherit GLYPH_STAGE_SOCKET and GLYPH_STAGE_SURFACE_SOCKET.
+        let surf_sock = root.join("glyph-stage-default-surface.sock");
         reg.set_control_socket(Some(sock.clone()));
+        reg.set_surface_socket(Some(surf_sock.clone()));
         let info = reg
             .spawn_native_app(
                 &[
                     "/bin/sh".to_owned(),
                     "-c".to_owned(),
-                    "printf 'SOCK=%s' \"$GLYPH_STAGE_SOCKET\"".to_owned(),
+                    "printf 'SOCK=%s|SURF=%s' \"$GLYPH_STAGE_SOCKET\" \"$GLYPH_STAGE_SURFACE_SOCKET\""
+                        .to_owned(),
                 ],
                 Some(&log_dir),
                 None,
@@ -1827,16 +1843,21 @@ NoDisplay=true
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let content = fs::read_to_string(&log_path).expect("read child log");
-        assert_eq!(content, format!("SOCK={}", sock.display()));
+        assert_eq!(
+            content,
+            format!("SOCK={}|SURF={}", sock.display(), surf_sock.display())
+        );
 
-        // 2. When cleared (e.g. --stage-socket none), GLYPH_STAGE_SOCKET is absent.
+        // 2. When cleared (e.g. --stage-socket none / --stage-surface-socket none), both are absent.
         reg.set_control_socket(None);
+        reg.set_surface_socket(None);
         let info2 = reg
             .spawn_native_app(
                 &[
                     "/bin/sh".to_owned(),
                     "-c".to_owned(),
-                    "printf 'SOCK=%s' \"${GLYPH_STAGE_SOCKET-UNSET}\"".to_owned(),
+                    "printf 'SOCK=%s|SURF=%s' \"${GLYPH_STAGE_SOCKET-UNSET}\" \"${GLYPH_STAGE_SURFACE_SOCKET-UNSET}\""
+                        .to_owned(),
                 ],
                 Some(&log_dir),
                 None,
@@ -1849,7 +1870,7 @@ NoDisplay=true
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let content2 = fs::read_to_string(&log_path2).expect("read child log 2");
-        assert_eq!(content2, "SOCK=UNSET");
+        assert_eq!(content2, "SOCK=UNSET|SURF=UNSET");
 
         let _ = fs::remove_dir_all(&root);
     }

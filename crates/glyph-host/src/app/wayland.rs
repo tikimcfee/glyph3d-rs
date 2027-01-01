@@ -353,7 +353,19 @@ impl StageApp {
                 RingRoute::New { port, meta } => {
                     let sid = self.alloc_surface_id();
                     let tex_id = self.alloc_texture_id();
-                    let provider = ExternalRingProvider::new(sid, port, tex_id, meta);
+                    let initial_scale = self
+                        .wm
+                        .seat
+                        .active_output
+                        .and_then(|out_id| {
+                            self.screens
+                                .get(out_id)
+                                .map(|s| s.scale_factor)
+                                .or_else(|| self.wm.outputs.get(&out_id).map(|o| o.scale_factor))
+                        })
+                        .unwrap_or(1.0);
+                    let provider = ExternalRingProvider::new(sid, port, tex_id, meta)
+                        .with_initial_scale(initial_scale);
                     if self
                         .register_provider_window(
                             HostProvider::ExternalRing(Box::new(provider)),
@@ -405,13 +417,8 @@ impl StageApp {
         }
     }
 
-    /// Attach all retired GPU tokens (Wayland DMA-BUFs and hardware media `SurfaceLease` pools)
-    /// to `gpu.queue.on_submitted_work_done` so producers never recycle a surface while a
-    /// previously submitted GPU render pass is still sampling it.
-    pub(super) fn schedule_pending_gpu_releases(&mut self) {
-        let wake = self.make_wake_fn();
-        let immediate = self.gpu_retirer.schedule(self.gpu.as_ref(), wake);
-        for (surface, buffer_id, commit_id) in immediate {
+    fn emit_retired_gpu_releases(&self, releases: crate::media::RetiredGpuReleases) {
+        for (surface, buffer_id, commit_id) in releases.wayland {
             self.wayland
                 .send(glyph_wayland::WaylandCommand::BufferDone {
                     surface,
@@ -419,24 +426,38 @@ impl StageApp {
                     commit_id,
                 });
         }
+        if let Some(ring) = self.frame_ring.as_ref() {
+            for (port, iosurface_id, serial) in releases.surface_port {
+                ring.send(
+                    port,
+                    glyph_port::SurfacePortResponse::GpuFrameReleased {
+                        iosurface_id,
+                        serial,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Attach all retired GPU tokens (Wayland DMA-BUFs, SurfacePort `IOSurface`s, and hardware
+    /// media `SurfaceLease` pools) to `gpu.queue.on_submitted_work_done` so producers never
+    /// recycle a surface while a previously submitted GPU render pass is still sampling it.
+    pub(super) fn schedule_pending_gpu_releases(&mut self) {
+        let wake = self.make_wake_fn();
+        let immediate = self.gpu_retirer.schedule(self.gpu.as_ref(), wake);
+        self.emit_retired_gpu_releases(immediate);
     }
 
     #[cfg(test)]
     pub(super) fn schedule_pending_gpu_releases_with(&mut self, gpu: &GpuContext) {
         let wake = self.make_wake_fn();
         let immediate = self.gpu_retirer.schedule(Some(gpu), wake);
-        for (surface, buffer_id, commit_id) in immediate {
-            self.wayland
-                .send(glyph_wayland::WaylandCommand::BufferDone {
-                    surface,
-                    buffer_id,
-                    commit_id,
-                });
-        }
+        self.emit_retired_gpu_releases(immediate);
     }
 
     /// Poll completed GPU submissions, dropping finished `SurfaceLease` tokens (returning pool
-    /// slots) and emitting deferred `WaylandCommand::BufferDone` releases.
+    /// slots) and emitting deferred `WaylandCommand::BufferDone` and
+    /// `SurfacePortResponse::GpuFrameReleased` notifications.
     pub(super) fn flush_completed_gpu_releases(&mut self) -> bool {
         self.flush_completed_gpu_releases_inner(None)
     }
@@ -446,29 +467,15 @@ impl StageApp {
         override_gpu: Option<&GpuContext>,
     ) -> bool {
         let gpu = override_gpu.or(self.gpu.as_ref());
-        let (flushed, ready_wayland) = self.gpu_retirer.flush(gpu);
-        for (surface, buffer_id, commit_id) in ready_wayland {
-            self.wayland
-                .send(glyph_wayland::WaylandCommand::BufferDone {
-                    surface,
-                    buffer_id,
-                    commit_id,
-                });
-        }
+        let (flushed, ready) = self.gpu_retirer.flush(gpu);
+        self.emit_retired_gpu_releases(ready);
         flushed
     }
 
     #[cfg(test)]
     pub(super) fn flush_completed_gpu_releases_with(&mut self, gpu: &GpuContext) -> bool {
-        let (flushed, ready_wayland) = self.gpu_retirer.flush(Some(gpu));
-        for (surface, buffer_id, commit_id) in ready_wayland {
-            self.wayland
-                .send(glyph_wayland::WaylandCommand::BufferDone {
-                    surface,
-                    buffer_id,
-                    commit_id,
-                });
-        }
+        let (flushed, ready) = self.gpu_retirer.flush(Some(gpu));
+        self.emit_retired_gpu_releases(ready);
         flushed
     }
 

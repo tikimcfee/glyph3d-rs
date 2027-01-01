@@ -20,7 +20,7 @@ struct Args {
     /// Unix socket path for the ControlPort JSON server (`stagectl`; defaults to per-group socket, `none` disables)
     #[arg(long, value_name = "PATH")]
     stage_socket: Option<PathBuf>,
-    /// Unix socket path for the out-of-process SurfacePort (`FrameRing`) server
+    /// Unix socket path for the out-of-process SurfacePort (`FrameRing`) server (defaults to per-group socket, `none` disables)
     #[arg(long, value_name = "PATH")]
     stage_surface_socket: Option<PathBuf>,
     /// Nested Linux Wayland display socket name (`none` disables)

@@ -34,7 +34,10 @@ pub enum SurfacePortRequest {
     Hello {
         protocol_version: u32,
         meta: SurfaceMeta,
-        ring_path: String,
+        /// Private `0o600` SHM `FrameRing` path (`None` for GPU-only producers using
+        /// `GpuFrameReady` without allocating an SHM ring file).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ring_path: Option<String>,
         width: u32,
         height: u32,
         format: PixelFormat,
@@ -51,11 +54,16 @@ pub enum SurfacePortRequest {
         slot: usize,
         serial: u64,
         ack_configure: Option<u64>,
+        /// Optional backing buffer scale factor (`physical_px / logical_px`, e.g. `2.0` on Retina).
+        /// Omitted (`None`) by legacy 1.0x producers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale_factor: Option<f32>,
     },
     /// A zero-copy GPU frame: a macOS global `IOSurface` the producer finished rendering,
     /// imported by the compositor with `IOSurfaceLookup` (no pixels cross the socket or SHM).
     /// `serial` is the producer's own, increasing per GPU frame; stale serials only carry
-    /// their `ack_configure` forward. Accepted on every OS (the import refuses it off macOS).
+    /// their `ack_configure` forward and release immediately. Accepted on every OS (the import
+    /// refuses it off macOS).
     GpuFrameReady {
         iosurface_id: u32,
         width: u32,
@@ -64,6 +72,10 @@ pub enum SurfacePortRequest {
         premultiplied: bool,
         serial: u64,
         ack_configure: Option<u64>,
+        /// Optional backing buffer scale factor (`physical_px / logical_px`, e.g. `2.0` on Retina).
+        /// Omitted (`None`) by legacy 1.0x producers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale_factor: Option<f32>,
     },
     UpdateMeta {
         title: Option<String>,
@@ -82,12 +94,28 @@ pub enum SurfacePortResponse {
     },
     Configure {
         configure: WindowConfigure,
+        /// Hosting output's display DPI scale factor (e.g. `1.0`, `2.0`).
+        /// Omitted (`None`) by legacy servers (producers default to `1.0`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale_factor: Option<f32>,
+    },
+    /// Surface visibility transition (`false` when hidden on an inactive workspace/tab or
+    /// occluded output so producers can drop to 0 Hz idle).
+    Visibility {
+        visible: bool,
     },
     Focus {
         focused: bool,
     },
     Input {
         event: SurfaceInput,
+    },
+    /// Signals that the compositor is completely finished sampling the GPU surface submitted in
+    /// `GpuFrameReady { iosurface_id, serial }` (GPU work done, superseded before import, or
+    /// import failed), so the producer may safely reuse or release that backing `IOSurface`.
+    GpuFrameReleased {
+        iosurface_id: u32,
+        serial: u64,
     },
     CloseRequested,
     Error {
@@ -109,6 +137,7 @@ pub enum ExternalSurfaceEvent {
         frame: PixelFrame,
         serial: u64,
         ack_configure: Option<u64>,
+        scale_factor: Option<f32>,
     },
     /// A zero-copy GPU frame, coalesced with [`ExternalSurfaceEvent::Frame`]: per surface the
     /// latest frame of either kind wins.
@@ -117,6 +146,7 @@ pub enum ExternalSurfaceEvent {
         handle: GpuSurfaceHandle,
         serial: u64,
         ack_configure: Option<u64>,
+        scale_factor: Option<f32>,
     },
     MetaUpdated {
         surface: SurfaceId,
@@ -143,6 +173,7 @@ struct PendingExternalFrame {
     content: PendingContent,
     serial: u64,
     ack_configure: Option<u64>,
+    scale_factor: Option<f32>,
 }
 
 /// Ordered event queue with latest-frame-wins coalescing per producer surface.
@@ -153,26 +184,41 @@ pub(super) struct SurfaceEventQueue {
 }
 
 impl SurfaceEventQueue {
-    pub(super) fn push(&mut self, ev: ExternalSurfaceEvent) {
+    /// Enqueue one event. When a newer CPU or GPU frame supersedes an undrained GPU `IOSurface`
+    /// frame for the same surface, returns `Some((surface, iosurface_id, serial))` so the server
+    /// can emit `GpuFrameReleased` immediately (that handle was never handed to the compositor).
+    pub(super) fn push(&mut self, ev: ExternalSurfaceEvent) -> Option<(SurfaceId, u32, u64)> {
         match ev {
             ExternalSurfaceEvent::Frame {
                 surface,
                 frame,
                 serial,
                 ack_configure,
+                scale_factor,
             } => self.push_frame(
                 surface,
                 PendingContent::Pixels(frame),
                 serial,
                 ack_configure,
+                scale_factor,
             ),
             ExternalSurfaceEvent::GpuFrame {
                 surface,
                 handle,
                 serial,
                 ack_configure,
-            } => self.push_frame(surface, PendingContent::Gpu(handle), serial, ack_configure),
-            other => self.push_event(other),
+                scale_factor,
+            } => self.push_frame(
+                surface,
+                PendingContent::Gpu(handle),
+                serial,
+                ack_configure,
+                scale_factor,
+            ),
+            other => {
+                self.push_event(other);
+                None
+            }
         }
     }
 
@@ -183,16 +229,24 @@ impl SurfaceEventQueue {
         content: PendingContent,
         serial: u64,
         ack_configure: Option<u64>,
-    ) {
+        scale_factor: Option<f32>,
+    ) -> Option<(SurfaceId, u32, u64)> {
         let prev = self.frames.insert(
             surface,
             PendingExternalFrame {
                 content,
                 serial,
                 ack_configure,
+                scale_factor,
             },
         );
+        let mut superseded_gpu = None;
         if let Some(old) = prev {
+            if let PendingContent::Gpu(GpuSurfaceHandle::IoSurface { iosurface_id, .. }) =
+                old.content
+            {
+                superseded_gpu = Some((surface, iosurface_id, old.serial));
+            }
             // Preserve the highest explicit configure ack across coalesced frames.
             if let Some(cur) = self.frames.get_mut(&surface) {
                 cur.ack_configure = match (old.ack_configure, cur.ack_configure) {
@@ -205,6 +259,7 @@ impl SurfaceEventQueue {
                 .retain(|item| !matches!(item, QueuedExternal::FrameSlot(s) if *s == surface));
         }
         self.items.push_back(QueuedExternal::FrameSlot(surface));
+        superseded_gpu
     }
 
     fn push_event(&mut self, ev: ExternalSurfaceEvent) {
@@ -236,12 +291,14 @@ impl SurfaceEventQueue {
                                 frame,
                                 serial: pf.serial,
                                 ack_configure: pf.ack_configure,
+                                scale_factor: pf.scale_factor,
                             },
                             PendingContent::Gpu(handle) => ExternalSurfaceEvent::GpuFrame {
                                 surface,
                                 handle,
                                 serial: pf.serial,
                                 ack_configure: pf.ack_configure,
+                                scale_factor: pf.scale_factor,
                             },
                         });
                     }
@@ -404,17 +461,30 @@ pub(super) fn read_line_persistent<R: BufRead>(
     }
 }
 
+/// Validate positive, bounded surface pixel dimensions (`1..=MAX_RING_DIM`).
+pub(super) fn validate_surface_dims(what: &str, width: u32, height: u32) -> Result<(), String> {
+    if width == 0 || height == 0 || width > MAX_RING_DIM || height > MAX_RING_DIM {
+        return Err(format!(
+            "{what} size {width}x{height} outside 1..={MAX_RING_DIM}"
+        ));
+    }
+    Ok(())
+}
+
+/// Sanitize an optional producer-supplied backing scale factor (`0.25..=16.0`, dropping NaN/<=0).
+#[must_use]
+pub(super) fn sanitize_scale_factor(scale_factor: Option<f32>) -> Option<f32> {
+    scale_factor
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map(|s| s.clamp(0.25, 16.0))
+}
+
 /// Refuse a `GpuFrameReady` naming no surface or an empty / over-limit size.
 pub(super) fn validate_gpu_frame(iosurface_id: u32, width: u32, height: u32) -> Result<(), String> {
     if iosurface_id == 0 {
         return Err("GpuFrameReady with IOSurface id 0".to_owned());
     }
-    if width == 0 || height == 0 || width > MAX_RING_DIM || height > MAX_RING_DIM {
-        return Err(format!(
-            "GpuFrameReady size {width}x{height} outside 1..={MAX_RING_DIM}"
-        ));
-    }
-    Ok(())
+    validate_surface_dims("GpuFrameReady", width, height)
 }
 
 pub(super) fn write_json_line<T: Serialize>(

@@ -14,7 +14,7 @@ use glyph_port::{
     CompositorMessage, ContentKind, ExternalSurfaceEvent, GpuSurfaceHandle, PixelFrame,
     SurfaceMessage, SurfaceMeta, SurfacePortResponse, SurfacePortServer, SurfaceProvider,
 };
-use glyph_wm::SurfaceId;
+use glyph_wm::{SurfaceId, WindowConfigure};
 
 use super::pixels::{validate_frame, AckMode, PixelSurface, SurfaceLifecycle, MAX_PIXEL_DIM};
 
@@ -30,12 +30,24 @@ pub fn default_surface_socket_path(group: &str) -> Result<PathBuf, String> {
     glyph_port::frame_ring::private_runtime_dir().map(|dir| dir.join(file))
 }
 
-/// The SurfacePort socket to host: the explicit `--stage-surface-socket`, else the default
-/// path for `group` under the user's private `0o700` runtime directory.
-pub fn resolve_surface_socket(explicit: Option<&Path>, group: &str) -> Result<PathBuf, String> {
+/// The SurfacePort socket to host:
+/// - `Some("none")` (case-insensitive) disables SurfacePort (`Ok(None)`),
+/// - `Some(path)` binds that explicit path,
+/// - `None` binds the default per-group path under the user's private `0o700` runtime directory.
+pub fn resolve_surface_socket(
+    explicit: Option<&Path>,
+    group: &str,
+) -> Result<Option<PathBuf>, String> {
     match explicit {
-        Some(path) => Ok(path.to_path_buf()),
-        None => default_surface_socket_path(group),
+        Some(path)
+            if path
+                .to_str()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("none")) =>
+        {
+            Ok(None)
+        }
+        Some(path) => Ok(Some(path.to_path_buf())),
+        None => default_surface_socket_path(group).map(Some),
     }
 }
 
@@ -152,15 +164,52 @@ impl Drop for FrameRingManager {
     }
 }
 
+fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.25, 16.0)
+    } else {
+        1.0
+    }
+}
+
+fn gpu_handle_iosurface_id(handle: &GpuSurfaceHandle) -> Option<u32> {
+    match handle {
+        GpuSurfaceHandle::IoSurface { iosurface_id, .. } => Some(*iosurface_id),
+        #[cfg(target_os = "linux")]
+        GpuSurfaceHandle::DmaBuf { .. } => None,
+    }
+}
+
 /// One out-of-process producer's surface, uploaded from its SHM ring frames or imported
 /// zero-copy from its GPU frames (latest of either kind wins).
+///
+/// GPU frame release contract: every accepted `ExternalSurfaceEvent::GpuFrame` carrying a macOS
+/// `IOSurface` ID is answered with [`SurfacePortResponse::GpuFrameReleased`] once:
+/// - Immediately via `outbox` if superseded before GPU import or if GPU import failed.
+/// - Deferred via [`Self::take_retired_gpu`] (forwarded by `StageApp` strictly AFTER
+///   `gpu.queue.on_submitted_work_done`) once a displayed `IOSurface` is replaced or closed, so
+///   the producer never overwrites a surface Stage's Metal GPU is still sampling.
 pub struct ExternalRingProvider {
     surface_id: SurfaceId,
     port_surface: SurfaceId,
     meta: SurfaceMeta,
     pixels: PixelSurface,
-    /// The latest GPU frame not yet taken for import.
-    pending_gpu: Option<GpuSurfaceHandle>,
+    /// Hosting output's display DPI scale factor (`1.0`, `2.0`, etc.).
+    output_scale: f32,
+    /// Backing scale factor of the currently presented texture.
+    shown_scale: f32,
+    /// Backing scale factor of the pending CPU `PixelFrame`, if any.
+    pending_cpu_scale: Option<f32>,
+    /// The latest GPU frame not yet taken for import: `(handle, serial, scale_factor)`.
+    pending_gpu: Option<(GpuSurfaceHandle, u64, f32)>,
+    /// GPU handle handed to `StageCompositor::import_gpu_surface`, awaiting present/failure.
+    gpu_in_flight: Option<(Option<u32>, u64, f32)>,
+    /// Currently displayed `IOSurface` `(iosurface_id, serial)` backing `texture_id` in Stage.
+    gpu_displayed: Option<(u32, u64)>,
+    /// Previously displayed `(port_surface, iosurface_id, serial)` awaiting GPU fence completion.
+    retired_gpu: Vec<(SurfaceId, u32, u64)>,
+    last_configure: Option<WindowConfigure>,
+    last_visible: Option<bool>,
     outbox: Vec<SurfacePortResponse>,
     lifecycle: SurfaceLifecycle,
 }
@@ -190,10 +239,25 @@ impl ExternalRingProvider {
             port_surface,
             meta,
             pixels: PixelSurface::new(texture_id, AckMode::Explicit),
+            output_scale: 1.0,
+            shown_scale: 1.0,
+            pending_cpu_scale: None,
             pending_gpu: None,
+            gpu_in_flight: None,
+            gpu_displayed: None,
+            retired_gpu: Vec::new(),
+            last_configure: None,
+            last_visible: None,
             outbox: Vec::new(),
             lifecycle: SurfaceLifecycle::new(),
         }
+    }
+
+    /// Seed the initial output DPI scale factor before the first `Configure` is emitted.
+    #[must_use]
+    pub fn with_initial_scale(mut self, scale: f32) -> Self {
+        self.output_scale = sanitize_scale(scale);
+        self
     }
 
     #[must_use]
@@ -210,35 +274,90 @@ impl ExternalRingProvider {
         std::mem::take(&mut self.outbox)
     }
 
+    /// Previously displayed GPU frames `(port_surface, iosurface_id, serial)` awaiting GPU
+    /// submission completion (`gpu.queue.on_submitted_work_done`) before emitting
+    /// [`SurfacePortResponse::GpuFrameReleased`].
+    pub fn take_retired_gpu(&mut self) -> Vec<(SurfaceId, u32, u64)> {
+        std::mem::take(&mut self.retired_gpu)
+    }
+
+    fn release_gpu_immediate(&mut self, iosurface_id: Option<u32>, serial: u64) {
+        if let Some(id) = iosurface_id {
+            self.outbox.push(SurfacePortResponse::GpuFrameReleased {
+                iosurface_id: id,
+                serial,
+            });
+        }
+    }
+
+    fn retire_displayed_gpu(&mut self) {
+        if let Some((old_id, old_serial)) = self.gpu_displayed.take() {
+            self.retired_gpu
+                .push((self.port_surface, old_id, old_serial));
+        }
+    }
+
     pub fn mark_closed(&mut self) {
         self.lifecycle.mark_closed();
+        self.pending_gpu = None;
+        self.gpu_in_flight = None;
+        self.retire_displayed_gpu();
+    }
+
+    /// Record that a CPU SHM `PixelFrame` was uploaded and now backs the texture (retiring any
+    /// previously displayed zero-copy GPU surface through the GPU fence).
+    pub fn mark_cpu_presented(&mut self, frame: &PixelFrame) {
+        self.shown_scale = self.pending_cpu_scale.take().unwrap_or(1.0);
+        self.pixels.mark_presented(frame);
+        self.retire_displayed_gpu();
     }
 
     /// Record that the GPU frame last taken with `take_gpu_surface` was imported
     /// (`StageCompositor::import_gpu_surface` returned `Ok`) and now backs the texture, so
-    /// `external_texture()` describes it.
+    /// `external_texture()` describes it and any previously displayed GPU surface is retired
+    /// through the GPU fence.
     pub fn mark_gpu_presented(&mut self, width: u32, height: u32, premultiplied: bool) {
+        if let Some((iosurface_id, serial, scale)) = self.gpu_in_flight.take() {
+            self.shown_scale = scale;
+            self.retire_displayed_gpu();
+            if let Some(id) = iosurface_id {
+                self.gpu_displayed = Some((id, serial));
+            }
+        }
         self.pixels.mark_gpu_presented(width, height, premultiplied);
     }
 
-    /// Notify the producer that importing its GPU frame failed cleanly and cancel the pending commit.
+    /// Notify the producer that importing its GPU frame failed cleanly, cancel the pending commit,
+    /// and release the failed GPU surface immediately so the producer's pool does not leak.
     pub fn mark_gpu_import_failed(&mut self, message: String) {
         self.pixels.cancel_pending_commit();
+        if let Some((iosurface_id, serial, _)) = self.gpu_in_flight.take() {
+            self.release_gpu_immediate(iosurface_id, serial);
+        }
         self.outbox.push(SurfacePortResponse::Error { message });
     }
 
-    /// Apply a routed `Frame` or `MetaUpdated` event.
+    /// Apply a routed `Frame`, `GpuFrame`, or `MetaUpdated` event.
     pub fn handle_ring_event(&mut self, ev: ExternalSurfaceEvent) {
         match ev {
             ExternalSurfaceEvent::Frame {
                 frame,
                 ack_configure,
+                scale_factor,
                 ..
             } => match validate_frame(&frame) {
                 Ok(()) => {
-                    // A CPU frame is newer than any GPU frame not yet imported.
-                    self.pending_gpu = None;
-                    self.pixels.push_frame(frame, ack_configure);
+                    // A CPU frame is newer than any GPU frame not yet imported; release the
+                    // superseded untaken GPU handle immediately.
+                    if let Some((old_handle, old_serial, _)) = self.pending_gpu.take() {
+                        self.release_gpu_immediate(
+                            gpu_handle_iosurface_id(&old_handle),
+                            old_serial,
+                        );
+                    }
+                    let scale = scale_factor.map_or(1.0, sanitize_scale);
+                    self.pending_cpu_scale = Some(scale);
+                    self.pixels.push_frame_scaled(frame, scale, ack_configure);
                 }
                 Err(err) => log::warn!(
                     "glyph-host: SurfacePort {:?} sent an unusable frame: {err}",
@@ -247,7 +366,9 @@ impl ExternalRingProvider {
             },
             ExternalSurfaceEvent::GpuFrame {
                 handle,
+                serial,
                 ack_configure,
+                scale_factor,
                 ..
             } => {
                 let (w, h) = handle.size_px();
@@ -256,9 +377,20 @@ impl ExternalRingProvider {
                         "glyph-host: SurfacePort {:?} sent an unusable {w}x{h} GPU frame",
                         self.port_surface
                     );
+                    self.release_gpu_immediate(gpu_handle_iosurface_id(&handle), serial);
                 } else {
-                    self.pixels.push_gpu_frame(w, h, ack_configure);
-                    self.pending_gpu = Some(handle);
+                    let scale = scale_factor.map_or(1.0, sanitize_scale);
+                    self.pending_cpu_scale = None;
+                    self.pixels
+                        .push_gpu_frame_scaled(w, h, scale, ack_configure);
+                    if let Some((old_handle, old_serial, _)) =
+                        self.pending_gpu.replace((handle, serial, scale))
+                    {
+                        self.release_gpu_immediate(
+                            gpu_handle_iosurface_id(&old_handle),
+                            old_serial,
+                        );
+                    }
                 }
             }
             ExternalSurfaceEvent::MetaUpdated { title, urgent, .. } => {
@@ -270,7 +402,7 @@ impl ExternalRingProvider {
                     self.lifecycle.mark_urgent(u);
                 }
             }
-            ExternalSurfaceEvent::Disconnected { .. } => self.lifecycle.mark_closed(),
+            ExternalSurfaceEvent::Disconnected { .. } => self.mark_closed(),
             ExternalSurfaceEvent::Connected { .. } => {}
         }
     }
@@ -296,9 +428,12 @@ impl SurfaceProvider for ExternalRingProvider {
         }
         match msg {
             CompositorMessage::Configure { configure, .. } => {
+                self.last_configure = Some(configure);
                 self.pixels.configure(&configure);
-                self.outbox
-                    .push(SurfacePortResponse::Configure { configure });
+                self.outbox.push(SurfacePortResponse::Configure {
+                    configure,
+                    scale_factor: Some(self.output_scale),
+                });
             }
             CompositorMessage::Focus { focused, .. } => {
                 self.outbox.push(SurfacePortResponse::Focus { focused });
@@ -307,15 +442,41 @@ impl SurfaceProvider for ExternalRingProvider {
                 self.outbox.push(SurfacePortResponse::Input { event });
             }
             CompositorMessage::CloseRequested { .. } => {
+                if let Some((old_handle, old_serial, _)) = self.pending_gpu.take() {
+                    self.release_gpu_immediate(gpu_handle_iosurface_id(&old_handle), old_serial);
+                }
+                if let Some((old_id, old_serial, _)) = self.gpu_in_flight.take() {
+                    self.release_gpu_immediate(old_id, old_serial);
+                }
+                self.retire_displayed_gpu();
                 self.outbox.push(SurfacePortResponse::CloseRequested);
                 self.lifecycle.mark_closed_by_compositor();
             }
-            CompositorMessage::Visibility { .. } => {}
+            CompositorMessage::Visibility { visible, .. } => {
+                if self.last_visible != Some(visible) {
+                    self.last_visible = Some(visible);
+                    self.outbox
+                        .push(SurfacePortResponse::Visibility { visible });
+                }
+            }
         }
     }
 
+    /// Scale `expect_px` by `self.shown_scale` (matching `WaylandSurfaceProvider` and
+    /// `RemoteStreamProvider`) so 2x Retina frames fill 100% of their logical pane instead of
+    /// cropping to the top-left quadrant in `stage_quad.wgsl`.
     fn external_texture(&self) -> Option<glyph_port::ExternalTextureDesc> {
-        self.pixels.external_texture()
+        let mut desc = self.pixels.external_texture()?;
+        if (self.shown_scale - 1.0).abs() <= 1e-4 {
+            return Some(desc);
+        }
+        let c = self.pixels.expect_px();
+        if c.0 > 0 && c.1 > 0 {
+            let s = f64::from(self.shown_scale);
+            let px = |l: u32| (f64::from(l) * s).round().clamp(1.0, f64::from(u32::MAX)) as u32;
+            desc.expect_px = (px(c.0), px(c.1));
+        }
+        Some(desc)
     }
 
     fn take_pixel_frame(&mut self) -> Option<PixelFrame> {
@@ -323,7 +484,31 @@ impl SurfaceProvider for ExternalRingProvider {
     }
 
     fn take_gpu_surface(&mut self) -> Option<GpuSurfaceHandle> {
-        self.pending_gpu.take()
+        let (handle, serial, scale) = self.pending_gpu.take()?;
+        let iosurface_id = gpu_handle_iosurface_id(&handle);
+        if let Some((prev_id, prev_serial, _)) =
+            self.gpu_in_flight.replace((iosurface_id, serial, scale))
+        {
+            // Taken earlier but never reported presented or failed: never sampled on screen.
+            self.release_gpu_immediate(prev_id, prev_serial);
+        }
+        Some(handle)
+    }
+
+    fn set_scale_factor(&mut self, scale: f32) {
+        let next = sanitize_scale(scale);
+        if (next - self.output_scale).abs() <= 1e-4 {
+            return;
+        }
+        self.output_scale = next;
+        if let Some(configure) = self.last_configure {
+            if !self.lifecycle.is_closed() {
+                self.outbox.push(SurfacePortResponse::Configure {
+                    configure,
+                    scale_factor: Some(self.output_scale),
+                });
+            }
+        }
     }
 }
 
@@ -381,12 +566,20 @@ mod tests {
             .ends_with("glyph-stage-try-surface.sock"));
         assert_eq!(
             resolve_surface_socket(None, "try").expect("resolve default"),
-            p
+            Some(p)
         );
         assert_eq!(
             resolve_surface_socket(Some(Path::new("/tmp/x.sock")), "try")
                 .expect("resolve explicit"),
-            PathBuf::from("/tmp/x.sock")
+            Some(PathBuf::from("/tmp/x.sock"))
+        );
+        assert_eq!(
+            resolve_surface_socket(Some(Path::new("none")), "try").expect("resolve none"),
+            None
+        );
+        assert_eq!(
+            resolve_surface_socket(Some(Path::new(" NONE ")), "try").expect("resolve NONE"),
+            None
         );
     }
 
@@ -409,6 +602,7 @@ mod tests {
             frame: ring_frame(640, 360),
             serial: 1,
             ack_configure: Some(4),
+            scale_factor: None,
         });
         let msgs = p.poll(0.0);
         assert!(msgs.iter().any(|m| matches!(
@@ -434,11 +628,22 @@ mod tests {
             frame: bad,
             serial: 2,
             ack_configure: None,
+            scale_factor: None,
         });
         assert!(p.take_pixel_frame().is_none());
     }
 
     fn gpu_event(id: u32, w: u32, h: u32, ack: Option<u64>) -> ExternalSurfaceEvent {
+        gpu_event_scaled(id, w, h, ack, None)
+    }
+
+    fn gpu_event_scaled(
+        id: u32,
+        w: u32,
+        h: u32,
+        ack: Option<u64>,
+        scale_factor: Option<f32>,
+    ) -> ExternalSurfaceEvent {
         ExternalSurfaceEvent::GpuFrame {
             surface: SurfaceId(1),
             handle: GpuSurfaceHandle::IoSurface {
@@ -450,6 +655,7 @@ mod tests {
             },
             serial: u64::from(id),
             ack_configure: ack,
+            scale_factor,
         }
     }
 
@@ -466,6 +672,7 @@ mod tests {
             frame: ring_frame(8, 8),
             serial: 1,
             ack_configure: None,
+            scale_factor: None,
         });
         p.handle_ring_event(gpu_event(21, 320, 200, Some(6)));
         let msgs = p.poll(0.0);
@@ -499,9 +706,17 @@ mod tests {
             (77, 320, 200, true)
         );
 
-        // Latest wins between two untaken GPU frames; a CPU frame then supersedes both.
+        // Latest wins between two untaken GPU frames (the superseded one releases immediately);
+        // a CPU frame then supersedes a newer untaken GPU frame (also releasing immediately).
         p.handle_ring_event(gpu_event(22, 64, 64, None));
         p.handle_ring_event(gpu_event(23, 64, 64, None));
+        assert_eq!(
+            p.take_responses(),
+            vec![SurfacePortResponse::GpuFrameReleased {
+                iosurface_id: 22,
+                serial: 22,
+            }]
+        );
         assert!(matches!(
             p.take_gpu_surface(),
             Some(GpuSurfaceHandle::IoSurface {
@@ -509,25 +724,151 @@ mod tests {
                 ..
             })
         ));
+        // Presenting 23 retires previously displayed 21 via GPU fence (never immediate outbox).
+        p.mark_gpu_presented(64, 64, true);
+        assert_eq!(p.take_retired_gpu(), vec![(SurfaceId(1), 21, 21)]);
+        assert!(p.take_responses().is_empty());
+
         p.handle_ring_event(gpu_event(24, 64, 64, None));
         p.handle_ring_event(ExternalSurfaceEvent::Frame {
             surface: SurfaceId(1),
             frame: ring_frame(8, 8),
             serial: 2,
             ack_configure: None,
+            scale_factor: None,
         });
+        assert_eq!(
+            p.take_responses(),
+            vec![SurfacePortResponse::GpuFrameReleased {
+                iosurface_id: 24,
+                serial: 24,
+            }]
+        );
         assert!(p.take_gpu_surface().is_none(), "CPU frame supersedes");
-        assert!(p.take_pixel_frame().is_some());
+        let cpu = p.take_pixel_frame().expect("CPU frame");
+        p.mark_cpu_presented(&cpu);
+        assert_eq!(
+            p.take_retired_gpu(),
+            vec![(SurfaceId(1), 23, 23)],
+            "CPU upload replacing displayed GPU surface retires it via GPU fence"
+        );
 
-        // An unusable GPU frame is dropped without a commit.
+        // An unusable GPU frame is dropped without a commit and releases immediately.
         let _ = p.poll(0.0);
         p.handle_ring_event(gpu_event(25, 0, 64, None));
         p.handle_ring_event(gpu_event(26, MAX_PIXEL_DIM + 1, 64, None));
         assert!(p.take_gpu_surface().is_none());
+        assert_eq!(
+            p.take_responses(),
+            vec![
+                SurfacePortResponse::GpuFrameReleased {
+                    iosurface_id: 25,
+                    serial: 25,
+                },
+                SurfacePortResponse::GpuFrameReleased {
+                    iosurface_id: 26,
+                    serial: 26,
+                },
+            ]
+        );
         assert!(!p
             .poll(0.0)
             .iter()
             .any(|m| matches!(m, SurfaceMessage::Commit { .. })));
+
+        // GPU import failure releases the in-flight surface immediately alongside Error.
+        p.handle_ring_event(gpu_event(27, 64, 64, Some(9)));
+        assert!(p.take_gpu_surface().is_some());
+        p.mark_gpu_import_failed("lookup failed".to_owned());
+        assert_eq!(
+            p.take_responses(),
+            vec![
+                SurfacePortResponse::GpuFrameReleased {
+                    iosurface_id: 27,
+                    serial: 27,
+                },
+                SurfacePortResponse::Error {
+                    message: "lookup failed".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn hidpi_scale_factor_scales_expect_px_commits_logical_size_and_forwards_visibility() {
+        let mut p = provider().with_initial_scale(2.0);
+        let _ = p.poll(0.0);
+        let cfg = WindowConfigure {
+            serial: ConfigureSerial(3),
+            width: 800.0,
+            height: 600.0,
+            depth: 0.0,
+            flags: WindowStateFlags::default(),
+        };
+        p.handle_message(CompositorMessage::Configure {
+            surface: SurfaceId(50),
+            configure: cfg,
+        });
+        assert_eq!(
+            p.take_responses(),
+            vec![SurfacePortResponse::Configure {
+                configure: cfg,
+                scale_factor: Some(2.0),
+            }]
+        );
+
+        // 2x Retina backing frame (1600x1200) commits logical (800, 600) and scales expect_px to (1600, 1200).
+        p.handle_ring_event(gpu_event_scaled(30, 1600, 1200, Some(3), Some(2.0)));
+        assert!(p.take_gpu_surface().is_some());
+        p.mark_gpu_presented(1600, 1200, true);
+        let msgs = p.poll(0.0);
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            SurfaceMessage::Commit {
+                ack_configure: Some(ConfigureSerial(3)),
+                committed_size,
+                ..
+            } if *committed_size == (800.0, 600.0)
+        )));
+        let desc = p.external_texture().expect("2x texture desc");
+        assert_eq!((desc.width, desc.height), (1600, 1200));
+        assert_eq!(
+            desc.expect_px,
+            (1600, 1200),
+            "2x expect_px must scale so stage_quad.wgsl does not crop to top-left quadrant"
+        );
+
+        // Moving to a 1x monitor re-emits Configure with scale_factor: Some(1.0); repeating 1.0 is a no-op.
+        p.set_scale_factor(1.0);
+        p.set_scale_factor(1.0);
+        assert_eq!(
+            p.take_responses(),
+            vec![SurfacePortResponse::Configure {
+                configure: cfg,
+                scale_factor: Some(1.0),
+            }]
+        );
+
+        // Visibility changes deduplicate cleanly.
+        p.handle_message(CompositorMessage::Visibility {
+            surface: SurfaceId(50),
+            visible: false,
+        });
+        p.handle_message(CompositorMessage::Visibility {
+            surface: SurfaceId(50),
+            visible: false,
+        });
+        p.handle_message(CompositorMessage::Visibility {
+            surface: SurfaceId(50),
+            visible: true,
+        });
+        assert_eq!(
+            p.take_responses(),
+            vec![
+                SurfacePortResponse::Visibility { visible: false },
+                SurfacePortResponse::Visibility { visible: true },
+            ]
+        );
     }
 
     struct PrivateTestDir(PathBuf);
@@ -608,7 +949,10 @@ mod tests {
         assert_eq!(
             p.take_responses(),
             vec![
-                SurfacePortResponse::Configure { configure },
+                SurfacePortResponse::Configure {
+                    configure,
+                    scale_factor: Some(1.0),
+                },
                 SurfacePortResponse::Focus { focused: true },
                 SurfacePortResponse::Input { event: key },
                 SurfacePortResponse::CloseRequested,

@@ -557,6 +557,59 @@ fn bind_control_server_sets_ports_launcher_and_terminal_env_and_respects_none() 
 }
 
 #[test]
+fn bind_surface_port_sets_ports_launcher_and_terminal_env_and_respects_none() {
+    let dir = private_dir("surf-bind-env");
+    let sock = dir.0.join("surface-stage.sock");
+    let mut app = test_app(&dir.0);
+    app.opts.surface_socket = Some(sock.clone());
+    app.bind_surface_port();
+
+    assert!(app.frame_ring.is_some());
+    assert_eq!(app.launcher.surface_socket(), Some(sock.as_path()));
+    let (ports_resp, _) = send(&mut app, ControlCommand::ListPorts);
+    assert_eq!(
+        ok(&ports_resp)["surface_socket"],
+        sock.display().to_string()
+    );
+    let spawn_opts = app.terms.spawner.local("t1".to_owned(), None, None);
+    assert_eq!(
+        spawn_opts
+            .env
+            .as_ref()
+            .and_then(|e| e.get("GLYPH_STAGE_SURFACE_SOCKET"))
+            .and_then(|v| v.as_deref()),
+        Some(sock.to_string_lossy().as_ref())
+    );
+    let foreign_opts = app
+        .terms
+        .spawner
+        .foreign_local("t-foreign".to_owned(), None, None);
+    assert!(
+        foreign_opts.env.is_none(),
+        "foreign namespaces must not inherit GLYPH_STAGE_SURFACE_SOCKET"
+    );
+    drop(app.frame_ring.take());
+    assert!(!sock.exists(), "surface socket unlinked on drop");
+
+    // Opt-out via `--stage-surface-socket none`: no server, null ListPorts, env unset.
+    let mut disabled = test_app(&dir.0);
+    disabled.opts.surface_socket = Some(PathBuf::from("none"));
+    disabled.bind_surface_port();
+    assert!(disabled.frame_ring.is_none());
+    assert_eq!(disabled.launcher.surface_socket(), None);
+    let (ports_resp, _) = send(&mut disabled, ControlCommand::ListPorts);
+    assert!(ok(&ports_resp)["surface_socket"].is_null());
+    let spawn_opts = disabled.terms.spawner.local("t2".to_owned(), None, None);
+    assert_eq!(
+        spawn_opts
+            .env
+            .as_ref()
+            .and_then(|e| e.get("GLYPH_STAGE_SURFACE_SOCKET")),
+        Some(&None)
+    );
+}
+
+#[test]
 fn spawn_terminal_supports_split_and_explicit_cwd() {
     let dir = private_dir("ctl-split-cwd");
     let mut app = test_app(&dir.0);

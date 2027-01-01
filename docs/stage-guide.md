@@ -51,7 +51,7 @@ Directory roots used below: `<state_dir>` is `$XDG_STATE_HOME/glyph-stage` (Linu
 | Layout & fold state | `--stage-state` | `<state_dir>/state-<ns>.json` |
 | Session log | `--stage-log`, `GLYPH_STAGE_LOG` (`none` disables) | `<state_dir>/stage-<ns>.log` (rotates `>5 MiB` to `.log.1`; crashes write `last-crash-<ns>.log`) |
 | `ControlPort` socket (`stagectl`) | `--stage-socket` (`none` disables) | `<runtime_dir>/glyph-stage/control-<ns>.sock` (bound automatically; exported as `GLYPH_STAGE_SOCKET` to Stage-spawned terminals and apps for `stagectl`) |
-| `FrameRing` surface socket | `--stage-surface-socket` | `<runtime_dir>/glyph-stage-<ns>-surface.sock` |
+| `FrameRing` surface socket | `--stage-surface-socket` (`none` disables) | `<runtime_dir>/glyph-stage-<ns>-surface.sock` (bound automatically; exported as `GLYPH_STAGE_SURFACE_SOCKET` to Stage-spawned terminals and apps) |
 | App launcher cache, logs & profiles | — | `<cache_dir>/glyph-stage/apps-v1.json`, per-app logs in `<state_dir>/apps/<app>-<stage_pid>-<seq>.log`, and isolated profiles in `<state_dir>/profiles/` |
 | GPU pipeline cache | — | `<cache_dir>/glyph3d/stage-<adapter-key>` |
 | Live WGSL shader dir | `--stage-shader-dir`, `GLYPH_STAGE_SHADER_DIR` | Built-in shaders (`stage_shapes.wgsl`, `stage_quad.wgsl`, `stage_cells.wgsl`) |
@@ -256,7 +256,7 @@ TinyTab is a lightweight companion terminal-tab and fleet client maintained in i
 | `--stage-ns` | `NAME` | `default` | `g3d-termd` namespace for Stage's terminals |
 | `--stage-repo` | `DIR` | — | Repository directory to open as a live 3D Repo window |
 | `--stage-socket` | `PATH` | — | Unix socket path for the ControlPort JSON server (`stagectl`; defaults to per-group socket, `none` disables) |
-| `--stage-surface-socket` | `PATH` | — | Unix socket path for the out-of-process SurfacePort (`FrameRing`) server |
+| `--stage-surface-socket` | `PATH` | — | Unix socket path for the out-of-process SurfacePort (`FrameRing`) server (defaults to per-group socket, `none` disables) |
 | `--stage-wayland` | `NAME` | — | Nested Linux Wayland display socket name (`none` disables) |
 | `--stage-app` | `CMD` (repeatable) | — | Wayland app command to launch at start (repeatable) |
 | `--stage-mod` | `MOD` | — | Primary WM modifier key: `super` (default) or `ctrl-alt` (KDE-safe) |

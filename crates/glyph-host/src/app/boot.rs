@@ -280,25 +280,55 @@ impl StageApp {
     }
 
     /// Synchronize the environment injected into Stage-spawned local terminals (`WAYLAND_DISPLAY`
-    /// when nested Wayland is active, plus `GLYPH_STAGE_SOCKET` when `ControlPort` is bound).
+    /// when nested Wayland is active, `GLYPH_STAGE_SOCKET` when `ControlPort` is bound, and
+    /// `GLYPH_STAGE_SURFACE_SOCKET` when `SurfacePort` is bound).
     pub(super) fn sync_terminal_env(&mut self) {
         let display = self.wayland.display();
         let runtime_dir = self.wayland.runtime_dir();
         let control_sock = self.control_server.as_ref().map(ControlServer::socket_path);
+        let surface_sock = self.frame_ring.as_ref().map(FrameRingManager::socket_path);
         self.terms.spawner.set_env(stage_terminal_env(
             display,
             runtime_dir.as_deref(),
             control_sock,
+            surface_sock,
         ));
     }
 
-    /// The out-of-process SHM `FrameRing` SurfacePort.
-    fn bind_surface_port(&mut self) {
-        match resolve_surface_socket(self.opts.surface_socket.as_deref(), &self.opts.termd_ns)
-            .and_then(|surface_sock| FrameRingManager::bind(surface_sock, self.make_wake_fn()))
-        {
-            Ok(ring) => self.frame_ring = Some(ring),
+    /// The out-of-process SHM/GPU `SurfacePort` (`--stage-surface-socket`, `none` disables).
+    pub(super) fn bind_surface_port(&mut self) {
+        match resolve_surface_socket(self.opts.surface_socket.as_deref(), &self.opts.termd_ns) {
+            Ok(Some(surface_sock)) => {
+                match FrameRingManager::bind(surface_sock, self.make_wake_fn()) {
+                    Ok(ring) => {
+                        let bound = ring.socket_path().to_path_buf();
+                        self.launcher.set_surface_socket(Some(bound));
+                        self.frame_ring = Some(ring);
+                    }
+                    Err(err) => {
+                        self.launcher.set_surface_socket(None);
+                        tracing::warn!(
+                            target: "glyph_host::surface_port",
+                            error = %err,
+                            "SurfacePort unavailable"
+                        );
+                        self.diagnostics.record(
+                            "warn",
+                            "surface_port",
+                            format!("SurfacePort unavailable: {err}"),
+                        );
+                    }
+                }
+            }
+            Ok(None) => {
+                self.launcher.set_surface_socket(None);
+                tracing::info!(
+                    target: "glyph_host::surface_port",
+                    "SurfacePort disabled (--stage-surface-socket none)"
+                );
+            }
             Err(err) => {
+                self.launcher.set_surface_socket(None);
                 tracing::warn!(
                     target: "glyph_host::surface_port",
                     error = %err,
@@ -311,6 +341,7 @@ impl StageApp {
                 );
             }
         }
+        self.sync_terminal_env();
     }
 
     /// The nested Wayland compositor; starts before terminals so they inherit its display.

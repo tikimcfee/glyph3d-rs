@@ -52,6 +52,7 @@ fn gpu_frame(surface: u64, id: u32, serial: u64, ack: Option<u64>) -> ExternalSu
         },
         serial,
         ack_configure: ack,
+        scale_factor: None,
     }
 }
 
@@ -68,6 +69,7 @@ fn cpu_frame(surface: u64, serial: u64, ack: Option<u64>) -> ExternalSurfaceEven
         },
         serial,
         ack_configure: ack,
+        scale_factor: None,
     }
 }
 
@@ -81,25 +83,60 @@ fn gpu_frame_ready_wire_round_trip() {
         premultiplied: false,
         serial: 9,
         ack_configure: Some(4),
+        scale_factor: Some(2.0),
     };
     let line = serde_json::to_string(&req).expect("encode");
     assert!(line.contains("\"type\":\"gpu_frame_ready\""), "{line}");
     let back: SurfacePortRequest = serde_json::from_str(&line).expect("decode");
     assert_eq!(back, req);
+
+    // Legacy wire JSON without `scale_factor` or `ring_path` must still decode cleanly.
+    let legacy_gpu = r#"{"type":"gpu_frame_ready","iosurface_id":7,"width":64,"height":32,"format":"bgra8","premultiplied":true,"serial":1,"ack_configure":null}"#;
+    let parsed_gpu: SurfacePortRequest = serde_json::from_str(legacy_gpu).expect("legacy gpu");
+    assert!(matches!(
+        parsed_gpu,
+        SurfacePortRequest::GpuFrameReady {
+            scale_factor: None,
+            ..
+        }
+    ));
+
+    let released = SurfacePortResponse::GpuFrameReleased {
+        iosurface_id: 7,
+        serial: 3,
+    };
+    let rel_json = serde_json::to_string(&released).expect("encode release");
+    assert_eq!(
+        serde_json::from_str::<SurfacePortResponse>(&rel_json).expect("decode release"),
+        released
+    );
+    let vis = SurfacePortResponse::Visibility { visible: false };
+    let vis_json = serde_json::to_string(&vis).expect("encode vis");
+    assert_eq!(
+        serde_json::from_str::<SurfacePortResponse>(&vis_json).expect("decode vis"),
+        vis
+    );
 }
 
 #[test]
 fn event_queue_coalesces_cpu_and_gpu_frames_latest_wins() {
     let mut q = SurfaceEventQueue::default();
-    q.push(cpu_frame(1, 1, Some(3)));
-    q.push(gpu_frame(1, 50, 1, None));
-    q.push(ExternalSurfaceEvent::MetaUpdated {
-        surface: SurfaceId(1),
-        title: Some("t".to_owned()),
-        urgent: None,
-    });
-    q.push(gpu_frame(1, 51, 2, None));
-    q.push(gpu_frame(2, 70, 1, Some(8)));
+    assert_eq!(q.push(cpu_frame(1, 1, Some(3))), None);
+    assert_eq!(q.push(gpu_frame(1, 50, 1, None)), None);
+    assert_eq!(
+        q.push(ExternalSurfaceEvent::MetaUpdated {
+            surface: SurfaceId(1),
+            title: Some("t".to_owned()),
+            urgent: None,
+        }),
+        None
+    );
+    // Coalescing GPU frame 50 -> 51 returns (surface 1, iosurface 50, serial 1) for immediate release.
+    assert_eq!(
+        q.push(gpu_frame(1, 51, 2, None)),
+        Some((SurfaceId(1), 50, 1))
+    );
+    assert_eq!(q.push(gpu_frame(2, 70, 1, Some(8))), None);
     let out = q.drain();
     assert_eq!(out.len(), 3, "{out:?}");
     assert!(matches!(out[0], ExternalSurfaceEvent::MetaUpdated { .. }));
@@ -109,6 +146,7 @@ fn event_queue_coalesces_cpu_and_gpu_frames_latest_wins() {
             handle: GpuSurfaceHandle::IoSurface { iosurface_id, .. },
             serial,
             ack_configure,
+            ..
         } => {
             assert_eq!(*surface, SurfaceId(1));
             assert_eq!(*iosurface_id, 51, "latest GPU frame wins");
@@ -130,18 +168,21 @@ fn event_queue_coalesces_cpu_and_gpu_frames_latest_wins() {
         }
     ));
 
-    // A CPU frame supersedes a pending GPU frame, and Disconnected drops both kinds.
-    q.push(gpu_frame(3, 90, 1, None));
-    q.push(cpu_frame(3, 4, None));
+    // A CPU frame supersedes a pending GPU frame (returning it for release), and Disconnected drops both.
+    assert_eq!(q.push(gpu_frame(3, 90, 1, None)), None);
+    assert_eq!(q.push(cpu_frame(3, 4, None)), Some((SurfaceId(3), 90, 1)));
     let out = q.drain();
     assert!(
         matches!(out[..], [ExternalSurfaceEvent::Frame { serial: 4, .. }]),
         "{out:?}"
     );
-    q.push(gpu_frame(4, 91, 1, None));
-    q.push(ExternalSurfaceEvent::Disconnected {
-        surface: SurfaceId(4),
-    });
+    assert_eq!(q.push(gpu_frame(4, 91, 1, None)), None);
+    assert_eq!(
+        q.push(ExternalSurfaceEvent::Disconnected {
+            surface: SurfaceId(4),
+        }),
+        None
+    );
     let out = q.drain();
     assert!(
         matches!(out[..], [ExternalSurfaceEvent::Disconnected { .. }]),
@@ -212,6 +253,7 @@ fn surface_port_gpu_frames_reach_the_host_coalesced() {
                 },
             serial,
             ack_configure,
+            ..
         } => {
             assert_eq!(*surface, client.surface_id());
             assert_eq!(
@@ -224,6 +266,129 @@ fn surface_port_gpu_frames_reach_the_host_coalesced() {
         other => panic!("expected GpuFrame, got {other:?}"),
     }
     assert!(matches!(out[1], ExternalSurfaceEvent::MetaUpdated { .. }));
+
+    // The two coalesced frames (id 11/serial 1 and id 12/serial 2) must be released back to the
+    // producer so its IOSurface pool never leaks.
+    let rel1 = client
+        .recv_response_timeout(wait)
+        .expect("release for coalesced frame 1");
+    let rel2 = client
+        .recv_response_timeout(wait)
+        .expect("release for coalesced frame 2");
+    assert_eq!(
+        (rel1, rel2),
+        (
+            SurfacePortResponse::GpuFrameReleased {
+                iosurface_id: 11,
+                serial: 1,
+            },
+            SurfacePortResponse::GpuFrameReleased {
+                iosurface_id: 12,
+                serial: 2,
+            },
+        )
+    );
+}
+
+#[test]
+fn gpu_only_handshake_omits_shm_ring_and_can_upgrade_to_shm_on_resize() {
+    let dir = PrivateGpuDir::new("gpu-only");
+    let sock = dir.join("gpu-only.sock");
+    let (wake_tx, wake_rx) = mpsc::channel::<()>();
+    let wake_tx = Mutex::new(wake_tx);
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _ = wake_tx.lock().map(|tx| tx.send(()));
+    });
+    let server = SurfacePortServer::bind(&sock, Arc::new(|| {})).expect("bind");
+    let mut client = SurfacePortClient::connect_gpu_only_with_wake(
+        &sock,
+        SurfaceMeta {
+            title: "GPU-Only App".to_owned(),
+            app_id: "test.gpu-only".to_owned(),
+            ..SurfaceMeta::default()
+        },
+        320,
+        240,
+        PixelFormat::Bgra8,
+        true,
+        wake,
+    )
+    .expect("connect gpu-only");
+    assert!(
+        client.ring_path().is_none(),
+        "GPU-only must allocate zero SHM files"
+    );
+    assert_eq!((client.width(), client.height()), (320, 240));
+    let wait = Duration::from_secs(5);
+    assert!(matches!(
+        server.recv_event_timeout(wait),
+        Some(ExternalSurfaceEvent::Connected { .. })
+    ));
+
+    // GPU frames carry explicit scale_factor cleanly.
+    let s1 = client
+        .publish_iosurface_frame_scaled(77, 640, 480, PixelFormat::Bgra8, true, Some(5), Some(2.0))
+        .expect("publish scaled gpu frame");
+    assert_eq!(s1, 1);
+    match server.recv_event_timeout(wait) {
+        Some(ExternalSurfaceEvent::GpuFrame {
+            handle:
+                GpuSurfaceHandle::IoSurface {
+                    iosurface_id: 77,
+                    width: 640,
+                    height: 480,
+                    ..
+                },
+            serial: 1,
+            ack_configure: Some(5),
+            scale_factor: Some(sf),
+            ..
+        }) => assert!((sf - 2.0).abs() < 1e-4),
+        other => panic!("expected scaled GpuFrame, got {other:?}"),
+    }
+
+    // Wake callback fires when server sends Visibility + GpuFrameReleased.
+    server.send(
+        client.surface_id(),
+        SurfacePortResponse::Visibility { visible: false },
+    );
+    wake_rx
+        .recv_timeout(wait)
+        .expect("client wake for Visibility");
+    assert_eq!(
+        client.recv_response_timeout(wait),
+        Some(SurfacePortResponse::Visibility { visible: false })
+    );
+
+    // Upgrading GPU-only client into SHM fallback via resize_with_format works cleanly.
+    client
+        .resize_with_format(16, 12, PixelFormat::Rgba8, true)
+        .expect("upgrade to SHM");
+    let shm_path = client
+        .ring_path()
+        .expect("ring path after resize")
+        .to_path_buf();
+    assert!(shm_path.exists());
+    let px = vec![42u8; 16 * 12 * 4];
+    let s_cpu = client
+        .publish_frame_scaled(&px, Some(6), Some(1.5))
+        .expect("publish SHM fallback frame");
+    assert_eq!(s_cpu, 1);
+    match server.recv_event_timeout(wait) {
+        Some(ExternalSurfaceEvent::Frame {
+            frame,
+            ack_configure: Some(6),
+            scale_factor: Some(sf),
+            ..
+        }) => {
+            assert_eq!((frame.width, frame.height, frame.data), (16, 12, px));
+            assert!((sf - 1.5).abs() < 1e-4);
+        }
+        other => panic!("expected SHM Frame after fallback, got {other:?}"),
+    }
+
+    drop(client);
+    assert!(!shm_path.exists(), "fallback SHM ring cleaned up on drop");
 }
 
 /// The server refuses an id-0 / oversized GPU frame and folds a stale serial's ack into
@@ -244,7 +409,7 @@ fn surface_port_server_validates_gpu_frames_and_carries_stale_acks() {
         &SurfacePortRequest::Hello {
             protocol_version: PROTOCOL_VERSION,
             meta: SurfaceMeta::default(),
-            ring_path: ring.to_string_lossy().into_owned(),
+            ring_path: Some(ring.to_string_lossy().into_owned()),
             width: 4,
             height: 4,
             format: PixelFormat::Bgra8,
@@ -274,6 +439,7 @@ fn surface_port_server_validates_gpu_frames_and_carries_stale_acks() {
         premultiplied: true,
         serial,
         ack_configure: ack,
+        scale_factor: None,
     };
     send(&mut raw, &gpu(0, 8, 1, None));
     assert!(matches!(next_response(), SurfacePortResponse::Error { .. }));

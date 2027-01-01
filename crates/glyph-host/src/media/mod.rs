@@ -6,7 +6,7 @@ pub mod fence;
 pub mod provider;
 
 pub use audio_client::DeskAudioClient;
-pub use fence::{GpuFenceRetirer, GpuFenceToken};
+pub use fence::{GpuFenceRetirer, GpuFenceToken, RetiredGpuReleases};
 pub use glyph_media::*;
 pub use provider::{RemoteCursorShape, RemoteMediaProvider};
 
