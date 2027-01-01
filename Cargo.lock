@@ -1944,6 +1944,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "glyph-appbox-ctl"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "glyph-appboxd"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "glyph-appbox-ctl",
+ "glyph-port",
+ "glyph-vz-bridge",
+ "libc",
+ "local-sock",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "glyph-compose"
 version = "0.1.0"
 dependencies = [
@@ -2297,6 +2321,14 @@ version = "0.1.0"
 dependencies = [
  "g3d-vt",
  "term-cells",
+]
+
+[[package]]
+name = "glyph-vz-bridge"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "libc",
 ]
 
 [[package]]
