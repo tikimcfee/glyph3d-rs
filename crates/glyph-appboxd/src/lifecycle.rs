@@ -230,6 +230,19 @@ pub enum BootOutcome {
     ColdBoot { fallback_reason: Option<String> },
 }
 
+fn cold_boot_fallback(
+    vm: &VzVm,
+    save_path: &Path,
+    manifest_path: &Path,
+    reason: String,
+) -> Result<BootOutcome, VzError> {
+    purge_stale_snapshot(save_path, manifest_path);
+    vm.start()?;
+    Ok(BootOutcome::ColdBoot {
+        fallback_reason: Some(reason),
+    })
+}
+
 /// Restore `vm` from `(save_path, manifest_path)` when valid, or fall back cleanly to cold boot
 /// on `VZErrorRestore` or manifest/disk drift (deleting stale `.vzsave` without touching user data).
 pub fn restore_or_cold_boot(
@@ -247,21 +260,11 @@ pub fn restore_or_cold_boot(
 
     let manifest = match CheckpointManifest::load_from(manifest_path) {
         Ok(m) => m,
-        Err(reason) => {
-            purge_stale_snapshot(save_path, manifest_path);
-            vm.start()?;
-            return Ok(BootOutcome::ColdBoot {
-                fallback_reason: Some(reason),
-            });
-        }
+        Err(reason) => return cold_boot_fallback(vm, save_path, manifest_path, reason),
     };
 
     if let Err(reason) = validate_restore_preconditions(&manifest, cfg) {
-        purge_stale_snapshot(save_path, manifest_path);
-        vm.start()?;
-        return Ok(BootOutcome::ColdBoot {
-            fallback_reason: Some(reason),
-        });
+        return cold_boot_fallback(vm, save_path, manifest_path, reason);
     }
 
     match vm.restore_state(save_path) {
@@ -269,13 +272,12 @@ pub fn restore_or_cold_boot(
             vm.resume()?;
             Ok(BootOutcome::Restored)
         }
-        Err(VzError::RestoreFailed(msg)) => {
-            purge_stale_snapshot(save_path, manifest_path);
-            vm.start()?;
-            Ok(BootOutcome::ColdBoot {
-                fallback_reason: Some(format!("VZErrorRestore cold-boot fallback: {msg}")),
-            })
-        }
+        Err(VzError::RestoreFailed(msg)) => cold_boot_fallback(
+            vm,
+            save_path,
+            manifest_path,
+            format!("VZErrorRestore cold-boot fallback: {msg}"),
+        ),
         Err(other) => Err(other),
     }
 }

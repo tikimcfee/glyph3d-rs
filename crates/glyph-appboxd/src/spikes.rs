@@ -445,7 +445,7 @@ pub fn run_spike1(spike_dir: &Path) -> Result<Spike1Report, String> {
     }
     let ram_base = pin_resp.ram_base.ok_or("spike1_pin missing ram_base")?;
     let ram_size = pin_resp.ram_size.ok_or("spike1_pin missing ram_size")?;
-    let page_size = pin_resp.page_size.unwrap_or(4096);
+    let page_size = pin_resp.page_size.ok_or("spike1_pin missing page_size")?;
     let pfns = pin_resp.pfns.ok_or("spike1_pin missing pfns")?;
     let seed = pin_resp.seed.ok_or("spike1_pin missing seed")?;
 
