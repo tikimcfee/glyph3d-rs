@@ -3,6 +3,7 @@
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::mpsc;
+use std::time::Duration;
 
 use crate::{
     LinuxVmConfig, PowerEvent, RosettaAvailability, VmEvent, VmState, VzCapabilities, VzError,
@@ -124,6 +125,23 @@ pub struct VzVsockStream {
 impl VzVsockStream {
     pub fn shutdown_write(&self) -> io::Result<()> {
         Err(io::Error::new(io::ErrorKind::Unsupported, UNSUPPORTED_MSG))
+    }
+
+    pub fn shutdown_both(&self) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, UNSUPPORTED_MSG))
+    }
+
+    pub fn set_read_timeout(&self, _dur: Option<Duration>) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, UNSUPPORTED_MSG))
+    }
+
+    pub fn set_write_timeout(&self, _dur: Option<Duration>) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, UNSUPPORTED_MSG))
+    }
+
+    #[must_use]
+    pub const fn has_readable_data(&self) -> bool {
+        false
     }
 }
 

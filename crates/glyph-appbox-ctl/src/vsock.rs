@@ -112,6 +112,7 @@ pub type SockAddrVm = LinuxSockAddrVm;
 mod native {
     use std::io::{self, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::time::Duration;
 
     use super::{SockAddrVm, AF_VSOCK};
 
@@ -198,6 +199,42 @@ mod native {
         pub fn shutdown_both(&self) -> io::Result<()> {
             // SAFETY: `self.fd` is a valid open socket fd.
             if unsafe { libc::shutdown(self.fd.as_raw_fd(), libc::SHUT_RDWR) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        /// Configure `SO_SNDTIMEO` on the vsock descriptor.
+        pub fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+            let tv = match dur {
+                Some(d) => {
+                    if d.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "socket timeout cannot be zero",
+                        ));
+                    }
+                    libc::timeval {
+                        tv_sec: i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+                        tv_usec: d.subsec_micros() as _,
+                    }
+                }
+                None => libc::timeval {
+                    tv_sec: 0,
+                    tv_usec: 0,
+                },
+            };
+            // SAFETY: `self.fd` is a valid open socket and `tv` is an initialized `timeval`.
+            if unsafe {
+                libc::setsockopt(
+                    self.fd.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDTIMEO,
+                    (&raw const tv).cast(),
+                    core::mem::size_of::<libc::timeval>() as libc::socklen_t,
+                )
+            } < 0
+            {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -369,5 +406,22 @@ mod tests {
         assert_eq!(addr.port(), 5000);
         assert_eq!(addr.svm_flags, 0);
         assert_eq!(addr.svm_zero, [0, 0, 0]);
+
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(size_of::<LinuxSockAddrVm>(), size_of::<libc::sockaddr_vm>());
+            assert_eq!(
+                offset_of!(LinuxSockAddrVm, svm_family),
+                offset_of!(libc::sockaddr_vm, svm_family)
+            );
+            assert_eq!(
+                offset_of!(LinuxSockAddrVm, svm_port),
+                offset_of!(libc::sockaddr_vm, svm_port)
+            );
+            assert_eq!(
+                offset_of!(LinuxSockAddrVm, svm_cid),
+                offset_of!(libc::sockaddr_vm, svm_cid)
+            );
+        }
     }
 }

@@ -2,9 +2,10 @@
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::RawFd;
 use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use crate::{
     LinuxVmConfig, PowerEvent, RosettaAvailability, VmEvent, VmState, VzCapabilities, VzError,
@@ -809,12 +810,73 @@ impl VzVsockStream {
         }
         Ok(())
     }
+
+    /// Close both directions (`SHUT_RDWR`) to wake any blocked reader or writer immediately.
+    pub fn shutdown_both(&self) -> io::Result<()> {
+        // SAFETY: `self.guard.fd` remains open while `self.guard` is alive.
+        if unsafe { libc::shutdown(self.guard.fd, libc::SHUT_RDWR) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Configure `SO_RCVTIMEO` on the underlying vsock file descriptor.
+    pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        set_sock_timeout(self.guard.fd, libc::SO_RCVTIMEO, dur)
+    }
+
+    /// Configure `SO_SNDTIMEO` on the underlying vsock file descriptor.
+    pub fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        set_sock_timeout(self.guard.fd, libc::SO_SNDTIMEO, dur)
+    }
+
+    /// Non-blocking check (`poll(POLLIN, 0)`) for queued inbound data or EOF.
+    #[must_use]
+    pub fn has_readable_data(&self) -> bool {
+        let mut pfd = libc::pollfd {
+            fd: self.guard.fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to one valid `pollfd` for the live vsock descriptor.
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+        rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+    }
 }
 
-impl AsRawFd for VzVsockStream {
-    fn as_raw_fd(&self) -> RawFd {
-        self.guard.fd
+fn set_sock_timeout(fd: RawFd, opt: libc::c_int, dur: Option<Duration>) -> io::Result<()> {
+    let tv = match dur {
+        Some(d) => {
+            if d.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "socket timeout cannot be zero",
+                ));
+            }
+            libc::timeval {
+                tv_sec: i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+                tv_usec: d.subsec_micros() as libc::suseconds_t,
+            }
+        }
+        None => libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        },
+    };
+    // SAFETY: `fd` is a live open socket and `tv` is an initialized `timeval`.
+    if unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            opt,
+            (&raw const tv).cast(),
+            core::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
     }
+    Ok(())
 }
 
 impl Read for VzVsockStream {

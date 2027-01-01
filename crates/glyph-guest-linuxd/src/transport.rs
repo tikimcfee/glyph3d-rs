@@ -47,7 +47,8 @@ pub fn bind_listener(path: &Path) -> Result<UnixListener, String> {
     }
     let l = UnixListener::bind(path).map_err(|e| format!("bind {}: {e}", path.display()))?;
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod 0600 {}: {e}", path.display()))?;
     Ok(l)
 }
 

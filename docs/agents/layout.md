@@ -212,7 +212,8 @@ Moved out of root `AGENTS.md` on 2026-12-05 (task t37) so that file fits the ~24
 - **Stage and its terminals** (`term-cells`, `glyph-vt`, `termd-client`,
   `term-session`, `local-sock`, `fleet-client`, `glyph-motion`, `glyph-verify`, `glyph-sim`,
   `glyph-wm`,
-  `glyph-port`, `glyph-ui`, `glyph-compose`, `glyph-wayland`, `glyph-plugin-abi`,
+  `glyph-port`, `glyph-ui`, `glyph-compose`, `glyph-wayland`, `glyph-guest-linuxd`,
+  `glyph-appbox-ctl`, `glyph-vz-bridge`, `glyph-appboxd`, `glyph-plugin-abi`,
   `glyph-ui-live`, `glyph-host`): `docs/stage.md` has the
   crate map, what each owns and must not depend on, and how a terminal
   reaches the screen. `crates/glyph-vt/NOTICE`,

@@ -52,6 +52,16 @@ pub struct CheckpointManifest {
     pub memory_bytes: u64,
     pub kernel_path: PathBuf,
     pub cmdline: String,
+    #[serde(default)]
+    pub enable_rosetta: bool,
+    #[serde(default)]
+    pub enable_network_nat: bool,
+    #[serde(default)]
+    pub enable_sound_output: bool,
+    #[serde(default)]
+    pub disk_count: usize,
+    #[serde(default)]
+    pub share_tags: Vec<String>,
     pub created_unix_ns: u64,
 }
 
@@ -82,6 +92,11 @@ impl CheckpointManifest {
             memory_bytes: cfg.memory_bytes,
             kernel_path: cfg.kernel_path.clone(),
             cmdline: cfg.cmdline.clone(),
+            enable_rosetta: cfg.enable_rosetta,
+            enable_network_nat: cfg.enable_network_nat,
+            enable_sound_output: cfg.enable_sound_output,
+            disk_count: cfg.disks.len(),
+            share_tags: cfg.shares.iter().map(|s| s.tag.clone()).collect(),
             created_unix_ns: current_unix_ns(),
         })
     }
@@ -175,6 +190,16 @@ pub fn validate_restore_preconditions(
     if manifest.kernel_path != cfg.kernel_path || manifest.cmdline != cfg.cmdline {
         return Err("restore refused: kernel path or cmdline changed since snapshot".to_owned());
     }
+    let current_shares: Vec<&str> = cfg.shares.iter().map(|s| s.tag.as_str()).collect();
+    let manifest_shares: Vec<&str> = manifest.share_tags.iter().map(String::as_str).collect();
+    if manifest.enable_rosetta != cfg.enable_rosetta
+        || manifest.enable_network_nat != cfg.enable_network_nat
+        || manifest.enable_sound_output != cfg.enable_sound_output
+        || manifest.disk_count != cfg.disks.len()
+        || manifest_shares != current_shares
+    {
+        return Err("restore refused: VM device configuration changed since snapshot".to_owned());
+    }
 
     match &manifest.mode {
         CheckpointMode::LinuxRoErofsGolden {
@@ -230,8 +255,29 @@ pub enum BootOutcome {
     ColdBoot { fallback_reason: Option<String> },
 }
 
-fn cold_boot_fallback(
-    vm: &VzVm,
+/// Minimal VM lifecycle seam so [`restore_or_cold_boot`] fallback logic is unit-testable off macOS.
+pub trait RestoreTarget {
+    fn start(&self) -> Result<(), VzError>;
+    fn restore_state(&self, path: &Path) -> Result<(), VzError>;
+    fn resume(&self) -> Result<(), VzError>;
+}
+
+impl RestoreTarget for VzVm {
+    fn start(&self) -> Result<(), VzError> {
+        VzVm::start(self)
+    }
+
+    fn restore_state(&self, path: &Path) -> Result<(), VzError> {
+        VzVm::restore_state(self, path)
+    }
+
+    fn resume(&self) -> Result<(), VzError> {
+        VzVm::resume(self)
+    }
+}
+
+fn cold_boot_fallback<V: RestoreTarget + ?Sized>(
+    vm: &V,
     save_path: &Path,
     manifest_path: &Path,
     reason: String,
@@ -244,9 +290,9 @@ fn cold_boot_fallback(
 }
 
 /// Restore `vm` from `(save_path, manifest_path)` when valid, or fall back cleanly to cold boot
-/// on `VZErrorRestore` or manifest/disk drift (deleting stale `.vzsave` without touching user data).
-pub fn restore_or_cold_boot(
-    vm: &VzVm,
+/// on any restore error or manifest/disk drift (deleting stale `.vzsave` without touching user data).
+pub fn restore_or_cold_boot<V: RestoreTarget + ?Sized>(
+    vm: &V,
     save_path: &Path,
     manifest_path: &Path,
     cfg: &LinuxVmConfig,
@@ -272,13 +318,12 @@ pub fn restore_or_cold_boot(
             vm.resume()?;
             Ok(BootOutcome::Restored)
         }
-        Err(VzError::RestoreFailed(msg)) => cold_boot_fallback(
+        Err(err) => cold_boot_fallback(
             vm,
             save_path,
             manifest_path,
-            format!("VZErrorRestore cold-boot fallback: {msg}"),
+            format!("restore cold-boot fallback: {err}"),
         ),
-        Err(other) => Err(other),
     }
 }
 
@@ -367,28 +412,40 @@ pub fn connect_epoch_with_retry(
 ) -> Result<(VzVsockStream, GuestReadyInfo), String> {
     let deadline = Instant::now() + timeout;
     let (mut ctl, mut info) = loop {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(format!(
+                "timed out establishing guest control epoch on :{CONTROL_VSOCK_PORT}"
+            ));
+        };
+        let step_timeout = rem
+            .min(Duration::from_secs(5))
+            .max(Duration::from_millis(50));
         match vm.vsock_connect(CONTROL_VSOCK_PORT) {
-            Ok(mut stream) => match send_epoch_hello(&mut stream, host_caps.clone()) {
-                Ok(info) => break (stream, info),
-                Err(CtlError::Io(e))
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::UnexpectedEof
-                            | ErrorKind::ConnectionReset
-                            | ErrorKind::BrokenPipe
-                            | ErrorKind::WouldBlock
-                            | ErrorKind::TimedOut
-                    ) =>
-                {
-                    if Instant::now() >= deadline {
-                        return Err(format!(
+            Ok(mut stream) => {
+                let _ = stream.set_read_timeout(Some(step_timeout));
+                let _ = stream.set_write_timeout(Some(step_timeout));
+                match send_epoch_hello(&mut stream, host_caps.clone()) {
+                    Ok(info) => break (stream, info),
+                    Err(CtlError::Io(e))
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::UnexpectedEof
+                                | ErrorKind::ConnectionReset
+                                | ErrorKind::BrokenPipe
+                                | ErrorKind::WouldBlock
+                                | ErrorKind::TimedOut
+                        ) =>
+                    {
+                        if Instant::now() >= deadline {
+                            return Err(format!(
                             "timed out establishing guest control epoch on :{CONTROL_VSOCK_PORT}: {e}"
                         ));
+                        }
+                        thread::sleep(Duration::from_millis(20));
                     }
-                    thread::sleep(Duration::from_millis(20));
+                    Err(e) => return Err(format!("control EpochHello failed: {e}")),
                 }
-                Err(e) => return Err(format!("control EpochHello failed: {e}")),
-            },
+            }
             Err(e) => {
                 if Instant::now() >= deadline {
                     return Err(format!(
@@ -401,6 +458,12 @@ pub fn connect_epoch_with_retry(
     };
 
     if let Some((device, mountpoint)) = mount_overlay {
+        let rem = deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or_else(|| Duration::from_secs(2))
+            .max(Duration::from_millis(100));
+        let _ = ctl.set_read_timeout(Some(rem));
+        let _ = ctl.set_write_timeout(Some(rem));
         let ready = send_mount_overlay(&mut ctl, device, mountpoint)
             .map_err(|e| format!("post-restore MountOverlay failed: {e}"))?;
         info.guest_os = ready.0;
@@ -699,6 +762,124 @@ mod tests {
         fs::write(&src, b"disk-welded-payload-1234").unwrap();
         apfs_clonefile(&src, &dst).expect("clonefile");
         assert_eq!(fs::read(&dst).unwrap(), b"disk-welded-payload-1234");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_or_cold_boot_falls_back_and_purges_stale_snapshot_on_any_restore_error() {
+        use std::cell::Cell;
+
+        struct FakeVm {
+            restore_err: Option<VzError>,
+            started: Cell<u32>,
+            restored: Cell<u32>,
+            resumed: Cell<u32>,
+        }
+        impl RestoreTarget for FakeVm {
+            fn start(&self) -> Result<(), VzError> {
+                self.started.set(self.started.get() + 1);
+                Ok(())
+            }
+            fn restore_state(&self, _path: &Path) -> Result<(), VzError> {
+                self.restored.set(self.restored.get() + 1);
+                match &self.restore_err {
+                    Some(e) => Err(e.clone()),
+                    None => Ok(()),
+                }
+            }
+            fn resume(&self) -> Result<(), VzError> {
+                self.resumed.set(self.resumed.get() + 1);
+                Ok(())
+            }
+        }
+
+        let dir = temp_dir("restore-fb");
+        let kernel = dir.join("Image");
+        let rootfs = dir.join("rootfs.erofs");
+        let save_path = dir.join("golden.vzsave");
+        let manifest_path = dir.join("golden.checkpoint.json");
+        fs::write(&kernel, b"kernel").unwrap();
+        fs::write(&rootfs, vec![0u8; 4096]).unwrap();
+
+        let mut cfg = LinuxVmConfig::minimal(kernel, "console=hvc0");
+        cfg.machine_id = Some(vec![9, 8, 7, 6]);
+        cfg.disks.push(DiskConfig {
+            path: rootfs.clone(),
+            read_only: true,
+            block_id: Some("rootfs".to_owned()),
+        });
+        let manifest =
+            CheckpointManifest::for_linux_golden(&cfg, &rootfs, "/dev/vdb", "/mnt/overlay")
+                .unwrap();
+
+        // 1. Happy restore + resume.
+        fs::write(&save_path, b"valid").unwrap();
+        manifest.save_to(&manifest_path).unwrap();
+        let ok_vm = FakeVm {
+            restore_err: None,
+            started: Cell::new(0),
+            restored: Cell::new(0),
+            resumed: Cell::new(0),
+        };
+        assert_eq!(
+            restore_or_cold_boot(&ok_vm, &save_path, &manifest_path, &cfg).unwrap(),
+            BootOutcome::Restored
+        );
+        assert_eq!(
+            (
+                ok_vm.started.get(),
+                ok_vm.restored.get(),
+                ok_vm.resumed.get()
+            ),
+            (0, 1, 1)
+        );
+
+        // 2. Non-VZErrorRestore error (e.g. Internal) MUST still fall back and purge stale files.
+        let err_vm = FakeVm {
+            restore_err: Some(VzError::Internal("incompatible macOS build".to_owned())),
+            started: Cell::new(0),
+            restored: Cell::new(0),
+            resumed: Cell::new(0),
+        };
+        let out = restore_or_cold_boot(&err_vm, &save_path, &manifest_path, &cfg).unwrap();
+        assert!(matches!(
+            out,
+            BootOutcome::ColdBoot {
+                fallback_reason: Some(_)
+            }
+        ));
+        assert_eq!(
+            (
+                err_vm.started.get(),
+                err_vm.restored.get(),
+                err_vm.resumed.get()
+            ),
+            (1, 1, 0)
+        );
+        assert!(!save_path.exists());
+        assert!(!manifest_path.exists());
+
+        // 3. Device config change (e.g. enabling Rosetta) invalidates manifest and falls back.
+        fs::write(&save_path, b"valid").unwrap();
+        manifest.save_to(&manifest_path).unwrap();
+        let mut drifted = cfg.clone();
+        drifted.enable_rosetta = true;
+        let drift_vm = FakeVm {
+            restore_err: None,
+            started: Cell::new(0),
+            restored: Cell::new(0),
+            resumed: Cell::new(0),
+        };
+        let out2 = restore_or_cold_boot(&drift_vm, &save_path, &manifest_path, &drifted).unwrap();
+        assert!(matches!(
+            out2,
+            BootOutcome::ColdBoot {
+                fallback_reason: Some(_)
+            }
+        ));
+        assert_eq!((drift_vm.started.get(), drift_vm.restored.get()), (1, 0));
+        assert!(!save_path.exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

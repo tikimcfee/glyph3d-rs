@@ -24,11 +24,12 @@ use glyph_wayland::{
 
 use crate::ctl::{
     apply_epoch_clock_and_entropy, bind_and_spawn_accept, kill_pid, mount_overlay_ext4,
-    unmount_overlays_and_sync, CtlAcceptEvent, CtlSource, CtlStream,
+    terminate_and_unmount_overlays, CtlAcceptEvent, CtlSource, CtlStream,
 };
 use crate::input::Seat;
 use crate::pane::Pane;
 use crate::transport::{announce, bind_listener, dial, StreamSource, STREAM_WRITE_TIMEOUT};
+use crate::vm::lock_spawn_reap;
 
 /// Everything the daemon needs, from flags (standalone) or the VM's fixed layout.
 #[derive(Clone, Debug)]
@@ -105,7 +106,8 @@ struct Daemon {
     ctl: Option<(u64, CtlStream)>,
     tracked_procs: HashSet<u32>,
     mounted_overlays: Vec<String>,
-    rosettad_started: bool,
+    rosettad_pid: Option<u32>,
+    redial_after: BTreeMap<u64, Instant>,
     use_pid1_reaper: bool,
     shutdown_requested: bool,
 }
@@ -153,6 +155,19 @@ pub fn spawn_app_with(
     if std::env::var_os("PATH").is_none() && !extra_env.iter().any(|(k, _)| k == "PATH") {
         cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
     }
+    if cfg.spawn_as.is_some() {
+        if std::env::var_os("HOME").is_none() && !extra_env.iter().any(|(k, _)| k == "HOME") {
+            let default_home = if std::path::Path::new("/mnt/overlay/home").is_dir() {
+                "/mnt/overlay/home"
+            } else {
+                "/home/user"
+            };
+            cmd.env("HOME", default_home);
+        }
+        if std::env::var_os("USER").is_none() && !extra_env.iter().any(|(k, _)| k == "USER") {
+            cmd.env("USER", "user");
+        }
+    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -165,6 +180,7 @@ pub fn spawn_app_with(
         use std::os::unix::process::CommandExt;
         cmd.uid(uid).gid(gid);
     }
+    let _reap_guard = lock_spawn_reap();
     cmd.spawn().map_err(|e| format!("spawn {prog}: {e}"))
 }
 
@@ -232,7 +248,10 @@ pub fn run_with_reaper(
                                     return;
                                 }
                             }
-                            Err(e) => eprintln!("glyph-guest-linuxd: accept: {e}"),
+                            Err(e) => {
+                                eprintln!("glyph-guest-linuxd: accept: {e}");
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
                         }
                     }
                 })
@@ -269,7 +288,8 @@ pub fn run_with_reaper(
         ctl: None,
         tracked_procs: HashSet::new(),
         mounted_overlays: Vec::new(),
-        rosettad_started: false,
+        rosettad_pid: None,
+        redial_after: BTreeMap::new(),
         use_pid1_reaper,
         shutdown_requested: false,
     };
@@ -419,7 +439,11 @@ impl Daemon {
                     {
                         match dial(&self.cfg.source) {
                             Ok(s) => self.attach(id, s, now),
-                            Err(e) => eprintln!("glyph-guest-linuxd: re-dial pane {id}: {e}"),
+                            Err(e) => {
+                                eprintln!("glyph-guest-linuxd: re-dial pane {id}: {e}");
+                                self.redial_after
+                                    .insert(id, now + Duration::from_millis(250));
+                            }
                         }
                     } else if let Some(slot) = self.slots.get_mut(&id) {
                         slot.pane.on_control(
@@ -435,7 +459,7 @@ impl Daemon {
             }
             CtlMessage::MountOverlay { device, mountpoint } => {
                 let res = if self.cfg.apply_vm_system_ops {
-                    mount_overlay_ext4(&device, &mountpoint, &mut self.rosettad_started)
+                    mount_overlay_ext4(&device, &mountpoint, &mut self.rosettad_pid)
                 } else if device.is_empty() || mountpoint.is_empty() {
                     Err("mount_overlay requires non-empty device and mountpoint".to_owned())
                 } else {
@@ -480,7 +504,11 @@ impl Daemon {
                 }
             }
             CtlMessage::Kill { pid, signal } => {
-                if let Err(message) = kill_pid(pid, signal) {
+                if !self.tracked_procs.contains(&pid) {
+                    self.ctl_write(&CtlMessage::Error {
+                        message: format!("refusing to signal untracked pid {pid}"),
+                    });
+                } else if let Err(message) = kill_pid(pid, signal) {
                     self.ctl_write(&CtlMessage::Error { message });
                 }
             }
@@ -516,7 +544,11 @@ impl Daemon {
                     }
                 }
                 if self.cfg.apply_vm_system_ops {
-                    unmount_overlays_and_sync(&self.mounted_overlays);
+                    let mut pids: Vec<u32> = self.tracked_procs.iter().copied().collect();
+                    if let Some(rpid) = self.rosettad_pid.take() {
+                        pids.push(rpid);
+                    }
+                    terminate_and_unmount_overlays(&pids, &self.mounted_overlays);
                 }
                 self.shutdown_requested = true;
             }
@@ -654,7 +686,11 @@ impl Daemon {
             }
             source => match dial(&source) {
                 Ok(s) => self.attach(id, s, now),
-                Err(e) => eprintln!("glyph-guest-linuxd: stream for {title:?}: {e}"),
+                Err(e) => {
+                    eprintln!("glyph-guest-linuxd: stream for {title:?}: {e}");
+                    self.redial_after
+                        .insert(id, now + Duration::from_millis(250));
+                }
             },
         }
     }
@@ -696,6 +732,7 @@ impl Daemon {
         let Some(slot) = self.slots.get_mut(&id) else {
             return;
         };
+        self.redial_after.remove(&id);
         slot.stream = Some((sid, stream));
         slot.pane.attach(now);
         let hello = slot.pane.hello();
@@ -727,9 +764,14 @@ impl Daemon {
         }
         slot.pane.detach();
         let key = slot.pane.key;
-        // Stage may dial again (after a restart, say); the pane keeps its place.
-        if matches!(self.cfg.source, StreamSource::Listen(_)) && !self.waiting.contains(&id) {
-            self.waiting.push_back(id);
+        // Stage may dial again (Listen) or we re-dial on a bounded backoff (Vsock/Connect).
+        if matches!(self.cfg.source, StreamSource::Listen(_)) {
+            if !self.waiting.contains(&id) {
+                self.waiting.push_back(id);
+            }
+        } else {
+            self.redial_after
+                .insert(id, Instant::now() + Duration::from_millis(250));
         }
         // Keys held through a lost stream must not latch.
         let cmds = self.seat.focus(key, false, self.time_ms(Instant::now()));
@@ -741,6 +783,7 @@ impl Daemon {
             return;
         };
         self.waiting.retain(|w| *w != id);
+        self.redial_after.remove(&id);
         self.seat.surface_gone(key);
         if let Some(mut slot) = self.slots.remove(&id) {
             if let Some((_, mut s)) = slot.stream.take() {
@@ -826,13 +869,38 @@ impl Daemon {
     /// Emit at most one batch per pane (rotating the starting pane), answer due frame
     /// callbacks, and return how long until a paced pane can emit.
     fn pump(&mut self, now: Instant) -> Option<Duration> {
+        let mut wait: Option<Duration> = None;
+        if !self.redial_after.is_empty() {
+            let due: Vec<u64> = self
+                .redial_after
+                .iter()
+                .filter_map(|(&id, &at)| (at <= now).then_some(id))
+                .collect();
+            for id in due {
+                self.redial_after.remove(&id);
+                if self.slots.get(&id).is_some_and(|s| s.stream.is_none()) {
+                    match dial(&self.cfg.source) {
+                        Ok(s) => self.attach(id, s, now),
+                        Err(_) => {
+                            self.redial_after
+                                .insert(id, now + Duration::from_millis(500));
+                        }
+                    }
+                }
+            }
+            for &at in self.redial_after.values() {
+                let d = at
+                    .saturating_duration_since(now)
+                    .max(Duration::from_millis(1));
+                wait = Some(wait.map_or(d, |w| w.min(d)));
+            }
+        }
         let ids: Vec<u64> = self.slots.keys().copied().collect();
         if ids.is_empty() {
-            return None;
+            return wait;
         }
         self.rotate = self.rotate.wrapping_add(1);
         let start = self.rotate % ids.len();
-        let mut wait: Option<Duration> = None;
         for &id in ids[start..].iter().chain(&ids[..start]) {
             let Some(slot) = self.slots.get_mut(&id) else {
                 continue;

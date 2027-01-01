@@ -963,8 +963,12 @@ pub fn run_spike4(spike_dir: &Path) -> Result<Spike4Report, String> {
         "All TileBatch frames parsed with production glyph_port::remote::read_packet + decode_tile_batch".to_owned(),
     ];
 
+    let pass = cold_boot_to_ready_ms > 0.0
+        && warm_restore_to_ready_ms > 0.0
+        && profiles.len() == 3
+        && profiles.iter().all(|p| p.fps > 0.0);
     Ok(Spike4Report {
-        pass: !profiles.is_empty(),
+        pass,
         cold_boot_to_ready_ms,
         warm_restore_to_ready_ms,
         profiles,

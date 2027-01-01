@@ -160,29 +160,43 @@ int32_t vz_guest_mem_map(
                 return VZ_ERR_UNSUPPORTED;
             }
 
-            __block VZGuestMemoryMapping *mapping = nil;
+            __block uint64_t mid = 0;
+            __block size_t mappedLen = 0;
+            __block BOOL destroyed = NO;
             glyph_dispatch_sync_vm(dev.deviceQueue, ^{
-                mapping = [dev guestMemoryMappingAtPhysicalAddress:phys_addr length:length];
+                if (atomic_load(&box->_destroyed)) {
+                    destroyed = YES;
+                    return;
+                }
+                VZGuestMemoryMapping *mapping =
+                    [dev guestMemoryMappingAtPhysicalAddress:phys_addr length:length];
+                if (mapping == nil || mapping.mutableBytes == NULL) {
+                    return;
+                }
+                os_unfair_lock_lock(&box->_memLock);
+                if (!atomic_load(&box->_destroyed)) {
+                    mid = box->_nextMappingId++;
+                    box.guestMappings[@(mid)] = mapping;
+                    mappedLen = (size_t)mapping.length;
+                } else {
+                    destroyed = YES;
+                }
+                os_unfair_lock_unlock(&box->_memLock);
             });
-            if (mapping == nil || mapping.mutableBytes == NULL) {
+            if (destroyed || mid == 0) {
                 glyph_write_err(
                     err_buf,
                     err_cap,
                     [NSString stringWithFormat:
-                        @"guestMemoryMappingAtPhysicalAddress:0x%llx length:%zu returned nil",
+                        @"guestMemoryMappingAtPhysicalAddress:0x%llx length:%zu unavailable",
                         (unsigned long long)phys_addr,
                         length]
                 );
                 return VZ_ERR_STATE;
             }
 
-            os_unfair_lock_lock(&box->_memLock);
-            uint64_t mid = box->_nextMappingId++;
-            box.guestMappings[@(mid)] = mapping;
-            os_unfair_lock_unlock(&box->_memLock);
-
             *out_mapping_id = mid;
-            *out_mapped_len = (size_t)mapping.length;
+            *out_mapped_len = mappedLen;
             return VZ_OK;
         }
     }

@@ -49,6 +49,26 @@ static VZVirtioSocketDevice * _Nullable glyph_socket_device_on_queue(GlyphVmBox 
     return nil;
 }
 
+@interface GlyphVsockConnectWait : NSObject {
+@public
+    os_unfair_lock _lock;
+    BOOL _timedOut;
+    VZVirtioSocketConnection *_conn;
+    NSError *_err;
+    BOOL _missingDev;
+}
+@end
+
+@implementation GlyphVsockConnectWait
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _lock = OS_UNFAIR_LOCK_INIT;
+    }
+    return self;
+}
+@end
+
 int32_t vz_vsock_connect(
     VzVmHandle *vm,
     uint32_t port,
@@ -72,26 +92,56 @@ int32_t vz_vsock_connect(
         }
 
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        __block VZVirtioSocketConnection *conn = nil;
-        __block NSError *connErr = nil;
-        __block BOOL missingDev = NO;
+        GlyphVsockConnectWait *wait = [[GlyphVsockConnectWait alloc] init];
 
         dispatch_async(box.vmQueue, ^{
             VZVirtioSocketDevice *sockDev = glyph_socket_device_on_queue(box);
             if (sockDev == nil) {
-                missingDev = YES;
+                os_unfair_lock_lock(&wait->_lock);
+                wait->_missingDev = YES;
+                os_unfair_lock_unlock(&wait->_lock);
                 dispatch_semaphore_signal(sem);
                 return;
             }
             [sockDev connectToPort:port
                  completionHandler:^(VZVirtioSocketConnection * _Nullable c, NSError * _Nullable err) {
-                     conn = c;
-                     connErr = err;
+                     BOOL closeNow = NO;
+                     os_unfair_lock_lock(&wait->_lock);
+                     if (wait->_timedOut) {
+                         closeNow = YES;
+                     } else {
+                         wait->_conn = c;
+                         wait->_err = err;
+                     }
+                     os_unfair_lock_unlock(&wait->_lock);
+                     if (closeNow && c != nil) {
+                         [c close];
+                     }
                      dispatch_semaphore_signal(sem);
                  }];
         });
-        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+        long waited = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC));
+        VZVirtioSocketConnection *conn = nil;
+        NSError *connErr = nil;
+        BOOL missingDev = NO;
+        BOOL timedOut = NO;
+        os_unfair_lock_lock(&wait->_lock);
+        if (waited != 0) {
+            wait->_timedOut = YES;
+            timedOut = YES;
+        } else {
+            conn = wait->_conn;
+            connErr = wait->_err;
+            missingDev = wait->_missingDev;
+            wait->_conn = nil;
+            wait->_err = nil;
+        }
+        os_unfair_lock_unlock(&wait->_lock);
 
+        if (timedOut) {
+            glyph_write_err(err_buf, err_cap, @"timed out waiting for vsock connectToPort:");
+            return VZ_ERR_INTERNAL;
+        }
         if (missingDev) {
             glyph_write_err(err_buf, err_cap, @"no VZVirtioSocketDevice configured on VM");
             return VZ_ERR_UNSUPPORTED;

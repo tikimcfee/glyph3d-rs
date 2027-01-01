@@ -399,6 +399,20 @@ fn control_sideband_handles_epoch_exec_procexit_takeover_and_shutdown() {
     assert!(refresh.full_frame);
     assert!(stage.send_batch_ack(refresh.batch_seq, None));
 
+    // Kill refuses untracked PIDs (even valid positive ones like our own test PID).
+    write_message(
+        &mut ctl2,
+        &CtlMessage::Kill {
+            pid: std::process::id(),
+            signal: 0,
+        },
+    )
+    .expect("send untracked Kill");
+    assert!(matches!(
+        read_message(&mut ctl2).expect("read Kill error"),
+        CtlMessage::Error { .. }
+    ));
+
     // Old epoch 1 socket was closed on takeover.
     assert!(read_message(&mut ctl1).is_err());
 

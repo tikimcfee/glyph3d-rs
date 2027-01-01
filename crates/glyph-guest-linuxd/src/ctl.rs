@@ -25,11 +25,15 @@ mod linux {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
-    use glyph_appbox_ctl::{read_message, CtlMessage, VsockListener, VsockStream, VMADDR_CID_ANY};
+    use glyph_appbox_ctl::{
+        read_message, CtlMessage, VsockListener, VsockStream, VMADDR_CID_ANY, VMADDR_CID_HOST,
+    };
 
     use super::CtlSource;
-    use crate::transport::bind_listener;
+    use crate::transport::{bind_listener, STREAM_WRITE_TIMEOUT};
+    use crate::vm::lock_spawn_reap;
 
     /// Linux `<linux/random.h>` `RNDADDENTROPY = _IOW('R', 0x03, int[2])`.
     const RNDADDENTROPY: libc::Ioctl = 0x4008_5203_u32 as libc::Ioctl;
@@ -52,6 +56,13 @@ mod linux {
             match self {
                 Self::Vsock(s) => s.try_clone().map(Self::Vsock),
                 Self::Unix(s) => s.try_clone().map(Self::Unix),
+            }
+        }
+
+        pub fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+            match self {
+                Self::Vsock(s) => s.set_write_timeout(dur),
+                Self::Unix(s) => s.set_write_timeout(dur),
             }
         }
 
@@ -104,11 +115,63 @@ mod linux {
         Unix(std::os::unix::net::UnixListener),
     }
 
+    fn verify_unix_peer_euid(stream: &UnixStream) -> io::Result<()> {
+        let mut cred: libc::ucred = libc::ucred {
+            pid: 0,
+            uid: u32::MAX,
+            gid: u32::MAX,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: `stream` is an open AF_UNIX socket and `cred`/`len` point to writable storage.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut cred).cast(),
+                &raw mut len,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `geteuid(2)` has no preconditions.
+        let expected = unsafe { libc::geteuid() };
+        if cred.uid != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("control peer uid {} != expected {expected}", cred.uid),
+            ));
+        }
+        Ok(())
+    }
+
     impl BoundCtlListener {
-        fn accept(&self) -> io::Result<CtlStream> {
+        /// Accept the next authenticated control peer (`VMADDR_CID_HOST` on vsock; matching EUID
+        /// on standalone Unix sockets). Unauthorized peers are logged and closed immediately.
+        fn accept_verified(&self) -> io::Result<Option<CtlStream>> {
             match self {
-                Self::Vsock(l) => l.accept().map(|(s, _)| CtlStream::Vsock(s)),
-                Self::Unix(l) => l.accept().map(|(s, _)| CtlStream::Unix(s)),
+                Self::Vsock(l) => {
+                    let (stream, peer) = l.accept()?;
+                    if peer.cid() != VMADDR_CID_HOST {
+                        eprintln!(
+                            "glyph-guest-linuxd: refusing control vsock connection from non-host cid {}",
+                            peer.cid()
+                        );
+                        let _ = stream.shutdown_both();
+                        return Ok(None);
+                    }
+                    Ok(Some(CtlStream::Vsock(stream)))
+                }
+                Self::Unix(l) => {
+                    let (stream, _) = l.accept()?;
+                    if let Err(e) = verify_unix_peer_euid(&stream) {
+                        eprintln!("glyph-guest-linuxd: refusing control unix peer: {e}");
+                        let _ = stream.shutdown(Shutdown::Both);
+                        return Ok(None);
+                    }
+                    Ok(Some(CtlStream::Unix(stream)))
+                }
             }
         }
     }
@@ -140,10 +203,12 @@ mod linux {
             .spawn(move || {
                 let mut next_epoch: u64 = 1;
                 loop {
-                    match listener.accept() {
-                        Ok(stream) => {
+                    match listener.accept_verified() {
+                        Ok(None) => continue,
+                        Ok(Some(stream)) => {
                             let epoch = next_epoch;
                             next_epoch = next_epoch.wrapping_add(1).max(1);
+                            let _ = stream.set_write_timeout(Some(STREAM_WRITE_TIMEOUT));
                             let reader = match stream.try_clone() {
                                 Ok(r) => r,
                                 Err(e) => {
@@ -179,6 +244,8 @@ mod linux {
                         }
                         Err(e) => {
                             eprintln!("glyph-guest-linuxd: control accept: {e}");
+                            // Bounded backoff prevents 100% CPU spin on persistent EMFILE/ENFILE.
+                            std::thread::sleep(Duration::from_millis(50));
                         }
                     }
                 }
@@ -226,15 +293,16 @@ mod linux {
         }
     }
 
-    /// Mount `device` as `ext4` onto `mountpoint` (idempotent on `EBUSY`) and launch Rosetta's
-    /// AOT translation daemon (`rosettad`) with its cache on the mounted overlay when present.
+    /// Mount `device` as `ext4` (`MS_NOSUID | MS_NODEV`, idempotent on `EBUSY`) onto `mountpoint`
+    /// and launch Rosetta's AOT translation daemon (`rosettad`) with its cache on the mounted
+    /// overlay when present.
     ///
     /// # Errors
     /// When `device` or `mountpoint` is invalid, creating `mountpoint` fails, or `mount(2)` fails.
     pub fn mount_overlay_ext4(
         device: &str,
         mountpoint: &str,
-        rosettad_started: &mut bool,
+        rosettad_pid: &mut Option<u32>,
     ) -> Result<(), String> {
         if device.is_empty() || mountpoint.is_empty() {
             return Err("mount_overlay requires non-empty device and mountpoint".to_owned());
@@ -244,33 +312,68 @@ mod linux {
         let dst = CString::new(mountpoint)
             .map_err(|_| format!("mountpoint {mountpoint:?} contains NUL"))?;
         let fs = CString::new("ext4").expect("static fstype");
+        let flags = libc::MS_NOSUID | libc::MS_NODEV;
         // SAFETY: all pointers are live NUL-terminated C strings; data is NULL.
-        let rc =
-            unsafe { libc::mount(src.as_ptr(), dst.as_ptr(), fs.as_ptr(), 0, std::ptr::null()) };
+        let rc = unsafe {
+            libc::mount(
+                src.as_ptr(),
+                dst.as_ptr(),
+                fs.as_ptr(),
+                flags,
+                std::ptr::null(),
+            )
+        };
         if rc != 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() != Some(libc::EBUSY) {
                 return Err(format!("mount {device} (ext4) on {mountpoint}: {err}"));
             }
         }
-        if !*rosettad_started && Path::new("/mnt/rosetta/rosettad").exists() {
+        if rosettad_pid.is_none() && Path::new("/mnt/rosetta/rosettad").exists() {
             let cache_dir = Path::new(mountpoint).join("rosetta-cache");
             let _ = std::fs::create_dir_all(&cache_dir);
             let _ = std::fs::create_dir_all("/run/rosettad");
+            let _guard = lock_spawn_reap();
             match Command::new("/mnt/rosetta/rosettad")
                 .arg("daemon")
                 .arg(&cache_dir)
                 .spawn()
             {
-                Ok(_) => *rosettad_started = true,
+                Ok(child) => *rosettad_pid = Some(child.id()),
                 Err(e) => eprintln!("glyph-guest-linuxd: start rosettad: {e}"),
             }
         }
         Ok(())
     }
 
-    /// Flush filesystems and cleanly unmount any overlays mounted during this session.
-    pub fn unmount_overlays_and_sync(mountpoints: &[String]) {
+    /// Gracefully terminate guest applications and helper daemons holding files on the overlay,
+    /// then sync and unmount overlays cleanly before VM poweroff.
+    pub fn terminate_and_unmount_overlays(pids: &[u32], mountpoints: &[String]) {
+        let valid_pids: Vec<u32> = pids
+            .iter()
+            .copied()
+            .filter(|&p| p > 1 && p <= i32::MAX as u32)
+            .collect();
+        for &pid in &valid_pids {
+            let _ = kill_pid(pid, libc::SIGTERM);
+        }
+        if !valid_pids.is_empty() {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline {
+                let any_alive = valid_pids.iter().any(|&pid| {
+                    // SAFETY: `pid` > 1 and `<= i32::MAX`; signal 0 probes process existence.
+                    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+                });
+                if !any_alive {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            for &pid in &valid_pids {
+                let _ = kill_pid(pid, libc::SIGKILL);
+            }
+        }
+
         // SAFETY: `sync(2)` takes no arguments.
         unsafe { libc::sync() };
         for mp in mountpoints.iter().rev() {
@@ -278,10 +381,10 @@ mod linux {
                 // SAFETY: `dst` is a valid NUL-terminated mountpoint path.
                 let rc = unsafe { libc::umount2(dst.as_ptr(), 0) };
                 if rc != 0 {
-                    eprintln!(
-                        "glyph-guest-linuxd: umount2({mp}): {}",
-                        io::Error::last_os_error()
-                    );
+                    let err = io::Error::last_os_error();
+                    eprintln!("glyph-guest-linuxd: umount2({mp}): {err}; detaching after sync");
+                    // SAFETY: `dst` is a valid NUL-terminated mountpoint path.
+                    let _ = unsafe { libc::umount2(dst.as_ptr(), libc::MNT_DETACH) };
                 }
             }
         }
@@ -345,5 +448,5 @@ mod linux {
 #[cfg(target_os = "linux")]
 pub use linux::{
     apply_epoch_clock_and_entropy, bind_and_spawn_accept, decode_wait_status, kill_pid,
-    mount_overlay_ext4, unmount_overlays_and_sync, CtlAcceptEvent, CtlStream,
+    mount_overlay_ext4, terminate_and_unmount_overlays, CtlAcceptEvent, CtlStream,
 };

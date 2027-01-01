@@ -812,6 +812,7 @@ impl Translate {
             }
             BufferUpdate::Dmabuf(c) => match dmabuf_frame(&c, meta.clone()) {
                 Some(frame) => {
+                    self.rows.remove(&k);
                     self.sent.insert(k, meta);
                     out.push(WaylandEvent::CommitDmabuf {
                         surface: key(k),
@@ -946,6 +947,16 @@ impl Translate {
         self.sent.remove(&k);
         self.rows.remove(&k);
         self.cursor_frames.remove(&k);
+        if let Some((cur_surf, hotspot)) = self.cursors.get_mut(&k.0) {
+            if *cur_surf == Some(k) {
+                *cur_surf = None;
+                out.push(WaylandEvent::CursorSurface {
+                    client: ClientId(k.0),
+                    hotspot: *hotspot,
+                    frame: None,
+                });
+            }
+        }
         if let Some((old, _)) = self.held.remove(&k) {
             self.discard(k, old);
         }

@@ -10,10 +10,21 @@
 //! `rosettad` AOT cache daemon), `Exec` / `Kill` / `ProcExit`, `RequestFull`, and `Shutdown`.
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Mutex, MutexGuard};
 
 use crate::ctl::CtlSource;
 use crate::daemon::Config;
 use crate::transport::{StreamSource, VSOCK_CID_HOST, VSOCK_STREAM_PORT};
+
+/// Serializes `Command::spawn()` against PID 1's `waitpid(-1, WNOHANG)` reaper so the reaper
+/// cannot reap a child whose `execve` failed while `std` is still waiting on it (`ECHILD` panic).
+static SPAWN_REAP_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) fn lock_spawn_reap() -> MutexGuard<'static, ()> {
+    SPAWN_REAP_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// The guest user apps run as.
 pub const GUEST_UID: u32 = 1000;
@@ -247,6 +258,7 @@ fn start_reaper() -> Result<Receiver<(u32, i32)>, String> {
             use std::io::Read;
             let mut info = [0u8; std::mem::size_of::<libc::signalfd_siginfo>()];
             while file.read_exact(&mut info).is_ok() {
+                let _guard = lock_spawn_reap();
                 loop {
                     let mut status = 0;
                     // SAFETY: plain waitpid(2) with a live status out-pointer.
@@ -321,5 +333,32 @@ mod tests {
         assert_eq!(c.spawn_as, Some((1000, 1000)));
         assert_eq!(c.runtime_dir, Path::new("/run/user/1000"));
         assert!(c.remap_super_to_ctrl);
+    }
+
+    #[test]
+    fn failed_spawns_under_spawn_reap_lock_never_race_reaper_into_echild_panic() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let reaper = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let _g = lock_spawn_reap();
+                let mut status = 0;
+                // SAFETY: plain waitpid(-1, WNOHANG) with live status out-pointer.
+                let _ = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+                drop(_g);
+                std::thread::yield_now();
+            }
+        });
+        for _ in 0..200 {
+            let _g = lock_spawn_reap();
+            let res = std::process::Command::new("/nonexistent-glyph-probe-bin").spawn();
+            assert!(res.is_err());
+        }
+        stop.store(true, Ordering::Relaxed);
+        reaper.join().expect("reaper thread clean exit");
     }
 }

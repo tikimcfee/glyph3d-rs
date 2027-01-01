@@ -53,6 +53,8 @@ pub enum AppBoxCommand {
     },
     /// List running processes tracked by `glyph-appboxd`.
     Ps,
+    /// Capture a disk-welded RO-erofs golden snapshot before mounting the user overlay.
+    SaveGolden,
     /// Stop the running Linux VM (or shut down the daemon with `--daemon`).
     Stop {
         /// Shut down `glyph-appboxd` itself after stopping the VM.
@@ -147,6 +149,10 @@ fn run_command(cfg: AppBoxConfig, cmd: AppBoxCommand, as_json: bool) -> Result<(
         }
         AppBoxCommand::Ps => {
             let resp = send_daemon_request(&cfg.stage_group, &DaemonRequest::Ps)?;
+            print_daemon_resp(&resp, as_json)
+        }
+        AppBoxCommand::SaveGolden => {
+            let resp = send_daemon_request(&cfg.stage_group, &DaemonRequest::SaveGolden)?;
             print_daemon_resp(&resp, as_json)
         }
         AppBoxCommand::Stop { daemon } => {

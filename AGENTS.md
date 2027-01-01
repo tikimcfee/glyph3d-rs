@@ -166,7 +166,8 @@ The full map, with each crate's history and contracts, is
   - Stage and its terminals: `term-cells`, `glyph-vt`, `termd-client`,
     `term-session`, `local-sock`, `fleet-client`, `glyph-motion`, `glyph-verify`,
     `glyph-sim`, `glyph-wm`, `glyph-port`, `glyph-media`, `glyph-desk` (`g3d-desk`),
-    `glyph-ui`, `glyph-compose`, `glyph-wayland`, `glyph-plugin-abi`,
+    `glyph-ui`, `glyph-compose`, `glyph-wayland`, `glyph-guest-linuxd`,
+    `glyph-appbox-ctl`, `glyph-vz-bridge`, `glyph-appboxd`, `glyph-plugin-abi`,
     `glyph-ui-live` and `glyph-host` (`glyph3d-stage`).
     `docs/stage.md` is their one guide: what each owns, the arrows between
     them, and what each must not depend on. None of them depends on `egui`.

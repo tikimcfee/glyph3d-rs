@@ -24,6 +24,8 @@ use glyph_vz_bridge::{VzVm, VzVsockStream};
 
 const SPLICE_BUF_BYTES: usize = 64 * 1024;
 const DEFAULT_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum concurrent relayed guest streams so a buggy/malicious guest cannot trigger EMFILE.
+pub const MAX_RELAY_SESSIONS: usize = 64;
 
 static NEXT_RELAY_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -60,13 +62,20 @@ impl StageNotifier for ControlPortNotifier {
 }
 
 /// Bidirectional stream capability required by [`relay_stream_to_stage`].
-pub trait SpliceEndpoint: Read + Write + Clone + Send + 'static {
+pub trait SpliceEndpoint: Read + Write + Clone + Send + Sync + 'static {
     fn half_close_write(&self);
+    fn force_close(&self) {
+        self.half_close_write();
+    }
 }
 
 impl SpliceEndpoint for VzVsockStream {
     fn half_close_write(&self) {
         let _ = self.shutdown_write();
+    }
+
+    fn force_close(&self) {
+        let _ = self.shutdown_both();
     }
 }
 
@@ -82,6 +91,7 @@ pub struct RelaySession {
     socket_path: PathBuf,
     stats: Arc<Mutex<RelayStats>>,
     finished: Arc<AtomicBool>,
+    close_endpoints: Arc<dyn Fn() + Send + Sync>,
     join_guest_to_stage: Option<JoinHandle<()>>,
     join_stage_to_guest: Option<JoinHandle<()>>,
 }
@@ -97,6 +107,11 @@ impl RelaySession {
     #[must_use]
     pub fn is_finished(&self) -> bool {
         self.finished.load(Ordering::Acquire)
+    }
+
+    /// Force-close both underlying stream endpoints (`SHUT_RDWR`) so blocked splice reads exit.
+    pub fn force_close(&self) {
+        (self.close_endpoints)();
     }
 
     /// Block until both splice halves finish and return byte counters.
@@ -207,6 +222,14 @@ pub fn relay_stream_to_stage<S: SpliceEndpoint>(
     let stage_read = stage_stream
         .try_clone()
         .map_err(|e| format!("failed cloning Stage relay stream: {e}"))?;
+    let stage_closer = stage_stream
+        .try_clone()
+        .map_err(|e| format!("failed cloning Stage relay closer: {e}"))?;
+    let guest_closer = guest_stream.clone();
+    let close_endpoints: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        guest_closer.force_close();
+        let _ = stage_closer.shutdown(Shutdown::Both);
+    });
     let mut stage_write = stage_stream;
     let mut guest_read = guest_stream.clone();
     let mut guest_write = guest_stream;
@@ -260,6 +283,7 @@ pub fn relay_stream_to_stage<S: SpliceEndpoint>(
         socket_path,
         stats,
         finished,
+        close_endpoints,
         join_guest_to_stage: Some(join_guest_to_stage),
         join_stage_to_guest: Some(join_stage_to_guest),
     })
@@ -372,6 +396,13 @@ impl VsockRemoteRelay {
                         break;
                     }
                     sessions.retain(|s| !s.is_finished());
+                    if sessions.len() >= MAX_RELAY_SESSIONS {
+                        eprintln!(
+                            "glyph-appboxd: refusing excess guest stream (cap {MAX_RELAY_SESSIONS})"
+                        );
+                        stream.force_close();
+                        continue;
+                    }
                     match relay_stream_to_stage(
                         stream,
                         &runtime_dir,
@@ -387,6 +418,9 @@ impl VsockRemoteRelay {
                             eprintln!("glyph-appboxd: remote relay handoff failed: {err}");
                         }
                     }
+                }
+                for session in &sessions {
+                    session.force_close();
                 }
                 for session in sessions {
                     let _ = session.join();

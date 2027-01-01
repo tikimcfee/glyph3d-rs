@@ -1,9 +1,11 @@
 //! Control sideband message schema exchanged over `AF_VSOCK :5000`.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 /// Control sideband message exchanged between `glyph-appboxd` (host) and a guest daemon.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CtlMessage {
     /// Host -> Guest: opens a new control epoch after boot, snapshot restore, or reconnect.
@@ -51,4 +53,62 @@ pub enum CtlMessage {
     RequestFull { surface_id: u64 },
     /// Structured non-fatal error reply for the most recent request.
     Error { message: String },
+}
+
+impl fmt::Debug for CtlMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EpochHello {
+                unix_ns,
+                entropy: _,
+                host_caps,
+            } => f
+                .debug_struct("EpochHello")
+                .field("unix_ns", unix_ns)
+                .field("entropy", &"<redacted 32B>")
+                .field("host_caps", host_caps)
+                .finish(),
+            Self::GuestReady {
+                guest_os,
+                arch,
+                live_surfaces,
+            } => f
+                .debug_struct("GuestReady")
+                .field("guest_os", guest_os)
+                .field("arch", arch)
+                .field("live_surfaces", live_surfaces)
+                .finish(),
+            Self::MountOverlay { device, mountpoint } => f
+                .debug_struct("MountOverlay")
+                .field("device", device)
+                .field("mountpoint", mountpoint)
+                .finish(),
+            Self::Exec { argv, cwd, env } => f
+                .debug_struct("Exec")
+                .field("argv", argv)
+                .field("cwd", cwd)
+                .field("env_count", &env.len())
+                .finish(),
+            Self::ExecReply { pid } => f.debug_struct("ExecReply").field("pid", pid).finish(),
+            Self::Kill { pid, signal } => f
+                .debug_struct("Kill")
+                .field("pid", pid)
+                .field("signal", signal)
+                .finish(),
+            Self::ProcExit { pid, code } => f
+                .debug_struct("ProcExit")
+                .field("pid", pid)
+                .field("code", code)
+                .finish(),
+            Self::OpenUri { uri } => f.debug_struct("OpenUri").field("uri", uri).finish(),
+            Self::Shutdown => f.write_str("Shutdown"),
+            Self::Ping { nonce } => f.debug_struct("Ping").field("nonce", nonce).finish(),
+            Self::Pong { nonce } => f.debug_struct("Pong").field("nonce", nonce).finish(),
+            Self::RequestFull { surface_id } => f
+                .debug_struct("RequestFull")
+                .field("surface_id", surface_id)
+                .finish(),
+            Self::Error { message } => f.debug_struct("Error").field("message", message).finish(),
+        }
+    }
 }

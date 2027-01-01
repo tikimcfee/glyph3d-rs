@@ -699,17 +699,26 @@ void vz_vm_destroy(VzVmHandle *vm) {
                 if (box.vm.canStop) {
                     [box.vm stopWithCompletionHandler:^(NSError * _Nullable err) {
                         (void)err;
+                        box.vm.delegate = nil;
                         dispatch_semaphore_signal(sem);
                     }];
                 } else {
+                    box.vm.delegate = nil;
                     dispatch_semaphore_signal(sem);
                 }
             });
             dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
+        } else {
+            dispatch_async(box.vmQueue, ^{
+                if (box.vm.canStop) {
+                    [box.vm stopWithCompletionHandler:^(NSError * _Nullable err) {
+                        (void)err;
+                        box.vm.delegate = nil;
+                    }];
+                } else {
+                    box.vm.delegate = nil;
+                }
+            });
         }
-
-        glyph_dispatch_sync_vm(box.vmQueue, ^{
-            box.vm.delegate = nil;
-        });
     }
 }
