@@ -2082,6 +2082,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "glyph-guest-linuxd"
+version = "0.1.0"
+dependencies = [
+ "glyph-media",
+ "glyph-port",
+ "glyph-wayland",
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "glyph-host"
 version = "0.1.0"
 dependencies = [

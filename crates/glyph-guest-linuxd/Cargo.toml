@@ -1,0 +1,26 @@
+[package]
+name = "glyph-guest-linuxd"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license.workspace = true
+description = "Linux guest daemon: runs glyph-wayland and streams each toplevel to Stage over glyph-port remote v2 (standalone on any Linux host, or as PID 1 in an app-box VM)."
+
+[[bin]]
+name = "glyph-guest-linuxd"
+path = "src/main.rs"
+
+[dependencies]
+glyph-media = { path = "../glyph-media" }
+glyph-port = { path = "../glyph-port" }
+glyph-wayland = { path = "../glyph-wayland" }
+serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+glyph-wayland = { path = "../glyph-wayland", features = ["test-client"] }
+
+[lints]
+workspace = true

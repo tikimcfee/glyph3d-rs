@@ -456,9 +456,13 @@ impl WaylandHost {
         }
     }
 
-    /// [`WaylandHost::start`] with an explicit socket directory (tests use a private one).
+    /// [`WaylandHost::start`] with an explicit socket directory instead of `XDG_RUNTIME_DIR`
+    /// (tests and embedders that own their runtime directory).
+    ///
+    /// # Errors
+    /// As [`WaylandHost::start`], less the `XDG_RUNTIME_DIR` lookup.
     #[cfg(target_os = "linux")]
-    pub(crate) fn start_in(
+    pub fn start_in(
         dir: &std::path::Path,
         config: WaylandConfig,
         wake: Arc<dyn Fn() + Send + Sync>,
