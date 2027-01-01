@@ -35,7 +35,7 @@ const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(360);
 /// Maximum pointer travel (`6.0` logical px) between consecutive clicks to increment `click_count`.
 const DOUBLE_CLICK_MAX_DIST_PX: f32 = 6.0;
 /// Maximum inline UTF-8 bytes forwarded for IME commits (`32 KiB` per PROTOCOL.md §4.3).
-const MAX_INLINE_TEXT_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_INLINE_TEXT_BYTES: usize = 32 * 1024;
 /// Minimum clamped `AfterMs` timer interval.
 const MIN_AFTER_MS: u32 = 1;
 /// Maximum clamped `AfterMs` timer interval (`60 s`).
@@ -76,16 +76,19 @@ pub fn run<A: GlyphApp + 'static>(app: A, cli: &HostCliArgs) -> Result<()> {
     run_surface(Box::new(surface), cli)
 }
 
-/// Launch any Layer-1 [`AppSurface`] standalone on `winit 0.30` + `wgpu 30`, or execute the
-/// single-pass headless GPU `--capture <OUT.PNG>` path without opening an OS window.
+/// Launch any Layer-1 [`AppSurface`] embedded inside Glyph3D Stage via SurfacePort (when
+/// `--embed`, `--surface-socket <PATH>`, or `GLYPH_STAGE_SURFACE_SOCKET` is active without
+/// `--standalone`), standalone on `winit 0.30` + `wgpu 30`, or via the single-pass headless GPU
+/// `--capture <OUT.PNG>` path without opening an OS window.
 ///
 /// # Errors
-/// Returns an error if GPU/window initialization, event loop execution, or capture fails.
+/// Returns an error if GPU/window initialization, SurfacePort embedding, event loop execution, or
+/// capture fails.
 pub fn run_surface(mut surface: Box<dyn AppSurface>, cli: &HostCliArgs) -> Result<()> {
     let desc = surface.describe();
-    let (prefs, desktop_bytes, desktop_base) = load_initial_config(&desc, cli);
 
     if let Some(out_path) = cli.capture.as_deref() {
+        let (prefs, _desktop_bytes, desktop_base) = load_initial_config(&desc, cli);
         let size = cli.size.unwrap_or(desc.initial_size);
         return render_capture_to_png(
             &mut *surface,
@@ -97,6 +100,38 @@ pub fn run_surface(mut surface: Box<dyn AppSurface>, cli: &HostCliArgs) -> Resul
             out_path,
         );
     }
+
+    #[cfg(unix)]
+    {
+        let env_socket = std::env::var(crate::cli::STAGE_SURFACE_SOCKET_ENV).ok();
+        let target = cli.resolve_embed_target(env_socket.as_deref(), || {
+            crate::embed::default_stage_surface_socket()
+        })?;
+        match target {
+            Some(crate::cli::EmbedTarget::Explicit(sock)) => {
+                return crate::embed::run_embedded(surface, cli, &sock);
+            }
+            Some(crate::cli::EmbedTarget::Auto(sock)) => {
+                match crate::embed::try_run_embedded(surface, cli, &sock)? {
+                    crate::embed::AutoEmbedOutcome::Ran => return Ok(()),
+                    crate::embed::AutoEmbedOutcome::FallbackStandalone {
+                        surface: returned,
+                        reason,
+                    } => {
+                        log::warn!(
+                            "glyph-app: {} ({}) unreachable: {reason}; falling back to standalone window (pass --embed to require embedding)",
+                            crate::cli::STAGE_SURFACE_SOCKET_ENV,
+                            sock.display(),
+                        );
+                        surface = returned;
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    let (prefs, desktop_bytes, desktop_base) = load_initial_config(&desc, cli);
 
     let event_loop = EventLoop::<RunnerEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -184,7 +219,7 @@ pub fn run_surface(mut surface: Box<dyn AppSurface>, cli: &HostCliArgs) -> Resul
     Ok(())
 }
 
-fn load_initial_config(
+pub(crate) fn load_initial_config(
     desc: &SurfaceDescriptor,
     cli: &HostCliArgs,
 ) -> (AppPrefs, Option<Vec<u8>>, DesktopThemeBase) {
@@ -202,7 +237,7 @@ fn load_initial_config(
     (prefs, bytes, base)
 }
 
-type ActiveFontSpec = (Option<std::path::PathBuf>, Option<String>, Option<f32>);
+pub(crate) type ActiveFontSpec = (Option<std::path::PathBuf>, Option<String>, Option<f32>);
 
 struct SurfaceRunner {
     surface: Box<dyn AppSurface>,
@@ -521,19 +556,19 @@ impl ApplicationHandler<RunnerEvent> for SurfaceRunner {
         }
         let (w, h) = self.initial_size;
         let (min_w, min_h) = self.desc.min_size;
-        let mut attrs = Window::default_attributes()
+        let attrs = Window::default_attributes()
             .with_title(&self.desc.title)
             .with_inner_size(LogicalSize::new(f64::from(w), f64::from(h)))
             .with_min_inner_size(LogicalSize::new(f64::from(min_w), f64::from(min_h)));
 
         #[cfg(target_os = "linux")]
-        {
+        let attrs = {
             use winit::platform::wayland::WindowAttributesExtWayland;
             use winit::platform::x11::WindowAttributesExtX11;
             let id = &self.desc.app_id;
-            attrs = WindowAttributesExtWayland::with_name(attrs, id, id);
-            attrs = WindowAttributesExtX11::with_name(attrs, id, id);
-        }
+            let attrs = WindowAttributesExtWayland::with_name(attrs, id, id);
+            WindowAttributesExtX11::with_name(attrs, id, id)
+        };
 
         let window = match event_loop.create_window(attrs) {
             Ok(win) => Arc::new(win),
@@ -900,11 +935,11 @@ impl ApplicationHandler<RunnerEvent> for SurfaceRunner {
     }
 }
 
-fn clamp_after_ms(ms: u32) -> Duration {
+pub(crate) fn clamp_after_ms(ms: u32) -> Duration {
     Duration::from_millis(u64::from(ms.clamp(MIN_AFTER_MS, MAX_AFTER_MS)))
 }
 
-fn merge_timer_deadline(existing: Option<Instant>, now: Instant, ms: u32) -> Instant {
+pub(crate) fn merge_timer_deadline(existing: Option<Instant>, now: Instant, ms: u32) -> Instant {
     let candidate = now + clamp_after_ms(ms);
     match existing {
         Some(prev) => prev.min(candidate),
@@ -929,7 +964,7 @@ fn next_skipped_backoff(retries: &mut u8, now: Instant) -> Option<Instant> {
     }
 }
 
-fn should_forward_pointer_move(
+pub(crate) fn should_forward_pointer_move(
     primary_button_held: bool,
     raw_pointer_motion: bool,
     prev_hit: Option<&str>,
@@ -938,7 +973,7 @@ fn should_forward_pointer_move(
     primary_button_held || raw_pointer_motion || prev_hit != next_hit
 }
 
-fn compute_click_count(
+pub(crate) fn compute_click_count(
     last_click: Option<(SurfaceButton, (f32, f32), Instant, u8)>,
     button: SurfaceButton,
     pos: (f32, f32),
@@ -1032,7 +1067,7 @@ fn map_winit_key(key: &Key) -> String {
     }
 }
 
-fn truncate_utf8_bytes(mut s: String, max_bytes: usize) -> String {
+pub(crate) fn truncate_utf8_bytes(mut s: String, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s;
     }

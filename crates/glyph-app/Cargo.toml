@@ -13,10 +13,13 @@ windowed = [
     "dep:wgpu",
     "dep:glyph-gpu",
     "dep:glyph-compose",
+    "dep:glyph-port",
     "dep:glyph-text",
     "dep:glyph-wm",
     "dep:glam",
     "dep:pollster",
+    "dep:objc2-io-surface",
+    "dep:objc2-metal",
     "glyph-gpu/wgpu",
     "glyph-compose/wgpu",
 ]
@@ -40,11 +43,16 @@ glam = { version = "0.33", features = ["debug-glam-assert"], optional = true }
 pollster = { version = "0.4", optional = true }
 glyph-gpu = { path = "../glyph-gpu", default-features = false, optional = true }
 glyph-compose = { path = "../glyph-compose", default-features = false, optional = true }
+glyph-port = { path = "../glyph-port", optional = true }
 glyph-text = { path = "../glyph-text", default-features = false, optional = true }
 glyph-wm = { path = "../glyph-wm", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-io-surface = { version = "0.3", optional = true }
+objc2-metal = { version = "0.3", optional = true, features = ["objc2-io-surface"] }
 
 [[example]]
 name = "hello_app"

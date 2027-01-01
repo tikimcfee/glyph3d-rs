@@ -10,6 +10,8 @@
 //!   [`theme_watch`], and [`cli`].
 
 pub mod cli;
+#[cfg(all(feature = "windowed", unix))]
+pub mod embed;
 pub mod harness;
 pub mod prefs;
 #[cfg(feature = "windowed")]
@@ -19,7 +21,7 @@ pub mod runner;
 pub mod theme_watch;
 pub mod workers;
 
-pub use cli::{parse_window_size, HostCliArgs};
+pub use cli::{parse_window_size, EmbedTarget, HostCliArgs, STAGE_SURFACE_SOCKET_ENV};
 pub use harness::AppTestHarness;
 pub use prefs::{
     app_prefs_path, desktop_stage_config_path, expand_tilde, load_app_prefs, load_app_prefs_from,

@@ -691,6 +691,7 @@ where
             }
         }
 
+        // SAFETY: `libc::kevent` is a plain C POD struct where all-zero bytes are valid before `kevent()` fills it.
         let mut events: [libc::kevent; 4] = unsafe { std::mem::zeroed() };
         // Infinite timeout (null) -> strict 0 idle wakeups even while watching an ancestor dir.
         // SAFETY: `kq.0` is open and `events` has capacity 4.

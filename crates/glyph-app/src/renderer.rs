@@ -102,14 +102,14 @@ pub fn load_ui_font(
     load_from_dir(None)
 }
 
-fn ortho_camera(logical_size: (f32, f32)) -> StageCamera {
+pub(crate) fn ortho_camera(logical_size: (f32, f32)) -> StageCamera {
     StageCamera {
         target: Vec3::new(logical_size.0 * 0.5, -logical_size.1 * 0.5, 0.0),
         ..StageCamera::default()
     }
 }
 
-fn build_hud_layers<'a>(
+pub(crate) fn build_hud_layers<'a>(
     frame: &'a SurfaceFrame,
     logical_size: (f32, f32),
 ) -> Vec<HudLayerDraw<'a>> {
