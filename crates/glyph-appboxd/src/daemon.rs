@@ -419,6 +419,7 @@ impl DaemonState {
                         env,
                     },
                 ) {
+                    sup.ctl = None;
                     return DaemonResponse::err(format!("failed sending Exec: {e}"));
                 }
                 match read_exec_reply(ctl, &mut sup.procs) {
@@ -426,7 +427,12 @@ impl DaemonState {
                         sup.procs.push(TrackedProc { pid, argv });
                         DaemonResponse::ok(serde_json::json!({ "pid": pid }))
                     }
-                    Err(message) => DaemonResponse::err(message),
+                    Err(ExecReplyError::Guest(message)) => DaemonResponse::err(message),
+                    Err(ExecReplyError::Transport(message)) => {
+                        // Drop potentially desynced control stream; next Run re-establishes epoch.
+                        sup.ctl = None;
+                        DaemonResponse::err(message)
+                    }
                 }
             }
             DaemonRequest::StopVm => {
@@ -481,12 +487,17 @@ impl DaemonState {
                     .vm
                     .resume()
                     .map_err(|e| format!("resume after golden save failed: {e}"));
-                match (save_res, resume_res) {
+                let reply = match (save_res, resume_res) {
                     (Ok(()), Ok(())) => DaemonResponse::ok(serde_json::json!({
                         "saved": save_path.display().to_string()
                     })),
                     (Err(e), _) | (Ok(()), Err(e)) => DaemonResponse::err(e),
+                };
+                // Stop the pre-overlay golden VM so the next `Run` restores cleanly with overlay mounted.
+                if let Some(mut golden) = self.linux_vm.take() {
+                    golden.stop_clean();
                 }
+                reply
             }
             DaemonRequest::Shutdown => {
                 if let Some(mut sup) = self.linux_vm.take() {
@@ -618,10 +629,16 @@ pub fn run_daemon(cfg: AppBoxConfig) -> Result<(), String> {
 /// Read replies on `:5000` until [`CtlMessage::ExecReply`] or [`CtlMessage::Error`], folding
 /// asynchronous guest notifications ([`CtlMessage::ProcExit`], [`CtlMessage::Pong`],
 /// [`CtlMessage::OpenUri`]) instead of failing when a previous child exited between commands.
+#[derive(Debug)]
+enum ExecReplyError {
+    Guest(String),
+    Transport(String),
+}
+
 fn read_exec_reply<R: std::io::Read>(
     ctl: &mut R,
     procs: &mut Vec<TrackedProc>,
-) -> Result<u32, String> {
+) -> Result<u32, ExecReplyError> {
     loop {
         match read_message(ctl) {
             Ok(CtlMessage::ExecReply { pid }) => return Ok(pid),
@@ -629,9 +646,17 @@ fn read_exec_reply<R: std::io::Read>(
                 procs.retain(|p| p.pid != pid);
             }
             Ok(CtlMessage::Pong { .. } | CtlMessage::OpenUri { .. }) => {}
-            Ok(CtlMessage::Error { message }) => return Err(message),
-            Ok(other) => return Err(format!("unexpected Exec reply: {other:?}")),
-            Err(e) => return Err(format!("failed reading Exec reply: {e}")),
+            Ok(CtlMessage::Error { message }) => return Err(ExecReplyError::Guest(message)),
+            Ok(other) => {
+                return Err(ExecReplyError::Transport(format!(
+                    "unexpected Exec reply: {other:?}"
+                )))
+            }
+            Err(e) => {
+                return Err(ExecReplyError::Transport(format!(
+                    "failed reading Exec reply: {e}"
+                )))
+            }
         }
     }
 }
