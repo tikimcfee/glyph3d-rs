@@ -575,6 +575,146 @@ fn stage_app_generalized_gpu_fence_retires_surface_lease_only_after_submitted_wo
     );
 }
 
+/// End-to-end `StageApp` SurfacePort GPU-fence test (cross-platform Linux + macOS): proves that
+/// when a displayed `ExternalRingProvider` GPU surface is replaced, `HostProvider::take_retired_gpu_tokens`
+/// -> `GpuFenceRetirer` -> `StageApp::emit_retired_gpu_releases` holds
+/// `SurfacePortResponse::GpuFrameReleased` until `gpu.queue.on_submitted_work_done` fires, and
+/// delivers it to the connected `SurfacePortClient` once flushed.
+#[test]
+fn stage_app_surface_port_gpu_fence_emits_release_only_after_submitted_work_done() {
+    use glyph_port::frame_ring::{ExternalSurfaceEvent, SurfacePortClient, SurfacePortResponse};
+    use glyph_port::{GpuSurfaceHandle, PixelFormat, SurfaceMeta};
+
+    let gpu = glyph_gpu::gpu::test_device::context();
+    let dir = private_dir("stage-sp-fence");
+    let sock = dir.0.join("surface.sock");
+    let wake = Arc::new(WakeSignal::default());
+    let mut app = test_app_waking(&dir.0, wake.waker());
+    app.opts.surface_socket = Some(sock.clone());
+    app.bind_surface_port();
+    assert!(app.frame_ring.is_some(), "SurfacePort must be bound");
+
+    let mut client = SurfacePortClient::connect_gpu_only(
+        &sock,
+        SurfaceMeta {
+            title: "gpu-fence-test".to_owned(),
+            ..SurfaceMeta::default()
+        },
+        64,
+        64,
+        PixelFormat::Bgra8,
+        true,
+    )
+    .expect("connect gpu-only client");
+
+    // Wait until StageApp accepts the producer and binds an ExternalRingProvider.
+    let mut cur_wake = 0;
+    let ring_sid = loop {
+        app.drain_frame_ring_events();
+        if let Some((&sid, _)) = app
+            .providers
+            .iter()
+            .find(|(_, p)| matches!(p, HostProvider::ExternalRing(_)))
+        {
+            break sid;
+        }
+        cur_wake = wake.wait_since(cur_wake, "SurfacePort producer connect");
+    };
+
+    // Present GPU frame #1 (id=701, serial=1), then replace it with GPU frame #2 (id=702, serial=2)
+    // so frame #1 enters `ExternalRingProvider::retired_gpu`.
+    if let Some(HostProvider::ExternalRing(ring)) = app.providers.get_mut(&ring_sid) {
+        let port = ring.port_surface();
+        ring.handle_ring_event(ExternalSurfaceEvent::GpuFrame {
+            surface: port,
+            handle: GpuSurfaceHandle::IoSurface {
+                iosurface_id: 701,
+                width: 64,
+                height: 64,
+                format: PixelFormat::Bgra8,
+                premultiplied: true,
+            },
+            serial: 1,
+            ack_configure: None,
+            scale_factor: Some(2.0),
+        });
+        assert!(ring.take_gpu_surface().is_some());
+        ring.mark_gpu_presented(64, 64, true);
+
+        ring.handle_ring_event(ExternalSurfaceEvent::GpuFrame {
+            surface: port,
+            handle: GpuSurfaceHandle::IoSurface {
+                iosurface_id: 702,
+                width: 64,
+                height: 64,
+                format: PixelFormat::Bgra8,
+                premultiplied: true,
+            },
+            serial: 2,
+            ack_configure: None,
+            scale_factor: Some(2.0),
+        });
+        assert!(ring.take_gpu_surface().is_some());
+        ring.mark_gpu_presented(64, 64, true);
+    } else {
+        panic!("expected ExternalRingProvider");
+    }
+
+    // Queue real GPU work so `on_submitted_work_done` tracks a live submission, then route
+    // retired tokens through `StageApp::collect_retired_buffers` -> `schedule_pending_gpu_releases`.
+    let mut comp = StageCompositor::new(&gpu, glyph_compose::OFFSCREEN_FORMAT);
+    let _ = comp.render_to_rgba(
+        &gpu,
+        32,
+        32,
+        &glyph_compose::ComposeFrame {
+            output_id: glyph_wm::OutputId(1),
+            camera: crate::screens::default_camera_for_viewport((32.0, 32.0)),
+            clear_color: [0.1, 0.2, 0.3, 1.0],
+            windows: &[],
+            hud_layers: &[],
+            drag_hint: None,
+            glyph_mode: None,
+        },
+    );
+
+    app.collect_retired_buffers();
+    app.schedule_pending_gpu_releases_with(&gpu);
+    assert_eq!(
+        app.gpu_retirer.in_flight_count(),
+        1,
+        "SurfacePortGpu token must be scheduled on gpu_retirer"
+    );
+
+    // Before GPU work completion + flush, no GpuFrameReleased may be emitted.
+    let early = client.poll_responses();
+    assert!(
+        !early
+            .iter()
+            .any(|r| matches!(r, SurfacePortResponse::GpuFrameReleased { .. })),
+        "GpuFrameReleased must not fire before GPU fence completes: {early:?}"
+    );
+
+    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    assert!(app.flush_completed_gpu_releases_with(&gpu));
+
+    // Producer must now receive `GpuFrameReleased { iosurface_id: 701, serial: 1 }`.
+    let wait = Duration::from_secs(5);
+    loop {
+        match client.recv_response_timeout(wait) {
+            Some(SurfacePortResponse::GpuFrameReleased {
+                iosurface_id,
+                serial,
+            }) => {
+                assert_eq!((iosurface_id, serial), (701, 1));
+                break;
+            }
+            Some(_) => continue,
+            None => panic!("timed out waiting for GpuFrameReleased over SurfacePort"),
+        }
+    }
+}
+
 /// Verifies `[CONFIG_ONLY, IDR]` multi-unit frames stay on ONE GOP (`StreamNew(CONFIG_ONLY)`
 /// followed by `StreamAppend(IDR)` on the exact same `gop_id`) and that `MediaGopReceiver`
 /// updates `last_good_gop` when the appended IDR decodes.

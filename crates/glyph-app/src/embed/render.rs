@@ -8,7 +8,9 @@
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Result};
-use glyph_compose::{ComposeFrame, StageCompositor, OFFSCREEN_FORMAT, STAGE_DEPTH_FORMAT};
+#[cfg(target_os = "macos")]
+use glyph_compose::STAGE_DEPTH_FORMAT;
+use glyph_compose::{ComposeFrame, StageCompositor, OFFSCREEN_FORMAT};
 use glyph_gpu::gpu::GpuContext;
 use glyph_port::MAX_RING_DIM;
 use glyph_ui::{FontMetricsSnapshot, SurfaceFrame, ThemeTokens};
@@ -52,7 +54,8 @@ pub enum EmbeddedFrameOutput {
 }
 
 /// Compute bounded physical pixel dimensions `(phys_w, phys_h)` and the exact effective scale
-/// factor so `round(logical * eff_scale) == phys` while staying within `1..=max_dim`.
+/// factor so `round(round(logical) * eff_scale) == phys` (matching Stage's `configure_px` +
+/// `ExternalRingProvider::external_texture` `expect_px` rounding) while staying within `1..=max_dim`.
 #[must_use]
 pub fn effective_render_size(
     logical_size: (f32, f32),
@@ -61,12 +64,12 @@ pub fn effective_render_size(
 ) -> (u32, u32, f32) {
     let cap = max_dim.clamp(1, MAX_RING_DIM) as f32;
     let lw = if logical_size.0.is_finite() && logical_size.0 > 0.0 {
-        logical_size.0.max(1.0)
+        logical_size.0.round().max(1.0)
     } else {
         1.0
     };
     let lh = if logical_size.1.is_finite() && logical_size.1 > 0.0 {
-        logical_size.1.max(1.0)
+        logical_size.1.round().max(1.0)
     } else {
         1.0
     };
@@ -558,8 +561,8 @@ mod macos_iosurface {
                 return Err("IOSurfaceGetID returned 0 for global IOSurface".to_owned());
             }
 
-            // Look up via `IOSurfaceRef::lookup` to verify global cross-process visibility and
-            // obtain a typed `&IOSurfaceRef` for `objc2-metal` without raw pointer casting.
+            // Look up via `IOSurfaceRef::lookup` to obtain a typed `&IOSurfaceRef` for
+            // `objc2-metal` without raw pointer casting.
             let cf_surface = IOSurfaceRef::lookup(iosurface_id).ok_or_else(|| {
                 format!("IOSurfaceRef::lookup({iosurface_id}) failed for newly created surface")
             })?;
@@ -764,6 +767,17 @@ mod tests {
         assert_eq!(
             effective_render_size((800.0, 600.0), 2.0, 4096),
             (1600, 1200, 2.0)
+        );
+
+        // Fractional WM tile bounds round logical dims first to match Stage's `configure_px` +
+        // `ExternalRingProvider::external_texture` `expect_px` (no 1-texel HiDPI drift).
+        assert_eq!(
+            effective_render_size((1053.3334, 960.0), 2.0, 4096),
+            (2106, 1920, 2.0)
+        );
+        assert_eq!(
+            effective_render_size((731.5, 400.25), 2.0, 4096),
+            (1464, 800, 2.0)
         );
 
         // Oversized 5K @ 2x clamps to 4096 while adjusting effective scale symmetrically.

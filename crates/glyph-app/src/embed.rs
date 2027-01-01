@@ -501,12 +501,12 @@ impl EmbeddedRunner {
                 scale_factor,
             } => {
                 let lw = if configure.width.is_finite() && configure.width > 0.0 {
-                    configure.width.max(1.0)
+                    configure.width.round().max(1.0)
                 } else {
                     self.logical_size.0
                 };
                 let lh = if configure.height.is_finite() && configure.height > 0.0 {
-                    configure.height.max(1.0)
+                    configure.height.round().max(1.0)
                 } else {
                     self.logical_size.1
                 };
@@ -1090,6 +1090,17 @@ mod tests {
     struct TestEmbeddedApp {
         shared: Arc<Mutex<TestEmbeddedState>>,
         accent_red: bool,
+        flips: u32,
+    }
+
+    impl TestEmbeddedApp {
+        fn new(shared: Arc<Mutex<TestEmbeddedState>>) -> Self {
+            Self {
+                shared,
+                accent_red: false,
+                flips: 0,
+            }
+        }
     }
 
     impl GlyphApp for TestEmbeddedApp {
@@ -1118,9 +1129,13 @@ mod tests {
             self.shared.lock().unwrap().clicks.push(hit_id.to_owned());
             if hit_id == "btn:flip" {
                 self.accent_red = !self.accent_red;
-                host.push_action(SurfaceAction::SetTitle {
-                    title: "Flipped Title".to_owned(),
-                });
+                self.flips += 1;
+                let title = if self.flips == 1 {
+                    "Flipped Title".to_owned()
+                } else {
+                    format!("Flipped Title #{}", self.flips)
+                };
+                host.push_action(SurfaceAction::SetTitle { title });
             }
             true
         }
@@ -1229,10 +1244,7 @@ mod tests {
             focus_log: Vec::new(),
             detached: false,
         }));
-        let app = TestEmbeddedApp {
-            shared: Arc::clone(&shared),
-            accent_red: false,
-        };
+        let app = TestEmbeddedApp::new(Arc::clone(&shared));
         let sock_bg = sock.clone();
         let handle = thread::spawn(move || {
             let cli = HostCliArgs::fixture_default();
@@ -1251,13 +1263,11 @@ mod tests {
         };
 
         // Drain initial frame (480x360 @ 1x) before configuring 520x380 @ 2x.
-        let mut got_initial = false;
-        while !got_initial {
-            if let Some(ExternalSurfaceEvent::Frame { frame, .. }) = server.recv_event_timeout(wait)
-            {
+        match server.recv_event_timeout(wait) {
+            Some(ExternalSurfaceEvent::Frame { frame, .. }) => {
                 assert_eq!((frame.width, frame.height), (480, 360));
-                got_initial = true;
             }
+            other => panic!("expected initial 480x360 Frame, got {other:?}"),
         }
 
         // Send Configure (520x380 @ 2.0x) -> expect 1040x760 frame acking serial 7 at scale 2.0.
@@ -1399,10 +1409,7 @@ mod tests {
             focus_log: Vec::new(),
             detached: false,
         }));
-        let app = TestEmbeddedApp {
-            shared: Arc::clone(&shared),
-            accent_red: false,
-        };
+        let app = TestEmbeddedApp::new(Arc::clone(&shared));
         let sock_bg = sock.clone();
         let handle = thread::spawn(move || {
             let cli = HostCliArgs::fixture_default();
@@ -1501,10 +1508,7 @@ mod tests {
             focus_log: Vec::new(),
             detached: false,
         }));
-        let app = TestEmbeddedApp {
-            shared,
-            accent_red: false,
-        };
+        let app = TestEmbeddedApp::new(shared);
         let cli = HostCliArgs::fixture_default();
         let surface = Box::new(KitSurface::with_fixture(app, true));
         match try_run_embedded(surface, &cli, &missing).expect("auto embed outcome") {
@@ -1528,10 +1532,7 @@ mod tests {
             focus_log: Vec::new(),
             detached: false,
         }));
-        let app = TestEmbeddedApp {
-            shared: Arc::clone(&shared),
-            accent_red: false,
-        };
+        let app = TestEmbeddedApp::new(Arc::clone(&shared));
         let sock_bg = sock.clone();
         let handle = thread::spawn(move || {
             let cli = HostCliArgs::fixture_default();
@@ -1550,41 +1551,56 @@ mod tests {
             other => panic!("expected initial Frame, got {other:?}"),
         }
 
-        // Hide the surface, then click `btn:flip`: `MetaUpdated` arrives proving the runner
-        // handled the click, while `Configure` while hidden still acks in 1 frame.
+        let send_flip_click = |srv: &SurfacePortServer, sid: glyph_wm::SurfaceId| {
+            srv.send(
+                sid,
+                SurfacePortResponse::Input {
+                    event: SurfaceInput::PointerButton {
+                        button: PortMouseButton::Left,
+                        pressed: true,
+                        x: 50.0,
+                        y: 35.0,
+                        mods: PortModifiers::default(),
+                    },
+                },
+            );
+            srv.send(
+                sid,
+                SurfacePortResponse::Input {
+                    event: SurfaceInput::PointerButton {
+                        button: PortMouseButton::Left,
+                        pressed: false,
+                        x: 50.0,
+                        y: 35.0,
+                        mods: PortModifiers::default(),
+                    },
+                },
+            );
+        };
+
+        // Hide the surface, then drive two sequential clicks waiting for each `MetaUpdated`.
+        // Because `run_loop` always renders before draining the next wake, receiving `MetaUpdated`
+        // #2 directly after `MetaUpdated` #1 with no intervening `Frame` deterministically proves
+        // hidden clicks did NOT render.
         server.send(
             surface_id,
             SurfacePortResponse::Visibility { visible: false },
         );
-        server.send(
-            surface_id,
-            SurfacePortResponse::Input {
-                event: SurfaceInput::PointerButton {
-                    button: PortMouseButton::Left,
-                    pressed: true,
-                    x: 50.0,
-                    y: 35.0,
-                    mods: PortModifiers::default(),
-                },
-            },
-        );
-        server.send(
-            surface_id,
-            SurfacePortResponse::Input {
-                event: SurfaceInput::PointerButton {
-                    button: PortMouseButton::Left,
-                    pressed: false,
-                    x: 50.0,
-                    y: 35.0,
-                    mods: PortModifiers::default(),
-                },
-            },
-        );
+        send_flip_click(&server, surface_id);
         match server.recv_event_timeout(wait) {
             Some(ExternalSurfaceEvent::MetaUpdated { title, .. }) => {
                 assert_eq!(title.as_deref(), Some("Flipped Title"));
             }
-            other => panic!("expected MetaUpdated while hidden (without Frame), got {other:?}"),
+            other => panic!("expected first MetaUpdated while hidden, got {other:?}"),
+        }
+        send_flip_click(&server, surface_id);
+        match server.recv_event_timeout(wait) {
+            Some(ExternalSurfaceEvent::MetaUpdated { title, .. }) => {
+                assert_eq!(title.as_deref(), Some("Flipped Title #2"));
+            }
+            other => {
+                panic!("expected second MetaUpdated with zero intervening Frame, got {other:?}")
+            }
         }
 
         // An explicit Configure while hidden still acks once so Overview/Workspace previews stay live.
@@ -1612,36 +1628,22 @@ mod tests {
             other => panic!("expected Configure ack Frame while hidden, got {other:?}"),
         }
 
-        // Flip again while still hidden -> only MetaUpdated arrives, then Visibility(true)
-        // immediately publishes the deferred blue frame.
-        server.send(
-            surface_id,
-            SurfacePortResponse::Input {
-                event: SurfaceInput::PointerButton {
-                    button: PortMouseButton::Left,
-                    pressed: true,
-                    x: 50.0,
-                    y: 35.0,
-                    mods: PortModifiers::default(),
-                },
-            },
-        );
-        server.send(
-            surface_id,
-            SurfacePortResponse::Input {
-                event: SurfaceInput::PointerButton {
-                    button: PortMouseButton::Left,
-                    pressed: false,
-                    x: 50.0,
-                    y: 35.0,
-                    mods: PortModifiers::default(),
-                },
-            },
-        );
+        // Flip once more (odd count -> red) while still hidden, then send another click to confirm
+        // no Frame slips out before Visibility(true) resumes rendering (even count -> blue).
+        send_flip_click(&server, surface_id);
         match server.recv_event_timeout(wait) {
-            Some(ExternalSurfaceEvent::MetaUpdated { .. }) => {}
+            Some(ExternalSurfaceEvent::MetaUpdated { title, .. }) => {
+                assert_eq!(title.as_deref(), Some("Flipped Title #3"));
+            }
+            other => panic!("expected MetaUpdated #3 while hidden, got {other:?}"),
+        }
+        send_flip_click(&server, surface_id);
+        match server.recv_event_timeout(wait) {
+            Some(ExternalSurfaceEvent::MetaUpdated { title, .. }) => {
+                assert_eq!(title.as_deref(), Some("Flipped Title #4"));
+            }
             other => {
-                panic!("expected second MetaUpdated without Frame while hidden, got {other:?}")
+                panic!("expected MetaUpdated #4 with zero intervening Frame, got {other:?}")
             }
         }
         server.send(
@@ -1680,10 +1682,7 @@ mod tests {
             focus_log: Vec::new(),
             detached: false,
         }));
-        let app = TestEmbeddedApp {
-            shared: Arc::clone(&shared),
-            accent_red: false,
-        };
+        let app = TestEmbeddedApp::new(Arc::clone(&shared));
         let sock_bg = sock.clone();
         let handle = thread::spawn(move || {
             let cli = HostCliArgs::fixture_default();
@@ -1751,13 +1750,25 @@ mod tests {
         }
         assert_eq!(seen_ids.len(), IOSURFACE_POOL_SIZE);
 
-        // Trigger a 4th frame while all 3 slots are leased: `MetaUpdated` confirms the click was
-        // processed and the runner parked on `PoolBusy`, then releasing slot 0 immediately unblocks
-        // frame 4 reusing slot 0's `iosurface_id`!
+        // Drive two sequential clicks while all 3 slots are leased: `run_loop` always attempts
+        // `render_and_publish()` before draining the next wake, so receiving `MetaUpdated` #4
+        // right after `MetaUpdated` #3 with zero intervening `GpuFrame` deterministically proves
+        // the runner parked on `PoolBusy` without overwriting any leased slot.
         send_click(&server, surface_id);
         match server.recv_event_timeout(wait) {
-            Some(ExternalSurfaceEvent::MetaUpdated { .. }) => {}
-            other => panic!("expected MetaUpdated while pool busy, got {other:?}"),
+            Some(ExternalSurfaceEvent::MetaUpdated { title, .. }) => {
+                assert_eq!(title.as_deref(), Some("Flipped Title #3"));
+            }
+            other => panic!("expected MetaUpdated #3 while pool busy, got {other:?}"),
+        }
+        send_click(&server, surface_id);
+        match server.recv_event_timeout(wait) {
+            Some(ExternalSurfaceEvent::MetaUpdated { title, .. }) => {
+                assert_eq!(title.as_deref(), Some("Flipped Title #4"));
+            }
+            other => panic!(
+                "expected MetaUpdated #4 with zero intervening GpuFrame while pool busy, got {other:?}"
+            ),
         }
         let (rel_id, rel_serial) = leased.remove(0);
         server.send(
