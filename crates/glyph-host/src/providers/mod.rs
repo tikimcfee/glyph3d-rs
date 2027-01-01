@@ -621,6 +621,7 @@ mod tests {
                 w.handle_wayland_event(WaylandEvent::CommitShm {
                     surface: key,
                     frame: ShmFrame {
+                        damage: Vec::new(),
                         width: 4,
                         height: 2,
                         stride: 16,

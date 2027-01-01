@@ -33,6 +33,9 @@ pub struct Frame {
     pub height: u32,
     pub format: u32,
     pub data: Vec<u8>,
+    /// Buffer px changed since the surface's previous `wl_shm` buffer, including the damage of
+    /// any commit of this pass that this one superseded (`crate::linux::damage`).
+    pub damage: Vec<Rect>,
 }
 
 #[derive(Debug)]

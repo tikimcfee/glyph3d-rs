@@ -1,5 +1,6 @@
 //! wl_surface double-buffered state, shm pools and buffers (and dmabuf commits), subsurfaces.
 use super::*;
+use crate::linux::damage::{self, DamageAcc};
 use crate::linux::shm::{copy_rows, ShmError};
 
 #[derive(Default, Clone)]
@@ -13,6 +14,7 @@ pub(crate) struct Pending {
     scale: Option<i32>,
     transform: Option<i32>,
     viewport: Option<VpState>,
+    damage: DamageAcc,
     sync: super::syncobj::SurfaceSync,
 }
 /// wp_viewport state: crop of the buffer (buffer pixels) and the size to show it at (logical px).
@@ -79,6 +81,7 @@ impl Pending {
         if n.viewport.is_some() {
             self.viewport = n.viewport;
         }
+        self.damage.merge(n.damage);
         (released_buf, released_pt)
     }
 }
@@ -259,8 +262,16 @@ impl Compositor {
                     s.pending.attach = Some((b != 0).then_some(b));
                 }
             }
-            // Every commit delivers the whole buffer, so damage rectangles are not kept.
-            wl_surface::REQ_DAMAGE | wl_surface::REQ_DAMAGE_BUFFER => {}
+            wl_surface::REQ_DAMAGE | wl_surface::REQ_DAMAGE_BUFFER => {
+                let r = Rect::new(a[0].as_int(), a[1].as_int(), a[2].as_int(), a[3].as_int());
+                if let Some(s) = self.surface(k) {
+                    if op == wl_surface::REQ_DAMAGE {
+                        s.pending.damage.push_surface(r);
+                    } else {
+                        s.pending.damage.push_buffer(r);
+                    }
+                }
+            }
             wl_surface::REQ_FRAME => {
                 let cb = a[0].as_uint();
                 if let Some(s) = self.surface(k) {
@@ -411,6 +422,7 @@ impl Compositor {
     fn apply(&mut self, core: &mut Core, k: SurfKey, p: Pending) -> Result<(), Fatal> {
         let mut update = BufferUpdate::Keep;
         let mut released = None;
+        let mut superseded_damage: Option<(Vec<Rect>, (i32, i32))> = None;
         let mut buffer_err = None;
         // Per wp_linux_drm_syncobj_surface_v1: if a syncobj surface attaches any non-null buffer,
         // both acquire and release points must be set (even if the buffer is an unsupported wl_shm
@@ -486,8 +498,15 @@ impl Compositor {
                             buffer: b,
                             spec,
                             pool,
+                            damage: Vec::new(),
                         };
-                        released = self.shm_pending.insert(k, pending).map(|old| old.buffer);
+                        // A buffer committed earlier in this pass and never read: its damage
+                        // joins this commit's (below, once this commit's scale and viewport apply).
+                        superseded_damage = self.shm_pending.insert(k, pending).map(|old| {
+                            released = Some(old.buffer);
+                            let size = (old.spec.width as i32, old.spec.height as i32);
+                            (old.damage, size)
+                        });
                         update = BufferUpdate::AttachPending;
                         if let Some(s) = self.surface(k) {
                             s.buffer_size = (w, h);
@@ -533,6 +552,21 @@ impl Compositor {
             BufferUpdate::Detach => s.has_buffer = false,
             BufferUpdate::Keep | BufferUpdate::Superseded => {}
         }
+        if matches!(update, BufferUpdate::AttachPending) {
+            let size = s.buffer_size;
+            let mut d = p
+                .damage
+                .to_buffer(size, s.scale, s.transform, s.vp.src, s.vp.dst);
+            if let Some((old, old_size)) = superseded_damage.take() {
+                d = damage::union(&old, old_size, d, size);
+            }
+            if let Some(pending) = self.shm_pending.get_mut(&k) {
+                pending.damage = d;
+            }
+        }
+        let Some(s) = self.surface(k) else {
+            return Ok(());
+        };
         s.serial += 1;
         let serial = s.serial;
         let has_frame_callbacks = !p.frames.is_empty();
@@ -633,6 +667,7 @@ impl Compositor {
                         height: p.spec.height as u32,
                         format: p.spec.format,
                         data,
+                        damage: p.damage,
                     });
                 }
                 Err(e) => {
@@ -1001,6 +1036,8 @@ pub(crate) struct ShmPending {
     pub(crate) buffer: u32,
     pub(crate) spec: BufferSpec,
     pub(crate) pool: Arc<Mutex<Pool>>,
+    /// Buffer px this commit (and any it superseded this pass) damaged.
+    pub(crate) damage: Vec<Rect>,
 }
 
 impl Surface {

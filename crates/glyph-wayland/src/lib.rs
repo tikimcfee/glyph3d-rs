@@ -32,6 +32,13 @@ use std::sync::Arc;
 mod linux;
 pub mod xkb;
 
+/// A real `wl_shm` Wayland client for integration tests of hosts built on this crate
+/// (`test-client` feature, Linux only).
+#[cfg(all(target_os = "linux", feature = "test-client"))]
+pub mod test_client {
+    pub use crate::linux::test_client::{ClientEvent, ShmClient};
+}
+
 /// Unique client connection identifier assigned by the Wayland server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClientId(pub u32);
@@ -64,6 +71,15 @@ pub struct InputRegionOp {
     pub add: bool,
 }
 
+/// One changed rectangle of a [`ShmFrame`], in buffer pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DamageRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// CPU-accessible pixel frame extracted from a committed `wl_shm` buffer.
 #[derive(Clone, Debug)]
 pub struct ShmFrame {
@@ -79,6 +95,12 @@ pub struct ShmFrame {
     /// Committed `wl_surface.set_input_region` ops in surface-local logical px
     /// (`None` = full surface interactive; `Some(vec![])` = click-through).
     pub input_region: Option<Vec<InputRegionOp>>,
+    /// Buffer-pixel rectangles that changed since this surface's previous frame the host
+    /// received, unioned across frames the server coalesced away. A frame whose pixels may all
+    /// have changed (the first, a resize, a buffer transform) carries one rectangle covering the
+    /// whole buffer; an empty list means no pixel changed. Whole-buffer client damage is narrowed
+    /// to the row bands whose bytes changed.
+    pub damage: Vec<DamageRect>,
 }
 
 /// Linux DMA-BUF capabilities advertised via `zwp_linux_dmabuf_v1` (v4 feedback) and
@@ -237,6 +259,14 @@ pub enum WaylandEvent {
     CursorShape {
         client: ClientId,
         shape: u32,
+    },
+    /// Client set a custom cursor with `wl_pointer.set_cursor`: `frame` is the cursor surface's
+    /// latest `wl_shm` buffer (again on each new commit of it), `None` when the cursor is hidden
+    /// (a null surface or a detached buffer). `hotspot` is in surface-local logical px.
+    CursorSurface {
+        client: ClientId,
+        hotspot: (i32, i32),
+        frame: Option<ShmFrame>,
     },
     /// The client committed `wl_surface.frame` callbacks (possibly without a new buffer,
     /// or on a subsurface) and needs a `FrameDone` tick after the next present.

@@ -49,7 +49,7 @@ impl Value {
             _ => 0.0,
         }
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-client"))]
     pub fn as_bytes(&self) -> &[u8] {
         match self {
             Value::Array(a) => a,

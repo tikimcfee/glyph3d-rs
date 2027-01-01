@@ -6,7 +6,10 @@
 //! public contract: it announces a toplevel only at its first commit (so `ToplevelNew` carries the
 //! title and app id the client set before it), forwards frames for announced toplevels, mapped
 //! popups and the subsurfaces of either (each keyed by its own surface), and turns a client's
-//! clipboard into `SelectionChanged` and its cursor shape into `CursorShape`. Each frame carries
+//! clipboard into `SelectionChanged`, its cursor shape into `CursorShape` and its custom cursor
+//! surface (`wl_pointer.set_cursor`) into `CursorSurface`. Each `wl_shm` frame carries its damage
+//! (`super::damage`): narrowed by row hashes here, unioned in [`EventQueue`] when a newer frame
+//! replaces an undrained one. Each frame carries
 //! the commit's viewport state and input region ([`Meta`]); a buffer-less commit that changes them
 //! on a surface whose frames reach the host becomes `SurfaceState`. A held subsurface buffer keeps
 //! the meta of its latest commit, and a DMA-BUF commit gated on its fence is held whole (meta
@@ -20,11 +23,12 @@ use super::compositor::{
     xdg, Board, BufferUpdate, Compositor, Frame, OutputInfo, Rect, SurfKey, ToplevelRequest,
     UiEvent,
 };
+use super::damage::{self, RowHashes};
 use super::server::{Server, Waker};
 use super::shm;
 use crate::{
-    ClientId, DmabufFrame, InputRegionOp, ShmFormat, ShmFrame, SurfaceKey, ToplevelAction,
-    WaylandCommand, WaylandConfig, WaylandEvent,
+    ClientId, DamageRect, DmabufFrame, InputRegionOp, ShmFormat, ShmFrame, SurfaceKey,
+    ToplevelAction, WaylandCommand, WaylandConfig, WaylandEvent,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -41,6 +45,9 @@ const MAX_QUEUED_CONTROL_EVENTS: usize = 4096;
 /// Re-check interval for an explicit acquire point when the kernel has no syncobj eventfd
 /// (before Linux 6.6) and so nothing to wait on but the clock.
 const GATE_RETRY_MS: i32 = 4;
+
+/// Largest role-less `wl_shm` buffer (either side, px) kept as a would-be cursor image.
+const MAX_CURSOR_DIM: u32 = 512;
 
 /// `DRM_FORMAT_XRGB8888` (`XR24`) and `DRM_FORMAT_XBGR8888` (`XB24`): alpha is ignored.
 const DRM_OPAQUE_FORMATS: [u32; 2] = [u32::from_le_bytes(*b"XR24"), u32::from_le_bytes(*b"XB24")];
@@ -89,7 +96,13 @@ impl EventQueue {
                 None
             }
         };
-        if let Some((surface, frame)) = frame {
+        if let Some((surface, mut frame)) = frame {
+            if let (Some(PendingFrame::Shm(old)), PendingFrame::Shm(new)) =
+                (self.frames.get(&surface), &mut frame)
+            {
+                // The host never sees `old`: what it changed must travel with `new`.
+                new.damage = union_public(old, new);
+            }
             if let Some(old) = self.frames.insert(surface, frame) {
                 released.extend(old.dmabuf_id().map(|(b, cid)| (surface, b, cid)));
                 // Move FrameSlot to the back so intervening WindowGeometry/Meta events stay ahead of the newer frame.
@@ -111,6 +124,13 @@ impl EventQueue {
             // The client is gone with its buffers: nothing to release.
             WaylandEvent::ClientDisconnected { client } => {
                 self.frames.retain(|k, _| k.client != *client);
+            }
+            // Latest cursor image wins per client.
+            WaylandEvent::CursorSurface { client, .. } => {
+                let client = *client;
+                self.items.retain(|item| {
+                    !matches!(item, QueuedEvent::Event(WaylandEvent::CursorSurface { client: c, .. }) if *c == client)
+                });
             }
             _ => {}
         }
@@ -586,6 +606,39 @@ fn toplevel_action(what: ToplevelRequest) -> ToplevelAction {
     }
 }
 
+fn rect_to_public(r: Rect) -> DamageRect {
+    DamageRect {
+        x: r.x.max(0).unsigned_abs(),
+        y: r.y.max(0).unsigned_abs(),
+        width: r.w.max(0).unsigned_abs(),
+        height: r.h.max(0).unsigned_abs(),
+    }
+}
+
+fn rect_from_public(r: DamageRect) -> Rect {
+    let c = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
+    Rect::new(c(r.x), c(r.y), c(r.width), c(r.height))
+}
+
+/// `new`'s damage with that of `old`, an undrained frame of the same surface it replaces.
+fn union_public(old: &ShmFrame, new: &ShmFrame) -> Vec<DamageRect> {
+    let size = |f: &ShmFrame| {
+        let c = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
+        (c(f.width), c(f.height))
+    };
+    let old_size = if old.format == new.format {
+        size(old)
+    } else {
+        (-1, -1)
+    };
+    let old_rects: Vec<Rect> = old.damage.iter().copied().map(rect_from_public).collect();
+    let new_rects: Vec<Rect> = new.damage.iter().copied().map(rect_from_public).collect();
+    damage::union(&old_rects, old_size, new_rects, size(new))
+        .into_iter()
+        .map(rect_to_public)
+        .collect()
+}
+
 /// Converts a committed shm frame to the public form (formats are limited to the two advertised).
 fn shm_frame(f: Frame, meta: Meta) -> Option<ShmFrame> {
     let format = match f.format {
@@ -602,6 +655,7 @@ fn shm_frame(f: Frame, meta: Meta) -> Option<ShmFrame> {
         logical_size: meta.logical_size,
         src_crop: meta.src_crop,
         input_region: meta.input_region,
+        damage: f.damage.into_iter().map(rect_to_public).collect(),
     })
 }
 
@@ -668,11 +722,19 @@ struct Translate {
     sent: HashMap<SurfKey, Meta>,
     /// DMA-BUF `(client, buffer, commit_id)`s that never reach the host, to release at once.
     release: Vec<(u32, u32, u64)>,
+    /// Row hashes of each surface's last forwarded `wl_shm` frame (damage narrowing).
+    rows: HashMap<SurfKey, RowHashes>,
+    /// Each client's `wl_pointer.set_cursor` surface (`None` = hidden) and hotspot.
+    cursors: HashMap<u32, (Option<SurfKey>, (i32, i32))>,
+    /// The latest small `wl_shm` frame of each role-less surface: a cursor image once the client
+    /// names the surface in `set_cursor` (often after committing it).
+    cursor_frames: HashMap<SurfKey, ShmFrame>,
 }
 
 impl Translate {
     fn closed(&mut self, k: SurfKey, out: &mut Vec<WaylandEvent>) {
         self.sent.remove(&k);
+        self.rows.remove(&k);
         if let Some(t) = self.tops.remove(&k) {
             if t.announced {
                 if t.mapped {
@@ -686,6 +748,7 @@ impl Translate {
     fn popup_closed(&mut self, k: SurfKey, out: &mut Vec<WaylandEvent>) {
         if self.popups.remove(&k) {
             self.sent.remove(&k);
+            self.rows.remove(&k);
             out.push(WaylandEvent::PopupClosed { surface: key(k) });
         }
     }
@@ -723,7 +786,22 @@ impl Translate {
         out: &mut Vec<WaylandEvent>,
     ) {
         match buffer {
-            BufferUpdate::Attach(f) => {
+            BufferUpdate::Attach(mut f) => {
+                let size = (
+                    i32::try_from(f.width).unwrap_or(i32::MAX),
+                    i32::try_from(f.height).unwrap_or(i32::MAX),
+                );
+                let (narrowed, fresh) = RowHashes::narrow(
+                    self.rows.get_mut(&k),
+                    size,
+                    f.format,
+                    &f.data,
+                    std::mem::take(&mut f.damage),
+                );
+                f.damage = narrowed;
+                if let Some(fresh) = fresh {
+                    self.rows.insert(k, fresh);
+                }
                 if let Some(frame) = shm_frame(f, meta.clone()) {
                     self.sent.insert(k, meta);
                     out.push(WaylandEvent::CommitShm {
@@ -757,6 +835,7 @@ impl Translate {
             }
             BufferUpdate::Detach => {
                 self.sent.remove(&k);
+                self.rows.remove(&k);
             }
             // A later commit of the surface, in this same batch, carries the frame.
             BufferUpdate::Superseded | BufferUpdate::AttachPending => {}
@@ -787,12 +866,86 @@ impl Translate {
         }
     }
 
+    /// A commit on a surface with no role the host shows: a cursor or drag icon. Small `wl_shm`
+    /// frames are kept as cursor images and sent as `CursorSurface` while the surface is its
+    /// client's cursor.
+    fn roleless_commit(
+        &mut self,
+        k: SurfKey,
+        buffer: BufferUpdate,
+        meta: Meta,
+        out: &mut Vec<WaylandEvent>,
+    ) {
+        let is_cursor = self.cursors.get(&k.0).and_then(|c| c.0) == Some(k);
+        match buffer {
+            BufferUpdate::Attach(mut f)
+                if f.width <= MAX_CURSOR_DIM && f.height <= MAX_CURSOR_DIM =>
+            {
+                let full = Rect::new(
+                    0,
+                    0,
+                    i32::try_from(f.width).unwrap_or(0),
+                    i32::try_from(f.height).unwrap_or(0),
+                );
+                f.damage = vec![full];
+                let Some(frame) = shm_frame(f, meta) else {
+                    return;
+                };
+                if is_cursor {
+                    let hotspot = self.cursors.get(&k.0).map_or((0, 0), |c| c.1);
+                    out.push(WaylandEvent::CursorSurface {
+                        client: ClientId(k.0),
+                        hotspot,
+                        frame: Some(frame.clone()),
+                    });
+                }
+                self.cursor_frames.insert(k, frame);
+            }
+            BufferUpdate::Detach => {
+                if self.cursor_frames.remove(&k).is_some() && is_cursor {
+                    let hotspot = self.cursors.get(&k.0).map_or((0, 0), |c| c.1);
+                    out.push(WaylandEvent::CursorSurface {
+                        client: ClientId(k.0),
+                        hotspot,
+                        frame: None,
+                    });
+                }
+            }
+            other => self.discard(k, other),
+        }
+    }
+
+    fn set_cursor(
+        &mut self,
+        client: u32,
+        surface: Option<SurfKey>,
+        hotspot: (i32, i32),
+        out: &mut Vec<WaylandEvent>,
+    ) {
+        self.cursors.insert(client, (surface, hotspot));
+        let frame = match surface {
+            None => None,
+            // Not committed yet: its first commit sends the image.
+            Some(k) => match self.cursor_frames.get(&k) {
+                Some(f) => Some(f.clone()),
+                None => return,
+            },
+        };
+        out.push(WaylandEvent::CursorSurface {
+            client: ClientId(client),
+            hotspot,
+            frame,
+        });
+    }
+
     fn surface_gone(&mut self, k: SurfKey, out: &mut Vec<WaylandEvent>) {
         self.closed(k, out);
         self.popup_closed(k, out);
         self.children.remove(&k);
         self.forwarded.remove(&k);
         self.sent.remove(&k);
+        self.rows.remove(&k);
+        self.cursor_frames.remove(&k);
         if let Some((old, _)) = self.held.remove(&k) {
             self.discard(k, old);
         }
@@ -842,7 +995,7 @@ impl Translate {
             return;
         } else if !self.popups.contains(&surface) {
             // No role the host shows (a cursor or drag icon surface).
-            self.discard(surface, buffer);
+            self.roleless_commit(surface, buffer, meta, out);
             return;
         }
         let frame_only = matches!(buffer, BufferUpdate::Keep | BufferUpdate::Detach);
@@ -862,6 +1015,7 @@ impl Translate {
             self.children.remove(&cur);
             self.forwarded.remove(&cur);
             self.sent.remove(&cur);
+            self.rows.remove(&cur);
             if let Some((old, _)) = self.held.remove(&cur) {
                 self.discard(cur, old);
             }
@@ -1093,6 +1247,9 @@ impl Translate {
                 self.forwarded.retain(|k| k.0 != c);
                 self.held.retain(|k, _| k.0 != c);
                 self.sent.retain(|k, _| k.0 != c);
+                self.rows.retain(|k, _| k.0 != c);
+                self.cursor_frames.retain(|k, _| k.0 != c);
+                self.cursors.remove(&c);
                 out.push(WaylandEvent::ClientDisconnected {
                     client: ClientId(c),
                 });
@@ -1101,11 +1258,15 @@ impl Translate {
                 board: Board::Clipboard,
                 text,
             } => out.push(WaylandEvent::SelectionChanged { text }),
+            UiEvent::SetCursor {
+                client,
+                surface,
+                hotspot,
+            } => self.set_cursor(client, surface, hotspot, out),
             UiEvent::Selection {
                 board: Board::Primary,
                 ..
-            }
-            | UiEvent::SetCursor { .. } => {}
+            } => {}
         }
     }
 }

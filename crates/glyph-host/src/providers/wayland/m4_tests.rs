@@ -36,6 +36,7 @@ fn configure(p: &mut WaylandSurfaceProvider, width: f32, height: f32) {
 
 fn shm(width: u32, height: u32) -> ShmFrame {
     ShmFrame {
+        damage: Vec::new(),
         width,
         height,
         stride: width * 4,

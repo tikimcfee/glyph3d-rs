@@ -6,5 +6,9 @@ publish = false
 license.workspace = true
 description = "Self-contained pure-Rust nested Linux Wayland compositor server and XKB v1 keymap generator (zero libwayland, zero libxkbcommon)."
 
+[features]
+# A real `wl_shm` Wayland client (`glyph_wayland::test_client`) for other crates' tests.
+test-client = []
+
 [lints]
 workspace = true

@@ -301,6 +301,7 @@ impl WaylandSurfaceProvider {
             }
             WaylandEvent::SelectionChanged { .. }
             | WaylandEvent::CursorShape { .. }
+            | WaylandEvent::CursorSurface { .. }
             | WaylandEvent::ToplevelRequest { .. }
             | WaylandEvent::ClientConnected { .. }
             | WaylandEvent::ClientError { .. } => {}

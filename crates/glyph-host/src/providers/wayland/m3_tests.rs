@@ -24,6 +24,7 @@ fn provider() -> WaylandSurfaceProvider {
 
 fn shm(width: u32, height: u32) -> ShmFrame {
     ShmFrame {
+        damage: Vec::new(),
         width,
         height,
         stride: width * 4,

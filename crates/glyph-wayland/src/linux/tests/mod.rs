@@ -2,6 +2,7 @@
 //! public `WaylandHost` end to end over its Unix socket.
 mod client;
 mod compositor;
+mod damage;
 mod e2e;
 mod fuzz;
 mod fuzz_regress;

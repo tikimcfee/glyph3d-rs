@@ -147,6 +147,7 @@ fn mouse_buttons_map_to_linux_btn_codes() {
 #[test]
 fn shm_frames_convert_to_pixel_frames() {
     let argb = shm_to_pixel_frame(ShmFrame {
+        damage: Vec::new(),
         width: 2,
         height: 2,
         stride: 8,
@@ -160,6 +161,7 @@ fn shm_frames_convert_to_pixel_frames() {
     assert_eq!(argb.format, PixelFormat::Bgra8);
     assert!(argb.premultiplied);
     let xrgb = shm_to_pixel_frame(ShmFrame {
+        damage: Vec::new(),
         width: 2,
         height: 2,
         stride: 12,
@@ -174,6 +176,7 @@ fn shm_frames_convert_to_pixel_frames() {
     assert!(!xrgb.premultiplied);
     assert_eq!(xrgb.stride, 12);
     assert!(shm_to_pixel_frame(ShmFrame {
+        damage: Vec::new(),
         width: 2,
         height: 2,
         stride: 8,
@@ -208,6 +211,7 @@ fn commit_shm_becomes_pending_upload_and_commit() {
     p.handle_wayland_event(WaylandEvent::CommitShm {
         surface: key(3),
         frame: ShmFrame {
+            damage: Vec::new(),
             width: 800,
             height: 600,
             stride: 3200,
@@ -463,6 +467,7 @@ fn window_geometry_crops_csd_margins_and_offsets_pointer_coordinates() {
     p.handle_wayland_event(WaylandEvent::CommitShm {
         surface: key(3),
         frame: ShmFrame {
+            damage: Vec::new(),
             width: 4,
             height: 4,
             stride: 16,
