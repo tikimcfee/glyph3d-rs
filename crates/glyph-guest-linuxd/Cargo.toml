@@ -11,7 +11,8 @@ name = "glyph-guest-linuxd"
 path = "src/main.rs"
 
 [dependencies]
-glyph-media = { path = "../glyph-media" }
+# Keymap only: no PipeWire (libpipewire) in the guest.
+glyph-media = { path = "../glyph-media", default-features = false }
 glyph-port = { path = "../glyph-port" }
 glyph-wayland = { path = "../glyph-wayland" }
 serde_json = "1"

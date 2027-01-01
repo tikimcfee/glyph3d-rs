@@ -25,7 +25,7 @@ mod nvenc_abi;
 mod nvenc_ffi;
 pub mod patch_sim;
 pub mod pixel_convert;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "pipewire-audio"))]
 pub mod pw_audio_common;
 pub mod scene;
 pub mod snapshot;

@@ -6,6 +6,12 @@ publish = false
 license.workspace = true
 description = "UI-free codec-agnostic video wire protocol, hardware codecs (VideoToolbox / dlopen NVENC), KVM keymap, and desktop snapshot framing."
 
+[features]
+default = ["pipewire-audio"]
+# Linux PipeWire audio playback (`AudioOutputStream`) and `pw_audio_common` (links libpipewire).
+# Off for pure-Rust consumers such as the static guest daemon.
+pipewire-audio = ["dep:pipewire"]
+
 [dependencies]
 agent-dp-wire = { workspace = true }
 agent-wire = { workspace = true }
@@ -18,7 +24,7 @@ serde_json = "1"
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-pipewire = { version = "0.10", features = ["v0_3_49"] }
+pipewire = { version = "0.10", features = ["v0_3_49"], optional = true }
 
 [dev-dependencies]
 glyph-verify = { path = "../glyph-verify" }

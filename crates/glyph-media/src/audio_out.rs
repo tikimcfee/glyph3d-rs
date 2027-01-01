@@ -14,7 +14,7 @@ use crate::audio::AudioPlayoutBuffer;
 pub struct AudioOutputStream {
     #[cfg(target_os = "macos")]
     inner: macos_au::MacAudioOutput,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "pipewire-audio"))]
     _inner: linux_pw::LinuxAudioOutput,
 }
 
@@ -31,13 +31,16 @@ impl AudioOutputStream {
                 inner: macos_au::MacAudioOutput::start(playout)?,
             })
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "pipewire-audio"))]
         {
             Ok(Self {
                 _inner: linux_pw::LinuxAudioOutput::start(playout, app_name)?,
             })
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(
+            target_os = "macos",
+            all(target_os = "linux", feature = "pipewire-audio")
+        )))]
         {
             let _ = (playout, app_name);
             Err("AudioOutputStream unsupported on this OS".to_owned())
@@ -52,11 +55,14 @@ impl AudioOutputStream {
         {
             self.inner.measured_output_latency_ms()
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "pipewire-audio"))]
         {
             128.0 * 1000.0 / f64::from(crate::audio::AUDIO_SAMPLE_RATE)
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(
+            target_os = "macos",
+            all(target_os = "linux", feature = "pipewire-audio")
+        )))]
         {
             0.0
         }
@@ -67,7 +73,7 @@ impl AudioOutputStream {
 /// strictly respects `requested` (`<= max_frames`) when PipeWire supplies a non-zero quantum
 /// (preventing excess queue buildup when graph quantum is 128 frames), falling back to one
 /// Opus packet only when `requested == 0` (D3).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(target_os = "linux", feature = "pipewire-audio"), test))]
 #[must_use]
 pub(crate) fn compute_pw_playback_frames(requested: u64, max_frames: usize) -> usize {
     if requested > 0 {
@@ -427,7 +433,7 @@ mod macos_au {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "pipewire-audio"))]
 mod linux_pw {
     use std::sync::{mpsc, Arc};
     use std::time::Duration;

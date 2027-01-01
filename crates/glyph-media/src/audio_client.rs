@@ -301,6 +301,16 @@ impl DeskAudioClient {
 
                 // Stop OS audio playback before tearing down sockets and snapshotting final stats
                 // so teardown cannot fabricate end-of-session underruns.
+                #[cfg_attr(
+                    not(any(
+                        target_os = "macos",
+                        all(target_os = "linux", feature = "pipewire-audio")
+                    )),
+                    expect(
+                        clippy::drop_non_drop,
+                        reason = "without an audio backend the stream holds nothing to stop"
+                    )
+                )]
                 drop(audio_out);
                 bg_ctl.mark_closed_and_shutdown();
                 if let Some(j) = ctrl_join {
