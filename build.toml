@@ -179,7 +179,8 @@
 # 3011 -> 3014 set: t741: Track B crate diet (png_io, trimmed wgpu/winit, zero-wgpu foundation, codecs; 10/10 golden PNGs byte-equal, 3014 passed)
 # 3014 -> 3019 set: t743: opt-in 3-stage LLVM PGO (--pgo) for glyph dist/install/bundle + glyph-pgo-train (+5 tests, job 3069: 3019 passed)
 # 3019 -> 3027 set: t744+t745: portable Linux x86_64 ELF ISA guard + ld.lld override and cargo glyph bench-rebuild harness (+8 tests, job 3077: 3027 passed)
-test_floor = 3027
+# 3027 -> 3034 set: t748: Stage omnibar live fuzzy search & jump across open panes, hidden terminals, and workspaces (+7 tests, job 3086: 3034 passed)
+test_floor = 3034
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # golden render, and each kind = "cmd"
