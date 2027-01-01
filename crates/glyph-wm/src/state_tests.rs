@@ -5043,3 +5043,40 @@ fn z_stack_move_to_output_drop_window_3layer_popout_and_fullscreen_invariants() 
     assert!(!s.workspaces[&ws1].layout.windows().contains(&b));
     assert!(!s.workspaces[&ws1].layout.windows().contains(&c));
 }
+
+#[test]
+fn is_inactive_tab_tracks_tabbed_columns_across_active_and_inactive_workspaces() {
+    let mut s = WmState::new();
+    let (out, ws1) = s.add_output("out-1", (1280.0, 800.0), 1.0);
+    let a = open(&mut s, 200);
+    let b = open(&mut s, 201);
+    let c = open(&mut s, 202);
+    // Stack b and c into a's column, leaving them non-tabbed first.
+    s.dispatch(WmAction::FocusWindow(b));
+    s.dispatch(WmAction::ConsumeOrExpel(Side::Left));
+    s.dispatch(WmAction::FocusWindow(c));
+    s.dispatch(WmAction::ConsumeOrExpel(Side::Left));
+    assert!(!s.is_inactive_tab(a));
+    assert!(!s.is_inactive_tab(b));
+    assert!(!s.is_inactive_tab(c));
+
+    // Toggle tabbed mode with `b` active: `a` and `c` become inactive tabs, `b` is active.
+    s.dispatch(WmAction::FocusWindow(b));
+    s.dispatch(WmAction::ToggleTabbed);
+    assert!(s.is_inactive_tab(a));
+    assert!(!s.is_inactive_tab(b));
+    assert!(s.is_inactive_tab(c));
+
+    // Switching away to workspace 2 preserves each tab's active/inactive status on ws1.
+    s.dispatch(WmAction::CreateWorkspace {
+        output: out,
+        name: "ws2".into(),
+    });
+    let ws2 = s.active_workspace().unwrap();
+    assert_ne!(ws1, ws2);
+    let lone = open(&mut s, 203);
+    assert!(!s.is_inactive_tab(lone));
+    assert!(s.is_inactive_tab(a));
+    assert!(!s.is_inactive_tab(b));
+    assert!(s.is_inactive_tab(c));
+}

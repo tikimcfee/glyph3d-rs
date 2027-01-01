@@ -214,13 +214,12 @@ struct RawPaletteJump {
     sort_key: String,
     cmd: PaletteCommand,
     search_blob: String,
+    live_kind: LiveTargetKind,
     primary_disambig: String,
     unique_disambig: String,
 }
 
-fn finalize_palette_jumps(
-    mut entries: Vec<RawPaletteJump>,
-) -> Vec<(PaletteCommand, Option<String>)> {
+fn finalize_palette_jumps(mut entries: Vec<RawPaletteJump>) -> Vec<PaletteDynamicEntry> {
     // Disambiguate colliding labels (e.g. two shells in the same folder or two detached shells)
     // so every row is uniquely identifiable and maps back unambiguously from Recent/MRU.
     let mut label_counts: HashMap<String, usize> = HashMap::new();
@@ -254,7 +253,11 @@ fn finalize_palette_jumps(
     });
     entries
         .into_iter()
-        .map(|entry| (entry.cmd, Some(entry.search_blob)))
+        .map(|entry| PaletteDynamicEntry {
+            command: entry.cmd,
+            search_blob: Some(entry.search_blob),
+            live_kind: entry.live_kind,
+        })
         .collect()
 }
 
@@ -305,7 +308,7 @@ pub(super) fn collect_open_pane_palette_jumps(
     local_agents: &[crate::fleet_bridge::FleetAgent],
     active_output: Option<OutputId>,
     home: Option<&str>,
-) -> Vec<(PaletteCommand, Option<String>)> {
+) -> Vec<PaletteDynamicEntry> {
     let mut output_ids: Vec<OutputId> = wm.outputs.keys().copied().collect();
     output_ids.sort_by_key(|&id| (Some(id) != active_output, id.0));
     let multi_output = output_ids.len() > 1;
@@ -367,12 +370,21 @@ pub(super) fn collect_open_pane_palette_jumps(
                 if multi_output && !out_name_clean.is_empty() {
                     blob_parts.push(out_name_clean.clone());
                 }
+                let is_z_back =
+                    !floating && wm.z_stack_front_of(wid).is_some_and(|front| front != wid);
+                let is_inactive_tab = !floating && wm.is_inactive_tab(wid);
+                let live_kind = if is_z_back || is_inactive_tab {
+                    LiveTargetKind::OpenBack
+                } else {
+                    LiveTargetKind::OpenFront
+                };
                 if floating {
                     blob_parts.push("float floating".to_owned());
                 }
-                if win.z_stack_depth > 0 {
+                if is_z_back {
                     blob_parts.push("zstack stacked back".to_owned());
-                } else if !win.visible {
+                }
+                if is_inactive_tab {
                     blob_parts.push("tab inactive".to_owned());
                 }
 
@@ -405,7 +417,10 @@ pub(super) fn collect_open_pane_palette_jumps(
                                     })
                             {
                                 let (pill, _) = status_pill(&agent.status);
-                                let safe_name = sanitize_badge_name(&agent.name);
+                                // Keep the full sanitized agent name (unlike titlebar pills which
+                                // cap at 24 chars) so long names like `macos-windowing-shenanigans-plan`
+                                // remain both readable and directly fuzzy-searchable in the palette.
+                                let safe_name = clean_pane_title(&agent.name, "agent");
                                 blob_parts.push(agent.name.clone());
                                 blob_parts.push(format!("{:?}", agent.status));
                                 blob_parts.push(pill.to_owned());
@@ -552,6 +567,7 @@ pub(super) fn collect_open_pane_palette_jumps(
                         command: HostKeyCommand::Wm(WmAction::FocusWindow(wid)),
                     },
                     search_blob,
+                    live_kind,
                     primary_disambig: disambig,
                     unique_disambig: format!("w{}", wid.0),
                 });
@@ -569,7 +585,7 @@ pub(super) fn collect_hidden_terminal_palette_jumps<F>(
     mut is_open: F,
     local_agents: &[crate::fleet_bridge::FleetAgent],
     home: Option<&str>,
-) -> Vec<(PaletteCommand, Option<String>)>
+) -> Vec<PaletteDynamicEntry>
 where
     F: FnMut(&term_session::Target, &str) -> bool,
 {
@@ -615,7 +631,7 @@ where
                     )
                 {
                     let (pill, _) = status_pill(&agent.status);
-                    let safe_name = sanitize_badge_name(&agent.name);
+                    let safe_name = clean_pane_title(&agent.name, "agent");
                     blob_parts.push(agent.name.clone());
                     blob_parts.push(format!("{:?}", agent.status));
                     blob_parts.push(pill.to_owned());
@@ -644,6 +660,7 @@ where
                     command: HostKeyCommand::AttachHiddenTerminal(key.clone()),
                 },
                 search_blob,
+                live_kind: LiveTargetKind::HiddenAttach,
                 primary_disambig: info.id.clone(),
                 unique_disambig: key,
             });
@@ -656,7 +673,7 @@ where
 pub(super) fn collect_workspace_palette_jumps(
     wm: &WmState,
     active_output: Option<OutputId>,
-) -> Vec<(PaletteCommand, Option<String>)> {
+) -> Vec<PaletteDynamicEntry> {
     let Some(out_id) = active_output.or_else(|| wm.outputs.keys().next().copied()) else {
         return Vec::new();
     };
@@ -685,7 +702,7 @@ pub(super) fn collect_workspace_palette_jumps(
         let ws_name = clean_pane_title(&ws.name, "workspace");
         let label = format!("Workspace: {ws_name} ({count_desc})");
         let blob = format!("{ws_name} workspace switch jump {count_desc}").to_lowercase();
-        entries.push((
+        entries.push(PaletteDynamicEntry::with_blob(
             PaletteCommand {
                 label,
                 shortcut: if active {

@@ -71,7 +71,7 @@ use crate::dock::{
     sync_output_dock_and_minimap_layers, DockAction, DockController,
 };
 use crate::drag::DragController;
-use crate::fleet_bridge::{match_terminal_to_agent, sanitize_badge_name, status_pill, FleetBridge};
+use crate::fleet_bridge::{match_terminal_to_agent, status_pill, FleetBridge};
 use crate::fleet_spawn::PendingAgentSpawn;
 use crate::guide::GuideWindow;
 use crate::input::{HostKeyCommand, HoverOwner, ModifierTracker, PointerRouter, PopupHitRegion};
@@ -84,7 +84,10 @@ use crate::live_config::{
     write_private_config_bytes, ShaderFileChange, StageLiveConfig, StageWatchers,
 };
 use crate::metrics::{StageDiagnostics, StageMetrics};
-use crate::palette::{running_app_command, CommandPalette, PaletteCommand, PaletteOutcome};
+use crate::palette::{
+    running_app_command, CommandPalette, LiveTargetKind, PaletteCommand, PaletteDynamicEntry,
+    PaletteOutcome,
+};
 use crate::plugin::{PluginConfig, PluginFileWatcher, UiPluginHost};
 use crate::providers::frame_ring::{resolve_surface_socket, RingRoute};
 use crate::providers::terminal::{

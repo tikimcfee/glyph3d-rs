@@ -24,7 +24,7 @@ pub(super) struct OutputHudIds {
 impl StageApp {
     pub(super) fn hydrate_palette_dynamic(&mut self) {
         self.palette_live_dirty = false;
-        let mut dynamic: Vec<(PaletteCommand, Option<String>)> = Vec::new();
+        let mut dynamic: Vec<PaletteDynamicEntry> = Vec::new();
         let local_host = self.fleet.local_host();
         let agents: Vec<_> = self
             .fleet
@@ -66,70 +66,52 @@ impl StageApp {
                 .iter()
                 .find(|h| !h.is_local && h.up)
                 .map(|h| h.name.clone());
-            dynamic.push((
-                PaletteCommand {
-                    label: "Spawn Agent…".to_owned(),
-                    shortcut: "fleet".to_owned(),
+            dynamic.push(PaletteDynamicEntry::plain(PaletteCommand {
+                label: "Spawn Agent…".to_owned(),
+                shortcut: "fleet".to_owned(),
+                command: HostKeyCommand::OpenSpawnModal {
+                    mode: Some(glyph_ui::SpawnMode::Agent),
+                    host: None,
+                },
+            }));
+            dynamic.push(PaletteDynamicEntry::plain(PaletteCommand {
+                label: "Spawn Remote Shell…".to_owned(),
+                shortcut: "fleet".to_owned(),
+                command: HostKeyCommand::OpenSpawnModal {
+                    mode: Some(glyph_ui::SpawnMode::Shell),
+                    host: first_remote,
+                },
+            }));
+            for h in hosts.iter().filter(|h| !h.is_local && h.up) {
+                dynamic.push(PaletteDynamicEntry::plain(PaletteCommand {
+                    label: format!("Spawn Agent on {}…", h.name),
+                    shortcut: "remote".to_owned(),
                     command: HostKeyCommand::OpenSpawnModal {
                         mode: Some(glyph_ui::SpawnMode::Agent),
-                        host: None,
+                        host: Some(h.name.clone()),
                     },
-                },
-                None,
-            ));
-            dynamic.push((
-                PaletteCommand {
-                    label: "Spawn Remote Shell…".to_owned(),
-                    shortcut: "fleet".to_owned(),
+                }));
+                dynamic.push(PaletteDynamicEntry::plain(PaletteCommand {
+                    label: format!("Open Shell on {}…", h.name),
+                    shortcut: "remote".to_owned(),
                     command: HostKeyCommand::OpenSpawnModal {
                         mode: Some(glyph_ui::SpawnMode::Shell),
-                        host: first_remote,
+                        host: Some(h.name.clone()),
                     },
-                },
-                None,
-            ));
-            for h in hosts.iter().filter(|h| !h.is_local && h.up) {
-                dynamic.push((
-                    PaletteCommand {
-                        label: format!("Spawn Agent on {}…", h.name),
-                        shortcut: "remote".to_owned(),
-                        command: HostKeyCommand::OpenSpawnModal {
-                            mode: Some(glyph_ui::SpawnMode::Agent),
-                            host: Some(h.name.clone()),
-                        },
-                    },
-                    None,
-                ));
-                dynamic.push((
-                    PaletteCommand {
-                        label: format!("Open Shell on {}…", h.name),
-                        shortcut: "remote".to_owned(),
-                        command: HostKeyCommand::OpenSpawnModal {
-                            mode: Some(glyph_ui::SpawnMode::Shell),
-                            host: Some(h.name.clone()),
-                        },
-                    },
-                    None,
-                ));
-                dynamic.push((
-                    PaletteCommand {
-                        label: format!("Stream Desktop from {}", h.name),
-                        shortcut: "desk".to_owned(),
-                        command: HostKeyCommand::ConnectRemoteStream(format!("desk://{}", h.name)),
-                    },
-                    None,
-                ));
-                dynamic.push((
-                    PaletteCommand {
-                        label: format!("Stream Virtual Monitor from {}", h.name),
-                        shortcut: "virt".to_owned(),
-                        command: HostKeyCommand::ConnectRemoteStream(format!(
-                            "desk://{}/virtual",
-                            h.name
-                        )),
-                    },
-                    None,
-                ));
+                }));
+                dynamic.push(PaletteDynamicEntry::plain(PaletteCommand {
+                    label: format!("Stream Desktop from {}", h.name),
+                    shortcut: "desk".to_owned(),
+                    command: HostKeyCommand::ConnectRemoteStream(format!("desk://{}", h.name)),
+                }));
+                dynamic.push(PaletteDynamicEntry::plain(PaletteCommand {
+                    label: format!("Stream Virtual Monitor from {}", h.name),
+                    shortcut: "virt".to_owned(),
+                    command: HostKeyCommand::ConnectRemoteStream(format!(
+                        "desk://{}/virtual",
+                        h.name
+                    )),
+                }));
             }
         }
         if !self.desk_audio.is_empty() {
@@ -138,17 +120,14 @@ impl StageApp {
             } else {
                 "Mute Remote Desktop Audio".to_owned()
             };
-            dynamic.push((
-                PaletteCommand {
-                    label,
-                    shortcut: "audio".to_owned(),
-                    command: HostKeyCommand::ToggleRemoteAudioMute,
-                },
-                None,
-            ));
+            dynamic.push(PaletteDynamicEntry::plain(PaletteCommand {
+                label,
+                shortcut: "audio".to_owned(),
+                command: HostKeyCommand::ToggleRemoteAudioMute,
+            }));
         }
         for info in self.launcher.list_running() {
-            dynamic.push((running_app_command(&info), None));
+            dynamic.push(PaletteDynamicEntry::plain(running_app_command(&info)));
         }
         // Stopping a group is two-step: choose it twice within 3 s.
         for (target, state) in &terms_snapshot.namespaces {
@@ -159,14 +138,11 @@ impl StageApp {
                 } else {
                     "terminals"
                 };
-                dynamic.push((
-                    PaletteCommand {
-                        label: format!("Stop group: {key} ({} {unit})", terms.len()),
-                        shortcut: "stop".to_owned(),
-                        command: HostKeyCommand::StopGroup(key),
-                    },
-                    None,
-                ));
+                dynamic.push(PaletteDynamicEntry::plain(PaletteCommand {
+                    label: format!("Stop group: {key} ({} {unit})", terms.len()),
+                    shortcut: "stop".to_owned(),
+                    command: HostKeyCommand::StopGroup(key),
+                }));
             }
         }
         self.palette.set_dynamic_entries(dynamic);

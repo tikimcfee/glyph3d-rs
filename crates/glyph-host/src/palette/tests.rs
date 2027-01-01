@@ -551,26 +551,20 @@ fn app_and_dynamic_commands_filter_navigate_clamp_and_execute() {
         },
     ]);
     p.set_dynamic_entries(vec![
-        (
-            running_app_command(&TrackedAppInfo {
-                pid: 1234,
-                name: "firefox".to_owned(),
-                argv: vec!["firefox".to_owned()],
-                launched_at_unix_ms: 1,
-                isolated_profile: None,
-                log_path: None,
-                terminating: false,
-            }),
-            None,
-        ),
-        (
-            PaletteCommand {
-                label: "Jump: agent-lead".to_owned(),
-                shortcut: "fleet".to_owned(),
-                command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(42))),
-            },
-            None,
-        ),
+        PaletteDynamicEntry::plain(running_app_command(&TrackedAppInfo {
+            pid: 1234,
+            name: "firefox".to_owned(),
+            argv: vec!["firefox".to_owned()],
+            launched_at_unix_ms: 1,
+            isolated_profile: None,
+            log_path: None,
+            terminating: false,
+        })),
+        PaletteDynamicEntry::plain(PaletteCommand {
+            label: "Jump: agent-lead".to_owned(),
+            shortcut: "fleet".to_owned(),
+            command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(42))),
+        }),
     ]);
 
     // Keyword search finds Firefox via its indexed `generic_name`/`keywords`.
@@ -1085,14 +1079,11 @@ fn tab_walks_the_scope_row_and_alt_or_ctrl_digits_jump_into_it() {
 #[test]
 fn a_typed_prefix_shows_its_scope_until_it_is_gone() {
     let mut p = CommandPalette::new(StageModKey::Super);
-    p.set_dynamic_entries(vec![(
-        PaletteCommand {
-            label: "Agent: reviewer (build)".to_owned(),
-            shortcut: String::new(),
-            command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(9))),
-        },
-        None,
-    )]);
+    p.set_dynamic_entries(vec![PaletteDynamicEntry::plain(PaletteCommand {
+        label: "Agent: reviewer (build)".to_owned(),
+        shortcut: String::new(),
+        command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(9))),
+    })]);
     p.open();
     assert_eq!(p.click_hit("palette:scope:view"), PaletteOutcome::Updated);
 
@@ -1304,47 +1295,56 @@ fn live_pane_search_blobs_scopes_and_ranking_prefer_open_windows_over_duplicate_
         command: HostKeyCommand::LaunchApp(vec!["machine-fleet".to_owned()]),
     }]);
     p.set_dynamic_entries(vec![
-        (
-            PaletteCommand {
+        PaletteDynamicEntry {
+            command: PaletteCommand {
                 label: "Terminal: zsh · ~/dev/glyph3d-rs".to_owned(),
                 shortcut: "term".to_owned(),
                 command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(10))),
             },
-            Some("zsh term-42 /home/user/dev/glyph3d-rs main terminal shell pane jump".to_owned()),
-        ),
-        (
-            PaletteCommand {
+            search_blob: Some(
+                "zsh term-42 /home/user/dev/glyph3d-rs main terminal shell pane jump".to_owned(),
+            ),
+            live_kind: LiveTargetKind::OpenFront,
+        },
+        PaletteDynamicEntry {
+            command: PaletteCommand {
                 label: "Window: machine-fleet".to_owned(),
                 shortcut: "jump".to_owned(),
                 command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(11))),
             },
-            Some("machine-fleet window app pane jump".to_owned()),
-        ),
-        (
-            PaletteCommand {
+            search_blob: Some("machine-fleet window app pane jump".to_owned()),
+            live_kind: LiveTargetKind::OpenFront,
+        },
+        PaletteDynamicEntry {
+            command: PaletteCommand {
                 label: "Chat: reviewer".to_owned(),
                 shortcut: "chat".to_owned(),
                 command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(12))),
             },
-            Some("reviewer claude chat agent transcript zstack pane jump".to_owned()),
-        ),
-        (
-            PaletteCommand {
+            search_blob: Some("reviewer claude chat agent transcript zstack pane jump".to_owned()),
+            live_kind: LiveTargetKind::OpenBack,
+        },
+        PaletteDynamicEntry {
+            command: PaletteCommand {
                 label: "Repo: glyph3d-rs".to_owned(),
                 shortcut: "repo".to_owned(),
                 command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(13))),
             },
-            Some("glyph3d-rs /home/user/dev/glyph3d-rs repo scene 3d pane jump".to_owned()),
-        ),
-        (
-            PaletteCommand {
+            search_blob: Some(
+                "glyph3d-rs /home/user/dev/glyph3d-rs repo scene 3d pane jump".to_owned(),
+            ),
+            live_kind: LiveTargetKind::OpenFront,
+        },
+        PaletteDynamicEntry {
+            command: PaletteCommand {
                 label: "Terminal: build-shell (hidden)".to_owned(),
                 shortcut: "attach".to_owned(),
                 command: HostKeyCommand::AttachHiddenTerminal("default/7".to_owned()),
             },
-            Some("build-shell 7 default hidden detached attach terminal".to_owned()),
-        ),
-        (
+            search_blob: Some("build-shell 7 default hidden detached attach terminal".to_owned()),
+            live_kind: LiveTargetKind::HiddenAttach,
+        },
+        PaletteDynamicEntry::with_blob(
             PaletteCommand {
                 label: "Workspace: ops (2 panes)".to_owned(),
                 shortcut: "ws".to_owned(),
@@ -1454,30 +1454,33 @@ fn live_bonus_beats_long_window_titles_and_hidden_attaches_without_boosting_blob
         },
     ]);
     p.set_dynamic_entries(vec![
-        (
-            PaletteCommand {
+        PaletteDynamicEntry {
+            command: PaletteCommand {
                 label: "Window: Rust Programming Language — Mozilla Firefox".to_owned(),
                 shortcut: "jump".to_owned(),
                 command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(101))),
             },
-            Some("firefox browser window".to_owned()),
-        ),
-        (
-            PaletteCommand {
+            search_blob: Some("firefox browser window".to_owned()),
+            live_kind: LiveTargetKind::OpenBack,
+        },
+        PaletteDynamicEntry {
+            command: PaletteCommand {
                 label: "Terminal: neovim · ~/dev/workspace (hidden)".to_owned(),
                 shortcut: "attach".to_owned(),
                 command: HostKeyCommand::AttachHiddenTerminal("default/nv1".to_owned()),
             },
-            Some("neovim nv1 default hidden detached attach terminal".to_owned()),
-        ),
-        (
-            PaletteCommand {
+            search_blob: Some("neovim nv1 default hidden detached attach terminal".to_owned()),
+            live_kind: LiveTargetKind::HiddenAttach,
+        },
+        PaletteDynamicEntry {
+            command: PaletteCommand {
                 label: "Window: a much longer unrelated pane title".to_owned(),
                 shortcut: "jump".to_owned(),
                 command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(102))),
             },
-            Some("a much longer unrelated pane title xyzzy".to_owned()),
-        ),
+            search_blob: Some("a much longer unrelated pane title xyzzy".to_owned()),
+            live_kind: LiveTargetKind::OpenFront,
+        },
     ]);
 
     // 1. Long open window title still beats short `App: Firefox` launch entry (D3).
@@ -1493,7 +1496,8 @@ fn live_bonus_beats_long_window_titles_and_hidden_attaches_without_boosting_blob
     );
     assert_eq!(labels[1], "App: Firefox");
 
-    // 2. Live hidden terminal attach beats duplicate `App: Neovim` launch entry.
+    // 2. Live hidden terminal attach beats duplicate `App: Neovim` launch entry, while open
+    //    panes (even `OpenBack`) still outrank detached hidden terminals (`+200 > +170 > 0`).
     p.open();
     type_str(&mut p, "neovim");
     let labels: Vec<String> = model_items(&p.model())
@@ -1502,6 +1506,50 @@ fn live_bonus_beats_long_window_titles_and_hidden_attaches_without_boosting_blob
         .collect();
     assert_eq!(labels[0], "Terminal: neovim · ~/dev/workspace (hidden)");
     assert_eq!(labels[1], "App: Neovim");
+
+    p.set_dynamic_entries(vec![
+        PaletteDynamicEntry {
+            command: PaletteCommand {
+                label: "Terminal: neovim · ~/dev/workspace (hidden)".to_owned(),
+                shortcut: "attach".to_owned(),
+                command: HostKeyCommand::AttachHiddenTerminal("default/nv1".to_owned()),
+            },
+            search_blob: Some("neovim nv1 default hidden".to_owned()),
+            live_kind: LiveTargetKind::HiddenAttach,
+        },
+        PaletteDynamicEntry {
+            command: PaletteCommand {
+                label: "Terminal: neovim · ~/dev/workspace/longer-open-path".to_owned(),
+                shortcut: "term".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(103))),
+            },
+            search_blob: Some("neovim open tab inactive".to_owned()),
+            live_kind: LiveTargetKind::OpenBack,
+        },
+    ]);
+    p.open();
+    type_str(&mut p, "neovim");
+    let labels: Vec<String> = model_items(&p.model())
+        .into_iter()
+        .map(|(l, _)| l)
+        .collect();
+    assert_eq!(
+        labels[0], "Terminal: neovim · ~/dev/workspace/longer-open-path",
+        "even a longer-labeled OpenBack pane must outrank a detached hidden terminal: {labels:?}"
+    );
+    assert_eq!(labels[1], "Terminal: neovim · ~/dev/workspace (hidden)");
+    assert_eq!(labels[2], "App: Neovim");
+
+    // Restore original dynamic list for step 3 below.
+    p.set_dynamic_entries(vec![PaletteDynamicEntry {
+        command: PaletteCommand {
+            label: "Window: a much longer unrelated pane title".to_owned(),
+            shortcut: "jump".to_owned(),
+            command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(102))),
+        },
+        search_blob: Some("a much longer unrelated pane title xyzzy".to_owned()),
+        live_kind: LiveTargetKind::OpenFront,
+    }]);
 
     // 3. Blob-only match on a live window does NOT receive the live bonus: a tighter/shorter
     //    `App: Foo` blob match stays #1 on BOTH plain (`xyzzy`, score < 1850) and extended fzf
@@ -1528,22 +1576,16 @@ fn live_dynamic_refresh_preserves_selected_command_not_row_index() {
     let w2 = glyph_wm::WindowId(2);
     let w3 = glyph_wm::WindowId(3);
     p.set_dynamic_entries(vec![
-        (
-            PaletteCommand {
-                label: "Terminal: aa1".to_owned(),
-                shortcut: "term".to_owned(),
-                command: HostKeyCommand::Wm(WmAction::FocusWindow(w1)),
-            },
-            None,
-        ),
-        (
-            PaletteCommand {
-                label: "Terminal: bb2".to_owned(),
-                shortcut: "term".to_owned(),
-                command: HostKeyCommand::Wm(WmAction::FocusWindow(w2)),
-            },
-            None,
-        ),
+        PaletteDynamicEntry::plain(PaletteCommand {
+            label: "Terminal: aa1".to_owned(),
+            shortcut: "term".to_owned(),
+            command: HostKeyCommand::Wm(WmAction::FocusWindow(w1)),
+        }),
+        PaletteDynamicEntry::plain(PaletteCommand {
+            label: "Terminal: bb2".to_owned(),
+            shortcut: "term".to_owned(),
+            command: HostKeyCommand::Wm(WmAction::FocusWindow(w2)),
+        }),
     ]);
 
     p.open();
@@ -1553,30 +1595,21 @@ fn live_dynamic_refresh_preserves_selected_command_not_row_index() {
 
     // Live refresh inserts a row that sorts above `bb2` AND retitles `bb2`.
     p.set_dynamic_entries(vec![
-        (
-            PaletteCommand {
-                label: "Terminal: 000".to_owned(),
-                shortcut: "term".to_owned(),
-                command: HostKeyCommand::Wm(WmAction::FocusWindow(w3)),
-            },
-            None,
-        ),
-        (
-            PaletteCommand {
-                label: "Terminal: aa1".to_owned(),
-                shortcut: "term".to_owned(),
-                command: HostKeyCommand::Wm(WmAction::FocusWindow(w1)),
-            },
-            None,
-        ),
-        (
-            PaletteCommand {
-                label: "Terminal: bb2 · updated".to_owned(),
-                shortcut: "term".to_owned(),
-                command: HostKeyCommand::Wm(WmAction::FocusWindow(w2)),
-            },
-            None,
-        ),
+        PaletteDynamicEntry::plain(PaletteCommand {
+            label: "Terminal: 000".to_owned(),
+            shortcut: "term".to_owned(),
+            command: HostKeyCommand::Wm(WmAction::FocusWindow(w3)),
+        }),
+        PaletteDynamicEntry::plain(PaletteCommand {
+            label: "Terminal: aa1".to_owned(),
+            shortcut: "term".to_owned(),
+            command: HostKeyCommand::Wm(WmAction::FocusWindow(w1)),
+        }),
+        PaletteDynamicEntry::plain(PaletteCommand {
+            label: "Terminal: bb2 · updated".to_owned(),
+            shortcut: "term".to_owned(),
+            command: HostKeyCommand::Wm(WmAction::FocusWindow(w2)),
+        }),
     ]);
 
     assert_eq!(p.selected(), 2, "selection must track WindowId(2) to row 2");
@@ -1610,42 +1643,164 @@ fn live_dynamic_refresh_preserves_selected_command_not_row_index() {
 
     // Refresh with an identical dynamic list (plus a new terminal after bb2).
     p.set_dynamic_entries(vec![
-        (
-            PaletteCommand {
-                label: "Terminal: 000".to_owned(),
-                shortcut: "term".to_owned(),
-                command: HostKeyCommand::Wm(WmAction::FocusWindow(w3)),
-            },
-            None,
-        ),
-        (
-            PaletteCommand {
-                label: "Terminal: aa1".to_owned(),
-                shortcut: "term".to_owned(),
-                command: HostKeyCommand::Wm(WmAction::FocusWindow(w1)),
-            },
-            None,
-        ),
-        (
-            PaletteCommand {
-                label: "Terminal: bb2 · updated".to_owned(),
-                shortcut: "term".to_owned(),
-                command: HostKeyCommand::Wm(WmAction::FocusWindow(w2)),
-            },
-            None,
-        ),
-        (
-            PaletteCommand {
-                label: "Terminal: zz9".to_owned(),
-                shortcut: "term".to_owned(),
-                command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(4))),
-            },
-            None,
-        ),
+        PaletteDynamicEntry::plain(PaletteCommand {
+            label: "Terminal: 000".to_owned(),
+            shortcut: "term".to_owned(),
+            command: HostKeyCommand::Wm(WmAction::FocusWindow(w3)),
+        }),
+        PaletteDynamicEntry::plain(PaletteCommand {
+            label: "Terminal: aa1".to_owned(),
+            shortcut: "term".to_owned(),
+            command: HostKeyCommand::Wm(WmAction::FocusWindow(w1)),
+        }),
+        PaletteDynamicEntry::plain(PaletteCommand {
+            label: "Terminal: bb2 · updated".to_owned(),
+            shortcut: "term".to_owned(),
+            command: HostKeyCommand::Wm(WmAction::FocusWindow(w2)),
+        }),
+        PaletteDynamicEntry::plain(PaletteCommand {
+            label: "Terminal: zz9".to_owned(),
+            shortcut: "term".to_owned(),
+            command: HostKeyCommand::Wm(WmAction::FocusWindow(glyph_wm::WindowId(4))),
+        }),
     ]);
     assert_eq!(
         p.selected(),
         category_idx,
         "refresh must not yank selection from category copy up to Recent row 0"
     );
+}
+
+#[test]
+fn front_of_stack_and_active_tab_outrank_back_layers_unless_back_matches_more_directly() {
+    let mut p = CommandPalette::new(StageModKey::Super);
+    let w_agent = glyph_wm::WindowId(201);
+    let w_chat = glyph_wm::WindowId(202);
+    let w_tab1 = glyph_wm::WindowId(203);
+    let w_tab2 = glyph_wm::WindowId(204);
+    let w_tab3 = glyph_wm::WindowId(205);
+
+    // 1. Z-stack where Agent is in front (OpenFront) and shorter-labeled Chat is behind (OpenBack):
+    //    both direct word-boundary ("shenanigans") AND Gotoh fuzzy ("shenplan") must pick the
+    //    front Agent without flipping the stack, while "chat shenplan" flips straight to Chat.
+    p.set_dynamic_entries(vec![
+        PaletteDynamicEntry {
+            command: PaletteCommand {
+                label: "Agent: windowing-shenanigans-plan [RUN]".to_owned(),
+                shortcut: "jump".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(w_agent)),
+            },
+            search_blob: Some("windowing-shenanigans-plan agent terminal pane jump".to_owned()),
+            live_kind: LiveTargetKind::OpenFront,
+        },
+        PaletteDynamicEntry {
+            command: PaletteCommand {
+                label: "Chat: windowing-shenanigans-plan".to_owned(),
+                shortcut: "chat".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(w_chat)),
+            },
+            search_blob: Some(
+                "windowing-shenanigans-plan chat agent transcript zstack stacked back".to_owned(),
+            ),
+            live_kind: LiveTargetKind::OpenBack,
+        },
+        PaletteDynamicEntry {
+            command: PaletteCommand {
+                label: "Agent: worker-agy1 [RUN]".to_owned(),
+                shortcut: "jump".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(w_tab1)),
+            },
+            search_blob: Some("worker-agy1 tab inactive".to_owned()),
+            live_kind: LiveTargetKind::OpenBack,
+        },
+        PaletteDynamicEntry {
+            command: PaletteCommand {
+                label: "Agent: worker-agy2 [RUN]".to_owned(),
+                shortcut: "jump".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(w_tab2)),
+            },
+            search_blob: Some("worker-agy2".to_owned()),
+            live_kind: LiveTargetKind::OpenFront,
+        },
+        PaletteDynamicEntry {
+            command: PaletteCommand {
+                label: "Agent: worker-agy3 [RUN]".to_owned(),
+                shortcut: "jump".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(w_tab3)),
+            },
+            search_blob: Some("worker-agy3 tab inactive".to_owned()),
+            live_kind: LiveTargetKind::OpenBack,
+        },
+    ]);
+
+    for query in ["shenanigans", "shenplan"] {
+        p.open();
+        type_str(&mut p, query);
+        let labels: Vec<String> = model_items(&p.model())
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert_eq!(
+            labels[0], "Agent: windowing-shenanigans-plan [RUN]",
+            "front-of-stack Agent must beat shorter back-layer Chat for {query:?}: {labels:?}"
+        );
+        assert_eq!(labels[1], "Chat: windowing-shenanigans-plan");
+    }
+
+    p.open();
+    type_str(&mut p, "chat shenplan");
+    assert_eq!(
+        p.handle_key(&press("Enter", None)),
+        PaletteOutcome::Execute(HostKeyCommand::Wm(WmAction::FocusWindow(w_chat))),
+        "explicit chat query must jump directly to back-layer Chat"
+    );
+
+    // 2. Tabbed column `[worker-agy1 (inactive), worker-agy2 (active), worker-agy3 (inactive)]`:
+    //    shared prefix `"worker-agy"` picks active tab `worker-agy2`; fuzzy `"wka1"` jumps to `worker-agy1`.
+    p.open();
+    type_str(&mut p, "worker-agy");
+    assert_eq!(
+        p.handle_key(&press("Enter", None)),
+        PaletteOutcome::Execute(HostKeyCommand::Wm(WmAction::FocusWindow(w_tab2))),
+        "shared prefix must prefer the active tab over inactive siblings"
+    );
+    p.open();
+    type_str(&mut p, "wka1");
+    assert_eq!(
+        p.handle_key(&press("Enter", None)),
+        PaletteOutcome::Execute(HostKeyCommand::Wm(WmAction::FocusWindow(w_tab1))),
+        "specific fuzzy query must switch straight to inactive tab worker-agy1"
+    );
+
+    // 3. Flip Z-stack so Chat is now in front (`OpenFront`) and Agent is behind (`OpenBack`):
+    //    searching `"shenplan"` or `"shenanigans"` must now keep Chat in front without flipping!
+    p.set_dynamic_entries(vec![
+        PaletteDynamicEntry {
+            command: PaletteCommand {
+                label: "Agent: windowing-shenanigans-plan [RUN]".to_owned(),
+                shortcut: "jump".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(w_agent)),
+            },
+            search_blob: Some("windowing-shenanigans-plan zstack stacked back".to_owned()),
+            live_kind: LiveTargetKind::OpenBack,
+        },
+        PaletteDynamicEntry {
+            command: PaletteCommand {
+                label: "Chat: windowing-shenanigans-plan".to_owned(),
+                shortcut: "chat".to_owned(),
+                command: HostKeyCommand::Wm(WmAction::FocusWindow(w_chat)),
+            },
+            search_blob: Some("windowing-shenanigans-plan chat agent".to_owned()),
+            live_kind: LiveTargetKind::OpenFront,
+        },
+    ]);
+    for query in ["shenanigans", "shenplan"] {
+        p.open();
+        type_str(&mut p, query);
+        assert_eq!(
+            p.handle_key(&press("Enter", None)),
+            PaletteOutcome::Execute(HostKeyCommand::Wm(WmAction::FocusWindow(w_chat))),
+            "when Chat is already in front, {query:?} must keep Chat in front"
+        );
+    }
 }

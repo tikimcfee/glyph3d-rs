@@ -460,6 +460,44 @@ fn palette_fuzzy_tier_ranks_contiguous_word_hits_above_scattered_and_avoids_4_wo
         four_word_tight > four_word_wide,
         "4-word fuzzy query must not saturate: tight={four_word_tight} wide={four_word_wide}"
     );
+
+    // Per-token Gotoh DP fuzzy fallback on `extra_blob`: `shenplan` matches a hyphenated
+    // token in `extra_blob` even when the visible label is a generic shell like `Terminal: zsh`,
+    // without matching scattered letters across unrelated whitespace-separated tags.
+    scratch.prepare_query("shenplan", QueryMode::Fuzzy, CaseMode::Insensitive);
+    let blob_hit = scratch
+        .score_prepared_catalog_detailed(
+            "Terminal: zsh",
+            "Fleet & Terminals",
+            Some("zsh agent-windowing-shenanigans-plan default terminal shell pane jump"),
+        )
+        .expect("shenplan must fuzzy-match hyphenated token in extra_blob");
+    assert_eq!(blob_hit.tier, CatalogMatchTier::Metadata);
+    assert!(
+        blob_hit.score < 780,
+        "per-token blob fuzzy ({}) must stay below exact metadata substring (780)",
+        blob_hit.score
+    );
+    assert_eq!(
+        scratch.score_prepared_catalog_detailed(
+            "Terminal: zsh",
+            "Fleet & Terminals",
+            Some("shell help end node plan"),
+        ),
+        None,
+        "per-token blob fuzzy must not stitch characters across separate unrelated words"
+    );
+
+    // Mixed query: one term fuzzy-matches the label while the other hits `extra_blob` by substring.
+    scratch.prepare_query("trml term-42", QueryMode::Fuzzy, CaseMode::Insensitive);
+    let mixed = scratch
+        .score_prepared_catalog_detailed(
+            "Terminal: zsh",
+            "Fleet & Terminals",
+            Some("zsh term-42 default"),
+        )
+        .expect("label-fuzzy + blob-substring mixed query must match");
+    assert_eq!(mixed.tier, CatalogMatchTier::Metadata);
 }
 
 #[test]

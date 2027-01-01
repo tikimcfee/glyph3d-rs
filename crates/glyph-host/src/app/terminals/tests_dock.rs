@@ -87,7 +87,7 @@ fn remote_terminal_with_matching_title_receives_no_local_agent_badge_or_palette_
     let jumps: Vec<PaletteCommand> =
         collect_open_pane_palette_jumps(&wm, &providers, &[local_agent], None, None)
             .into_iter()
-            .map(|(cmd, _)| cmd)
+            .map(|e| e.command)
             .filter(|cmd| cmd.label.starts_with("Agent:"))
             .collect();
     assert_eq!(jumps.len(), 1);
@@ -867,61 +867,78 @@ fn omnibar_live_collectors_cover_open_panes_zstack_tabs_floats_hidden_terms_and_
         Some(out),
         None,
     );
-    let find_cmd = |win_id: glyph_wm::WindowId| {
+    let find_entry = |win_id: glyph_wm::WindowId| {
         open_jumps
             .iter()
-            .find(|(c, _)| c.command == HostKeyCommand::Wm(WmAction::FocusWindow(win_id)))
+            .find(|e| e.command.command == HostKeyCommand::Wm(WmAction::FocusWindow(win_id)))
             .cloned()
     };
 
-    // Local agent terminal matches as Agent, while remote "lead" stays a remote Terminal.
-    let (agent_cmd, agent_blob) = find_cmd(w_agent).expect("local agent jump");
+    // Local agent terminal matches as Agent (front-of-stack), while remote "lead" stays remote.
+    let agent_entry = find_entry(w_agent).expect("local agent jump");
     assert!(
-        agent_cmd.label.starts_with("Agent: lead [RUN]"),
+        agent_entry.command.label.starts_with("Agent: lead [RUN]"),
         "{}",
-        agent_cmd.label
+        agent_entry.command.label
     );
-    assert!(agent_blob.unwrap().contains("agent-lead"));
+    assert_eq!(agent_entry.live_kind, LiveTargetKind::OpenFront);
+    assert!(agent_entry.search_blob.unwrap().contains("agent-lead"));
 
-    let (remote_cmd, _) = find_cmd(w_remote).expect("remote terminal jump");
+    let remote_entry = find_entry(w_remote).expect("remote terminal jump");
     assert!(
-        remote_cmd.label.starts_with("Terminal: lead (agents@m2)"),
+        remote_entry
+            .command
+            .label
+            .starts_with("Terminal: lead (agents@m2)"),
         "{}",
-        remote_cmd.label
+        remote_entry.command.label
     );
-    assert_eq!(remote_cmd.shortcut, "remote");
+    assert_eq!(remote_entry.command.shortcut, "remote");
 
     // Duplicate local "zsh" terminals (one an inactive tab) are both listed and disambiguated,
-    // and inactive tab carries `"tab"` without `"zstack"` or `"hidden"`.
-    let (sh_a, blob_a) = find_cmd(w_shell_a).expect("shell a jump");
-    let (sh_b, blob_b) = find_cmd(w_shell_b).expect("shell b jump");
+    // and inactive tab gets OpenBack + `"tab"` without `"zstack"` or `"hidden"`.
+    let sh_a = find_entry(w_shell_a).expect("shell a jump");
+    let sh_b = find_entry(w_shell_b).expect("shell b jump");
     assert_ne!(
-        sh_a.label, sh_b.label,
+        sh_a.command.label, sh_b.command.label,
         "duplicate titles must be disambiguated"
     );
-    assert!(sh_a.label.contains("#term-a"), "{}", sh_a.label);
-    assert!(sh_b.label.contains("#term-b"), "{}", sh_b.label);
-    let inactive_blob = if wm.windows[&w_shell_a].visible {
-        blob_b.unwrap()
+    assert!(
+        sh_a.command.label.contains("#term-a"),
+        "{}",
+        sh_a.command.label
+    );
+    assert!(
+        sh_b.command.label.contains("#term-b"),
+        "{}",
+        sh_b.command.label
+    );
+    let (active_tab, inactive_tab) = if wm.is_inactive_tab(w_shell_a) {
+        (&sh_b, &sh_a)
     } else {
-        blob_a.unwrap()
+        (&sh_a, &sh_b)
     };
+    assert_eq!(active_tab.live_kind, LiveTargetKind::OpenFront);
+    assert_eq!(inactive_tab.live_kind, LiveTargetKind::OpenBack);
+    let inactive_blob = inactive_tab.search_blob.as_deref().unwrap();
     assert!(inactive_blob.contains("tab"), "{inactive_blob}");
     assert!(!inactive_blob.contains("zstack"), "{inactive_blob}");
     assert!(!inactive_blob.contains("hidden"), "{inactive_blob}");
 
-    // Z-stack back-layer AgentChat is listed without double "Chat: Chat:" prefix and carries
-    // `"zstack"` without `"tab"`.
-    let (chat_cmd, chat_blob) = find_cmd(w_chat).expect("z-stack chat jump");
-    let chat_blob = chat_blob.unwrap();
-    assert_eq!(chat_cmd.label, "Chat: lead");
+    // Z-stack back-layer AgentChat gets OpenBack + `"zstack"` without `"tab"`.
+    let chat_entry = find_entry(w_chat).expect("z-stack chat jump");
+    let chat_blob = chat_entry.search_blob.as_deref().unwrap();
+    assert_eq!(chat_entry.command.label, "Chat: lead");
+    assert_eq!(chat_entry.live_kind, LiveTargetKind::OpenBack);
     assert!(chat_blob.contains("zstack"), "{chat_blob}");
     assert!(!chat_blob.contains("tab"), "{chat_blob}");
 
-    // Floating pane on non-active workspace "tools" carries workspace suffix + float search tag.
-    let (pane_cmd, pane_blob) = find_cmd(w_pane).expect("non-active float pane jump");
-    assert_eq!(pane_cmd.label, "Pane: machine-fleet · tools");
-    assert!(pane_blob.unwrap().contains("float"));
+    // Floating pane on non-active workspace "tools" carries workspace suffix + float search tag
+    // and stays OpenFront (not misclassified as an inactive tab).
+    let pane_entry = find_entry(w_pane).expect("non-active float pane jump");
+    assert_eq!(pane_entry.command.label, "Pane: machine-fleet · tools");
+    assert_eq!(pane_entry.live_kind, LiveTargetKind::OpenFront);
+    assert!(pane_entry.search_blob.unwrap().contains("float"));
 
     // Hidden live g3d-termd terminals exclude mounted ones and emit AttachHiddenTerminal.
     let mut open_info = test_term_info("term-a", "zsh", "/home/user/dev/a");
@@ -941,24 +958,25 @@ fn omnibar_live_collectors_cover_open_panes_zstack_tabs_floats_hidden_terms_and_
     );
     assert_eq!(hidden.len(), 1);
     assert_eq!(
-        hidden[0].0.label,
+        hidden[0].command.label,
         "Terminal: scratch · ~/dev/machine (hidden)"
     );
     assert_eq!(
-        hidden[0].0.command,
+        hidden[0].command.command,
         HostKeyCommand::AttachHiddenTerminal("default/term-hidden".to_owned())
     );
+    assert_eq!(hidden[0].live_kind, LiveTargetKind::HiddenAttach);
 
     // Workspaces collector emits both workspaces with pane counts and active shortcut tag.
     let ws_jumps = collect_workspace_palette_jumps(&wm, Some(out));
     assert_eq!(ws_jumps.len(), 2);
     assert_eq!(
-        ws_jumps[0].0.command,
+        ws_jumps[0].command.command,
         HostKeyCommand::Wm(WmAction::SwitchWorkspace(ws1))
     );
-    assert_eq!(ws_jumps[0].0.shortcut, "active");
-    assert_eq!(ws_jumps[1].0.label, "Workspace: tools (1 pane)");
-    assert_eq!(ws_jumps[1].0.shortcut, "ws");
+    assert_eq!(ws_jumps[0].command.shortcut, "active");
+    assert_eq!(ws_jumps[1].command.label, "Workspace: tools (1 pane)");
+    assert_eq!(ws_jumps[1].command.shortcut, "ws");
 }
 
 #[test]
@@ -1130,7 +1148,7 @@ fn omnibar_disambiguates_hidden_terminals_dedupes_agents_sanitizes_titles_and_ta
     // Exactly ONE local hidden entry may claim the `Agent: lead [RUN] (hidden)` badge.
     let agent_hidden: Vec<_> = hidden
         .iter()
-        .filter(|(c, _)| c.label.starts_with("Agent:"))
+        .filter(|e| e.command.label.starts_with("Agent:"))
         .collect();
     assert_eq!(
         agent_hidden.len(),
@@ -1138,14 +1156,17 @@ fn omnibar_disambiguates_hidden_terminals_dedupes_agents_sanitizes_titles_and_ta
         "local agent must be deduped across hidden namespaces and never claimed by remote: {hidden:?}"
     );
     assert_ne!(
-        agent_hidden[0].0.command,
+        agent_hidden[0].command.command,
         HostKeyCommand::AttachHiddenTerminal("agents@m2/agent-lead".to_owned()),
         "remote hidden terminal must never shadow a local agent"
     );
     assert!(
-        hidden.iter().any(|(c, _)| {
-            c.command == HostKeyCommand::AttachHiddenTerminal("agents@m2/agent-lead".to_owned())
-                && c.label.starts_with("Terminal: lead (agents@m2, hidden)")
+        hidden.iter().any(|e| {
+            e.command.command
+                == HostKeyCommand::AttachHiddenTerminal("agents@m2/agent-lead".to_owned())
+                && e.command
+                    .label
+                    .starts_with("Terminal: lead (agents@m2, hidden)")
         }),
         "remote hidden terminal should be listed as a remote terminal: {hidden:?}"
     );
@@ -1153,40 +1174,52 @@ fn omnibar_disambiguates_hidden_terminals_dedupes_agents_sanitizes_titles_and_ta
     // Both detached `zsh` rows have distinct disambiguated labels, and Recent executes `t2`.
     let t1_row = hidden
         .iter()
-        .find(|(c, _)| c.command == HostKeyCommand::AttachHiddenTerminal("default/t1".to_owned()))
+        .find(|e| {
+            e.command.command == HostKeyCommand::AttachHiddenTerminal("default/t1".to_owned())
+        })
         .expect("t1 hidden row");
     let t2_row = hidden
         .iter()
-        .find(|(c, _)| c.command == HostKeyCommand::AttachHiddenTerminal("default/t2".to_owned()))
+        .find(|e| {
+            e.command.command == HostKeyCommand::AttachHiddenTerminal("default/t2".to_owned())
+        })
         .expect("t2 hidden row");
-    assert_ne!(t1_row.0.label, t2_row.0.label);
-    assert!(t1_row.0.label.contains("#t1"), "{}", t1_row.0.label);
-    assert!(t2_row.0.label.contains("#t2"), "{}", t2_row.0.label);
+    assert_ne!(t1_row.command.label, t2_row.command.label);
+    assert!(
+        t1_row.command.label.contains("#t1"),
+        "{}",
+        t1_row.command.label
+    );
+    assert!(
+        t2_row.command.label.contains("#t2"),
+        "{}",
+        t2_row.command.label
+    );
 
     // Cross-namespace hidden terminals sharing the same title+cwd AND same id fall back to the
     // full `<group>/<id>` unique disambiguator so their labels never collide either.
     let dup_def = hidden
         .iter()
-        .find(|(c, _)| {
-            c.command == HostKeyCommand::AttachHiddenTerminal("default/same-id".to_owned())
+        .find(|e| {
+            e.command.command == HostKeyCommand::AttachHiddenTerminal("default/same-id".to_owned())
         })
         .expect("default/same-id hidden row");
     let dup_ag = hidden
         .iter()
-        .find(|(c, _)| {
-            c.command == HostKeyCommand::AttachHiddenTerminal("agents/same-id".to_owned())
+        .find(|e| {
+            e.command.command == HostKeyCommand::AttachHiddenTerminal("agents/same-id".to_owned())
         })
         .expect("agents/same-id hidden row");
-    assert_ne!(dup_def.0.label, dup_ag.0.label);
+    assert_ne!(dup_def.command.label, dup_ag.command.label);
     assert!(
-        dup_def.0.label.contains("#default/same-id"),
+        dup_def.command.label.contains("#default/same-id"),
         "{}",
-        dup_def.0.label
+        dup_def.command.label
     );
     assert!(
-        dup_ag.0.label.contains("#agents/same-id"),
+        dup_ag.command.label.contains("#agents/same-id"),
         "{}",
-        dup_ag.0.label
+        dup_ag.command.label
     );
 
     let mut p = CommandPalette::new(crate::StageModKey::Super);
@@ -1281,26 +1314,26 @@ fn omnibar_disambiguates_hidden_terminals_dedupes_agents_sanitizes_titles_and_ta
     );
     assert_eq!(
         open.iter()
-            .filter(|(c, _)| c.label.starts_with("Agent:"))
+            .filter(|e| e.command.label.starts_with("Agent:"))
             .count(),
         1,
         "only one open local terminal may claim Agent: lead: {open:?}"
     );
-    let (w3_cmd, _) = open
+    let w3_entry = open
         .iter()
-        .find(|(c, _)| c.command == HostKeyCommand::Wm(WmAction::FocusWindow(w3)))
+        .find(|e| e.command.command == HostKeyCommand::Wm(WmAction::FocusWindow(w3)))
         .expect("w3 on DP-2");
     assert!(
-        w3_cmd.label.contains("DP-2/1"),
+        w3_entry.command.label.contains("DP-2/1"),
         "other-output pane should name its output and workspace: {}",
-        w3_cmd.label
+        w3_entry.command.label
     );
     assert!(
-        !w3_cmd.label.contains('\n')
-            && !w3_cmd.label.contains('\u{202e}')
-            && !w3_cmd.label.contains('\u{7}'),
+        !w3_entry.command.label.contains('\n')
+            && !w3_entry.command.label.contains('\u{202e}')
+            && !w3_entry.command.label.contains('\u{7}'),
         "control and bidi characters must be stripped from palette labels: {:?}",
-        w3_cmd.label
+        w3_entry.command.label
     );
 }
 
@@ -1513,5 +1546,244 @@ fn omnibar_app_wiring_hydrates_workspaces_filters_open_hidden_attaches_and_live_
     assert!(
         app.terminal_surface(&local_ns, "t-hidden").is_some(),
         "t-hidden must now be mounted as an active terminal surface"
+    );
+}
+
+#[test]
+fn omnibar_long_agent_fuzzy_and_zstack_front_and_active_tab_preference_end_to_end() {
+    use crate::fleet_bridge::{AgentStatus, FleetAgent};
+    use crate::providers::terminal::TerminalProvider;
+    use glyph_port::{Modifiers, SurfaceInput};
+
+    let key = |k: &str, txt: Option<&str>| SurfaceInput::Key {
+        key: k.to_owned(),
+        code: None,
+        text: txt.map(str::to_owned),
+        pressed: true,
+        repeat: false,
+        mods: Modifiers::default(),
+    };
+    let type_and_enter = |app: &mut StageApp, out: OutputId, query: &str| {
+        app.open_palette_with_prefix(out, None);
+        for ch in query.chars() {
+            let s = ch.to_string();
+            let outcome = app.palette.handle_key(&key(&s, Some(&s)));
+            app.apply_palette_outcome(None, out, outcome);
+        }
+        let outcome = app.palette.handle_key(&key("Enter", None));
+        app.apply_palette_outcome(None, out, outcome);
+    };
+
+    let dir = private_dir("omnibar-stack-and-long-name");
+    let mut app = test_app(&dir.0);
+    let out = app.wm.outputs.keys().next().copied().expect("output");
+    let ws1 = app.wm.active_workspace().expect("ws1");
+    let local_ns = Target::NamespaceIn {
+        dir: dir.0.clone(),
+        ns: "agents".into(),
+    };
+    app.terms.local = local_ns.clone();
+
+    let long_name = "windowing-shenanigans-plan-long";
+    assert!(long_name.len() > 24, "must exceed titlebar 24-char cap");
+
+    // Also verify the hidden-terminal collector preserves full >24-char agent names (no 24-char
+    // titlebar truncation).
+    let long_agent = FleetAgent {
+        name: long_name.to_owned(),
+        host: "workstation".to_owned(),
+        status: AgentStatus::Processing,
+        session: format!("agent-{long_name}"),
+        ..FleetAgent::default()
+    };
+    let mut hidden_snap = Snapshot::default();
+    hidden_snap.namespaces.insert(
+        local_ns.clone(),
+        NsState::Live(vec![test_term_info(
+            &format!("agent-{long_name}"),
+            long_name,
+            "/home/user",
+        )]),
+    );
+    let hidden_long = collect_hidden_terminal_palette_jumps(
+        &hidden_snap,
+        |_, _| false,
+        std::slice::from_ref(&long_agent),
+        Some("/home/user"),
+    );
+    assert_eq!(
+        hidden_long[0].command.label,
+        format!("Agent: {long_name} [RUN] (hidden)"),
+        "hidden agent jump label must not be truncated at 24 chars"
+    );
+    app.fleet = FleetBridge::with_fixed_hosts(
+        Some("workstation".to_owned()),
+        vec![FleetHostInfo {
+            name: "workstation".to_owned(),
+            is_local: true,
+            up: true,
+            termd_namespaces: vec!["agents".into()],
+        }],
+        vec![
+            FleetAgent {
+                name: long_name.to_owned(),
+                host: "workstation".to_owned(),
+                status: AgentStatus::Processing,
+                session: format!("agent-{long_name}"),
+                ..FleetAgent::default()
+            },
+            FleetAgent {
+                name: "worker-agy1".to_owned(),
+                host: "workstation".to_owned(),
+                status: AgentStatus::Idle,
+                session: "agent-worker-agy1".to_owned(),
+                ..FleetAgent::default()
+            },
+            FleetAgent {
+                name: "worker-agy2".to_owned(),
+                host: "workstation".to_owned(),
+                status: AgentStatus::Processing,
+                session: "agent-worker-agy2".to_owned(),
+                ..FleetAgent::default()
+            },
+        ],
+    );
+
+    // 1. Long-named local agent terminal on ws1 with an AgentChat tucked behind it in a Z-stack.
+    let agent_surf = app.alloc_surface_id();
+    let agent_term = TerminalProvider::waiting(
+        agent_surf,
+        local_ns.clone(),
+        format!("agent-{long_name}"),
+        Some(long_name.to_owned()),
+        "attaching",
+        (9.0, 18.0),
+    );
+    app.providers
+        .insert(agent_surf, HostProvider::Terminal(Box::new(agent_term)));
+    let w_agent = app
+        .wm
+        .open_window(WindowSpec::new(agent_surf, long_name, "glyph.terminal"))
+        .unwrap();
+
+    let chat_surf = app.alloc_surface_id();
+    app.providers.insert(
+        chat_surf,
+        HostProvider::AgentChat(Box::new(crate::providers::AgentChatProvider::new(
+            chat_surf,
+            crate::providers::agent_chat::AgentChatBinding {
+                agent_name: long_name.to_owned(),
+                host: None,
+                harness: "agy".into(),
+                session_id: "sess-shen".into(),
+            },
+            None,
+            None,
+            std::sync::Arc::new(|| {}),
+        ))),
+    );
+    let w_chat = app
+        .wm
+        .open_window_in_z_stack(
+            w_agent,
+            WindowSpec::new(chat_surf, format!("Chat: {long_name}"), "glyph.agent_chat"),
+            false,
+        )
+        .unwrap();
+
+    // 2. Tabbed column `[worker-agy1 (inactive), worker-agy2 (active)]` on ws1.
+    let t1_surf = app.alloc_surface_id();
+    app.providers.insert(
+        t1_surf,
+        HostProvider::Terminal(Box::new(TerminalProvider::waiting(
+            t1_surf,
+            local_ns.clone(),
+            "agent-worker-agy1".into(),
+            Some("worker-agy1".into()),
+            "attaching",
+            (9.0, 18.0),
+        ))),
+    );
+    let w_t1 = app
+        .wm
+        .open_window(WindowSpec::new(t1_surf, "worker-agy1", "glyph.terminal"))
+        .unwrap();
+    let t2_surf = app.alloc_surface_id();
+    app.providers.insert(
+        t2_surf,
+        HostProvider::Terminal(Box::new(TerminalProvider::waiting(
+            t2_surf,
+            local_ns.clone(),
+            "agent-worker-agy2".into(),
+            Some("worker-agy2".into()),
+            "attaching",
+            (9.0, 18.0),
+        ))),
+    );
+    let w_t2 = app
+        .wm
+        .open_window(WindowSpec::new(t2_surf, "worker-agy2", "glyph.terminal"))
+        .unwrap();
+    app.wm
+        .dispatch(WmAction::ConsumeOrExpel(glyph_wm::Side::Left));
+    app.wm.dispatch(WmAction::ToggleTabbed);
+    app.wm.dispatch(WmAction::FocusWindow(w_t2));
+    assert!(app.wm.is_inactive_tab(w_t1));
+    assert!(!app.wm.is_inactive_tab(w_t2));
+
+    // Switch to ws2 so every jump also crosses workspaces.
+    app.wm.dispatch(WmAction::CreateWorkspace {
+        output: out,
+        name: "other".into(),
+    });
+    let ws2 = app.wm.active_workspace().unwrap();
+    assert_ne!(ws1, ws2);
+
+    // Verify full untruncated label appears in omnibar and `"shenplan"` jumps to front Agent (no flip).
+    type_and_enter(&mut app, out, "shenplan");
+    assert_eq!(app.wm.active_workspace(), Some(ws1));
+    assert_eq!(
+        app.wm.seat.keyboard_focus,
+        Some(w_agent),
+        "fuzzy 'shenplan' must match untruncated long agent name and keep front-of-stack Agent"
+    );
+
+    // Explicit `"chat shenplan"` flips to back-layer Chat.
+    app.wm.dispatch(WmAction::SwitchWorkspace(ws2));
+    type_and_enter(&mut app, out, "chat shenplan");
+    assert_eq!(app.wm.seat.keyboard_focus, Some(w_chat));
+    assert_eq!(app.wm.z_stack_front_of(w_chat), Some(w_chat));
+
+    // Now that Chat IS the front layer of that stack, `"shenplan"` keeps Chat in front (no flip back).
+    app.wm.dispatch(WmAction::SwitchWorkspace(ws2));
+    type_and_enter(&mut app, out, "shenplan");
+    assert_eq!(
+        app.wm.seat.keyboard_focus,
+        Some(w_chat),
+        "when Chat is already front-of-stack, 'shenplan' must keep Chat in front"
+    );
+
+    // From ws2, `"worker-agy"` jumps to the active tab (`w_t2`), while `"wka1"` switches to `w_t1`!
+    app.wm.dispatch(WmAction::SwitchWorkspace(ws2));
+    type_and_enter(&mut app, out, "worker-agy");
+    assert_eq!(
+        app.wm.seat.keyboard_focus,
+        Some(w_t2),
+        "shared prefix must jump to the active tab without flipping"
+    );
+    app.wm.dispatch(WmAction::SwitchWorkspace(ws2));
+    app.open_palette_with_prefix(out, None);
+    for ch in "wka1".chars() {
+        let s = ch.to_string();
+        let outcome = app.palette.handle_key(&key(&s, Some(&s)));
+        app.apply_palette_outcome(None, out, outcome);
+    }
+    let wka1_items: Vec<_> = app.palette.model().entries.clone();
+    let outcome = app.palette.handle_key(&key("Enter", None));
+    app.apply_palette_outcome(None, out, outcome);
+    assert_eq!(
+        app.wm.seat.keyboard_focus,
+        Some(w_t1),
+        "specific fuzzy query 'wka1' must switch to inactive tab worker-agy1; entries={wka1_items:?}"
     );
 }

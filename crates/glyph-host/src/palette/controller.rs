@@ -18,7 +18,7 @@ use crate::StageModKey;
 
 use super::catalog::{
     builtin_commands, builtin_commands_with_dmabuf, parse_palette_hit, PaletteCatalog,
-    PaletteCommand, PaletteScope,
+    PaletteCommand, PaletteDynamicEntry, PaletteScope,
 };
 use super::resolve::{ResolvedAction, ResolvedRow};
 
@@ -200,10 +200,10 @@ impl CommandPalette {
         self.restore_selected(prev);
     }
 
-    /// Replace live dynamic commands with optional lowercased secondary search blobs (working
-    /// directory, workspace name, terminal id/group, agent status, app id), keeping keyboard
-    /// selection anchored to the previously selected row across live refreshes.
-    pub fn set_dynamic_entries(&mut self, dynamic: Vec<(PaletteCommand, Option<String>)>) {
+    /// Replace live dynamic commands with optional lowercased secondary search blobs and live
+    /// stack-layer hints, keeping keyboard selection anchored to the previously selected row
+    /// across live refreshes.
+    pub fn set_dynamic_entries(&mut self, dynamic: Vec<PaletteDynamicEntry>) {
         let prev = self.selected_command_key();
         self.catalog.set_dynamic_entries(dynamic);
         self.restore_selected(prev);

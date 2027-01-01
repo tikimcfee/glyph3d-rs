@@ -356,6 +356,15 @@ impl WmState {
             .unwrap_or_default()
     }
 
+    /// Whether `window` sits in a tabbed column with 2+ panes and is NOT the active tab.
+    #[must_use]
+    pub fn is_inactive_tab(&self, window: WindowId) -> bool {
+        self.window_workspace
+            .get(&window)
+            .and_then(|ws| self.workspaces.get(ws))
+            .is_some_and(|ws| ws.layout.is_inactive_tab(window))
+    }
+
     // --- configuration & outbox ---
 
     /// Snapshot the current live-patchable WM configuration knobs.

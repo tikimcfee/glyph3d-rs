@@ -9,6 +9,51 @@ use crate::input::HostKeyCommand;
 use crate::launcher::{AppEntry, TrackedAppInfo};
 use crate::StageModKey;
 
+/// Ranking tier for live Stage jump targets so front-of-stack / active-tab panes take precedence
+/// over back-of-stack / inactive-tab layers within the same match tier without preventing a more
+/// specific query from flipping straight to a back layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LiveTargetKind {
+    #[default]
+    None,
+    /// Open Stage window that is currently the front layer of its Z-stack AND the active tab if
+    /// inside a tabbed column (or a floating window).
+    OpenFront,
+    /// Open Stage window tucked behind another layer in a Z-stack or an inactive tab in a tabbed
+    /// column.
+    OpenBack,
+    /// Detached live `g3d-termd` terminal that can be re-attached.
+    HiddenAttach,
+}
+
+/// One live dynamic entry supplied to [`crate::palette::CommandPalette::set_dynamic_entries`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaletteDynamicEntry {
+    pub command: PaletteCommand,
+    pub search_blob: Option<String>,
+    pub live_kind: LiveTargetKind,
+}
+
+impl PaletteDynamicEntry {
+    #[must_use]
+    pub fn plain(command: PaletteCommand) -> Self {
+        Self {
+            command,
+            search_blob: None,
+            live_kind: LiveTargetKind::None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_blob(command: PaletteCommand, search_blob: Option<String>) -> Self {
+        Self {
+            command,
+            search_blob,
+            live_kind: LiveTargetKind::None,
+        }
+    }
+}
+
 /// Maximum number of recently executed commands surfaced in the `Recent` browsing group.
 pub const PALETTE_MAX_RECENT: usize = 4;
 
@@ -509,6 +554,8 @@ pub(super) struct PaletteCatalog {
     dynamic_commands: Vec<PaletteCommand>,
     /// Optional lowercased search blobs parallel to `dynamic_commands` (cwd, workspace, id, kind).
     dynamic_search_blobs: Vec<Option<String>>,
+    /// Live target layer hints parallel to `dynamic_commands`.
+    dynamic_live_kinds: Vec<LiveTargetKind>,
     /// Session MRU command labels (newest first, capped at [`PALETTE_MAX_RECENT`]).
     recent_labels: Vec<String>,
 }
@@ -521,6 +568,7 @@ impl PaletteCatalog {
             app_search_blobs: Vec::new(),
             dynamic_commands: Vec::new(),
             dynamic_search_blobs: Vec::new(),
+            dynamic_live_kinds: Vec::new(),
             recent_labels: Vec::new(),
         }
     }
@@ -579,14 +627,17 @@ impl PaletteCatalog {
         }
     }
 
-    pub(super) fn set_dynamic_entries(&mut self, dynamic: Vec<(PaletteCommand, Option<String>)>) {
+    pub(super) fn set_dynamic_entries(&mut self, dynamic: Vec<PaletteDynamicEntry>) {
         self.dynamic_commands.clear();
         self.dynamic_search_blobs.clear();
+        self.dynamic_live_kinds.clear();
         self.dynamic_commands.reserve(dynamic.len());
         self.dynamic_search_blobs.reserve(dynamic.len());
-        for (cmd, blob) in dynamic {
-            self.dynamic_commands.push(cmd);
-            self.dynamic_search_blobs.push(blob);
+        self.dynamic_live_kinds.reserve(dynamic.len());
+        for entry in dynamic {
+            self.dynamic_commands.push(entry.command);
+            self.dynamic_search_blobs.push(entry.search_blob);
+            self.dynamic_live_kinds.push(entry.live_kind);
         }
     }
 
@@ -602,19 +653,42 @@ impl PaletteCatalog {
         self.commands.len() + self.dynamic_commands.len() + self.app_commands.len()
     }
 
-    /// Collect all live catalog items with their category and optional extra search blob.
-    pub(super) fn all_items(&self) -> Vec<(&PaletteCommand, PaletteCategory, Option<&str>)> {
+    /// Collect all live catalog items with their category, optional extra search blob, and live
+    /// target ranking hint.
+    pub(super) fn all_items(
+        &self,
+    ) -> Vec<(
+        &PaletteCommand,
+        PaletteCategory,
+        Option<&str>,
+        LiveTargetKind,
+    )> {
         let mut items = Vec::with_capacity(self.total_count());
         for c in &self.commands {
-            items.push((c, categorize_command(&c.command, &c.label), None));
+            items.push((
+                c,
+                categorize_command(&c.command, &c.label),
+                None,
+                LiveTargetKind::None,
+            ));
         }
         for (i, c) in self.dynamic_commands.iter().enumerate() {
             let blob = self.dynamic_search_blobs.get(i).and_then(Option::as_deref);
-            items.push((c, categorize_command(&c.command, &c.label), blob));
+            let kind = self
+                .dynamic_live_kinds
+                .get(i)
+                .copied()
+                .unwrap_or(LiveTargetKind::None);
+            items.push((c, categorize_command(&c.command, &c.label), blob, kind));
         }
         for (i, c) in self.app_commands.iter().enumerate() {
             let blob = self.app_search_blobs.get(i).map(String::as_str);
-            items.push((c, categorize_command(&c.command, &c.label), blob));
+            items.push((
+                c,
+                categorize_command(&c.command, &c.label),
+                blob,
+                LiveTargetKind::None,
+            ));
         }
         items
     }

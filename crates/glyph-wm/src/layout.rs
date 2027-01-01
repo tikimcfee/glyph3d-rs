@@ -375,6 +375,10 @@ pub trait LayoutEngine: std::fmt::Debug + Send + Sync {
     fn tab_siblings(&self, _id: WindowId) -> Vec<WindowId> {
         Vec::new()
     }
+    /// Whether `id` sits in a tabbed group with 2+ panes and is NOT that group's active tab.
+    fn is_inactive_tab(&self, _id: WindowId) -> bool {
+        false
+    }
     /// Ordered Z-stack layers `[front, ..back]` for the pane containing `id`, or `[id]` if unstacked.
     fn z_stack_siblings(&self, id: WindowId) -> Vec<WindowId> {
         vec![id]

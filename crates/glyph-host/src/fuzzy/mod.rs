@@ -25,7 +25,9 @@ pub use gotoh::{
     BONUS_CONSECUTIVE, BONUS_DELIM, BONUS_FIRST, BONUS_PATH, MAX_DP_HAYSTACK, MAX_DP_NEEDLE,
     PENALTY_CASE, PENALTY_GAP_EXT, PENALTY_GAP_START, SCORE_MATCH,
 };
-pub use query::{parse_query, ParsedQuery, QueryMode, QueryTerm, TermKind};
+pub use query::{
+    parse_query, CatalogMatchTier, CatalogScore, ParsedQuery, QueryMode, QueryTerm, TermKind,
+};
 
 use gotoh::DpBufs;
 use query::QueryBufs;
@@ -175,6 +177,19 @@ impl FuzzyScratch {
     ) -> Option<i32> {
         self.prepare_query(query, query_mode, case_mode);
         self.score_prepared_fields(fields)
+    }
+
+    /// Score one Stage Command Palette catalog item against the previously prepared query,
+    /// returning both its score and [`CatalogMatchTier`] (zero heap allocations when warm).
+    #[must_use]
+    pub fn score_prepared_catalog_detailed(
+        &mut self,
+        label: &str,
+        category_label: &str,
+        extra_blob: Option<&str>,
+    ) -> Option<CatalogScore> {
+        self.query
+            .score_catalog_detailed(label, category_label, extra_blob, &mut self.dp)
     }
 
     /// Score one Stage Command Palette catalog item against the previously prepared query

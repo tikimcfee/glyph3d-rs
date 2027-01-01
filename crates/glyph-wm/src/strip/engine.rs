@@ -436,6 +436,14 @@ impl LayoutEngine for StripLayout {
         }
     }
 
+    fn is_inactive_tab(&self, id: WindowId) -> bool {
+        let Some((c, p)) = self.find(id) else {
+            return false;
+        };
+        let col = &self.columns[c];
+        col.display == Display::Tabbed && col.panes.len() > 1 && col.active != p
+    }
+
     fn z_stack_siblings(&self, id: WindowId) -> Vec<WindowId> {
         Self::z_stack_siblings(self, id)
     }

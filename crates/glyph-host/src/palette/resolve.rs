@@ -119,35 +119,59 @@ impl CommandPalette {
             crate::fuzzy::CaseMode::Insensitive,
         );
         let mut scored: Vec<(i32, usize, ResolvedRow)> = Vec::new();
-        for (ord, (c, cat, blob)) in self.catalog.all_items().into_iter().enumerate() {
+        for (ord, (c, cat, blob, live_kind)) in self.catalog.all_items().into_iter().enumerate() {
             if !scope_admits(scope, cat, self.catalog.is_recent(&c.label)) {
                 continue;
             }
-            if let Some(score) = scratch.score_prepared_catalog(&c.label, cat.label(), blob) {
-                // On direct label matches (>= substring tier on plain queries, or label-matched on
-                // extended fzf syntax), prefer jumping to an already-open pane or attaching a live
-                // detached terminal over launching a new copy of a similarly named app.
-                //
-                // Plain catalog tiers are >=600 pts apart (`exact`=5000, `prefix`=3800..4000,
-                // `word-boundary`=2850..3000, `substring`=1850..2000+) and label length subtracts
-                // at most 150-200 pts, so +220 / +170 overcomes realistic long window titles
-                // within the same tier without ever promoting a lower tier over a higher tier.
-                let direct_label_hit = if scratch.has_extended_syntax() {
-                    scratch.score_prepared_catalog(&c.label, "", None).is_some()
-                } else {
-                    score >= 1_850
+            if let Some(hit) = scratch.score_prepared_catalog_detailed(&c.label, cat.label(), blob)
+            {
+                let effective_kind = match live_kind {
+                    super::catalog::LiveTargetKind::None => match &c.command {
+                        HostKeyCommand::Wm(glyph_wm::WmAction::FocusWindow(_)) => {
+                            super::catalog::LiveTargetKind::OpenFront
+                        }
+                        HostKeyCommand::AttachHiddenTerminal(_) => {
+                            super::catalog::LiveTargetKind::HiddenAttach
+                        }
+                        _ => super::catalog::LiveTargetKind::None,
+                    },
+                    explicit => explicit,
                 };
-                let live_bonus = if direct_label_hit {
-                    match &c.command {
-                        HostKeyCommand::Wm(glyph_wm::WmAction::FocusWindow(_)) => 220,
-                        HostKeyCommand::AttachHiddenTerminal(_) => 170,
-                        _ => 0,
-                    }
-                } else {
-                    0
+                // Within-tier live jump ranking:
+                // - Plain label tiers are >=600 pts apart (`exact`=5000, `prefix`=3800..4000,
+                //   `word-boundary`=2850..3000, `substring`=1850..2000+) and label length
+                //   subtracts at most 150-200 pts, so +380 (front-of-stack / active-tab) >
+                //   +200 (Z-stack back layer / inactive tab) > +170 (hidden terminal attach) >
+                //   0 (duplicate app launch) prefers keeping the current stack/tab front without
+                //   ever promoting a weaker match tier over a stronger one.
+                // - On Gotoh `LabelFuzzy` hits (840..=1800), +18 / +6 / +4 overcomes small
+                //   label-length deltas (e.g. `Agent: foo [RUN]` vs `Chat: foo`) without crossing
+                //   into `Substring` (1800 + 18 = 1818 < 1850) and still lets a genuinely tighter
+                //   back-layer fuzzy match win.
+                // - Metadata/blob-only matches receive 0 live bonus so unrelated open panes never
+                //   outrank tighter direct/keyword matches.
+                let live_bonus = match hit.tier {
+                    crate::fuzzy::CatalogMatchTier::Exact
+                    | crate::fuzzy::CatalogMatchTier::Prefix
+                    | crate::fuzzy::CatalogMatchTier::WordBoundary
+                    | crate::fuzzy::CatalogMatchTier::Substring
+                    | crate::fuzzy::CatalogMatchTier::ExtendedLabel => match effective_kind {
+                        super::catalog::LiveTargetKind::OpenFront => 380,
+                        super::catalog::LiveTargetKind::OpenBack => 200,
+                        super::catalog::LiveTargetKind::HiddenAttach => 170,
+                        super::catalog::LiveTargetKind::None => 0,
+                    },
+                    crate::fuzzy::CatalogMatchTier::LabelFuzzy => match effective_kind {
+                        super::catalog::LiveTargetKind::OpenFront => 18,
+                        super::catalog::LiveTargetKind::OpenBack => 6,
+                        super::catalog::LiveTargetKind::HiddenAttach => 4,
+                        super::catalog::LiveTargetKind::None => 0,
+                    },
+                    crate::fuzzy::CatalogMatchTier::Metadata
+                    | crate::fuzzy::CatalogMatchTier::ExtendedMeta => 0,
                 };
                 scored.push((
-                    score.saturating_add(live_bonus),
+                    hit.score.saturating_add(live_bonus),
                     ord,
                     ResolvedRow::command(c, cat),
                 ));
@@ -231,8 +255,8 @@ impl CommandPalette {
         for cat in PaletteCategory::CATALOG_ORDER {
             let group: Vec<&PaletteCommand> = catalog
                 .iter()
-                .filter(|(_, c_cat, _)| *c_cat == cat)
-                .map(|(cmd, _, _)| *cmd)
+                .filter(|(_, c_cat, _, _)| *c_cat == cat)
+                .map(|(cmd, _, _, _)| *cmd)
                 .collect();
             if group.is_empty() {
                 continue;
@@ -272,8 +296,8 @@ impl CommandPalette {
             self.catalog
                 .all_items()
                 .into_iter()
-                .filter(|(_, cat, _)| *cat == category)
-                .map(|(c, cat, _)| ResolvedRow::command(c, cat))
+                .filter(|(_, cat, _, _)| *cat == category)
+                .map(|(c, cat, _, _)| ResolvedRow::command(c, cat))
                 .collect()
         };
         if rows.is_empty() {

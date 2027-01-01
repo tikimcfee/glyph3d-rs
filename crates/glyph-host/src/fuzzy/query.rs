@@ -592,23 +592,53 @@ impl QueryBufs {
             }
         }
     }
+}
 
-    /// Multi-tier Stage Command Palette scorer reusing prepared query + DP scratch (zero allocs).
-    ///
-    /// - Plain queries preserve Stage's exact 6-tier catalog hierarchy:
-    ///   exact (`5000`) > prefix (`4000`) > word-boundary (`3000`) > substring (`2000`) >
-    ///   optimal Gotoh DP fuzzy subsequence (`1100`) > category / metadata keyword (`900`).
-    /// - Extended `fzf` queries (`'exact`, `^prefix`, `suffix$`, `^whole$`, `|`, `!negate`, ...)
-    ///   evaluate across `(label, category_label, extra_blob)` with full negation and OR support.
-    pub(super) fn score_catalog(
+/// Which tier of [`super::FuzzyScratch::score_prepared_catalog_detailed`] matched a Stage Command Palette entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogMatchTier {
+    /// Whole-label exact match (`5_000`).
+    Exact,
+    /// Label prefix match (`3_800..=4_000`).
+    Prefix,
+    /// Every query word matched a word boundary in `label` (`2_850..=3_000`).
+    WordBoundary,
+    /// Every query word matched a substring in `label` (`1_850..=2_000+`).
+    Substring,
+    /// Every query word matched `label` via substring or Gotoh DP fuzzy subsequence (`840..=1_800`).
+    LabelFuzzy,
+    /// Matched via category or secondary `extra_blob` metadata (substring or per-token Gotoh fuzzy).
+    Metadata,
+    /// Extended `fzf` syntax query that matched `label` directly.
+    ExtendedLabel,
+    /// Extended `fzf` syntax query that matched only via category / `extra_blob` metadata.
+    ExtendedMeta,
+}
+
+/// Scored palette catalog match carrying both its numeric rank and the tier that produced it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatalogScore {
+    pub score: i32,
+    pub tier: CatalogMatchTier,
+}
+
+impl QueryBufs {
+    /// Score a Stage Command Palette catalog item against the prepared query, preserving exact
+    /// plain-query tier ordering (`exact 5000 > prefix 4000 > word-boundary 3000 > substring 2000 >
+    /// optimal Gotoh DP fuzzy subsequence 1100 > category / metadata substring 900 > per-token
+    /// metadata Gotoh DP fuzzy 550`) and returning the matched [`CatalogMatchTier`].
+    pub(super) fn score_catalog_detailed(
         &self,
         label: &str,
         category_label: &str,
         extra_blob: Option<&str>,
         dp: &mut DpBufs,
-    ) -> Option<i32> {
+    ) -> Option<CatalogScore> {
         if self.sets.is_empty() {
-            return Some(0);
+            return Some(CatalogScore {
+                score: 0,
+                tier: CatalogMatchTier::Exact,
+            });
         }
 
         if self.has_extended_syntax {
@@ -624,7 +654,16 @@ impl QueryBufs {
                 }
                 _ => 2,
             };
-            return self.score_fields(&fields[..len], dp);
+            let score = self.score_fields(&fields[..len], dp)?;
+            let tier = if self
+                .score_fields(&[(label, 600, MatchMode::Fuzzy)], dp)
+                .is_some()
+            {
+                CatalogMatchTier::ExtendedLabel
+            } else {
+                CatalogMatchTier::ExtendedMeta
+            };
+            return Some(CatalogScore { score, tier });
         }
 
         let trimmed = self.trimmed_query();
@@ -632,16 +671,25 @@ impl QueryBufs {
         let lbl_len = label.len() as i32;
 
         if eq_match(trimmed, label, fold).is_some() {
-            return Some(5_000);
+            return Some(CatalogScore {
+                score: 5_000,
+                tier: CatalogMatchTier::Exact,
+            });
         }
         if prefix_match(trimmed, label, fold).is_some() {
-            return Some(4_000 - lbl_len.min(200));
+            return Some(CatalogScore {
+                score: 4_000 - lbl_len.min(200),
+                tier: CatalogMatchTier::Prefix,
+            });
         }
 
         if self.terms.iter().all(|t| {
             matches_word_boundary_folded(label, self.term_str(t), t.fold == CaseFold::Fold)
         }) {
-            return Some(3_000 - lbl_len.min(150));
+            return Some(CatalogScore {
+                score: 3_000 - lbl_len.min(150),
+                tier: CatalogMatchTier::WordBoundary,
+            });
         }
 
         if self.terms.iter().all(|t| {
@@ -662,7 +710,10 @@ impl QueryBufs {
                 })
                 .count() as i32
                 * 40;
-            return Some(2_000 + boundary_bonus - lbl_len.min(150));
+            return Some(CatalogScore {
+                score: 2_000 + boundary_bonus - lbl_len.min(150),
+                tier: CatalogMatchTier::Substring,
+            });
         }
 
         // Optimal Gotoh DP fuzzy subsequence on label when every word matches via substring or >=2-char DP.
@@ -687,7 +738,25 @@ impl QueryBufs {
             }
         }
         if all_label_fuzzy {
-            return Some(1_100 + fuzzy_sum.clamp(-200, 700));
+            // When a label carries a ` · <cwd/workspace/id>` suffix, prefer entries whose fuzzy
+            // match succeeds inside the primary pane title alone over entries that only matched by
+            // borrowing characters (like workspace `1`) from the trailing suffix.
+            let primary_label = label.split(" · ").next().unwrap_or(label);
+            let suffix_borrow_penalty = if primary_label.len() < label.len()
+                && !self.terms.iter().all(|t| {
+                    let w = self.term_str(t);
+                    let t_fold = t.fold == CaseFold::Fold;
+                    find_substring(w, primary_label, t_fold, false, false).is_some()
+                        || (t.char_len >= 2 && dp.score(w, primary_label, t.fold, None).is_some())
+                }) {
+                60
+            } else {
+                0
+            };
+            return Some(CatalogScore {
+                score: 1_100 + fuzzy_sum.clamp(-200, 700) - suffix_borrow_penalty,
+                tier: CatalogMatchTier::LabelFuzzy,
+            });
         }
 
         // Zero-alloc category + app metadata / keyword search (e.g. "fleet", "app fire", "browser").
@@ -715,10 +784,63 @@ impl QueryBufs {
                 })
                 .count() as i32;
             let cat_exact = i32::from(prefix_match(trimmed, category_label, fold).is_some()) * 120;
-            return Some(900 + label_hits * 60 + cat_exact - lbl_len.min(120));
+            return Some(CatalogScore {
+                score: 900 + label_hits * 60 + cat_exact - lbl_len.min(120),
+                tier: CatalogMatchTier::Metadata,
+            });
+        }
+
+        // Per-token Gotoh DP fuzzy fallback over `extra_blob` (e.g. `shenplan` matching a hyphenated
+        // termd id / agent name / cwd token even when the pane title is a generic shell like `zsh`).
+        // Matching per whitespace token avoids noisy cross-tag false positives across unrelated words.
+        if let Some(blob) = extra_blob.filter(|b| !b.is_empty()) {
+            let mut blob_fuzzy_sum = 0i32;
+            let mut all_matched = true;
+            for t in &self.terms {
+                let w = self.term_str(t);
+                let t_fold = t.fold == CaseFold::Fold;
+                if find_substring(w, label, t_fold, false, false).is_some()
+                    || find_substring(w, category_label, t_fold, false, false).is_some()
+                    || find_substring(w, blob, t_fold, false, false).is_some()
+                {
+                    blob_fuzzy_sum += 120;
+                } else if t.char_len >= 2 {
+                    let best_label = dp.score(w, label, t.fold, None);
+                    let best_tok = blob
+                        .split_whitespace()
+                        .filter_map(|tok| dp.score(w, tok, t.fold, None))
+                        .max();
+                    if let Some(raw_dp) = best_label.into_iter().chain(best_tok).max() {
+                        blob_fuzzy_sum += normalize_catalog_fuzzy_word(raw_dp);
+                    } else {
+                        all_matched = false;
+                        break;
+                    }
+                } else {
+                    all_matched = false;
+                    break;
+                }
+            }
+            if all_matched {
+                return Some(CatalogScore {
+                    score: 550 + blob_fuzzy_sum.clamp(-150, 200) - lbl_len.min(60),
+                    tier: CatalogMatchTier::Metadata,
+                });
+            }
         }
 
         None
+    }
+
+    pub(super) fn score_catalog(
+        &self,
+        label: &str,
+        category_label: &str,
+        extra_blob: Option<&str>,
+        dp: &mut DpBufs,
+    ) -> Option<i32> {
+        self.score_catalog_detailed(label, category_label, extra_blob, dp)
+            .map(|hit| hit.score)
     }
 }
 
