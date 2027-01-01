@@ -9,7 +9,7 @@ description = "Thin ARC Objective-C Virtualization.framework and IOKit power FFI
 [build-dependencies]
 cc = "1"
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 
 [lints]

@@ -14,6 +14,7 @@ STREAMS (standalone; exactly one):
   --connect-unix SOCK    Dial SOCK once per toplevel (a relay)
 
 OPTIONS:
+  --control-unix SOCK    Listen for glyph-appbox-ctl sideband messages on SOCK (standalone/test)
   --connect-stage SOCK   With --listen-unix: ask Stage's ControlPort at SOCK to dial each new
                          toplevel (ConnectRemoteStream)
   --runtime-dir DIR      Wayland socket directory (default: $XDG_RUNTIME_DIR)
@@ -24,7 +25,7 @@ OPTIONS:
   --vm-init              PID-1 mode inside an app-box VM (also when running as PID 1)
   -h, --help             Show this help
 
-Prints `ready wayland=<socket> listen=<socket|->` on stdout once bound.";
+Prints `ready wayland=<socket> listen=<socket|-> control=<socket|->` on stdout once bound.";
 
 /// Parsed flags.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -34,6 +35,7 @@ pub struct Args {
     pub socket_name: Option<String>,
     pub listen_unix: Option<PathBuf>,
     pub connect_unix: Option<PathBuf>,
+    pub control_unix: Option<PathBuf>,
     pub connect_stage: Option<PathBuf>,
     pub inflight: u16,
     pub output: (u32, u32),
@@ -81,6 +83,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
             "--socket-name" => a.socket_name = Some(value(&flag)?),
             "--listen-unix" => a.listen_unix = Some(value(&flag)?.into()),
             "--connect-unix" => a.connect_unix = Some(value(&flag)?.into()),
+            "--control-unix" => a.control_unix = Some(value(&flag)?.into()),
             "--connect-stage" => a.connect_stage = Some(value(&flag)?.into()),
             "--inflight" => {
                 let v = value(&flag)?;
@@ -128,6 +131,8 @@ mod tests {
         let Parsed::Run(a) = p(&[
             "--listen-unix",
             "/r/s.sock",
+            "--control-unix",
+            "/r/ctl.sock",
             "--connect-stage",
             "/r/control.sock",
             "--socket-name",
@@ -145,6 +150,10 @@ mod tests {
         assert_eq!(
             a.listen_unix.as_deref(),
             Some(std::path::Path::new("/r/s.sock"))
+        );
+        assert_eq!(
+            a.control_unix.as_deref(),
+            Some(std::path::Path::new("/r/ctl.sock"))
         );
         assert_eq!(
             a.connect_stage.as_deref(),

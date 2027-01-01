@@ -8,7 +8,7 @@
 //!
 //! The only timed wake is pacing: a pane holding damage with an open window but no pace token is
 //! looked at again one pace interval later. Everything else is driven by messages.
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -16,11 +16,16 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use glyph_appbox_ctl::{write_message, CtlMessage};
 use glyph_port::remote::{read_packet, write_packet, RemotePacket};
 use glyph_wayland::{
     SurfaceKey, ToplevelAction, WaylandCommand, WaylandConfig, WaylandEvent, WaylandHost,
 };
 
+use crate::ctl::{
+    apply_epoch_clock_and_entropy, bind_and_spawn_accept, kill_pid, mount_overlay_ext4,
+    unmount_overlays_and_sync, CtlAcceptEvent, CtlSource, CtlStream,
+};
 use crate::input::Seat;
 use crate::pane::Pane;
 use crate::transport::{announce, bind_listener, dial, StreamSource, STREAM_WRITE_TIMEOUT};
@@ -33,6 +38,11 @@ pub struct Config {
     /// Wayland socket name (`WAYLAND_DISPLAY`).
     pub socket_name: String,
     pub source: StreamSource,
+    /// Optional guest-listens control sideband (`AF_VSOCK :5000` in VM mode, or `--control-unix`).
+    pub control: Option<CtlSource>,
+    /// Apply privileged VM system operations on control messages (`clock_settime`, `RNDADDENTROPY`,
+    /// `mount`/`umount2` ext4 overlay, `rosettad`). True in VM / PID-1 mode, false standalone.
+    pub apply_vm_system_ops: bool,
     /// Stage ControlPort socket to announce each toplevel to (`Listen` sources only).
     pub announce: Option<PathBuf>,
     /// Batches in flight per stream (`1` on a local link).
@@ -51,6 +61,16 @@ pub struct Config {
 pub struct Ready {
     pub wayland_socket: PathBuf,
     pub listen: Option<PathBuf>,
+    pub control: Option<PathBuf>,
+}
+
+/// Why [`run`] / [`run_with_reaper`] exited cleanly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    /// The Wayland compositor loop disconnected.
+    CompositorStopped,
+    /// Host sent [`CtlMessage::Shutdown`] over the `:5000` control sideband.
+    Shutdown,
 }
 
 enum Msg {
@@ -58,6 +78,8 @@ enum Msg {
     Accepted(UnixStream),
     Packet(u64, RemotePacket),
     Ended(u64, String),
+    Ctl(CtlAcceptEvent),
+    ProcExited { pid: u32, code: i32 },
 }
 
 struct Slot {
@@ -80,6 +102,12 @@ struct Daemon {
     rotate: usize,
     output_scale_fp8: u16,
     start: Instant,
+    ctl: Option<(u64, CtlStream)>,
+    tracked_procs: HashSet<u32>,
+    mounted_overlays: Vec<String>,
+    rosettad_started: bool,
+    use_pid1_reaper: bool,
+    shutdown_requested: bool,
 }
 
 /// Environment for apps on the guest compositor.
@@ -105,10 +133,34 @@ pub fn app_env(runtime_dir: &std::path::Path, socket_name: &str) -> Vec<(String,
 /// # Errors
 /// When `argv` is empty or the program cannot start.
 pub fn spawn_app(cfg: &Config, argv: &[String]) -> Result<Child, String> {
+    spawn_app_with(cfg, argv, None, &[])
+}
+
+/// Start `argv` on the guest compositor with optional working directory and extra environment.
+///
+/// # Errors
+/// When `argv` is empty or the program cannot start.
+pub fn spawn_app_with(
+    cfg: &Config,
+    argv: &[String],
+    cwd: Option<&str>,
+    extra_env: &[(String, String)],
+) -> Result<Child, String> {
     let (prog, args) = argv.split_first().ok_or("empty app argv")?;
     let mut cmd = Command::new(prog);
     cmd.args(args)
         .envs(app_env(&cfg.runtime_dir, &cfg.socket_name));
+    if std::env::var_os("PATH").is_none() && !extra_env.iter().any(|(k, _)| k == "PATH") {
+        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    if let Some(dir) = cwd {
+        if !dir.is_empty() {
+            cmd.current_dir(dir);
+        }
+    }
     if let Some((uid, gid)) = cfg.spawn_as {
         use std::os::unix::process::CommandExt;
         cmd.uid(uid).gid(gid);
@@ -116,12 +168,40 @@ pub fn spawn_app(cfg: &Config, argv: &[String]) -> Result<Child, String> {
     cmd.spawn().map_err(|e| format!("spawn {prog}: {e}"))
 }
 
-/// Run the daemon until the compositor stops. `on_ready` runs once everything is bound.
+/// Run the daemon until the compositor stops or [`CtlMessage::Shutdown`] arrives. `on_ready`
+/// runs once everything is bound.
 ///
 /// # Errors
-/// When the compositor or the listening socket cannot start.
-pub fn run(cfg: Config, on_ready: impl FnOnce(&Ready)) -> Result<(), String> {
+/// When the compositor or a listening socket cannot start.
+pub fn run(cfg: Config, on_ready: impl FnOnce(&Ready)) -> Result<StopReason, String> {
+    run_with_reaper(cfg, None, on_ready)
+}
+
+/// Same as [`run`], additionally receiving reaped child `(pid, exit_code)` pairs from PID 1's
+/// `signalfd` reaper so `Exec`-launched guest processes report [`CtlMessage::ProcExit`].
+///
+/// # Errors
+/// When the compositor or a listening socket cannot start.
+pub fn run_with_reaper(
+    cfg: Config,
+    pid1_reaper: Option<Receiver<(u32, i32)>>,
+    on_ready: impl FnOnce(&Ready),
+) -> Result<StopReason, String> {
     let (tx, rx) = channel();
+    let use_pid1_reaper = pid1_reaper.is_some();
+    if let Some(reaper_rx) = pid1_reaper {
+        let reap_tx = tx.clone();
+        std::thread::Builder::new()
+            .name("guest-reap-bridge".into())
+            .spawn(move || {
+                while let Ok((pid, code)) = reaper_rx.recv() {
+                    if reap_tx.send(Msg::ProcExited { pid, code }).is_err() {
+                        return;
+                    }
+                }
+            })
+            .map_err(|e| format!("reaper bridge thread: {e}"))?;
+    }
     let wake_tx = tx.clone();
     let host = WaylandHost::start_in(
         &cfg.runtime_dir,
@@ -161,9 +241,17 @@ pub fn run(cfg: Config, on_ready: impl FnOnce(&Ready)) -> Result<(), String> {
         }
         _ => None,
     };
+    let control = match &cfg.control {
+        Some(src) => {
+            let ctl_tx = tx.clone();
+            bind_and_spawn_accept(src, Arc::new(move |ev| ctl_tx.send(Msg::Ctl(ev)).is_ok()))?
+        }
+        None => None,
+    };
     let ready = Ready {
         wayland_socket: host.socket_path().clone(),
         listen,
+        control,
     };
     let mut d = Daemon {
         seat: Seat::new(cfg.remap_super_to_ctrl),
@@ -178,10 +266,16 @@ pub fn run(cfg: Config, on_ready: impl FnOnce(&Ready)) -> Result<(), String> {
         rotate: 0,
         output_scale_fp8: 256,
         start: Instant::now(),
+        ctl: None,
+        tracked_procs: HashSet::new(),
+        mounted_overlays: Vec::new(),
+        rosettad_started: false,
+        use_pid1_reaper,
+        shutdown_requested: false,
     };
     if !d.cfg.spawn.is_empty() {
         let child = spawn_app(&d.cfg, &d.cfg.spawn)?;
-        if d.cfg.spawn_as.is_none() {
+        if !d.use_pid1_reaper {
             // Standalone: reap our own child. In the VM, PID 1's reaper does.
             std::thread::spawn(move || {
                 let mut child = child;
@@ -192,23 +286,22 @@ pub fn run(cfg: Config, on_ready: impl FnOnce(&Ready)) -> Result<(), String> {
         }
     }
     on_ready(&ready);
-    d.run_loop(&rx);
-    Ok(())
+    Ok(d.run_loop(&rx))
 }
 
 impl Daemon {
-    fn run_loop(&mut self, rx: &Receiver<Msg>) {
+    fn run_loop(&mut self, rx: &Receiver<Msg>) -> StopReason {
         let mut timeout: Option<Duration> = None;
         loop {
             let first = match timeout {
                 Some(t) => match rx.recv_timeout(t) {
                     Ok(m) => Some(m),
                     Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Disconnected) => return StopReason::CompositorStopped,
                 },
                 None => match rx.recv() {
                     Ok(m) => Some(m),
-                    Err(_) => return,
+                    Err(_) => return StopReason::CompositorStopped,
                 },
             };
             let now = Instant::now();
@@ -217,6 +310,9 @@ impl Daemon {
                 .chain(std::iter::from_fn(|| rx.try_recv().ok()))
             {
                 self.message(m, now);
+                if self.shutdown_requested {
+                    return StopReason::Shutdown;
+                }
             }
             timeout = self.pump(now);
         }
@@ -248,6 +344,185 @@ impl Daemon {
                     self.detach(id, &why);
                 }
             }
+            Msg::Ctl(ev) => self.ctl_event(ev, now),
+            Msg::ProcExited { pid, code } => {
+                if self.tracked_procs.remove(&pid) {
+                    self.ctl_write(&CtlMessage::ProcExit { pid, code });
+                }
+            }
+        }
+    }
+
+    fn ctl_event(&mut self, ev: CtlAcceptEvent, now: Instant) {
+        match ev {
+            CtlAcceptEvent::Connected(epoch, stream) => {
+                if let Some((_, old)) = self.ctl.replace((epoch, stream)) {
+                    old.shutdown_both();
+                }
+            }
+            CtlAcceptEvent::Message(epoch, msg) => {
+                if self.ctl.as_ref().is_none_or(|(e, _)| *e != epoch) {
+                    return;
+                }
+                self.handle_ctl_message(msg, now);
+            }
+            CtlAcceptEvent::Disconnected(epoch, why) => {
+                if self.ctl.as_ref().is_some_and(|(e, _)| *e == epoch) {
+                    self.ctl = None;
+                    eprintln!("glyph-guest-linuxd: control epoch {epoch} closed: {why}");
+                }
+            }
+        }
+    }
+
+    fn ctl_write(&mut self, msg: &CtlMessage) {
+        let Some((epoch, stream)) = self.ctl.as_mut() else {
+            return;
+        };
+        let epoch = *epoch;
+        if let Err(e) = write_message(stream, msg) {
+            eprintln!("glyph-guest-linuxd: control epoch {epoch} write failed: {e}");
+            if let Some((_, old)) = self.ctl.take() {
+                old.shutdown_both();
+            }
+        }
+    }
+
+    fn guest_ready_msg(&self) -> CtlMessage {
+        CtlMessage::GuestReady {
+            guest_os: "linux".to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            live_surfaces: self.slots.keys().copied().collect(),
+        }
+    }
+
+    fn handle_ctl_message(&mut self, msg: CtlMessage, now: Instant) {
+        match msg {
+            CtlMessage::EpochHello {
+                unix_ns,
+                entropy,
+                host_caps: _,
+            } => {
+                if self.cfg.apply_vm_system_ops {
+                    apply_epoch_clock_and_entropy(unix_ns, &entropy);
+                }
+                // Re-dial detached streams on host-dialed sources (e.g. after VM restore or
+                // host reconnect) and trigger a fresh full frame on every attached live pane.
+                let live_ids: Vec<u64> = self.slots.keys().copied().collect();
+                for id in live_ids {
+                    let detached = self.slots.get(&id).is_some_and(|s| s.stream.is_none());
+                    if detached
+                        && matches!(
+                            self.cfg.source,
+                            StreamSource::Vsock { .. } | StreamSource::Connect(_)
+                        )
+                    {
+                        match dial(&self.cfg.source) {
+                            Ok(s) => self.attach(id, s, now),
+                            Err(e) => eprintln!("glyph-guest-linuxd: re-dial pane {id}: {e}"),
+                        }
+                    } else if let Some(slot) = self.slots.get_mut(&id) {
+                        slot.pane.on_control(
+                            &RemotePacket::RequestFull {
+                                reason: "ctl".to_owned(),
+                            },
+                            now,
+                        );
+                    }
+                }
+                let ready = self.guest_ready_msg();
+                self.ctl_write(&ready);
+            }
+            CtlMessage::MountOverlay { device, mountpoint } => {
+                let res = if self.cfg.apply_vm_system_ops {
+                    mount_overlay_ext4(&device, &mountpoint, &mut self.rosettad_started)
+                } else if device.is_empty() || mountpoint.is_empty() {
+                    Err("mount_overlay requires non-empty device and mountpoint".to_owned())
+                } else {
+                    Ok(())
+                };
+                match res {
+                    Ok(()) => {
+                        if !self.mounted_overlays.iter().any(|m| m == &mountpoint) {
+                            self.mounted_overlays.push(mountpoint);
+                        }
+                        let ready = self.guest_ready_msg();
+                        self.ctl_write(&ready);
+                    }
+                    Err(message) => self.ctl_write(&CtlMessage::Error { message }),
+                }
+            }
+            CtlMessage::Exec { argv, cwd, env } => {
+                match spawn_app_with(&self.cfg, &argv, cwd.as_deref(), &env) {
+                    Ok(mut child) => {
+                        let pid = child.id();
+                        self.tracked_procs.insert(pid);
+                        if !self.use_pid1_reaper {
+                            let tx = self.tx.clone();
+                            let _ = std::thread::Builder::new()
+                                .name(format!("guest-wait-{pid}"))
+                                .spawn(move || {
+                                    let code = match child.wait() {
+                                        Ok(status) => {
+                                            use std::os::unix::process::ExitStatusExt;
+                                            status.code().unwrap_or_else(|| {
+                                                status.signal().map_or(-1, |sig| 128 + sig)
+                                            })
+                                        }
+                                        Err(_) => -1,
+                                    };
+                                    let _ = tx.send(Msg::ProcExited { pid, code });
+                                });
+                        }
+                        self.ctl_write(&CtlMessage::ExecReply { pid });
+                    }
+                    Err(message) => self.ctl_write(&CtlMessage::Error { message }),
+                }
+            }
+            CtlMessage::Kill { pid, signal } => {
+                if let Err(message) = kill_pid(pid, signal) {
+                    self.ctl_write(&CtlMessage::Error { message });
+                }
+            }
+            CtlMessage::RequestFull { surface_id } => {
+                if surface_id == 0 {
+                    for slot in self.slots.values_mut() {
+                        slot.pane.on_control(
+                            &RemotePacket::RequestFull {
+                                reason: "ctl".to_owned(),
+                            },
+                            now,
+                        );
+                    }
+                } else if let Some(slot) = self.slots.get_mut(&surface_id) {
+                    slot.pane.on_control(
+                        &RemotePacket::RequestFull {
+                            reason: "ctl".to_owned(),
+                        },
+                        now,
+                    );
+                } else {
+                    self.ctl_write(&CtlMessage::Error {
+                        message: format!("unknown surface_id {surface_id}"),
+                    });
+                }
+            }
+            CtlMessage::Ping { nonce } => self.ctl_write(&CtlMessage::Pong { nonce }),
+            CtlMessage::Shutdown => {
+                for slot in self.slots.values_mut() {
+                    if let Some((_, mut s)) = slot.stream.take() {
+                        let _ = write_packet(&mut s, &RemotePacket::Close);
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                    }
+                }
+                if self.cfg.apply_vm_system_ops {
+                    unmount_overlays_and_sync(&self.mounted_overlays);
+                }
+                self.shutdown_requested = true;
+            }
+            other => self.ctl_write(&CtlMessage::Error {
+                message: format!("unexpected host control message: {other:?}"),
+            }),
         }
     }
 

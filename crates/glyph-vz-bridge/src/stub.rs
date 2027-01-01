@@ -186,3 +186,19 @@ impl PowerMonitor {
         Vec::new()
     }
 }
+
+impl Drop for VzVm {
+    fn drop(&mut self) {}
+}
+
+impl Drop for VzVsockStream {
+    fn drop(&mut self) {}
+}
+
+impl Drop for VzGuestMemory {
+    fn drop(&mut self) {}
+}
+
+impl Drop for PowerMonitor {
+    fn drop(&mut self) {}
+}

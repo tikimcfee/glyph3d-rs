@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 # Keymap only: no PipeWire (libpipewire) in the guest.
+glyph-appbox-ctl = { path = "../glyph-appbox-ctl" }
 glyph-media = { path = "../glyph-media", default-features = false }
 glyph-port = { path = "../glyph-port" }
 glyph-wayland = { path = "../glyph-wayland" }

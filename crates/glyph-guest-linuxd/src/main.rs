@@ -25,13 +25,13 @@ fn main() -> ExitCode {
 
 #[cfg(target_os = "linux")]
 fn run(a: glyph_guest_linuxd::cli::Args) -> Result<(), String> {
-    use glyph_guest_linuxd::{daemon, transport::StreamSource, vm};
+    use glyph_guest_linuxd::{ctl::CtlSource, daemon, transport::StreamSource, vm};
     use std::io::Write;
 
     let pid1 = a.vm_init || std::process::id() == 1;
-    let cfg = if pid1 {
-        vm::init()?;
-        vm::vm_config(a.spawn, a.remap_super_to_ctrl)
+    let (cfg, reaper) = if pid1 {
+        let reaper = vm::init()?;
+        (vm::vm_config(a.spawn, a.remap_super_to_ctrl), Some(reaper))
     } else {
         let runtime_dir = match a.runtime_dir {
             Some(d) => d,
@@ -45,43 +45,54 @@ fn run(a: glyph_guest_linuxd::cli::Args) -> Result<(), String> {
             (None, Some(c)) => StreamSource::Connect(c),
             (None, None) => return Err("no stream source".into()),
         };
-        daemon::Config {
+        let cfg = daemon::Config {
             runtime_dir,
             socket_name: a
                 .socket_name
                 .unwrap_or_else(|| format!("glyph-guest-{}", std::process::id())),
             source,
+            control: a.control_unix.map(CtlSource::Unix),
+            apply_vm_system_ops: false,
             announce: a.connect_stage,
             inflight_window: a.inflight,
             remap_super_to_ctrl: a.remap_super_to_ctrl,
             output: a.output,
             spawn: a.spawn,
             spawn_as: None,
-        }
+        };
+        (cfg, None)
     };
-    let result = daemon::run(cfg, |ready| {
+    let result = daemon::run_with_reaper(cfg, reaper, |ready| {
         let listen = ready
             .listen
+            .as_ref()
+            .map_or_else(|| "-".to_owned(), |p| p.display().to_string());
+        let control = ready
+            .control
             .as_ref()
             .map_or_else(|| "-".to_owned(), |p| p.display().to_string());
         let mut out = std::io::stdout().lock();
         let _ = writeln!(
             out,
-            "ready wayland={} listen={listen}",
+            "ready wayland={} listen={listen} control={control}",
             ready.wayland_socket.display()
         );
         let _ = out.flush();
     });
     if pid1 {
-        // PID 1 must not exit (the kernel panics): report and keep the VM inspectable.
-        if let Err(e) = &result {
-            eprintln!("glyph-guest-linuxd: daemon stopped: {e}");
+        // PID 1 must not exit (the kernel panics): clean Shutdown powers off; errors stay inspectable.
+        match &result {
+            Ok(daemon::StopReason::Shutdown) => vm::power_off(),
+            Ok(daemon::StopReason::CompositorStopped) => {
+                eprintln!("glyph-guest-linuxd: compositor stopped unexpectedly");
+            }
+            Err(e) => eprintln!("glyph-guest-linuxd: daemon stopped: {e}"),
         }
         loop {
             std::thread::park();
         }
     }
-    result
+    result.map(|_| ())
 }
 
 #[cfg(not(target_os = "linux"))]

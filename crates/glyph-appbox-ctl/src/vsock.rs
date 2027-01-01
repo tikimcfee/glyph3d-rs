@@ -193,6 +193,15 @@ mod native {
             }
             Ok(())
         }
+
+        /// Close both directions (`SHUT_RDWR`) to wake any blocked reader/writer.
+        pub fn shutdown_both(&self) -> io::Result<()> {
+            // SAFETY: `self.fd` is a valid open socket fd.
+            if unsafe { libc::shutdown(self.fd.as_raw_fd(), libc::SHUT_RDWR) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
     }
 
     impl AsRawFd for VsockStream {

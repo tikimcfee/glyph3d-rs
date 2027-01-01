@@ -2109,6 +2109,7 @@ dependencies = [
 name = "glyph-guest-linuxd"
 version = "0.1.0"
 dependencies = [
+ "glyph-appbox-ctl",
  "glyph-media",
  "glyph-port",
  "glyph-wayland",

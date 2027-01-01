@@ -13,6 +13,7 @@
 //! toplevel's stream), [`input::Seat`] (focus sequencing and input mapping) and the loop in
 //! `daemon`.
 pub mod cli;
+pub mod ctl;
 #[cfg(target_os = "linux")]
 pub mod daemon;
 pub mod input;

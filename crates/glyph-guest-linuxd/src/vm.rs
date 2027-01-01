@@ -5,13 +5,13 @@
 //! share is present, the user's runtime directory, a `SIGCHLD`-driven reaper, then the daemon
 //! with per-toplevel streams to the host over `AF_VSOCK` port 5001 ([`vm_config`]).
 //!
-//! Not here yet: the guest-listens control sideband on `AF_VSOCK` port 5000 (`EpochHello`
-//! clock + entropy, `MountOverlay`, `Exec`, `Kill`, `Shutdown`) and starting `rosettad` with its
-//! cache on the user overlay. Its message types belong to the `glyph-appbox-ctl` crate; the
-//! listener lands with that crate, not as a second codec here. Until then the app to run comes
-//! from the command line (`-- argv`, which the kernel passes after `init=`).
+//! Control sideband: listens on `AF_VSOCK` port 5000 (`glyph-appbox-ctl`) for `EpochHello`
+//! (wall clock + kernel RNG entropy + fresh full frames), `MountOverlay` (ext4 user overlay +
+//! `rosettad` AOT cache daemon), `Exec` / `Kill` / `ProcExit`, `RequestFull`, and `Shutdown`.
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 
+use crate::ctl::CtlSource;
 use crate::daemon::Config;
 use crate::transport::{StreamSource, VSOCK_CID_HOST, VSOCK_STREAM_PORT};
 
@@ -132,6 +132,10 @@ pub fn vm_config(spawn: Vec<String>, remap_super_to_ctrl: bool) -> Config {
             cid: VSOCK_CID_HOST,
             port: VSOCK_STREAM_PORT,
         },
+        control: Some(CtlSource::Vsock {
+            port: glyph_appbox_ctl::CONTROL_VSOCK_PORT,
+        }),
+        apply_vm_system_ops: true,
         announce: None,
         inflight_window: 1,
         remap_super_to_ctrl,
@@ -145,7 +149,7 @@ pub fn vm_config(spawn: Vec<String>, remap_super_to_ctrl: bool) -> Config {
 ///
 /// # Errors
 /// When a required mount or the reaper fails.
-pub fn init() -> Result<(), String> {
+pub fn init() -> Result<Receiver<(u32, i32)>, String> {
     for m in boot_mounts() {
         if let Err(e) = mount(&m) {
             if m.required {
@@ -211,7 +215,7 @@ pub fn chown(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
 /// PID 1 reaps every orphan: a thread reads `SIGCHLD` from a signalfd (the signal is blocked in
 /// every thread started after this, so none consumes it) and reaps with `WNOHANG` until none
 /// is left. Children started by `std::process::Command` get an empty signal mask.
-fn start_reaper() -> Result<(), String> {
+fn start_reaper() -> Result<Receiver<(u32, i32)>, String> {
     // SAFETY: sigset_t is plain data; sigemptyset/sigaddset initialize it before use.
     let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
     // SAFETY: `set` is a live sigset_t.
@@ -236,6 +240,7 @@ fn start_reaper() -> Result<(), String> {
     use std::os::fd::FromRawFd;
     // SAFETY: signalfd returned a fresh fd that nothing else owns.
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("pid1-reaper".into())
         .spawn(move || {
@@ -249,11 +254,22 @@ fn start_reaper() -> Result<(), String> {
                     if pid <= 0 {
                         break;
                     }
+                    let code = crate::ctl::decode_wait_status(status);
+                    let _ = tx.send((pid as u32, code));
                 }
             }
         })
         .map_err(|e| format!("reaper thread: {e}"))?;
-    Ok(())
+    Ok(rx)
+}
+
+/// Sync filesystems and request clean VM poweroff (PID-1 clean shutdown path).
+pub fn power_off() {
+    // SAFETY: `sync(2)` and `reboot(LINUX_REBOOT_CMD_POWER_OFF)` take no pointer arguments.
+    unsafe {
+        libc::sync();
+        libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
+    }
 }
 
 #[cfg(test)]
@@ -300,6 +316,8 @@ mod tests {
     fn vm_streams_to_the_host_over_vsock_as_the_guest_user() {
         let c = vm_config(vec!["foot".into()], true);
         assert_eq!(c.source, StreamSource::Vsock { cid: 2, port: 5001 });
+        assert_eq!(c.control, Some(CtlSource::Vsock { port: 5000 }));
+        assert!(c.apply_vm_system_ops);
         assert_eq!(c.spawn_as, Some((1000, 1000)));
         assert_eq!(c.runtime_dir, Path::new("/run/user/1000"));
         assert!(c.remap_super_to_ctrl);

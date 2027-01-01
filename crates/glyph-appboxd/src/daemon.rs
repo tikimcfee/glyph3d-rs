@@ -173,6 +173,9 @@ impl DaemonState {
         vm_cfg.memory_bytes = self.cfg.memory_mib * 1024 * 1024;
         vm_cfg.machine_id = Some(machine_id);
         vm_cfg.enable_rosetta = self.cfg.enable_rosetta;
+        if self.cfg.enable_rosetta {
+            vm_cfg.rosetta_socket_path = Some("/run/rosettad/rosetta.sock".to_owned());
+        }
         vm_cfg.enable_network_nat = self.cfg.enable_network_nat;
         vm_cfg.enable_sound_output = self.cfg.enable_sound_output;
         vm_cfg.enable_vsock = true;
@@ -309,14 +312,12 @@ impl DaemonState {
                 ) {
                     return DaemonResponse::err(format!("failed sending Exec: {e}"));
                 }
-                match read_message(ctl) {
-                    Ok(CtlMessage::ExecReply { pid }) => {
+                match read_exec_reply(ctl, &mut sup.procs) {
+                    Ok(pid) => {
                         sup.procs.push(TrackedProc { pid, argv });
                         DaemonResponse::ok(serde_json::json!({ "pid": pid }))
                     }
-                    Ok(CtlMessage::Error { message }) => DaemonResponse::err(message),
-                    Ok(other) => DaemonResponse::err(format!("unexpected Exec reply: {other:?}")),
-                    Err(e) => DaemonResponse::err(format!("failed reading Exec reply: {e}")),
+                    Err(message) => DaemonResponse::err(message),
                 }
             }
             DaemonRequest::StopVm => {
@@ -475,6 +476,27 @@ pub fn run_daemon(cfg: AppBoxConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Read replies on `:5000` until [`CtlMessage::ExecReply`] or [`CtlMessage::Error`], folding
+/// asynchronous guest notifications ([`CtlMessage::ProcExit`], [`CtlMessage::Pong`],
+/// [`CtlMessage::OpenUri`]) instead of failing when a previous child exited between commands.
+fn read_exec_reply<R: std::io::Read>(
+    ctl: &mut R,
+    procs: &mut Vec<TrackedProc>,
+) -> Result<u32, String> {
+    loop {
+        match read_message(ctl) {
+            Ok(CtlMessage::ExecReply { pid }) => return Ok(pid),
+            Ok(CtlMessage::ProcExit { pid, .. }) => {
+                procs.retain(|p| p.pid != pid);
+            }
+            Ok(CtlMessage::Pong { .. } | CtlMessage::OpenUri { .. }) => {}
+            Ok(CtlMessage::Error { message }) => return Err(message),
+            Ok(other) => return Err(format!("unexpected Exec reply: {other:?}")),
+            Err(e) => return Err(format!("failed reading Exec reply: {e}")),
+        }
+    }
+}
+
 fn handle_client_stream(
     mut stream: UnixStream,
     state: &Arc<Mutex<DaemonState>>,
@@ -547,5 +569,26 @@ mod tests {
             .join()
             .expect("daemon thread")
             .expect("daemon clean exit");
+    }
+
+    #[test]
+    fn read_exec_reply_prunes_interleaved_proc_exit_before_returning_pid() {
+        let (mut guest, mut host) = UnixStream::pair().expect("unix pair");
+        write_message(&mut guest, &CtlMessage::ProcExit { pid: 101, code: 0 }).unwrap();
+        write_message(&mut guest, &CtlMessage::ExecReply { pid: 202 }).unwrap();
+        let mut procs = vec![
+            TrackedProc {
+                pid: 101,
+                argv: vec!["old".to_owned()],
+            },
+            TrackedProc {
+                pid: 102,
+                argv: vec!["still-running".to_owned()],
+            },
+        ];
+        let pid = read_exec_reply(&mut host, &mut procs).expect("ExecReply");
+        assert_eq!(pid, 202);
+        assert_eq!(procs.len(), 1);
+        assert_eq!(procs[0].pid, 102);
     }
 }

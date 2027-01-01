@@ -12,6 +12,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use glyph_appbox_ctl::{read_message, write_message, CtlMessage};
 use glyph_port::remote::{RemoteStreamClient, RemoteStreamEvent};
 use glyph_port::{Modifiers, PixelBatch, SurfaceInput};
 use glyph_wayland::test_client::{ClientEvent, ShmClient};
@@ -26,31 +27,39 @@ struct Daemon {
     dir: PathBuf,
     wayland: PathBuf,
     listen: PathBuf,
+    control: Option<PathBuf>,
 }
 
 impl Daemon {
     fn start(tag: &str) -> Self {
+        Self::start_with_control(tag, false)
+    }
+
+    fn start_with_control(tag: &str, with_control: bool) -> Self {
         // Short: Unix socket paths cap near 100 bytes.
         let dir = std::env::temp_dir().join(format!("gg-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_glyph-guest-linuxd"))
-            .arg("--runtime-dir")
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_glyph-guest-linuxd"));
+        cmd.arg("--runtime-dir")
             .arg(&dir)
             .args(["--socket-name", "wl"])
             .arg("--listen-unix")
             .arg(dir.join("s.sock"))
             .env_remove("WAYLAND_DISPLAY")
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn glyph-guest-linuxd");
+            .stderr(Stdio::inherit());
+        if with_control {
+            cmd.arg("--control-unix").arg(dir.join("ctl.sock"));
+        }
+        let mut child = cmd.spawn().expect("spawn glyph-guest-linuxd");
         let stdout = child.stdout.take().unwrap();
         let mut d = Self {
             child,
             dir,
             wayland: PathBuf::new(),
             listen: PathBuf::new(),
+            control: None,
         };
         // The readiness line; EOF (the daemon died) fails here instead of hanging.
         let mut line = String::new();
@@ -65,6 +74,9 @@ impl Daemon {
         };
         d.wayland = field("wayland=");
         d.listen = field("listen=");
+        if with_control {
+            d.control = Some(field("control="));
+        }
         d
     }
 }
@@ -280,4 +292,121 @@ fn a_stream_dialed_before_the_toplevel_exists_waits_for_it() {
         RemoteStreamEvent::Hello { meta, .. } => assert_eq!(meta.title, "late"),
         other => panic!("expected Hello, got {other:?}"),
     }
+}
+
+#[test]
+fn control_sideband_handles_epoch_exec_procexit_takeover_and_shutdown() {
+    let mut d = Daemon::start_with_control("ctl", true);
+    let ctl_path = d.control.clone().expect("control socket path");
+
+    // Epoch 1: EpochHello -> GuestReady, Ping -> Pong, Exec -> ExecReply + ProcExit.
+    let mut ctl1 = UnixStream::connect(&ctl_path).expect("connect ctl epoch 1");
+    ctl1.set_read_timeout(Some(BOUND)).unwrap();
+    ctl1.set_write_timeout(Some(BOUND)).unwrap();
+
+    write_message(
+        &mut ctl1,
+        &CtlMessage::EpochHello {
+            unix_ns: 1_798_800_000_000_000_000,
+            entropy: [0x5A; 32],
+            host_caps: vec!["remote_v2".to_owned()],
+        },
+    )
+    .expect("send EpochHello 1");
+    assert_eq!(
+        read_message(&mut ctl1).expect("read GuestReady 1"),
+        CtlMessage::GuestReady {
+            guest_os: "linux".to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            live_surfaces: vec![],
+        }
+    );
+
+    write_message(&mut ctl1, &CtlMessage::Ping { nonce: 42 }).expect("send Ping");
+    assert_eq!(
+        read_message(&mut ctl1).expect("read Pong"),
+        CtlMessage::Pong { nonce: 42 }
+    );
+
+    write_message(
+        &mut ctl1,
+        &CtlMessage::Exec {
+            argv: vec!["/bin/sh".into(), "-c".into(), "exit 7".into()],
+            cwd: None,
+            env: vec![],
+        },
+    )
+    .expect("send Exec");
+    let pid = match read_message(&mut ctl1).expect("read ExecReply") {
+        CtlMessage::ExecReply { pid } => {
+            assert!(pid > 1);
+            pid
+        }
+        other => panic!("expected ExecReply, got {other:?}"),
+    };
+    assert_eq!(
+        read_message(&mut ctl1).expect("read ProcExit"),
+        CtlMessage::ProcExit { pid, code: 7 }
+    );
+
+    // Attach a real Wayland client + Stage stream so we have one live surface.
+    let mut app = App {
+        c: ShmClient::connect(&d.wayland, "ctl-pane", "org.glyph.ctl-pane"),
+        backlog: std::collections::VecDeque::new(),
+    };
+    let stage = connect_stage(&d.listen);
+    loop {
+        if let RemoteStreamEvent::Hello { .. } = next_event(&stage) {
+            break;
+        }
+    }
+    assert!(stage.send_configure(1, 160, 120, 256));
+    let evs = app.until(|e| matches!(e, ClientEvent::Configure { width: 160, .. }));
+    let Some(ClientEvent::Configure { serial, .. }) = evs.last().cloned() else {
+        unreachable!()
+    };
+    app.c.ack_configure(serial);
+    let px = picture(160, 120, 0x44, None);
+    app.c.commit_frame(160, 120, &px, &[(0, 0, 160, 120)]);
+    let first_batch = next_batch(&stage);
+    assert!(first_batch.full_frame);
+    assert!(stage.send_batch_ack(first_batch.batch_seq, None));
+
+    // Epoch 2 takeover: a fresh host connection supersedes ctl1, reports live_surfaces=[1],
+    // and triggers a fresh full frame on the live pane.
+    let mut ctl2 = UnixStream::connect(&ctl_path).expect("connect ctl epoch 2");
+    ctl2.set_read_timeout(Some(BOUND)).unwrap();
+    ctl2.set_write_timeout(Some(BOUND)).unwrap();
+    write_message(
+        &mut ctl2,
+        &CtlMessage::EpochHello {
+            unix_ns: 1_798_800_001_000_000_000,
+            entropy: [0xA5; 32],
+            host_caps: vec!["remote_v2".to_owned()],
+        },
+    )
+    .expect("send EpochHello 2");
+    assert_eq!(
+        read_message(&mut ctl2).expect("read GuestReady 2"),
+        CtlMessage::GuestReady {
+            guest_os: "linux".to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            live_surfaces: vec![1],
+        }
+    );
+    // EpochHello triggered RequestFull on the attached pane.
+    let refresh = next_batch(&stage);
+    assert!(refresh.full_frame);
+    assert!(stage.send_batch_ack(refresh.batch_seq, None));
+
+    // Old epoch 1 socket was closed on takeover.
+    assert!(read_message(&mut ctl1).is_err());
+
+    // Shutdown exits the daemon cleanly with exit code 0.
+    write_message(&mut ctl2, &CtlMessage::Shutdown).expect("send Shutdown");
+    let status = d.child.wait().expect("wait for clean daemon shutdown");
+    assert!(
+        status.success(),
+        "expected clean exit on Shutdown, got {status}"
+    );
 }

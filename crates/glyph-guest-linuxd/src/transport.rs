@@ -21,10 +21,10 @@ pub const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Vsock address of the VM host (`VMADDR_CID_HOST`).
-pub const VSOCK_CID_HOST: u32 = 2;
+pub const VSOCK_CID_HOST: u32 = glyph_appbox_ctl::VMADDR_CID_HOST;
 
 /// Per-toplevel stream port on the VM host.
-pub const VSOCK_STREAM_PORT: u32 = 5001;
+pub const VSOCK_STREAM_PORT: u32 = glyph_appbox_ctl::REMOTE_STREAM_VSOCK_PORT;
 
 /// Where per-toplevel streams come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
