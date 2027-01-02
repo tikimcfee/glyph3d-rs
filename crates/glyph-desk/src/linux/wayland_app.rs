@@ -10,7 +10,7 @@
 //! false`) BEFORE spawning the app (`PULSE_SINK` / `PIPEWIRE_NODE`) and serves ONLY that sink's
 //! monitor over `stage.app.<id>.rt/v1`, keeping the host's physical speakers silent.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt as _;
@@ -314,6 +314,15 @@ struct ActiveSurfaceState {
     active: Option<SurfaceKey>,
     /// All currently open toplevels (stack order; fallback if a dialog/splash closes).
     toplevels: Vec<SurfaceKey>,
+    /// `child -> parent` map populated from `WaylandEvent::SubsurfaceTree` so direct-scanout
+    /// subsurfaces owned by the active toplevel can stream when the toplevel commits only a `1x1`
+    /// single-pixel backdrop.
+    subsurface_parent: HashMap<SurfaceKey, SurfaceKey>,
+    /// Whether `active` itself most recently committed a real (`>= 2x2`) buffer rather than a
+    /// `1x1` backdrop.
+    toplevel_has_content: bool,
+    /// Primary content subsurface `(surface, pixel_area)` streamed while `!toplevel_has_content`.
+    primary_subsurface: Option<(SurfaceKey, u64)>,
     /// Last configured logical size (`w, h`).
     logical_size: (u32, u32),
     /// Last committed buffer pixel size (`w, h`).
@@ -327,9 +336,111 @@ impl ActiveSurfaceState {
         Self {
             active: None,
             toplevels: Vec::new(),
+            subsurface_parent: HashMap::new(),
+            toplevel_has_content: false,
+            primary_subsurface: None,
             logical_size: (u32::from(w), u32::from(h)),
             buffer_size: (u32::from(w), u32::from(h)),
             scale: 1.0,
+        }
+    }
+
+    fn set_active(&mut self, next: Option<SurfaceKey>) {
+        self.active = next;
+        self.toplevel_has_content = false;
+        self.primary_subsurface = None;
+    }
+
+    fn update_subsurface_tree(
+        &mut self,
+        parent: SurfaceKey,
+        stack: &[Option<(SurfaceKey, (i32, i32))>],
+    ) {
+        let live: BTreeSet<SurfaceKey> = stack.iter().flatten().map(|(k, _)| *k).collect();
+        self.subsurface_parent
+            .retain(|child, p| *p != parent || live.contains(child));
+        for child in live {
+            if child != parent {
+                self.subsurface_parent.insert(child, parent);
+            }
+        }
+        if let Some((prim, _)) = self.primary_subsurface {
+            if !self.is_descendant_of_active(prim) {
+                self.primary_subsurface = None;
+            }
+        }
+    }
+
+    fn drop_subsurfaces_of(&mut self, root: SurfaceKey) {
+        let to_remove: Vec<SurfaceKey> = self
+            .subsurface_parent
+            .keys()
+            .copied()
+            .filter(|&k| self.is_descendant_of(k, root))
+            .collect();
+        for k in to_remove {
+            self.subsurface_parent.remove(&k);
+        }
+        if let Some((prim, _)) = self.primary_subsurface {
+            if !self.is_descendant_of_active(prim) {
+                self.primary_subsurface = None;
+            }
+        }
+    }
+
+    fn is_descendant_of(&self, surf: SurfaceKey, ancestor: SurfaceKey) -> bool {
+        let mut cur = surf;
+        for _ in 0..32 {
+            let Some(&parent) = self.subsurface_parent.get(&cur) else {
+                return false;
+            };
+            if parent == ancestor {
+                return true;
+            }
+            cur = parent;
+        }
+        false
+    }
+
+    fn is_descendant_of_active(&self, surf: SurfaceKey) -> bool {
+        self.active
+            .is_some_and(|act| surf != act && self.is_descendant_of(surf, act))
+    }
+
+    /// Decide whether a committed buffer (`w x h`, already even-aligned) on `surface` should feed
+    /// the video encoder:
+    /// - The active toplevel always owns the stream when it commits a real (`>= 2x2`) buffer.
+    /// - When the active toplevel commits a `1x1` single-pixel backdrop (e.g., direct-scanout /
+    ///   letterbox mode), fall back cleanly to its largest child `wl_subsurface` without letting
+    ///   smaller cursor/overlay subsurfaces steal the stream.
+    fn should_stream_surface(&mut self, surface: SurfaceKey, w: u32, h: u32) -> bool {
+        if self.active == Some(surface) {
+            if w >= 2 && h >= 2 {
+                self.toplevel_has_content = true;
+                self.primary_subsurface = None;
+                return true;
+            }
+            self.toplevel_has_content = false;
+            return false;
+        }
+        if self.toplevel_has_content || w < 2 || h < 2 || !self.is_descendant_of_active(surface) {
+            return false;
+        }
+        let area = u64::from(w) * u64::from(h);
+        match self.primary_subsurface {
+            Some((cur, _)) if cur == surface => {
+                self.primary_subsurface = Some((surface, area));
+                true
+            }
+            Some((_, cur_area)) if area >= cur_area => {
+                self.primary_subsurface = Some((surface, area));
+                true
+            }
+            None => {
+                self.primary_subsurface = Some((surface, area));
+                true
+            }
+            Some(_) => false,
         }
     }
 }
@@ -701,6 +812,35 @@ fn shm_to_bgra_frame(frame: ShmFrame, pts_us: u64) -> Option<MediaFrameInput> {
     })
 }
 
+/// Build the `gamescope --backend wayland` argument vector.
+///
+/// Always passes `--force-composition` so gamescope composites the game, overlays, cursor, and
+/// aspect-ratio letterboxing onto the main toplevel DMA-BUF surface at the Stage pane's exact
+/// configured dimensions instead of splitting into a `1x1` single-pixel backdrop + direct-scanout
+/// `wl_subsurface` planes whenever the pane aspect ratio differs from `-W`/`-H`.
+fn build_gamescope_args(spec: &AppLaunchSpec, gpu: &DiscoveredGpu) -> Vec<String> {
+    let mut args = vec![
+        "--backend".to_owned(),
+        "wayland".to_owned(),
+        "--expose-wayland".to_owned(),
+        "-W".to_owned(),
+        spec.width.to_string(),
+        "-H".to_owned(),
+        spec.height.to_string(),
+        "-r".to_owned(),
+        spec.fps.to_string(),
+        "--force-windows-fullscreen".to_owned(),
+        "--force-composition".to_owned(),
+    ];
+    if let Some(ref vk_id) = gpu.vk_device_id {
+        args.push("--prefer-vk-device".to_owned());
+        args.push(vk_id.clone());
+    }
+    args.push("--".to_owned());
+    args.extend(spec.argv.iter().cloned());
+    args
+}
+
 /// Spawn the user's requested app inside our private Wayland compositor (optionally wrapped in
 /// `gamescope --backend wayland`) in its own process group so teardown reaps the whole tree.
 fn spawn_child_app(
@@ -712,23 +852,7 @@ fn spawn_child_app(
 ) -> Result<Child, String> {
     let mut cmd = if spec.gamescope {
         let mut c = Command::new("gamescope");
-        c.args([
-            "--backend",
-            "wayland",
-            "--expose-wayland",
-            "-W",
-            &spec.width.to_string(),
-            "-H",
-            &spec.height.to_string(),
-            "-r",
-            &spec.fps.to_string(),
-            "--force-windows-fullscreen",
-        ]);
-        if let Some(ref vk_id) = gpu.vk_device_id {
-            c.args(["--prefer-vk-device", vk_id]);
-        }
-        c.arg("--");
-        c.args(&spec.argv);
+        c.args(build_gamescope_args(spec, gpu));
         c
     } else {
         let (prog, args) = spec
@@ -1394,7 +1518,7 @@ impl BridgeProcessor {
                 if !state.toplevels.contains(&surface) {
                     state.toplevels.push(surface);
                 }
-                state.active = Some(surface);
+                state.set_active(Some(surface));
                 let (lw, lh) = state.logical_size;
                 step.cmds.push(WaylandCommand::ConfigureToplevel {
                     surface,
@@ -1409,10 +1533,15 @@ impl BridgeProcessor {
                     surface: Some(surface),
                 });
             }
+            WaylandEvent::SubsurfaceTree { parent, stack } => {
+                state.update_subsurface_tree(parent, &stack);
+            }
             WaylandEvent::ToplevelClosed { surface } => {
                 state.toplevels.retain(|&s| s != surface);
+                state.drop_subsurfaces_of(surface);
                 if state.active == Some(surface) {
-                    state.active = state.toplevels.last().copied();
+                    let next = state.toplevels.last().copied();
+                    state.set_active(next);
                 }
                 if let Some(next) = state.active {
                     let (lw, lh) = state.logical_size;
@@ -1443,10 +1572,9 @@ impl BridgeProcessor {
                     surface,
                     time_ms: now_ms,
                 });
-                let is_active = state.active == Some(surface);
                 let w = (frame.width & !1).min(u32::from(u16::MAX - 1));
                 let h = (frame.height & !1).min(u32::from(u16::MAX - 1));
-                if !is_active || w < 2 || h < 2 {
+                if !state.should_stream_surface(surface, w, h) {
                     step.cmds.push(WaylandCommand::BufferDone {
                         surface,
                         buffer_id: frame.buffer_id,
@@ -1454,8 +1582,10 @@ impl BridgeProcessor {
                     });
                     return step;
                 }
-                if let Some(logical) = frame.logical_size {
-                    state.logical_size = logical;
+                if state.active == Some(surface) {
+                    if let Some(logical) = frame.logical_size {
+                        state.logical_size = logical;
+                    }
                 }
                 state.buffer_size = (w, h);
                 let (dev_id, inode) = fstat_dev_ino(frame.fd.as_raw_fd());
@@ -1504,12 +1634,17 @@ impl BridgeProcessor {
                     surface,
                     time_ms: now_ms,
                 });
-                if state.active != Some(surface) {
+                let w = (frame.width & !1).min(u32::from(u16::MAX - 1));
+                let h = (frame.height & !1).min(u32::from(u16::MAX - 1));
+                if !state.should_stream_surface(surface, w, h) {
                     return step;
                 }
-                if let Some(logical) = frame.logical_size {
-                    state.logical_size = logical;
+                if state.active == Some(surface) {
+                    if let Some(logical) = frame.logical_size {
+                        state.logical_size = logical;
+                    }
                 }
+                state.buffer_size = (w, h);
                 step.frame = shm_to_bgra_frame(frame, now_us);
             }
             WaylandEvent::FrameRequested { surface } => {
@@ -1800,6 +1935,162 @@ mod tests {
             c,
             WaylandCommand::FrameDone { surface, time_ms: 40 } if *surface == main_surf
         )));
+    }
+
+    #[test]
+    fn gamescope_launch_args_include_force_composition() {
+        let spec = AppLaunchSpec {
+            argv: vec!["./SlayTheSpire".to_owned()],
+            gamescope: true,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 20_000,
+            audio: true,
+            title: None,
+            cwd: None,
+            env: vec![],
+            remap_super_to_ctrl: false,
+        };
+        let gpu = DiscoveredGpu {
+            dmabuf: None,
+            is_nvidia: true,
+            vk_device_id: Some("10de:2b85".to_owned()),
+            nvidia_icd: None,
+        };
+        let args = build_gamescope_args(&spec, &gpu);
+        assert!(args.iter().any(|a| a == "--force-composition"));
+        assert!(args.iter().any(|a| a == "--force-windows-fullscreen"));
+        assert!(args.windows(2).any(|w| w == ["--backend", "wayland"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--prefer-vk-device", "10de:2b85"]));
+        assert_eq!(args.last().map(String::as_str), Some("./SlayTheSpire"));
+    }
+
+    #[test]
+    fn bridge_processor_streams_primary_subsurface_when_toplevel_commits_single_pixel_backdrop() {
+        use glyph_wayland::ClientId;
+
+        let toplevel = SurfaceKey {
+            client: ClientId(2),
+            object_id: 41,
+        };
+        let game_sub = SurfaceKey {
+            client: ClientId(2),
+            object_id: 47,
+        };
+        let cursor_sub = SurfaceKey {
+            client: ClientId(2),
+            object_id: 49,
+        };
+        let mut proc = BridgeProcessor::new();
+        let mut st = ActiveSurfaceState::new(1920, 1080);
+
+        let _ = proc.handle_event(
+            WaylandEvent::ToplevelNew {
+                surface: toplevel,
+                title: "Gamescope".to_owned(),
+                app_id: "gamescope".to_owned(),
+            },
+            &mut st,
+            None,
+            10,
+            10_000,
+        );
+        let _ = proc.handle_event(
+            WaylandEvent::SubsurfaceTree {
+                parent: toplevel,
+                stack: vec![None, Some((game_sub, (0, 0))), Some((cursor_sub, (0, 0)))],
+            },
+            &mut st,
+            None,
+            11,
+            11_000,
+        );
+
+        let make_shm = |w: u32, h: u32| ShmFrame {
+            width: w,
+            height: h,
+            stride: w * 4,
+            format: ShmFormat::Xrgb8888,
+            data: vec![0xaa; (w * h * 4) as usize],
+            logical_size: None,
+            src_crop: None,
+            input_region: None,
+            damage: vec![],
+        };
+
+        // 1x1 black single-pixel backdrop on the toplevel is skipped and unlocks primary child.
+        let backdrop = proc.handle_event(
+            WaylandEvent::CommitShm {
+                surface: toplevel,
+                frame: make_shm(1, 1),
+            },
+            &mut st,
+            None,
+            20,
+            20_000,
+        );
+        assert!(backdrop.frame.is_none());
+
+        // Primary child subsurface streams cleanly!
+        let primary = proc.handle_event(
+            WaylandEvent::CommitShm {
+                surface: game_sub,
+                frame: make_shm(128, 72),
+            },
+            &mut st,
+            None,
+            30,
+            30_000,
+        );
+        assert_eq!(
+            primary.frame.as_ref().map(MediaFrameInput::size),
+            Some((128, 72))
+        );
+
+        // Smaller cursor/overlay subsurface must NOT steal the stream from the primary child.
+        let overlay = proc.handle_event(
+            WaylandEvent::CommitShm {
+                surface: cursor_sub,
+                frame: make_shm(24, 24),
+            },
+            &mut st,
+            None,
+            35,
+            35_000,
+        );
+        assert!(overlay.frame.is_none());
+
+        // Once the toplevel commits real content directly, it reclaims the stream and ignores
+        // subsequent child subsurface commits.
+        let direct = proc.handle_event(
+            WaylandEvent::CommitShm {
+                surface: toplevel,
+                frame: make_shm(64, 48),
+            },
+            &mut st,
+            None,
+            40,
+            40_000,
+        );
+        assert_eq!(
+            direct.frame.as_ref().map(MediaFrameInput::size),
+            Some((64, 48))
+        );
+
+        let ignored_child = proc.handle_event(
+            WaylandEvent::CommitShm {
+                surface: game_sub,
+                frame: make_shm(128, 72),
+            },
+            &mut st,
+            None,
+            50,
+            50_000,
+        );
+        assert!(ignored_child.frame.is_none());
     }
 
     /// Live hardware smoke test (run on NVIDIA Linux with `--ignored --nocapture`):
