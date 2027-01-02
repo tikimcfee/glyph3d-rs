@@ -274,7 +274,7 @@ pub(super) fn send_with_fds(s: &UnixStream, bytes: &[u8], fds: &[OwnedFd]) -> us
 // ---- the world: one server, one compositor, many clients over time ----
 
 /// The globals `Compositor::new` (+ `enable_dmabuf`) registers, in registration order (name = index + 1).
-pub(super) const GLOBALS: [(&str, u32); 13] = [
+pub(super) const GLOBALS: [(&str, u32); 17] = [
     ("wl_compositor", 6),
     ("wl_subcompositor", 1),
     ("wl_shm", 1),
@@ -287,6 +287,10 @@ pub(super) const GLOBALS: [(&str, u32); 13] = [
     ("wp_fractional_scale_manager_v1", 1),
     ("wp_cursor_shape_manager_v1", 1),
     ("zxdg_decoration_manager_v1", 1),
+    ("zwp_relative_pointer_manager_v1", 1),
+    ("zwp_pointer_constraints_v1", 1),
+    ("wp_single_pixel_buffer_manager_v1", 1),
+    ("wp_presentation", 1),
     ("zwp_linux_dmabuf_v1", 4),
 ];
 const AR24: u32 = 0x3432_5241;

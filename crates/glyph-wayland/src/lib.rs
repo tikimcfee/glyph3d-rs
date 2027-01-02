@@ -141,6 +141,9 @@ pub struct DmabufFrame {
     pub src_crop: Option<(f64, f64, f64, f64)>,
     /// Committed `wl_surface.set_input_region` ops in surface-local logical px.
     pub input_region: Option<Vec<InputRegionOp>>,
+    /// Buffer-pixel rectangles damaged by this commit (unioned across superseded undrained frames;
+    /// empty means full-frame damage / unspecified).
+    pub damage: Vec<DamageRect>,
 }
 
 /// Client-initiated window management request on an `xdg_toplevel`.
@@ -312,6 +315,12 @@ pub enum WaylandEvent {
     SelectionChanged {
         text: String,
     },
+    /// Client requested or released a pointer constraint (`zwp_pointer_constraints_v1`: locked or
+    /// confined pointer) on `surface`.
+    PointerConstraint {
+        surface: SurfaceKey,
+        locked: bool,
+    },
 }
 
 /// Commands sent from `glyph-host` to the Wayland server thread.
@@ -359,6 +368,16 @@ pub enum WaylandCommand {
         x: f64,
         y: f64,
         time_ms: u32,
+    },
+    /// Relative pointer motion (`zwp_relative_pointer_v1.relative_motion`), delivered to any
+    /// `zwp_relative_pointer_v1` bound by the client owning `surface`.
+    PointerRelativeMotion {
+        surface: SurfaceKey,
+        dx: f64,
+        dy: f64,
+        dx_unaccel: f64,
+        dy_unaccel: f64,
+        time_us: u64,
     },
     PointerButton {
         surface: SurfaceKey,

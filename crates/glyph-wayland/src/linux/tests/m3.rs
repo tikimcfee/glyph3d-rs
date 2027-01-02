@@ -807,6 +807,7 @@ fn unsignalled_acquire_fence_holds_only_its_clients_events() {
             acquire: Some(fence),
             point: None,
             since: std::time::Instant::now(),
+            damage: Vec::new(),
         }),
     ));
     comp.events.push(UiEvent::Mapped { surface: (1, 10) });

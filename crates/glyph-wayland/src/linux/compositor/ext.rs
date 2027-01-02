@@ -151,6 +151,83 @@ impl Compositor {
                     }
                 }
             }
+            "wp_single_pixel_buffer_manager_v1" => {
+                if op == wp_single_pixel_buffer_manager_v1::REQ_CREATE_U32_RGBA_BUFFER {
+                    let id = a[0].as_uint();
+                    let r = (a[1].as_uint() >> 24) as u8;
+                    let g = (a[2].as_uint() >> 24) as u8;
+                    let b = (a[3].as_uint() >> 24) as u8;
+                    let alpha = (a[4].as_uint() >> 24) as u8;
+                    // `WL_SHM_FORMAT_ARGB8888` in little-endian memory order: `[B, G, R, A]`.
+                    self.objs.insert(
+                        (c, id),
+                        Obj::SinglePixel {
+                            rgba: [b, g, r, alpha],
+                        },
+                    );
+                }
+            }
+            "wp_presentation" => {
+                if op == wp_presentation::REQ_FEEDBACK {
+                    let surf = a[0].as_uint();
+                    let cb = a[1].as_uint();
+                    self.objs.insert((c, cb), Obj::PresentationFeedback);
+                    if let Some(s) = self.surface((c, surf)) {
+                        s.queue_presentation_feedback(cb);
+                    } else {
+                        let _ = core.send(c, cb, wp_presentation_feedback::EVT_DISCARDED, vec![]);
+                        core.destroy_object(self, c, cb);
+                    }
+                }
+            }
+            "zwp_relative_pointer_manager_v1" => {
+                if op == zwp_relative_pointer_manager_v1::REQ_GET_RELATIVE_POINTER {
+                    let id = a[0].as_uint();
+                    self.objs.insert((c, id), Obj::RelativePointer);
+                    self.input.rel_pointer_add(c, id);
+                }
+            }
+            "zwp_pointer_constraints_v1" => {
+                let locked = match op {
+                    zwp_pointer_constraints_v1::REQ_LOCK_POINTER => Some(true),
+                    zwp_pointer_constraints_v1::REQ_CONFINE_POINTER => Some(false),
+                    _ => None,
+                };
+                if let Some(locked) = locked {
+                    let id = a[0].as_uint();
+                    let surf = a[1].as_uint();
+                    let lifetime = a[4].as_uint();
+                    let k = (c, surf);
+                    if self.input.has_constraint(k) {
+                        return Err(Fatal::new(
+                            o.id,
+                            zwp_pointer_constraints_v1::ERROR_ALREADY_CONSTRAINED,
+                            "surface already has a pointer constraint",
+                        ));
+                    }
+                    let obj = if locked {
+                        Obj::LockedPointer
+                    } else {
+                        Obj::ConfinedPointer
+                    };
+                    self.objs.insert((c, id), obj);
+                    self.input.constraints.push(input::PointerConstraint {
+                        client: c,
+                        obj_id: id,
+                        surface: surf,
+                        locked,
+                        lifetime,
+                        active: false,
+                        spent: false,
+                    });
+                    if self.input.pointer_focus == Some(k) {
+                        self.activate_pointer_constraint(core, k);
+                    }
+                }
+            }
+            "zwp_relative_pointer_v1"
+            | "zwp_locked_pointer_v1"
+            | "zwp_confined_pointer_v1" => {}
             _ => {}
         }
         Ok(())
@@ -166,6 +243,15 @@ impl Compositor {
                 }
             }
             Some(Obj::FractionalScale) => self.fractional.retain(|&f| f != k),
+            Some(Obj::RelativePointer) => self.input.rel_pointer_gone(c, o.id),
+            Some(Obj::LockedPointer | Obj::ConfinedPointer) => {
+                if let Some(surface) = self.input.constraint_gone(c, o.id) {
+                    self.events.push(UiEvent::PointerConstraint {
+                        surface,
+                        locked: false,
+                    });
+                }
+            }
             _ => {}
         }
     }

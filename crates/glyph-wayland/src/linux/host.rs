@@ -97,11 +97,15 @@ impl EventQueue {
             }
         };
         if let Some((surface, mut frame)) = frame {
-            if let (Some(PendingFrame::Shm(old)), PendingFrame::Shm(new)) =
-                (self.frames.get(&surface), &mut frame)
-            {
-                // The host never sees `old`: what it changed must travel with `new`.
-                new.damage = union_public(old, new);
+            match (self.frames.get(&surface), &mut frame) {
+                (Some(PendingFrame::Shm(old)), PendingFrame::Shm(new)) => {
+                    // The host never sees `old`: what it changed must travel with `new`.
+                    new.damage = union_public(old, new);
+                }
+                (Some(PendingFrame::Dmabuf(old)), PendingFrame::Dmabuf(new)) => {
+                    new.damage = union_dmabuf_damage(old, new);
+                }
+                _ => {}
             }
             if let Some(old) = self.frames.insert(surface, frame) {
                 released.extend(old.dmabuf_id().map(|(b, cid)| (surface, b, cid)));
@@ -485,6 +489,23 @@ fn apply(srv: &mut Server, comp: &mut Compositor, cmd: WaylandCommand) {
                 comp.pointer_enter(core, k, x, y);
             }
         }
+        WaylandCommand::PointerRelativeMotion {
+            surface,
+            dx,
+            dy,
+            dx_unaccel,
+            dy_unaccel,
+            time_us,
+        } => {
+            let k = surf(surface);
+            if !comp.surface_is_live(core, k) {
+                return;
+            }
+            if !focused(comp, k) {
+                comp.pointer_enter(core, k, 0.0, 0.0);
+            }
+            comp.pointer_relative_motion(core, time_us, dx, dy, dx_unaccel, dy_unaccel);
+        }
         WaylandCommand::PointerButton {
             surface,
             linux_button,
@@ -639,6 +660,28 @@ fn union_public(old: &ShmFrame, new: &ShmFrame) -> Vec<DamageRect> {
         .collect()
 }
 
+/// `new`'s DMA-BUF damage unioned with `old`, an undrained DMA-BUF frame of the same surface.
+fn union_dmabuf_damage(old: &DmabufFrame, new: &DmabufFrame) -> Vec<DamageRect> {
+    if old.damage.is_empty() || new.damage.is_empty() {
+        return Vec::new();
+    }
+    let size = |f: &DmabufFrame| {
+        let c = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
+        (c(f.width), c(f.height))
+    };
+    let old_size = if old.drm_format == new.drm_format {
+        size(old)
+    } else {
+        (-1, -1)
+    };
+    let old_rects: Vec<Rect> = old.damage.iter().copied().map(rect_from_public).collect();
+    let new_rects: Vec<Rect> = new.damage.iter().copied().map(rect_from_public).collect();
+    damage::union(&old_rects, old_size, new_rects, size(new))
+        .into_iter()
+        .map(rect_to_public)
+        .collect()
+}
+
 /// Converts a committed shm frame to the public form (formats are limited to the two advertised).
 fn shm_frame(f: Frame, meta: Meta) -> Option<ShmFrame> {
     let format = match f.format {
@@ -679,6 +722,7 @@ fn dmabuf_frame(c: &DmabufCommit, meta: Meta) -> Option<DmabufFrame> {
         logical_size: meta.logical_size,
         src_crop: meta.src_crop,
         input_region: meta.input_region,
+        damage: c.damage.iter().copied().map(rect_to_public).collect(),
     })
 }
 
@@ -1278,6 +1322,12 @@ impl Translate {
                 board: Board::Primary,
                 ..
             } => {}
+            UiEvent::PointerConstraint { surface, locked } => {
+                out.push(WaylandEvent::PointerConstraint {
+                    surface: key(surface),
+                    locked,
+                });
+            }
         }
     }
 }

@@ -337,8 +337,10 @@ impl WaylandManager {
             }
             WaylandEvent::SelectionChanged { text } => WaylandRoute::SelectionChanged(text),
             WaylandEvent::CursorShape { client, shape } => WaylandRoute::CursorShape(client, shape),
-            // Custom cursor images are not drawn by Stage yet; the named shape still applies.
-            WaylandEvent::CursorSurface { .. } => WaylandRoute::Ignore,
+            // Custom cursor images and pointer constraints are handled by remote-app hosts.
+            WaylandEvent::CursorSurface { .. } | WaylandEvent::PointerConstraint { .. } => {
+                WaylandRoute::Ignore
+            }
             WaylandEvent::ToplevelRequest { surface, action } => match self.sid_of(surface) {
                 Some(sid) => WaylandRoute::ToplevelRequest(sid, action),
                 None => WaylandRoute::Ignore,

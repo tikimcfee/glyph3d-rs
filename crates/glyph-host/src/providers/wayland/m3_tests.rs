@@ -53,6 +53,7 @@ fn dmabuf(buffer_id: u32, width: u32, height: u32) -> DmabufFrame {
         logical_size: None,
         src_crop: None,
         input_region: None,
+        damage: Vec::new(),
     }
 }
 

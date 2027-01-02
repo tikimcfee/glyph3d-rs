@@ -74,6 +74,7 @@ extern "C" {
     pub fn flock(fd: i32, op: i32) -> i32;
     pub fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
     pub fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
+    pub fn clock_gettime(clk_id: i32, tp: *mut timespec) -> i32;
 }
 
 pub fn cmsg_align(n: usize) -> usize {
@@ -100,6 +101,14 @@ pub const POLLOUT: i16 = 0x0004;
 pub const F_GETFL: i32 = 3;
 pub const F_SETFL: i32 = 4;
 pub const O_NONBLOCK: i32 = 0x800;
+pub const CLOCK_MONOTONIC: i32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct timespec {
+    pub tv_sec: i64,
+    pub tv_nsec: i64,
+}
 
 #[repr(C)]
 pub struct pollfd {

@@ -4,11 +4,25 @@ use crate::xkb::{Layout, Tracker};
 use std::io::Write;
 use std::os::fd::{FromRawFd, OwnedFd};
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PointerConstraint {
+    pub client: ClientId,
+    pub obj_id: u32,
+    pub surface: u32,
+    /// `true` = `zwp_locked_pointer_v1`, `false` = `zwp_confined_pointer_v1`.
+    pub locked: bool,
+    pub lifetime: u32,
+    pub active: bool,
+    pub spent: bool,
+}
+
 pub(crate) struct InputState {
     tracker: Tracker,
     keymap: std::fs::File,
     keymap_size: u32,
     pointers: HashMap<ClientId, Vec<u32>>,
+    rel_pointers: HashMap<ClientId, Vec<u32>>,
+    pub(crate) constraints: Vec<PointerConstraint>,
     keyboards: HashMap<ClientId, Vec<u32>>,
     pub pointer_focus: Option<SurfKey>,
     pub kb_focus: Option<SurfKey>,
@@ -34,6 +48,8 @@ impl InputState {
             keymap: file,
             keymap_size: bytes.len() as u32,
             pointers: HashMap::new(),
+            rel_pointers: HashMap::new(),
+            constraints: Vec::new(),
             keyboards: HashMap::new(),
             pointer_focus: None,
             kb_focus: None,
@@ -42,6 +58,8 @@ impl InputState {
     }
     pub fn client_gone(&mut self, c: ClientId) {
         self.pointers.remove(&c);
+        self.rel_pointers.remove(&c);
+        self.constraints.retain(|pc| pc.client != c);
         self.keyboards.remove(&c);
         if self.pointer_focus.is_some_and(|k| k.0 == c) {
             self.pointer_focus = None;
@@ -53,7 +71,13 @@ impl InputState {
             self.kb_focus = None;
         }
     }
-    pub fn surface_gone(&mut self, k: SurfKey) {
+    pub fn surface_gone(&mut self, k: SurfKey) -> bool {
+        let had_active_constraint = self
+            .constraints
+            .iter()
+            .any(|pc| pc.client == k.0 && pc.surface == k.1 && pc.active);
+        self.constraints
+            .retain(|pc| !(pc.client == k.0 && pc.surface == k.1));
         if self.pointer_focus == Some(k) {
             self.pointer_focus = None;
             self.last_button_press = None;
@@ -61,11 +85,33 @@ impl InputState {
         if self.kb_focus == Some(k) {
             self.kb_focus = None;
         }
+        had_active_constraint
     }
     pub fn pointer_gone(&mut self, c: ClientId, id: u32) {
         if let Some(v) = self.pointers.get_mut(&c) {
             v.retain(|&p| p != id);
         }
+    }
+    pub fn rel_pointer_add(&mut self, c: ClientId, id: u32) {
+        self.rel_pointers.entry(c).or_default().push(id);
+    }
+    pub fn rel_pointer_gone(&mut self, c: ClientId, id: u32) {
+        if let Some(v) = self.rel_pointers.get_mut(&c) {
+            v.retain(|&p| p != id);
+        }
+    }
+    pub fn has_constraint(&self, k: SurfKey) -> bool {
+        self.constraints
+            .iter()
+            .any(|pc| pc.client == k.0 && pc.surface == k.1)
+    }
+    pub fn constraint_gone(&mut self, c: ClientId, id: u32) -> Option<SurfKey> {
+        let idx = self
+            .constraints
+            .iter()
+            .position(|pc| pc.client == c && pc.obj_id == id)?;
+        let removed = self.constraints.swap_remove(idx);
+        removed.active.then_some((c, removed.surface))
     }
     pub fn keyboard_gone(&mut self, c: ClientId, id: u32) {
         if let Some(v) = self.keyboards.get_mut(&c) {
@@ -170,8 +216,63 @@ impl Compositor {
     fn pointers_of(&self, c: ClientId) -> Vec<u32> {
         self.input.pointers.get(&c).cloned().unwrap_or_default()
     }
+    fn rel_pointers_of(&self, c: ClientId) -> Vec<u32> {
+        self.input.rel_pointers.get(&c).cloned().unwrap_or_default()
+    }
     fn keyboards_of(&self, c: ClientId) -> Vec<u32> {
         self.input.keyboards.get(&c).cloned().unwrap_or_default()
+    }
+
+    /// Activate any unspent pointer constraint waiting on `k` (called on `pointer_enter` and on
+    /// `lock_pointer`/`confine_pointer` when `k` already holds pointer focus).
+    pub(crate) fn activate_pointer_constraint(&mut self, core: &mut Core, k: SurfKey) {
+        let mut activated: Option<(ClientId, u32, bool)> = None;
+        for pc in &mut self.input.constraints {
+            if pc.client == k.0 && pc.surface == k.1 && !pc.active && !pc.spent {
+                pc.active = true;
+                activated = Some((pc.client, pc.obj_id, pc.locked));
+                break;
+            }
+        }
+        if let Some((c, obj_id, locked)) = activated {
+            let ev = if locked {
+                zwp_locked_pointer_v1::EVT_LOCKED
+            } else {
+                zwp_confined_pointer_v1::EVT_CONFINED
+            };
+            let _ = core.send(c, obj_id, ev, vec![]);
+            self.events.push(UiEvent::PointerConstraint {
+                surface: k,
+                locked: true,
+            });
+        }
+    }
+
+    /// Deactivate any active pointer constraint on `k` (called on `pointer_leave`).
+    pub(crate) fn deactivate_pointer_constraint(&mut self, core: &mut Core, k: SurfKey) {
+        let mut deactivated: Option<(ClientId, u32, bool)> = None;
+        for pc in &mut self.input.constraints {
+            if pc.client == k.0 && pc.surface == k.1 && pc.active {
+                pc.active = false;
+                if pc.lifetime == zwp_pointer_constraints_v1::LIFETIME_ONESHOT {
+                    pc.spent = true;
+                }
+                deactivated = Some((pc.client, pc.obj_id, pc.locked));
+                break;
+            }
+        }
+        if let Some((c, obj_id, locked)) = deactivated {
+            let ev = if locked {
+                zwp_locked_pointer_v1::EVT_UNLOCKED
+            } else {
+                zwp_confined_pointer_v1::EVT_UNCONFINED
+            };
+            let _ = core.send(c, obj_id, ev, vec![]);
+            self.events.push(UiEvent::PointerConstraint {
+                surface: k,
+                locked: false,
+            });
+        }
     }
 
     /// True iff `k` is currently a live `wl_surface` object owned by client `k.0`.
@@ -223,11 +324,13 @@ impl Compositor {
             let _ = core.send(k.0, p, wl_pointer::EVT_FRAME, vec![]);
         }
         self.input.pointer_focus = Some(k);
+        self.activate_pointer_constraint(core, k);
     }
     pub fn pointer_leave(&mut self, core: &mut Core) {
         let Some(k) = self.input.pointer_focus.take() else {
             return;
         };
+        self.deactivate_pointer_constraint(core, k);
         if !self.surface_is_live(core, k) {
             return;
         }
@@ -257,6 +360,50 @@ impl Compositor {
                 wl_pointer::EVT_MOTION,
                 vec![Value::Uint(time), Value::fixed(x), Value::fixed(y)],
             );
+            let _ = core.send(k.0, p, wl_pointer::EVT_FRAME, vec![]);
+        }
+    }
+
+    /// Deliver a `zwp_relative_pointer_v1.relative_motion` event to the focused client's bound
+    /// relative pointer object(s), followed by `wl_pointer.frame`.
+    pub fn pointer_relative_motion(
+        &mut self,
+        core: &mut Core,
+        time_us: u64,
+        dx: f64,
+        dy: f64,
+        dx_unaccel: f64,
+        dy_unaccel: f64,
+    ) {
+        let Some(k) = self.input.pointer_focus else {
+            return;
+        };
+        if !self.surface_is_live(core, k) {
+            self.input.pointer_focus = None;
+            return;
+        }
+        let rels = self.rel_pointers_of(k.0);
+        if rels.is_empty() {
+            return;
+        }
+        let hi = (time_us >> 32) as u32;
+        let lo = time_us as u32;
+        for rp in rels {
+            let _ = core.send(
+                k.0,
+                rp,
+                zwp_relative_pointer_v1::EVT_RELATIVE_MOTION,
+                vec![
+                    Value::Uint(hi),
+                    Value::Uint(lo),
+                    Value::fixed(dx),
+                    Value::fixed(dy),
+                    Value::fixed(dx_unaccel),
+                    Value::fixed(dy_unaccel),
+                ],
+            );
+        }
+        for p in self.pointers_of(k.0) {
             let _ = core.send(k.0, p, wl_pointer::EVT_FRAME, vec![]);
         }
     }

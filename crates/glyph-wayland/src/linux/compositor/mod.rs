@@ -156,6 +156,12 @@ pub enum UiEvent {
         board: data::Board,
         text: String,
     },
+    /// A pointer constraint (`zwp_pointer_constraints_v1`) became active (`locked = true`) or
+    /// inactive (`locked = false`) on `surface`.
+    PointerConstraint {
+        surface: SurfKey,
+        locked: bool,
+    },
 }
 impl UiEvent {
     /// The client an event belongs to (`None` for the clipboard, which is the seat's).
@@ -175,7 +181,8 @@ impl UiEvent {
             | Self::PopupNew { surface, .. }
             | Self::PopupMoved { surface, .. }
             | Self::PopupDismissed { surface }
-            | Self::SurfaceGone { surface } => Some(surface.0),
+            | Self::SurfaceGone { surface }
+            | Self::PointerConstraint { surface, .. } => Some(surface.0),
             Self::SubsurfaceTree { parent, .. } => Some(parent.0),
             Self::SetCursor { client, .. }
             | Self::SetCursorShape { client, .. }
@@ -274,6 +281,15 @@ pub(crate) enum Obj {
         instance_id: u64,
         data: Arc<dmabuf::DmabufBuffer>,
     },
+    /// 1×1 premultiplied little-endian `ARGB8888` pixel created by
+    /// `wp_single_pixel_buffer_manager_v1`.
+    SinglePixel {
+        rgba: [u8; 4],
+    },
+    RelativePointer,
+    LockedPointer,
+    ConfinedPointer,
+    PresentationFeedback,
 }
 
 pub struct Compositor {
@@ -320,6 +336,8 @@ pub struct Compositor {
     pub(crate) blocked_clients: Vec<ClientId>,
     /// What the events held behind a fence wait on (see [`Compositor::take_events`]).
     pub(crate) gates: Vec<dmabuf::Gate>,
+    /// Monotonic refresh counter reported in `wp_presentation_feedback.presented`.
+    pub(crate) presentation_seq: u64,
 }
 
 impl Compositor {
@@ -341,6 +359,10 @@ impl Compositor {
         core.add_global(&wp_fractional_scale_manager_v1::INTERFACE, 1);
         core.add_global(&wp_cursor_shape_manager_v1::INTERFACE, 1);
         core.add_global(&zxdg_decoration_manager_v1::INTERFACE, 1);
+        core.add_global(&zwp_relative_pointer_manager_v1::INTERFACE, 1);
+        core.add_global(&zwp_pointer_constraints_v1::INTERFACE, 1);
+        core.add_global(&wp_single_pixel_buffer_manager_v1::INTERFACE, 1);
+        core.add_global(&wp_presentation::INTERFACE, 1);
         Ok(Self {
             objs: HashMap::new(),
             events: Vec::new(),
@@ -366,6 +388,7 @@ impl Compositor {
             live_buffer_commits: HashMap::new(),
             blocked_clients: Vec::new(),
             gates: Vec::new(),
+            presentation_seq: 0,
         })
     }
     pub(crate) fn alloc_commit_id(&mut self) -> u64 {
@@ -441,6 +464,14 @@ impl Handler for Compositor {
                 }
             }
             "zwp_linux_dmabuf_v1" => self.dmabuf_bind(core, c, id, version),
+            "wp_presentation" => {
+                let _ = core.send(
+                    c,
+                    id,
+                    wp_presentation::EVT_CLOCK_ID,
+                    vec![Value::Uint(crate::linux::sys::CLOCK_MONOTONIC as u32)],
+                );
+            }
             _ => {}
         }
         Ok(())
@@ -461,7 +492,14 @@ impl Handler for Compositor {
             | "wp_cursor_shape_manager_v1"
             | "wp_cursor_shape_device_v1"
             | "zxdg_decoration_manager_v1"
-            | "zxdg_toplevel_decoration_v1" => self.ext_request(core, c, o, op, &args)?,
+            | "zxdg_toplevel_decoration_v1"
+            | "wp_single_pixel_buffer_manager_v1"
+            | "wp_presentation"
+            | "zwp_relative_pointer_manager_v1"
+            | "zwp_relative_pointer_v1"
+            | "zwp_pointer_constraints_v1"
+            | "zwp_locked_pointer_v1"
+            | "zwp_confined_pointer_v1" => self.ext_request(core, c, o, op, &args)?,
             "wl_data_device_manager"
             | "wl_data_source"
             | "wl_data_device"

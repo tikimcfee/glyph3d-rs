@@ -237,6 +237,7 @@ fn dmabuf_toplevel_crops_csd_geometry_on_the_gpu() {
             logical_size: Some((840, 620)),
             src_crop: None,
             input_region: Some(vec![op(20, 10, 800, 600, true)]),
+            damage: Vec::new(),
         },
     });
     // Nothing shown yet: no crop reported for a texture the compositor does not hold.

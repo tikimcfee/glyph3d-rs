@@ -642,7 +642,8 @@ impl Daemon {
             | WaylandEvent::Unmapped { .. }
             | WaylandEvent::ClientConnected { .. }
             | WaylandEvent::ClientDisconnected { .. }
-            | WaylandEvent::SelectionChanged { .. } => {}
+            | WaylandEvent::SelectionChanged { .. }
+            | WaylandEvent::PointerConstraint { .. } => {}
         }
     }
 

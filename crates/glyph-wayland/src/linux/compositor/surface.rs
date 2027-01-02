@@ -8,6 +8,7 @@ pub(crate) struct Pending {
     /// `Some(None)` detaches, `Some(Some(id))` attaches the wl_buffer.
     attach: Option<Option<u32>>,
     frames: Vec<u32>,
+    presentation_feedbacks: Vec<u32>,
     /// `Some(None)` resets to infinite; `Some(Some(ops))` is the region as it stood when
     /// `set_input_region` was sent (the region object may be destroyed before the commit).
     input: Option<Option<Vec<(Rect, bool)>>>,
@@ -69,6 +70,8 @@ impl Pending {
             }
         }
         self.frames.extend(n.frames);
+        self.presentation_feedbacks
+            .extend(n.presentation_feedbacks);
         if n.input.is_some() {
             self.input = n.input;
         }
@@ -101,6 +104,7 @@ pub(crate) struct Surface {
     pub transform: i32,
     pub has_buffer: bool,
     pub frames: Vec<(u64, u32)>,
+    pub presentation_feedbacks: Vec<(u64, u32)>,
     pub serial: u64,
     pub sub: Option<Sub>,
     /// Stacking of children; `0` is the surface itself.
@@ -125,6 +129,7 @@ impl Surface {
             transform: 0,
             has_buffer: false,
             frames: Vec::new(),
+            presentation_feedbacks: Vec::new(),
             serial: 0,
             sub: None,
             stack: vec![0],
@@ -387,6 +392,10 @@ impl Compositor {
         if let Some(Some(old_buf)) = cached.attach {
             self.release_superseded_cached_buffer(core, c, old_buf, cached.sync.release);
         }
+        for fb in cached.presentation_feedbacks {
+            let _ = core.send(c, fb, wp_presentation_feedback::EVT_DISCARDED, vec![]);
+            core.destroy_object(self, c, fb);
+        }
     }
 
     fn root_surface(&self, k: SurfKey) -> SurfKey {
@@ -486,6 +495,23 @@ impl Compositor {
                         s.buffer_size = size;
                     }
                 }
+                Some(b) if matches!(self.objs.get(&(k.0, b)), Some(Obj::SinglePixel { .. })) => {
+                    let Some(Obj::SinglePixel { rgba }) = self.objs.get(&(k.0, b)) else {
+                        unreachable!("matched just above")
+                    };
+                    let rgba = *rgba;
+                    update = BufferUpdate::Attach(Frame {
+                        width: 1,
+                        height: 1,
+                        format: shm::ARGB8888,
+                        data: rgba.to_vec(),
+                        damage: vec![Rect::new(0, 0, 1, 1)],
+                    });
+                    self.shm_release_owed.push((k.0, b));
+                    if let Some(s) = self.surface(k) {
+                        s.buffer_size = (1, 1);
+                    }
+                }
                 Some(b) => match self.objs.get(&(k.0, b)).and_then(|o| match o {
                     Obj::Buffer { spec, pool } => Some((*spec, pool.clone())),
                     _ => None,
@@ -563,6 +589,11 @@ impl Compositor {
             if let Some(pending) = self.shm_pending.get_mut(&k) {
                 pending.damage = d;
             }
+        } else if let BufferUpdate::Dmabuf(ref mut commit) = update {
+            let size = s.buffer_size;
+            commit.damage = p
+                .damage
+                .to_buffer(size, s.scale, s.transform, s.vp.src, s.vp.dst);
         }
         let Some(s) = self.surface(k) else {
             return Ok(());
@@ -571,6 +602,8 @@ impl Compositor {
         let serial = s.serial;
         let has_frame_callbacks = !p.frames.is_empty();
         s.frames.extend(p.frames.into_iter().map(|cb| (serial, cb)));
+        s.presentation_feedbacks
+            .extend(p.presentation_feedbacks.into_iter().map(|fb| (serial, fb)));
         let (scale, transform) = (s.scale, s.transform);
         // Per `wp_viewport.set_source`, `s.vp.src` is in surface-local coordinates (after
         // `buffer_scale`), while `UiEvent::Commit::src` delivers buffer-pixel coordinates.
@@ -903,10 +936,57 @@ impl Compositor {
             .into_iter()
             .partition(|(at, _)| *at <= serial);
         s.frames = pending;
+        let (fbs, pending_fbs): (Vec<_>, Vec<_>) = std::mem::take(&mut s.presentation_feedbacks)
+            .into_iter()
+            .partition(|(at, _)| *at <= serial);
+        s.presentation_feedbacks = pending_fbs;
         for (_, cb) in cbs {
             let _ = core.send(k.0, cb, wl_callback::EVT_DONE, vec![Value::Uint(time_ms)]);
             // The callback is released to the client right away (delete_id).
             core.destroy_object(self, k.0, cb);
+        }
+        if !fbs.is_empty() {
+            let mut ts = crate::linux::sys::timespec::default();
+            // SAFETY: `ts` is a valid stack `timespec` for `CLOCK_MONOTONIC`.
+            let _ = unsafe {
+                crate::linux::sys::clock_gettime(crate::linux::sys::CLOCK_MONOTONIC, &mut ts)
+            };
+            let sec = u64::try_from(ts.tv_sec).unwrap_or(0);
+            let nsec = u32::try_from(ts.tv_nsec).unwrap_or(0);
+            let refresh_mhz = u64::try_from(self.output.refresh_mhz).unwrap_or(60_000).max(1);
+            let refresh_ns = u32::try_from(1_000_000_000_000u64 / refresh_mhz).unwrap_or(16_666_667);
+            self.presentation_seq = self.presentation_seq.wrapping_add(1);
+            let seq = self.presentation_seq;
+            let first_output = self
+                .outputs
+                .range((k.0, 0)..=(k.0, u32::MAX))
+                .next()
+                .map(|&(_, oid)| oid);
+            for (_, fb) in fbs {
+                if let Some(oid) = first_output {
+                    let _ = core.send(
+                        k.0,
+                        fb,
+                        wp_presentation_feedback::EVT_SYNC_OUTPUT,
+                        vec![Value::Object(oid)],
+                    );
+                }
+                let _ = core.send(
+                    k.0,
+                    fb,
+                    wp_presentation_feedback::EVT_PRESENTED,
+                    vec![
+                        Value::Uint((sec >> 32) as u32),
+                        Value::Uint(sec as u32),
+                        Value::Uint(nsec),
+                        Value::Uint(refresh_ns),
+                        Value::Uint((seq >> 32) as u32),
+                        Value::Uint(seq as u32),
+                        Value::Uint(0),
+                    ],
+                );
+                core.destroy_object(self, k.0, fb);
+            }
         }
     }
 
@@ -950,9 +1030,12 @@ impl Compositor {
         match o.iface.name {
             "wl_surface" => {
                 let mut cached_to_discard = None;
+                let mut fbs_to_discard = Vec::new();
                 if let Some(Obj::Surface(s)) = self.objs.get_mut(&k) {
                     // Pending frame callbacks are dropped with the surface (their objects go with the client's map).
                     cached_to_discard = s.cached.take();
+                    fbs_to_discard.append(&mut s.pending.presentation_feedbacks);
+                    fbs_to_discard.extend(s.presentation_feedbacks.drain(..).map(|(_, fb)| fb));
                     let parent = s.sub.as_ref().map(|x| x.parent);
                     if let Some(p) = parent {
                         if let Some(ps) = self.surface((c, p)) {
@@ -965,7 +1048,16 @@ impl Compositor {
                 if let Some(cached) = cached_to_discard {
                     self.discard_cached_pending(core, c, cached);
                 }
-                self.input.surface_gone(k);
+                for fb in fbs_to_discard {
+                    let _ = core.send(c, fb, wp_presentation_feedback::EVT_DISCARDED, vec![]);
+                    core.destroy_object(self, c, fb);
+                }
+                if self.input.surface_gone(k) {
+                    self.events.push(UiEvent::PointerConstraint {
+                        surface: k,
+                        locked: false,
+                    });
+                }
                 self.objs.remove(&k);
                 self.surfaces.remove(&k);
                 self.events.push(UiEvent::SurfaceGone { surface: k });
@@ -1009,7 +1101,10 @@ impl Compositor {
             "wp_viewport"
             | "wp_fractional_scale_v1"
             | "wp_cursor_shape_device_v1"
-            | "zxdg_toplevel_decoration_v1" => self.ext_gone(c, o),
+            | "zxdg_toplevel_decoration_v1"
+            | "zwp_relative_pointer_v1"
+            | "zwp_locked_pointer_v1"
+            | "zwp_confined_pointer_v1" => self.ext_gone(c, o),
             "wp_linux_drm_syncobj_timeline_v1" | "wp_linux_drm_syncobj_surface_v1" => {
                 self.syncobj_gone(c, o)
             }
@@ -1047,5 +1142,8 @@ impl Surface {
     }
     pub(crate) fn pending_attaches(&self) -> bool {
         matches!(self.pending.attach, Some(Some(_)))
+    }
+    pub(crate) fn queue_presentation_feedback(&mut self, cb: u32) {
+        self.pending.presentation_feedbacks.push(cb);
     }
 }

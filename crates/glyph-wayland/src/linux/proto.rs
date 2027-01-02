@@ -6,12 +6,19 @@
     reason = "generated tables cover whole protocols; the compositor uses a subset"
 )]
 
+mod gamescope_ext;
 mod input_ext;
 mod surface_gpu;
 mod tablet_v2;
 mod wayland_core;
 mod wayland_seat;
 mod xdg_shell;
+
+pub use gamescope_ext::{
+    wp_presentation, wp_presentation_feedback, wp_single_pixel_buffer_manager_v1,
+    zwp_confined_pointer_v1, zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
+    zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1,
+};
 
 pub use input_ext::{
     zwp_pointer_gesture_hold_v1, zwp_pointer_gesture_pinch_v1, zwp_pointer_gesture_swipe_v1,
@@ -107,4 +114,12 @@ pub static ALL: &[&crate::linux::schema::Interface] = &[
     &zwp_primary_selection_device_v1::INTERFACE,
     &zwp_primary_selection_offer_v1::INTERFACE,
     &zwp_primary_selection_source_v1::INTERFACE,
+    &zwp_relative_pointer_manager_v1::INTERFACE,
+    &zwp_relative_pointer_v1::INTERFACE,
+    &zwp_pointer_constraints_v1::INTERFACE,
+    &zwp_locked_pointer_v1::INTERFACE,
+    &zwp_confined_pointer_v1::INTERFACE,
+    &wp_single_pixel_buffer_manager_v1::INTERFACE,
+    &wp_presentation::INTERFACE,
+    &wp_presentation_feedback::INTERFACE,
 ];

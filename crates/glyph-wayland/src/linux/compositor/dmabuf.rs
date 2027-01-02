@@ -61,6 +61,8 @@ pub struct DmabufCommit {
     pub(crate) point: Option<(syncobj::Point, Option<OwnedFd>)>,
     /// When the commit arrived (bounds the wait by [`ACQUIRE_BOUND`]).
     pub(crate) since: Instant,
+    /// Buffer-pixel damage rectangles from `wl_surface.damage` / `damage_buffer`.
+    pub damage: Vec<Rect>,
 }
 impl std::fmt::Debug for DmabufCommit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -541,6 +543,7 @@ impl Compositor {
             point: None,
             since: Instant::now(),
             data: Arc::clone(&data),
+            damage: Vec::new(),
         };
         let mut release_point = None;
         if let Some(sync_id) = self.surface(k).and_then(|s| s.sync_obj) {

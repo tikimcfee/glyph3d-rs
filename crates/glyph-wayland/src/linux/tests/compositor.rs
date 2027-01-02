@@ -127,7 +127,7 @@ fn open_window(w: &mut World, reg: u32, evs: &[Ev]) -> (Win, u32, u32) {
 fn window_configure_ack_buffer_map_release() {
     let mut w = World::new();
     let (reg, evs) = w.setup();
-    assert_eq!(named(&evs, "global").len(), 12);
+    assert_eq!(named(&evs, "global").len(), 16);
     let (win, shm, _wm) = open_window(&mut w, reg, &evs);
     let evs = w.pump();
     let conf = named(&evs, "configure");
@@ -1374,4 +1374,170 @@ fn release_all_keys_clears_depressed_modifiers_across_focus_switch() {
         0,
         "depressed modifiers must be 0 after release_all_keys"
     );
+}
+
+#[test]
+fn single_pixel_buffer_commits_1x1_argb_frame_and_releases() {
+    let mut w = World::new();
+    let (reg, evs) = w.setup();
+    let spb = w.bind(reg, &evs, "wp_single_pixel_buffer_manager_v1", 1);
+    let (win, _, _) = open_window(&mut w, reg, &evs);
+    let evs = w.pump();
+    let serial = named(&evs, "configure")
+        .iter()
+        .find(|e| e.iface == "xdg_surface")
+        .unwrap()
+        .args[0]
+        .as_uint();
+    w.c.req(
+        win.xdg,
+        xdg_surface::REQ_ACK_CONFIGURE,
+        vec![Value::Uint(serial)],
+    );
+    let _ = w.comp.take_events();
+
+    let buf = w.c.create(
+        spb,
+        wp_single_pixel_buffer_manager_v1::REQ_CREATE_U32_RGBA_BUFFER,
+        &wl_buffer::INTERFACE,
+        vec![
+            Value::Uint(0x1100_0000), // R = 0x11
+            Value::Uint(0x2200_0000), // G = 0x22
+            Value::Uint(0x3300_0000), // B = 0x33
+            Value::Uint(0xff00_0000), // A = 0xff
+        ],
+    );
+    w.c.req(
+        win.surf,
+        wl_surface::REQ_ATTACH,
+        vec![Value::Object(buf), Value::Int(0), Value::Int(0)],
+    );
+    w.c.req(win.surf, wl_surface::REQ_COMMIT, vec![]);
+    let evs = w.pump();
+    assert!(
+        evs.iter().any(|e| e.id == buf && e.name == "release"),
+        "single-pixel buffer must be released after commit"
+    );
+    let ui = w.comp.take_events();
+    let frame = ui.iter().find_map(|e| match e {
+        UiEvent::Commit {
+            buffer: BufferUpdate::Attach(f),
+            ..
+        } => Some(f),
+        _ => None,
+    });
+    let frame = frame.expect("1x1 frame");
+    assert_eq!((frame.width, frame.height), (1, 1));
+    assert_eq!(frame.data, vec![0x33, 0x22, 0x11, 0xff]);
+}
+
+#[test]
+fn presentation_feedback_reports_clock_id_and_presented_on_frame_done() {
+    let mut w = World::new();
+    let (reg, evs) = w.setup();
+    let _out = w.bind(reg, &evs, "wl_output", 4);
+    let pres = w.bind(reg, &evs, "wp_presentation", 1);
+    let pres_evs = w.pump();
+    assert!(
+        pres_evs.iter().any(|e| e.id == pres && e.name == "clock_id"),
+        "wp_presentation must emit clock_id on bind"
+    );
+    let (win, _, _) = open_window(&mut w, reg, &evs);
+    w.pump();
+
+    let fb = w.c.alloc(&wp_presentation_feedback::INTERFACE);
+    w.c.req(
+        pres,
+        wp_presentation::REQ_FEEDBACK,
+        vec![Value::Object(win.surf), Value::NewId(fb)],
+    );
+    w.c.req(win.surf, wl_surface::REQ_COMMIT, vec![]);
+    w.pump();
+    w.comp.frame_done(&mut w.srv.core, (1, win.surf), 42);
+    let evs = w.pump();
+    assert!(
+        evs.iter().any(|e| e.id == fb && e.name == "sync_output"),
+        "wp_presentation_feedback must emit sync_output"
+    );
+    assert!(
+        evs.iter().any(|e| e.id == fb && e.name == "presented"),
+        "wp_presentation_feedback must emit presented on frame_done"
+    );
+}
+
+#[test]
+fn relative_pointer_and_pointer_constraints_lock_deliver_deltas_and_unlock() {
+    let mut w = World::new();
+    let (reg, evs) = w.setup();
+    let seat_id = w.bind(reg, &evs, "wl_seat", 8);
+    let ptr = w.c.create(
+        seat_id,
+        wl_seat::REQ_GET_POINTER,
+        &wl_pointer::INTERFACE,
+        vec![],
+    );
+    let rel_mgr = w.bind(reg, &evs, "zwp_relative_pointer_manager_v1", 1);
+    let rel = w.c.create(
+        rel_mgr,
+        zwp_relative_pointer_manager_v1::REQ_GET_RELATIVE_POINTER,
+        &zwp_relative_pointer_v1::INTERFACE,
+        vec![Value::Object(ptr)],
+    );
+    let constraints = w.bind(reg, &evs, "zwp_pointer_constraints_v1", 1);
+    let (win, _, _) = open_window(&mut w, reg, &evs);
+    w.pump();
+    let _ = w.comp.take_events();
+
+    w.comp
+        .pointer_enter(&mut w.srv.core, (1, win.surf), 10.0, 20.0);
+    let locked = w.c.create(
+        constraints,
+        zwp_pointer_constraints_v1::REQ_LOCK_POINTER,
+        &zwp_locked_pointer_v1::INTERFACE,
+        vec![
+            Value::Object(win.surf),
+            Value::Object(ptr),
+            Value::Object(0),
+            Value::Uint(zwp_pointer_constraints_v1::LIFETIME_PERSISTENT),
+        ],
+    );
+    let evs = w.pump();
+    assert!(
+        evs.iter().any(|e| e.id == locked && e.name == "locked"),
+        "focused surface lock_pointer must emit locked"
+    );
+    let ui = w.comp.take_events();
+    assert!(ui.iter().any(|e| matches!(
+        e,
+        UiEvent::PointerConstraint {
+            surface,
+            locked: true
+        } if *surface == (1, win.surf)
+    )));
+
+    w.comp
+        .pointer_relative_motion(&mut w.srv.core, 123_456, 5.5, -2.25, 5.5, -2.25);
+    let evs = w.pump();
+    let rel_ev = evs
+        .iter()
+        .find(|e| e.id == rel && e.name == "relative_motion")
+        .expect("relative_motion event");
+    assert_eq!(rel_ev.args[1].as_uint(), 123_456);
+    assert!((rel_ev.args[2].as_f64() - 5.5).abs() < 0.01);
+    assert!((rel_ev.args[3].as_f64() + 2.25).abs() < 0.01);
+
+    w.comp.pointer_leave(&mut w.srv.core);
+    let evs = w.pump();
+    assert!(
+        evs.iter().any(|e| e.id == locked && e.name == "unlocked"),
+        "pointer_leave must emit unlocked"
+    );
+    let ui = w.comp.take_events();
+    assert!(ui.iter().any(|e| matches!(
+        e,
+        UiEvent::PointerConstraint {
+            surface,
+            locked: false
+        } if *surface == (1, win.surf)
+    )));
 }
