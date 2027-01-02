@@ -398,7 +398,7 @@ impl VsockRemoteRelay {
                     sessions.retain(|s| !s.is_finished());
                     if sessions.len() >= MAX_RELAY_SESSIONS {
                         eprintln!(
-                            "glyph-appboxd: refusing excess guest stream (cap {MAX_RELAY_SESSIONS})"
+                            "glyph-appbox: refusing excess guest stream (cap {MAX_RELAY_SESSIONS})"
                         );
                         stream.force_close();
                         continue;
@@ -415,7 +415,7 @@ impl VsockRemoteRelay {
                             active_bg.store(sessions.len() as u64, Ordering::Release);
                         }
                         Err(err) => {
-                            eprintln!("glyph-appboxd: remote relay handoff failed: {err}");
+                            eprintln!("glyph-appbox: remote relay handoff failed: {err}");
                         }
                     }
                 }

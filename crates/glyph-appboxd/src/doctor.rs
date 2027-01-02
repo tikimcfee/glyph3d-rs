@@ -165,6 +165,7 @@ pub fn probe_binary_entitlement(binary: &Path) -> Option<bool> {
 }
 
 fn probe_current_exe_entitlement() -> Option<bool> {
-    let exe = std::env::current_exe().ok()?;
+    let raw = std::env::current_exe().ok()?;
+    let exe = std::fs::canonicalize(&raw).unwrap_or(raw);
     probe_binary_entitlement(&exe)
 }

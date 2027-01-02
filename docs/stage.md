@@ -97,7 +97,7 @@ An arrow means "is used by". Each line ends with what the crate must not depend 
 - `glyph-compose`: the `wgpu` compositor: cameras, slabs, Slug text cells, HUD layers.
   No window, termd or agents.
 - `glyph-appbox-ctl`, `glyph-vz-bridge`, `glyph-appboxd`, `glyph-guest-linuxd`: app-box host/guest
-  crates (`glyph-appboxd` supervises macOS `Virtualization.framework` Linux VMs and relays
+  crates (crate `glyph-appboxd` ships the single zero-idle `glyph-appbox` binary supervising macOS `Virtualization.framework` Linux VMs and relaying
   `:5001` `glyph-port::remote` v2 streams into Stage; `glyph-guest-linuxd` runs `glyph-wayland`
   standalone on Linux or as PID 1 inside the VM with `:5000` `glyph-appbox-ctl` control).
 - `glyph-wayland`: a pure-Rust nested Wayland server (Linux; a stub elsewhere). No

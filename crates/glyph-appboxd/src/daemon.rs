@@ -1,4 +1,4 @@
-//! Single-instance host daemon (`glyph-appboxd`) supervising the Linux micro-VM, `:5000`
+//! Single-instance zero-idle host supervisor (`glyph-appbox serve`) managing the Linux micro-VM, `:5000`
 //! control sideband epoch, `:5001` Stage remote relay, and headless `IOKit` sleep/wake hooks.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -71,10 +71,90 @@ impl DaemonResponse {
     }
 }
 
-/// Send one synchronous [`DaemonRequest`] to the running `glyph-appboxd` for `group`.
+/// Typed client error distinguishing "daemon is not running" (safe to auto-start) from
+/// transport/protocol/trust errors (never auto-start on these).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DaemonClientError {
+    /// Socket did not exist or refused connection (no active `glyph-appbox serve` daemon).
+    NotRunning(String),
+    /// Any other socket trust, I/O, timeout, or JSON error.
+    Other(String),
+}
+
+impl std::fmt::Display for DaemonClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRunning(msg) | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for DaemonClientError {}
+
+/// Send one synchronous [`DaemonRequest`] to the running `glyph-appbox serve` daemon for `group`,
+/// returning a typed [`DaemonClientError`] so callers can distinguish `NotRunning` from I/O errors.
+pub fn try_send_daemon_request(
+    group: &str,
+    req: &DaemonRequest,
+) -> Result<DaemonResponse, DaemonClientError> {
+    let sock_path = daemon_socket_path(group).map_err(DaemonClientError::Other)?;
+    try_send_daemon_request_to(&sock_path, req)
+}
+
+/// Send one synchronous [`DaemonRequest`] to an explicit daemon Unix socket path with typed error.
+pub fn try_send_daemon_request_to(
+    sock_path: &Path,
+    req: &DaemonRequest,
+) -> Result<DaemonResponse, DaemonClientError> {
+    let uid = current_euid();
+    local_sock::check_socket_parent(sock_path, uid).map_err(|e| {
+        DaemonClientError::Other(format!(
+            "refusing daemon socket {}: {e}",
+            sock_path.display()
+        ))
+    })?;
+    let mut stream = UnixStream::connect(sock_path).map_err(|e| {
+        let msg = format!("failed connecting to {}: {e}", sock_path.display());
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+        ) {
+            DaemonClientError::NotRunning(msg)
+        } else {
+            DaemonClientError::Other(msg)
+        }
+    })?;
+    verify_peer_uid(&stream, uid).map_err(|e| {
+        DaemonClientError::Other(format!("refusing daemon peer {}: {e}", sock_path.display()))
+    })?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let mut line = serde_json::to_string(req)
+        .map_err(|e| DaemonClientError::Other(format!("failed encoding daemon request: {e}")))?;
+    line.push('\n');
+    stream
+        .write_all(line.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| DaemonClientError::Other(format!("failed writing daemon request: {e}")))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut reply_line = String::new();
+    let n = reader
+        .read_line(&mut reply_line)
+        .map_err(|e| DaemonClientError::Other(format!("failed reading daemon response: {e}")))?;
+    if n == 0 {
+        return Err(DaemonClientError::Other(
+            "glyph-appbox daemon closed connection without replying".to_owned(),
+        ));
+    }
+    serde_json::from_str(reply_line.trim())
+        .map_err(|e| DaemonClientError::Other(format!("invalid daemon response JSON: {e}")))
+}
+
+/// Send one synchronous [`DaemonRequest`] to the running `glyph-appbox serve` daemon for `group`.
 pub fn send_daemon_request(group: &str, req: &DaemonRequest) -> Result<DaemonResponse, String> {
-    let sock_path = daemon_socket_path(group)?;
-    send_daemon_request_to(&sock_path, req)
+    try_send_daemon_request(group, req).map_err(|e| e.to_string())
 }
 
 /// Send one synchronous [`DaemonRequest`] to an explicit daemon Unix socket path.
@@ -82,34 +162,83 @@ pub fn send_daemon_request_to(
     sock_path: &Path,
     req: &DaemonRequest,
 ) -> Result<DaemonResponse, String> {
-    let uid = current_euid();
-    local_sock::check_socket_parent(sock_path, uid)
-        .map_err(|e| format!("refusing daemon socket {}: {e}", sock_path.display()))?;
-    let mut stream = UnixStream::connect(sock_path)
-        .map_err(|e| format!("failed connecting to {}: {e}", sock_path.display()))?;
-    verify_peer_uid(&stream, uid)
-        .map_err(|e| format!("refusing daemon peer {}: {e}", sock_path.display()))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    try_send_daemon_request_to(sock_path, req).map_err(|e| e.to_string())
+}
 
-    let mut line =
-        serde_json::to_string(req).map_err(|e| format!("failed encoding daemon request: {e}"))?;
-    line.push('\n');
-    stream
-        .write_all(line.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|e| format!("failed writing daemon request: {e}"))?;
+/// Zero-idle lifecycle configuration for [`run_daemon_with_options`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServeOptions {
+    /// Stop the VM and exit cleanly once zero tracked processes and zero active relay streams
+    /// remain for [`Self::idle_grace`] (or no client connects within [`Self::startup_grace`]).
+    pub exit_when_idle: bool,
+    /// Quiet window after the last guest process / relay exits before shutting down.
+    pub idle_grace: Duration,
+    /// Startup window before an auto-started daemon with zero client requests exits cleanly.
+    pub startup_grace: Duration,
+}
 
-    let mut reader = BufReader::new(stream);
-    let mut reply_line = String::new();
-    let n = reader
-        .read_line(&mut reply_line)
-        .map_err(|e| format!("failed reading daemon response: {e}"))?;
-    if n == 0 {
-        return Err("glyph-appboxd closed connection without replying".to_owned());
+impl Default for ServeOptions {
+    fn default() -> Self {
+        Self {
+            exit_when_idle: false,
+            idle_grace: Duration::from_secs(5),
+            startup_grace: Duration::from_secs(15),
+        }
     }
-    serde_json::from_str(reply_line.trim())
-        .map_err(|e| format!("invalid daemon response JSON: {e}"))
+}
+
+impl ServeOptions {
+    /// Zero-idle defaults used when `glyph-appbox run` / `save-golden` auto-starts `serve`.
+    #[must_use]
+    pub const fn zero_idle(idle_grace: Duration, startup_grace: Duration) -> Self {
+        Self {
+            exit_when_idle: true,
+            idle_grace,
+            startup_grace,
+        }
+    }
+}
+
+/// Pure, clock-injected zero-idle state machine for `glyph-appbox serve --exit-when-idle`.
+#[derive(Clone, Copy, Debug)]
+struct IdleTracker {
+    opts: ServeOptions,
+    started_at: Instant,
+    ever_handled_request: bool,
+    idle_since: Option<Instant>,
+}
+
+impl IdleTracker {
+    fn new(opts: ServeOptions, now: Instant) -> Self {
+        Self {
+            opts,
+            started_at: now,
+            ever_handled_request: false,
+            idle_since: None,
+        }
+    }
+
+    fn note_request(&mut self, now: Instant) {
+        self.ever_handled_request = true;
+        // Reset idle grace on every incoming CLI request so back-to-back commands never race exit.
+        self.idle_since = Some(now);
+    }
+
+    /// Return `true` when the daemon should stop any idle VM and exit cleanly.
+    fn should_exit(&mut self, now: Instant, tracked_procs: usize, active_relays: u64) -> bool {
+        if !self.opts.exit_when_idle {
+            return false;
+        }
+        if !self.ever_handled_request {
+            return now.saturating_duration_since(self.started_at) >= self.opts.startup_grace;
+        }
+        if tracked_procs > 0 || active_relays > 0 {
+            self.idle_since = None;
+            return false;
+        }
+        let since = *self.idle_since.get_or_insert(now);
+        now.saturating_duration_since(since) >= self.opts.idle_grace
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -147,7 +276,7 @@ impl DataDirLock {
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
             return Err(format!(
-                "another glyph-appboxd instance holds lock on {}",
+                "another glyph-appbox instance holds lock on {}",
                 lock_path.display()
             ));
         }
@@ -510,8 +639,13 @@ impl DaemonState {
     }
 }
 
-/// Run the single-instance `glyph-appboxd` daemon loop until [`DaemonRequest::Shutdown`].
+/// Run the single-instance `glyph-appbox serve` daemon loop until [`DaemonRequest::Shutdown`].
 pub fn run_daemon(cfg: AppBoxConfig) -> Result<(), String> {
+    run_daemon_with_options(cfg, ServeOptions::default())
+}
+
+/// Run the single-instance `glyph-appbox serve` daemon loop with optional zero-idle auto-exit.
+pub fn run_daemon_with_options(cfg: AppBoxConfig, opts: ServeOptions) -> Result<(), String> {
     let sock_path = daemon_socket_path(&cfg.stage_group)?;
     let mut bound = BoundSocket::bind_private(&sock_path, BindOptions::default())
         .map_err(|e| format!("failed binding daemon socket {}: {e}", sock_path.display()))?;
@@ -529,14 +663,16 @@ pub fn run_daemon(cfg: AppBoxConfig) -> Result<(), String> {
         cfg,
         linux_vm: None,
     }));
+    let mut idle = IdleTracker::new(opts, Instant::now());
 
     // Optional headless IOKit power monitor (macOS only; silently skipped off macOS).
     let power_monitor = PowerMonitor::new().ok();
 
     eprintln!(
-        "glyph-appboxd: listening on {} (pid {})",
+        "glyph-appbox: listening on {} (pid {}, exit_when_idle={})",
         sock_path.display(),
-        std::process::id()
+        std::process::id(),
+        opts.exit_when_idle,
     );
 
     while !shutdown.load(Ordering::Acquire) {
@@ -571,16 +707,18 @@ pub fn run_daemon(cfg: AppBoxConfig) -> Result<(), String> {
             }
         }
 
-        // Drain VM lifecycle events so crashed/stopped guests don't accumulate unread events.
-        {
+        // Drain VM lifecycle events AND non-blocking `:5000` ProcExit notifications so exited
+        // guest apps are pruned promptly and zero-idle shutdown fires cleanly.
+        let (tracked_procs, active_relays) = {
             let mut st = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut stopped = false;
             if let Some(sup) = st.linux_vm.as_mut() {
+                sup.drain_ctl_notifications();
                 for ev in sup.vm.drain_events() {
                     if matches!(ev, VmEvent::GuestStopped | VmEvent::StoppedWithError(_)) {
-                        eprintln!("glyph-appboxd: Linux VM event: {ev:?}");
+                        eprintln!("glyph-appbox: Linux VM event: {ev:?}");
                         stopped = true;
                     }
                 }
@@ -590,6 +728,21 @@ pub fn run_daemon(cfg: AppBoxConfig) -> Result<(), String> {
                     old.stop_clean();
                 }
             }
+            st.linux_vm.as_ref().map_or((0, 0), |s| {
+                (
+                    s.procs.len(),
+                    s.relay
+                        .as_ref()
+                        .map_or(0, VsockRemoteRelay::active_sessions),
+                )
+            })
+        };
+
+        if idle.should_exit(Instant::now(), tracked_procs, active_relays) {
+            eprintln!(
+                "glyph-appbox: idle grace elapsed with zero active guest work; shutting down"
+            );
+            break;
         }
 
         match listener.accept() {
@@ -599,6 +752,7 @@ pub fn run_daemon(cfg: AppBoxConfig) -> Result<(), String> {
                     continue;
                 }
                 handle_client_stream(stream, &state, &shutdown);
+                idle.note_request(Instant::now());
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 let mut pfd = libc::pollfd {
@@ -611,7 +765,7 @@ pub fn run_daemon(cfg: AppBoxConfig) -> Result<(), String> {
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                eprintln!("glyph-appboxd: transient daemon accept error: {e}");
+                eprintln!("glyph-appbox: transient daemon accept error: {e}");
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
@@ -706,6 +860,7 @@ fn handle_client_stream(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::thread;
     use std::time::Instant;
 
@@ -786,5 +941,50 @@ mod tests {
         let parsed: DaemonResponse = serde_json::from_str(reply.trim()).unwrap();
         assert!(!parsed.ok);
         h.join().unwrap();
+    }
+
+    #[test]
+    fn idle_tracker_enforces_startup_grace_active_work_and_idle_exit() {
+        let t0 = Instant::now();
+        // Disabled: never exits.
+        let mut disabled = IdleTracker::new(ServeOptions::default(), t0);
+        assert!(!disabled.should_exit(t0 + Duration::from_secs(3600), 0, 0));
+
+        // Enabled: startup grace prevents orphaned auto-started daemons.
+        let opts = ServeOptions::zero_idle(Duration::from_secs(5), Duration::from_secs(15));
+        let mut tracker = IdleTracker::new(opts, t0);
+        assert!(!tracker.should_exit(t0 + Duration::from_secs(14), 0, 0));
+        assert!(tracker.should_exit(t0 + Duration::from_secs(15), 0, 0));
+
+        // Once a request arrives and work runs, active procs or relays prevent exit.
+        let mut active = IdleTracker::new(opts, t0);
+        active.note_request(t0 + Duration::from_secs(1));
+        assert!(!active.should_exit(t0 + Duration::from_secs(10), 1, 0));
+        assert!(!active.should_exit(t0 + Duration::from_secs(20), 0, 1));
+        // Work finishes at t0 + 25s -> grace window starts there, exits at t0 + 30s.
+        assert!(!active.should_exit(t0 + Duration::from_secs(25), 0, 0));
+        assert!(!active.should_exit(t0 + Duration::from_secs(29), 0, 0));
+        assert!(active.should_exit(t0 + Duration::from_secs(30), 0, 0));
+
+        // A new request resets the idle timer.
+        let mut refreshed = IdleTracker::new(opts, t0);
+        refreshed.note_request(t0 + Duration::from_secs(1));
+        assert!(!refreshed.should_exit(t0 + Duration::from_secs(5), 0, 0));
+        refreshed.note_request(t0 + Duration::from_secs(5));
+        assert!(!refreshed.should_exit(t0 + Duration::from_secs(9), 0, 0));
+        assert!(refreshed.should_exit(t0 + Duration::from_secs(10), 0, 0));
+    }
+
+    #[test]
+    fn try_send_daemon_request_distinguishes_not_running_from_unsafe_parent() {
+        let missing = daemon_socket_path(&format!("missing-{}", std::process::id())).unwrap();
+        let _ = std::fs::remove_file(&missing);
+        let res = try_send_daemon_request_to(&missing, &DaemonRequest::Ping);
+        assert!(matches!(res, Err(DaemonClientError::NotRunning(_))));
+
+        // World-writable /tmp parent MUST fail trust check as Other (never triggers auto-start).
+        let unsafe_sock = PathBuf::from(format!("/tmp/abx-unsafe-{}.sock", std::process::id()));
+        let trust = try_send_daemon_request_to(&unsafe_sock, &DaemonRequest::Ping);
+        assert!(matches!(trust, Err(DaemonClientError::Other(_))));
     }
 }

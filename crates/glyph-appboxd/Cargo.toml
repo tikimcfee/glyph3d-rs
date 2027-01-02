@@ -5,11 +5,7 @@ edition = "2021"
 publish = false
 license.workspace = true
 autobins = false
-description = "Signed macOS Virtualization.framework VM supervisor daemon (glyph-appboxd), user CLI (glyph-appbox), Stage remote v2 vsock relay, disk-welded checkpoint lifecycle, and M0 empirical spike harness."
-
-[[bin]]
-name = "glyph-appboxd"
-path = "src/bin/glyph-appboxd.rs"
+description = "Single zero-idle macOS Virtualization.framework VM host CLI & supervisor (glyph-appbox), Stage remote v2 vsock relay, disk-welded checkpoint lifecycle, and M0 empirical spike harness."
 
 [[bin]]
 name = "glyph-appbox"

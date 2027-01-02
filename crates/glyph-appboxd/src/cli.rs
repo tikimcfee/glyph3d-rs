@@ -1,21 +1,30 @@
-//! Shared `clap` CLI definition for `glyph-appbox` and `glyph-appboxd`.
+//! Single `clap` CLI definition for `glyph-appbox` (on-demand zero-idle VM host daemon,
+//! guest app runner, image manager, diagnostics, and M0 spikes).
 
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 
 use crate::config::AppBoxConfig;
-use crate::daemon::{run_daemon, send_daemon_request, DaemonRequest};
+use crate::daemon::{
+    run_daemon_with_options, send_daemon_request, try_send_daemon_request, DaemonClientError,
+    DaemonRequest, DaemonResponse, ServeOptions,
+};
 use crate::doctor::{collect_doctor_report, format_doctor_report};
 use crate::image::{init_data_dir, inspect_images};
 use crate::spikes::{run_spike1, run_spike3, run_spike4, AllSpikesReport};
+
+const AUTOSTART_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_IDLE_GRACE_SECS: u64 = 5;
+const DEFAULT_STARTUP_GRACE_SECS: u64 = 15;
 
 /// Command-line interface for `glyph-appbox`.
 #[derive(Debug, Parser)]
 #[command(
     name = "glyph-appbox",
-    about = "Stage Inverted-OS Virtualization.framework VM host daemon, CLI, and M0 spike harness"
+    about = "Single zero-idle Virtualization.framework VM host CLI/daemon and M0 spike harness"
 )]
 pub struct AppBoxCli {
     /// Path to TOML configuration file (defaults to ~/.config/glyph-appbox/config.toml).
@@ -37,9 +46,20 @@ pub struct AppBoxCli {
 /// Top-level `glyph-appbox` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum AppBoxCommand {
-    /// Run the single-instance host VM daemon (`glyph-appboxd`).
-    Serve,
-    /// Launch a GUI/CLI command inside the supervised Linux app-box VM.
+    /// Run the single-instance host VM supervisor daemon (auto-started on demand by `run`).
+    Serve {
+        /// Exit cleanly once zero tracked processes and zero active Stage relays remain.
+        #[arg(long)]
+        exit_when_idle: bool,
+        /// Idle grace window in seconds when `--exit-when-idle` is set.
+        #[arg(long, default_value_t = DEFAULT_IDLE_GRACE_SECS)]
+        idle_grace_secs: u64,
+        /// Startup grace window in seconds if no client connects after auto-start.
+        #[arg(long, default_value_t = DEFAULT_STARTUP_GRACE_SECS)]
+        startup_grace_secs: u64,
+    },
+    /// Launch a GUI/CLI command inside the supervised Linux app-box VM (auto-starts a zero-idle
+    /// `glyph-appbox serve --exit-when-idle` daemon if none is running).
     Run {
         /// Working directory inside the guest.
         #[arg(long)]
@@ -47,17 +67,26 @@ pub enum AppBoxCommand {
         /// Extra `KEY=VALUE` environment variables for the guest process.
         #[arg(long = "env")]
         envs: Vec<String>,
+        /// Refuse to auto-start `glyph-appbox serve` when no daemon is running.
+        #[arg(long)]
+        no_autostart: bool,
         /// Command and arguments to execute inside the guest.
         #[arg(required = true, trailing_var_arg = true)]
         argv: Vec<String>,
     },
-    /// List running processes tracked by `glyph-appboxd`.
+    /// Report live daemon and Linux VM status (prints stopped cleanly when zero-idle).
+    Status,
+    /// List running processes tracked by the active `glyph-appbox` daemon.
     Ps,
     /// Capture a disk-welded RO-erofs golden snapshot before mounting the user overlay.
-    SaveGolden,
+    SaveGolden {
+        /// Refuse to auto-start `glyph-appbox serve` when no daemon is running.
+        #[arg(long)]
+        no_autostart: bool,
+    },
     /// Stop the running Linux VM (or shut down the daemon with `--daemon`).
     Stop {
-        /// Shut down `glyph-appboxd` itself after stopping the VM.
+        /// Shut down the `glyph-appbox` daemon itself after stopping the VM.
         #[arg(long)]
         daemon: bool,
     },
@@ -106,6 +135,7 @@ pub enum SpikeCommand {
 
 /// Execute a parsed [`AppBoxCli`] invocation.
 pub fn dispatch(cli: AppBoxCli) -> ExitCode {
+    let config_path = cli.config.clone();
     let mut cfg = match AppBoxConfig::load_or_default(cli.config.as_deref()) {
         Ok(c) => c,
         Err(e) => {
@@ -117,7 +147,7 @@ pub fn dispatch(cli: AppBoxCli) -> ExitCode {
         cfg.stage_group = group;
     }
 
-    match run_command(cfg, cli.command, cli.json) {
+    match run_command(cfg, config_path.as_deref(), cli.command, cli.json) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
@@ -126,10 +156,31 @@ pub fn dispatch(cli: AppBoxCli) -> ExitCode {
     }
 }
 
-fn run_command(cfg: AppBoxConfig, cmd: AppBoxCommand, as_json: bool) -> Result<(), String> {
+fn run_command(
+    cfg: AppBoxConfig,
+    config_path: Option<&Path>,
+    cmd: AppBoxCommand,
+    as_json: bool,
+) -> Result<(), String> {
     match cmd {
-        AppBoxCommand::Serve => run_daemon(cfg),
-        AppBoxCommand::Run { cwd, envs, argv } => {
+        AppBoxCommand::Serve {
+            exit_when_idle,
+            idle_grace_secs,
+            startup_grace_secs,
+        } => {
+            let opts = ServeOptions {
+                exit_when_idle,
+                idle_grace: Duration::from_secs(idle_grace_secs),
+                startup_grace: Duration::from_secs(startup_grace_secs),
+            };
+            run_daemon_with_options(cfg, opts)
+        }
+        AppBoxCommand::Run {
+            cwd,
+            envs,
+            no_autostart,
+            argv,
+        } => {
             let mut env_pairs = Vec::with_capacity(envs.len());
             for raw in envs {
                 let (k, v) = raw
@@ -137,22 +188,42 @@ fn run_command(cfg: AppBoxConfig, cmd: AppBoxCommand, as_json: bool) -> Result<(
                     .ok_or_else(|| format!("invalid --env `{raw}` (expected KEY=VALUE)"))?;
                 env_pairs.push((k.to_owned(), v.to_owned()));
             }
-            let resp = send_daemon_request(
-                &cfg.stage_group,
+            let resp = send_or_autostart_request(
+                &cfg,
+                config_path,
                 &DaemonRequest::Run {
                     argv,
                     cwd,
                     env: env_pairs,
                 },
+                no_autostart,
             )?;
             print_daemon_resp(&resp, as_json)
+        }
+        AppBoxCommand::Status => {
+            match try_send_daemon_request(&cfg.stage_group, &DaemonRequest::Status) {
+                Ok(resp) => print_daemon_resp(&resp, as_json),
+                Err(DaemonClientError::NotRunning(_)) => {
+                    let stopped = DaemonResponse::ok(serde_json::json!({
+                        "running": false,
+                        "group": cfg.stage_group,
+                    }));
+                    print_daemon_resp(&stopped, as_json)
+                }
+                Err(DaemonClientError::Other(e)) => Err(e),
+            }
         }
         AppBoxCommand::Ps => {
             let resp = send_daemon_request(&cfg.stage_group, &DaemonRequest::Ps)?;
             print_daemon_resp(&resp, as_json)
         }
-        AppBoxCommand::SaveGolden => {
-            let resp = send_daemon_request(&cfg.stage_group, &DaemonRequest::SaveGolden)?;
+        AppBoxCommand::SaveGolden { no_autostart } => {
+            let resp = send_or_autostart_request(
+                &cfg,
+                config_path,
+                &DaemonRequest::SaveGolden,
+                no_autostart,
+            )?;
             print_daemon_resp(&resp, as_json)
         }
         AppBoxCommand::Stop { daemon } => {
@@ -248,7 +319,74 @@ fn run_command(cfg: AppBoxConfig, cmd: AppBoxCommand, as_json: bool) -> Result<(
     }
 }
 
-fn print_daemon_resp(resp: &crate::daemon::DaemonResponse, as_json: bool) -> Result<(), String> {
+/// Send `req` to the running daemon, or auto-start `glyph-appbox serve --exit-when-idle` when no
+/// daemon is listening (`NotRunning`) and `!no_autostart`.
+///
+/// Waits for idempotent `Ping` readiness (failing fast if the spawned process exits early) before
+/// delivering `req` exactly once so non-idempotent requests (`Run`, `SaveGolden`) never duplicate.
+fn send_or_autostart_request(
+    cfg: &AppBoxConfig,
+    config_path: Option<&Path>,
+    req: &DaemonRequest,
+    no_autostart: bool,
+) -> Result<DaemonResponse, String> {
+    match try_send_daemon_request(&cfg.stage_group, req) {
+        Ok(resp) => return Ok(resp),
+        Err(DaemonClientError::Other(e)) => return Err(e),
+        Err(DaemonClientError::NotRunning(e)) if no_autostart => return Err(e),
+        Err(DaemonClientError::NotRunning(_)) => {}
+    }
+
+    let raw_exe = std::env::current_exe()
+        .map_err(|e| format!("failed resolving glyph-appbox executable path: {e}"))?;
+    let exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
+
+    let mut cmd = Command::new(&exe);
+    if let Some(cfg_path) = config_path {
+        cmd.arg("--config").arg(cfg_path);
+    }
+    cmd.arg("--group")
+        .arg(&cfg.stage_group)
+        .args(["serve", "--exit-when-idle"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed auto-starting {} serve: {e}", exe.display()))?;
+
+    let deadline = Instant::now() + AUTOSTART_TIMEOUT;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            // Another concurrent caller may have bound the socket just before our child did;
+            // probe Ping once before declaring failure.
+            if try_send_daemon_request(&cfg.stage_group, &DaemonRequest::Ping).is_ok() {
+                break;
+            }
+            return Err(format!(
+                "auto-started `glyph-appbox serve` exited immediately with {status}"
+            ));
+        }
+        match try_send_daemon_request(&cfg.stage_group, &DaemonRequest::Ping) {
+            Ok(resp) if resp.ok => break,
+            Ok(_) | Err(DaemonClientError::NotRunning(_)) => {
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "timed out after {}s waiting for auto-started `glyph-appbox serve`",
+                        AUTOSTART_TIMEOUT.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(DaemonClientError::Other(e)) => return Err(e),
+        }
+    }
+
+    send_daemon_request(&cfg.stage_group, req)
+}
+
+fn print_daemon_resp(resp: &DaemonResponse, as_json: bool) -> Result<(), String> {
     if !resp.ok {
         return Err(resp
             .error

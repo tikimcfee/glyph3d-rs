@@ -1,4 +1,5 @@
-//! `glyph-appbox` user CLI (`serve`, `run`, `ps`, `stop`, `image`, `spike`, `doctor`).
+//! Single zero-idle `glyph-appbox` binary (`serve`, `run`, `status`, `ps`, `save-golden`,
+//! `stop`, `image`, `spike`, `doctor`).
 
 use std::process::ExitCode;
 
