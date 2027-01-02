@@ -151,6 +151,7 @@ impl StageApp {
                 ConfigSave::Refused(why) => save_refused = Some(why),
             }
         }
+        let prev_macos_event_tap = self.live_config.desk.macos_event_tap;
         let dock_changed = next.dock != self.live_config.dock;
         let titlebar_height_changed =
             (next.theme.titlebar_height - self.live_config.theme.titlebar_height).abs() > 1e-3;
@@ -250,6 +251,10 @@ impl StageApp {
         }
         self.viewer.set_default_text_scale(next.viewer.text_scale);
         self.guide.set_default_text_scale(next.viewer.text_scale);
+        if self.booted && !prev_macos_event_tap && self.live_config.desk.macos_event_tap {
+            self.maybe_prompt_macos_accessibility_once();
+        }
+        self.sync_capture_state();
         self.sync_macos_option_as_alt();
         self.screens.set_traffic_light_layout(
             crate::macos_traffic_lights::TrafficLightLayout::for_chrome(

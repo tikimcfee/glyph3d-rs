@@ -150,6 +150,37 @@ pub enum HostUserEvent {
         )
     )]
     MacosCapsLock,
+    /// System-intercepted key swallowed and forwarded by the opt-in macOS `CGEventTap`.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(
+            dead_code,
+            reason = "constructed by macOS CGEventTap callback and cross-platform tests"
+        )
+    )]
+    MacosTapKey(crate::macos_capture::TapKeyEvent),
+    /// Release chord matched inside the macOS `CGEventTap` callback (tap already disabled in
+    /// callback; Stage ends capture and swallows trailing repeat/release for `code`).
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(
+            dead_code,
+            reason = "constructed by macOS CGEventTap callback and cross-platform tests"
+        )
+    )]
+    MacosTapReleaseCapture {
+        code: KeyCode,
+    },
+    /// macOS disabled the active `CGEventTap` (`kCGEventTapDisabledByTimeout` /
+    /// `kCGEventTapDisabledByUserInput`); Stage ends capture and notifies the user.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(
+            dead_code,
+            reason = "constructed by macOS CGEventTap callback and cross-platform tests"
+        )
+    )]
+    MacosTapDisabledByTimeout,
 }
 
 /// Destination for an asynchronous host clipboard read queued by [`HostClipboard::request_read_target`].
@@ -342,6 +373,29 @@ pub struct StageApp {
     event_loop_proxy: Option<EventLoopProxy<HostUserEvent>>,
     /// Active macOS local `FlagsChanged` monitor handle (removed on exit/drop; no-op on Linux).
     macos_caps_monitor: crate::macos_capture::MacosCapsLockMonitor,
+    /// Opt-in macOS `CGEventTap` handle (active strictly while `desk.macos_event_tap` is enabled
+    /// and input capture is in effect; removed on pause/release/blur/close/error/quit/drop).
+    macos_event_tap: crate::macos_capture::MacosEventTap,
+    /// Output, window, and release chord currently owning an active macOS `CGEventTap`.
+    event_tap_active: Option<(OutputId, WindowId, crate::keybinds::KeyChord)>,
+    /// Output and window where starting the macOS `CGEventTap` was refused (missing permission
+    /// or `CGEventTapCreate` failure); cleared when the desired capture target changes.
+    event_tap_refused: Option<(OutputId, WindowId)>,
+    /// Whether this session has already prompted macOS for Accessibility permission once.
+    #[cfg(any(target_os = "macos", test))]
+    accessibility_prompted: bool,
+    #[cfg(test)]
+    pub(crate) test_accessibility_trusted: bool,
+    #[cfg(test)]
+    pub(crate) test_accessibility_prompts: usize,
+    #[cfg(test)]
+    pub(crate) test_event_tap_starts: Vec<crate::keybinds::KeyChord>,
+    #[cfg(test)]
+    pub(crate) test_event_tap_stops: usize,
+    #[cfg(test)]
+    pub(crate) test_event_tap_should_fail: bool,
+    #[cfg(test)]
+    pub(crate) test_event_tap_running: bool,
     pending_agent_spawns: HashMap<u64, PendingAgentSpawn>,
     /// In-flight `OP_SEND` fleet requests dispatched from an `AgentChatProvider` composer
     /// (`ticket -> (surface_id, sent_text)` so failed sends restore the user's draft).
@@ -546,6 +600,23 @@ impl StageApp {
             last_captured_local_pos: Vec2::ZERO,
             event_loop_proxy: None,
             macos_caps_monitor: crate::macos_capture::MacosCapsLockMonitor::default(),
+            macos_event_tap: crate::macos_capture::MacosEventTap::default(),
+            event_tap_active: None,
+            event_tap_refused: None,
+            #[cfg(any(target_os = "macos", test))]
+            accessibility_prompted: false,
+            #[cfg(test)]
+            test_accessibility_trusted: false,
+            #[cfg(test)]
+            test_accessibility_prompts: 0,
+            #[cfg(test)]
+            test_event_tap_starts: Vec::new(),
+            #[cfg(test)]
+            test_event_tap_stops: 0,
+            #[cfg(test)]
+            test_event_tap_should_fail: false,
+            #[cfg(test)]
+            test_event_tap_running: false,
             pending_agent_spawns: HashMap::new(),
             pending_chat_sends: HashMap::new(),
             chat_companions: HashMap::new(),
@@ -953,6 +1024,21 @@ impl StageApp {
             HostUserEvent::MacosCapsLock => {
                 if self.booted {
                     self.on_macos_caps_lock_toggle(Some(event_loop));
+                }
+            }
+            HostUserEvent::MacosTapKey(tap_ev) => {
+                if self.booted {
+                    self.on_macos_tap_key(Some(event_loop), tap_ev);
+                }
+            }
+            HostUserEvent::MacosTapReleaseCapture { code } => {
+                if self.booted {
+                    self.on_macos_tap_release_capture(code);
+                }
+            }
+            HostUserEvent::MacosTapDisabledByTimeout => {
+                if self.booted {
+                    self.on_macos_tap_disabled_by_timeout();
                 }
             }
         }

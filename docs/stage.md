@@ -313,16 +313,20 @@ glyph or a cluster (a letter under combining marks, an emoji sequence) is drawn,
   a button or the wheel uses it (`RemoteModifiers`, `glyph-host/src/input/remote_modifiers.rs`):
   a Meta the local OS or Stage used never reaches the remote as a lone tap.
   On `desk://` panes, input capture (`StageApp::input_capture`, pure derivation and overlay
-  builder in `app/capture.rs`, pure routing in `app/input/route.rs`, zero-permission macOS menu
-  key-equivalent strip and local `CapsLock` monitor in `macos_capture.rs`) forwards every key,
-  modifier, wheel, and simultaneous mouse-button chord directly to the remote stream except the
-  configurable release chord (`Ctrl+Alt+Super+Backspace` / `Ctrl+Opt+Cmd+Delete` on macOS).
+  builder in `app/capture.rs`, pure routing in `app/input/route.rs`, macOS menu key-equivalent
+  strip, local `CapsLock` monitor, and opt-in `CGEventTap` in `macos_capture.rs`) forwards every
+  key, modifier, wheel, and simultaneous mouse-button chord directly to the remote stream except
+  the configurable release chord (`Ctrl+Alt+Super+Backspace` / `Ctrl+Opt+Cmd+Delete` on macOS).
   OS blur and Stage modals pause and resume capture automatically, releasing remote keys and
   relative pointer lock while paused; `Mod+Enter` toggles Stage + output-owned OS fullscreen for
   every window and auto-captures `desk://` panes (`desk.auto_capture_on_fullscreen`); viewer-side
   relative mouse locks and hides the local cursor via `CursorGrabMode::Locked` +
   `DeviceEvent::MouseMotion` when the remote hides its pointer (`desk.auto_relative_mouse`) or
-  via `"Toggle Relative Mouse"`.
+  via `"Toggle Relative Mouse"`. On macOS, enabling opt-in `desk.macos_event_tap` (default off;
+  prompts once for Accessibility when enabled, never at startup or on capture) installs a
+  `CGEventTap` strictly while capture is in effect so macOS-taken keys (`Ctrl+Arrows`,
+  `Cmd+Space`, `Cmd+Shift+3/4/5`, system F-keys) route through `on_key_parts` while `Cmd+Tab`
+  stays with macOS.
   Unexpected remote-media disconnects keep the pane open in-place with a native `glyph-ui`
   disconnected card (`glyph-host/src/media/disconnected_ui.rs`) showing the sanitized `Close`
   reason plus in-place `Reconnect` (`Enter`/`r`, omitted on ephemeral `stage.desk.mon.*` siblings)

@@ -402,7 +402,176 @@ impl StageApp {
             }
         }
 
+        // Reconcile opt-in macOS CGEventTap strictly against active capture + setting.
+        let want_tap = self
+            .live_config
+            .desk
+            .macos_event_tap
+            .then_some(now_active)
+            .flatten()
+            .map(|(out, win)| (out, win, self.keybinds.effective_capture_release_chord()));
+        let want_tap_target = want_tap.map(|(out, win, _)| (out, win));
+        if self.event_tap_refused != want_tap_target {
+            self.event_tap_refused = None;
+        }
+        if self.event_tap_active != want_tap {
+            if self.event_tap_active.is_some() {
+                self.stop_macos_event_tap();
+            }
+            if let Some((out, win, release_chord)) = want_tap {
+                if self.event_tap_refused != Some((out, win)) {
+                    if !self.is_macos_accessibility_trusted() {
+                        // Never prompt on capture entry; capture continues normally until allowed.
+                        self.event_tap_refused = Some((out, win));
+                    } else {
+                        match self.start_macos_event_tap(release_chord) {
+                            Ok(()) => {
+                                self.event_tap_active = Some((out, win, release_chord));
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "glyph-host: macOS event tap start failed on {out:?}: {err}"
+                                );
+                                self.stop_macos_event_tap();
+                                self.event_tap_refused = Some((out, win));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         self.sync_macos_option_as_alt();
+    }
+
+    /// Non-prompting macOS Accessibility trust check (test-injectable so tests never touch OS TCC).
+    #[must_use]
+    pub(in crate::app) fn is_macos_accessibility_trusted(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.test_accessibility_trusted
+        }
+        #[cfg(not(test))]
+        {
+            crate::macos_capture::is_accessibility_trusted()
+        }
+    }
+
+    /// Prompt macOS once for Accessibility permission when `desk.macos_event_tap` is turned on
+    /// after boot while untrusted, and display a Stage notice pointing to System Settings.
+    /// Never called at startup or on capture entry.
+    pub(in crate::app) fn maybe_prompt_macos_accessibility_once(&mut self) {
+        #[cfg(any(target_os = "macos", test))]
+        {
+            if self.is_macos_accessibility_trusted() {
+                return;
+            }
+            if !self.accessibility_prompted {
+                self.accessibility_prompted = true;
+                #[cfg(test)]
+                {
+                    self.test_accessibility_prompts += 1;
+                }
+                #[cfg(not(test))]
+                {
+                    let _ = crate::macos_capture::request_accessibility_permission();
+                }
+            }
+            self.record_diagnostic_notice(
+                "warn",
+                "desk",
+                "ACCESSIBILITY",
+                "Allow Stage in System Settings -> Privacy & Security -> Accessibility for the macOS system-key tap; capture works normally until allowed",
+                crate::metrics::NOTICE_ACTION_WARN_COLOR,
+            );
+        }
+    }
+
+    fn start_macos_event_tap(
+        &mut self,
+        release_chord: crate::keybinds::KeyChord,
+    ) -> Result<(), String> {
+        #[cfg(test)]
+        {
+            self.test_event_tap_starts.push(release_chord);
+            if self.test_event_tap_should_fail {
+                return Err("test event tap start failure".to_owned());
+            }
+            self.test_event_tap_running = true;
+            Ok(())
+        }
+        #[cfg(not(test))]
+        {
+            let Some(proxy) = self.event_loop_proxy.clone() else {
+                return Err("event loop proxy unavailable".to_owned());
+            };
+            self.macos_event_tap.start(proxy, release_chord)
+        }
+    }
+
+    fn stop_macos_event_tap(&mut self) {
+        self.event_tap_active = None;
+        self.macos_event_tap.stop();
+        #[cfg(test)]
+        {
+            if self.test_event_tap_running {
+                self.test_event_tap_running = false;
+                self.test_event_tap_stops += 1;
+            }
+        }
+    }
+
+    /// Forward one key intercepted by the opt-in macOS `CGEventTap` through `StageApp::on_key_parts`
+    /// so `RemoteModifiers`, banner dismissal, and release-chord routing behave identically.
+    pub(in crate::app) fn on_macos_tap_key(
+        &mut self,
+        event_loop: Option<&winit::event_loop::ActiveEventLoop>,
+        ev: crate::macos_capture::TapKeyEvent,
+    ) {
+        let output_id = if ev.pressed {
+            // Never deliver a stale queued tap press after capture has already paused or ended.
+            let Some((out, _)) = self.active_capture_window() else {
+                return;
+            };
+            out
+        } else {
+            // Deliver matching key-up while captured or if a window still holds its press.
+            let Some(out) = self.active_capture_window().map(|(o, _)| o).or_else(|| {
+                self.key_press_window
+                    .get(&ev.code)
+                    .and_then(|w| self.output_of_window(*w))
+            }) else {
+                return;
+            };
+            out
+        };
+        let parts = crate::macos_capture::tap_key_to_key_parts(ev);
+        self.on_key_parts(event_loop, output_id, &parts);
+    }
+
+    /// Handle a release chord matched directly inside the macOS `CGEventTap` callback: swallow
+    /// trailing repeat/release for `code` (since the callback already disabled the tap in-kernel)
+    /// and end capture cleanly.
+    pub(in crate::app) fn on_macos_tap_release_capture(&mut self, code: winit::keyboard::KeyCode) {
+        self.swallowed_keys.insert(code);
+        self.input_capture = None;
+        self.manual_relative_mouse = false;
+        self.sync_capture_state();
+    }
+
+    /// Handle macOS disabling the active `CGEventTap` due to timeout/slowness: end capture,
+    /// remove the tap, release remote keys/pointer lock, and surface a Stage notice.
+    pub(in crate::app) fn on_macos_tap_disabled_by_timeout(&mut self) {
+        self.input_capture = None;
+        self.manual_relative_mouse = false;
+        self.sync_capture_state();
+        self.record_diagnostic_notice(
+            "warn",
+            "desk",
+            "EVENT TAP",
+            "macOS disabled the system-key tap because Stage was slow; input capture ended",
+            crate::metrics::NOTICE_ACTION_WARN_COLOR,
+        );
     }
 
     /// Unconditionally release any active OS relative pointer lock and restore cursor visibility.
@@ -421,9 +590,12 @@ impl StageApp {
         self.screens.mark_redraw(out);
     }
 
-    /// Teardown safety net (`on_exiting` / `Drop`): always free and show the local pointer and
-    /// release remote keys so Stage never exits leaving the OS cursor locked or hidden.
+    /// Teardown safety net (`on_exiting` / `Drop`): always stop any active macOS event tap, free
+    /// and show the local pointer, and release remote keys so Stage never exits holding the
+    /// keyboard or leaving the OS cursor locked or hidden.
     pub(in crate::app) fn release_capture_on_shutdown(&mut self) {
+        self.stop_macos_event_tap();
+        self.event_tap_refused = None;
         self.release_relative_mouse_lock();
         if let Some((out, win)) = self.capture_was_active.take() {
             if let Some(media) = self.remote_media_for_window_mut(win) {

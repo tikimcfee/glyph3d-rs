@@ -471,6 +471,12 @@ pub struct DeskConfig {
     /// remote desktop hides its cursor.
     #[serde(default = "default_desk_auto_relative_mouse")]
     pub auto_relative_mouse: bool,
+    /// Opt-in macOS `CGEventTap` active strictly while capturing a `desk://` stream so
+    /// macOS-intercepted keys (`Ctrl+Arrows`, `Cmd+Space`, `Cmd+Shift+3/4/5`, system F-keys)
+    /// reach the remote desktop (`Cmd+Tab` stays with macOS). Requires macOS Accessibility
+    /// permission.
+    #[serde(default)]
+    pub macos_event_tap: bool,
 }
 
 impl Default for DeskConfig {
@@ -478,6 +484,7 @@ impl Default for DeskConfig {
         Self {
             auto_capture_on_fullscreen: true,
             auto_relative_mouse: true,
+            macos_event_tap: false,
         }
     }
 }

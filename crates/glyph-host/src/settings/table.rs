@@ -1190,6 +1190,17 @@ pub static SETTINGS: &[Setting] = &[
             set: |c, v| c.desk.auto_relative_mouse = v,
         },
     },
+    Setting {
+        key: "desk.macos_event_tap",
+        label: "macOS System-Key Tap",
+        description: "Capture macOS system shortcuts (Ctrl+Arrows, Cmd+Space, Cmd+Shift+3/4/5, system F-keys) while captured; Cmd+Tab stays local (requires macOS Accessibility permission)",
+        tab: Behavior,
+        section: "Remote Desktop",
+        kind: Kind::Bool {
+            get: |c| c.desk.macos_event_tap,
+            set: |c, v| c.desk.macos_event_tap = v,
+        },
+    },
     // Behavior & Dock — Input & Terminal
     Setting {
         key: WM_MOD_KEY,
