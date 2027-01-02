@@ -18,9 +18,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use glyph_media::{create_media_encoder, CAP_DESK_RT, CAP_DESK_SCREEN, CAP_DESK_SNAPSHOT};
 #[cfg(target_os = "linux")]
 use glyph_media::{CAP_APP_CTL, CAP_DESK_VIRTUAL};
-use glyph_media::{create_media_encoder, CAP_DESK_RT, CAP_DESK_SCREEN, CAP_DESK_SNAPSHOT};
 use local_sock::{recv_with_fds, send_with_fds, SelfPipe, SocketWatcher, WatchEvent, WatchWake};
 
 #[cfg(target_os = "linux")]
@@ -1078,7 +1078,9 @@ pub(crate) fn run_worker(
         }
         #[cfg(not(target_os = "linux"))]
         {
-            return Err("remote single-app Wayland host worker is only supported on Linux".to_owned());
+            return Err(
+                "remote single-app Wayland host worker is only supported on Linux".to_owned(),
+            );
         }
     }
     // SAFETY: `ipc_fd` is the anonymous `UnixStream::pair()` descriptor explicitly inherited from

@@ -7,16 +7,21 @@
 //! The host supervisor keeps `0 MiB` VRAM idle and spawns one ephemeral `g3d-desk worker --mode app`
 //! process per launched app; process exit reclaims 100% of NVIDIA VRAM and PipeWire null-sink state.
 
+#[cfg(any(target_os = "linux", test))]
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
+#[cfg(any(target_os = "linux", test))]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(target_os = "linux", test))]
 use std::sync::Mutex;
 use std::time::Duration;
 
-use glyph_media::{CAP_APP_CTL, CAP_APP_PREFIX};
+use glyph_media::CAP_APP_CTL;
+#[cfg(any(target_os = "linux", test))]
+use glyph_media::CAP_APP_PREFIX;
 use serde::{Deserialize, Serialize};
 
 use crate::data_sock::open_reliable_stream;
@@ -115,6 +120,7 @@ impl AppLaunchSpec {
     }
 
     /// Display title for the pane (`self.title` or the basename of `argv[0]`).
+    #[cfg(any(target_os = "linux", test))]
     #[must_use]
     pub fn display_title(&self) -> String {
         if let Some(ref t) = self.title {
@@ -147,6 +153,7 @@ pub struct AppSessionInfo {
 
 /// Private initialization envelope sent from `g3d-desk serve` to `g3d-desk worker --mode app`
 /// over an anonymous kernel `UnixStream::pair()` (keeps env/argv out of `/proc/pid/cmdline`).
+#[cfg(target_os = "linux")]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppWorkerInit {
     pub id: String,
@@ -157,6 +164,7 @@ pub struct AppWorkerInit {
 
 /// One-line readiness handshake written by the app worker back to `g3d-desk serve` once its
 /// `data.sock` listener(s) and isolated PipeWire sink are bound.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum AppWorkerReady {
@@ -184,12 +192,14 @@ pub enum AppCtlReply {
 }
 
 /// Thread-safe registry of live remote app workers owned by `g3d-desk serve`.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Default)]
 pub struct AppRegistry {
     next_seq: AtomicU64,
     sessions: Mutex<HashMap<String, AppSessionInfo>>,
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl AppRegistry {
     #[must_use]
     pub fn new() -> Self {
@@ -315,9 +325,7 @@ pub fn parse_env_pair(raw: &str) -> Result<(String, String), String> {
 /// Ask local Stage (`stagectl spawn stream <uri>`) to open the newly launched remote app pane.
 fn open_in_local_stage(uri: &str) -> Result<(), String> {
     let try_bin = |bin: &Path| -> std::io::Result<std::process::Output> {
-        Command::new(bin)
-            .args(["spawn", "stream", uri])
-            .output()
+        Command::new(bin).args(["spawn", "stream", uri]).output()
     };
 
     let output = match try_bin(Path::new("stagectl")) {
@@ -436,11 +444,7 @@ pub fn run_app_stop_cli(
     id: &str,
     json_out: bool,
 ) -> Result<(), String> {
-    let reply = send_app_ctl_request(
-        data_sock,
-        host,
-        &AppCtlRequest::Stop { id: id.to_owned() },
-    )?;
+    let reply = send_app_ctl_request(data_sock, host, &AppCtlRequest::Stop { id: id.to_owned() })?;
     match reply {
         AppCtlReply::Stopped { id } => {
             if json_out {
@@ -537,8 +541,25 @@ mod tests {
         let (id2, v2, a2) = reg.allocate_caps(false);
         assert_ne!(id1, id2);
         assert!(v1.starts_with(CAP_APP_PREFIX) && v1.ends_with("/v1"));
-        assert_eq!(a1.as_deref(), Some(format!("{CAP_APP_PREFIX}{id1}.rt/v1").as_str()));
+        assert_eq!(
+            a1.as_deref(),
+            Some(format!("{CAP_APP_PREFIX}{id1}.rt/v1").as_str())
+        );
         assert!(v2.starts_with(CAP_APP_PREFIX));
         assert!(a2.is_none());
+
+        let info = AppSessionInfo {
+            id: id1.clone(),
+            video_cap: v1,
+            audio_cap: a1,
+            title: "Spire".to_owned(),
+            argv: vec!["SlayTheSpire".to_owned()],
+            pid: 4242,
+        };
+        reg.insert(info.clone());
+        assert_eq!(reg.get_pid(&id1), Some(4242));
+        assert_eq!(reg.list(), vec![info.clone()]);
+        assert_eq!(reg.remove(&id1), Some(info));
+        assert!(reg.list().is_empty());
     }
 }

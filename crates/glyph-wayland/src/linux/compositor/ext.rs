@@ -225,9 +225,7 @@ impl Compositor {
                     }
                 }
             }
-            "zwp_relative_pointer_v1"
-            | "zwp_locked_pointer_v1"
-            | "zwp_confined_pointer_v1" => {}
+            "zwp_relative_pointer_v1" | "zwp_locked_pointer_v1" | "zwp_confined_pointer_v1" => {}
             _ => {}
         }
         Ok(())

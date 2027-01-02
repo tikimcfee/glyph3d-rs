@@ -156,6 +156,14 @@ fn is_valid_desk_monitor_capability(cap: &str) -> bool {
     cap.starts_with("stage.desk.") && cap.len() <= 128 && cap.bytes().all(|b| b.is_ascii_graphic())
 }
 
+/// Validate that a per-session RT audio capability advertised via `AudioEndpoint` is strictly
+/// scoped to `stage.app.*` or `stage.desk.*` with printable ASCII characters only.
+fn is_valid_audio_endpoint_capability(cap: &str) -> bool {
+    (cap.starts_with("stage.app.") || cap.starts_with("stage.desk."))
+        && cap.len() <= 128
+        && cap.bytes().all(|b| b.is_ascii_graphic())
+}
+
 struct SharedMailbox {
     latest_surface: Mutex<Option<DecodedSurface>>,
     latest_meta_title: Mutex<Option<String>>,
@@ -164,6 +172,7 @@ struct SharedMailbox {
     desk_geometry: Mutex<Option<(u16, u16)>>,
     latest_cursor_shape: Mutex<Option<RemoteCursorShape>>,
     pending_monitors: Mutex<Vec<DeskMonitorSpec>>,
+    audio_endpoint: Mutex<Option<String>>,
     last_good_gop: AtomicU32,
     reveal_pending: AtomicBool,
     /// Why the stream ended, recorded once by whichever thread saw it end first.
@@ -376,6 +385,7 @@ pub struct RemoteMediaProvider {
     pending_gpu: Option<(GpuSurfaceHandle, SurfaceLease)>,
     cursor_shape: Option<RemoteCursorShape>,
     cursor_shape_dirty: bool,
+    audio_endpoint: Option<String>,
     in_flight_gpu_lease: Option<SurfaceLease>,
     active_gpu_lease: Option<SurfaceLease>,
     retired_gpu_leases: Vec<SurfaceLease>,
@@ -508,6 +518,7 @@ impl RemoteMediaProvider {
             desk_geometry: Mutex::new(None),
             latest_cursor_shape: Mutex::new(None),
             pending_monitors: Mutex::new(Vec::new()),
+            audio_endpoint: Mutex::new(None),
             last_good_gop: AtomicU32::new(0),
             reveal_pending: AtomicBool::new(false),
             close_reason: Mutex::new(None),
@@ -805,6 +816,19 @@ impl RemoteMediaProvider {
                                     }
                                 }
                             }
+                            Ok(PairedControlMsg::AudioEndpoint { capability }) => {
+                                if is_valid_audio_endpoint_capability(&capability) {
+                                    *cr_mailbox
+                                        .audio_endpoint
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner()) = Some(capability);
+                                    cr_wake();
+                                } else {
+                                    log::warn!(
+                                        "glyph-host: ignoring invalid AudioEndpoint capability {capability:?}"
+                                    );
+                                }
+                            }
                             Ok(PairedControlMsg::CursorShape {
                                 hash,
                                 width,
@@ -1067,6 +1091,7 @@ impl RemoteMediaProvider {
             pending_gpu: None,
             cursor_shape: None,
             cursor_shape_dirty: false,
+            audio_endpoint: None,
             in_flight_gpu_lease: None,
             active_gpu_lease: None,
             retired_gpu_leases: Vec::new(),
@@ -1340,6 +1365,13 @@ impl RemoteMediaProvider {
     #[must_use]
     pub fn remote_host(&self) -> Option<&str> {
         self.remote_host.as_deref()
+    }
+
+    /// Dedicated per-session RT audio capability advertised by the host via
+    /// [`PairedControlMsg::AudioEndpoint`] (e.g. `stage.app.<id>.rt/v1`), if any.
+    #[must_use]
+    pub fn audio_endpoint(&self) -> Option<&str> {
+        self.audio_endpoint.as_deref()
     }
 
     /// Latest hardware cursor bitmap advertised by the remote desktop host, if any.
@@ -1624,6 +1656,18 @@ impl RemoteMediaProvider {
             if self.cursor_shape.as_ref().map(|s| s.hash) != Some(shape.hash) {
                 self.cursor_shape = Some(shape);
                 self.cursor_shape_dirty = true;
+                changed = true;
+            }
+        }
+        if let Some(ep) = self
+            .mailbox
+            .audio_endpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            if self.audio_endpoint.as_deref() != Some(ep.as_str()) {
+                self.audio_endpoint = Some(ep);
                 changed = true;
             }
         }
@@ -3142,5 +3186,55 @@ mod tests {
                 .is_some_and(|r| r.contains(host_err)),
             "late host Close reason must also surface to StageDiagnostics"
         );
+    }
+
+    #[test]
+    fn audio_endpoint_validates_prefix_and_surfaces_via_drain_mailbox() {
+        let (peer_ctrl, host_ctrl) = UnixStream::pair().expect("ctrl pair");
+        let (_peer_data, host_data) = UnixStream::pair().expect("data pair");
+        let (woke_tx, woke_rx) = std::sync::mpsc::channel();
+        let mut peer_ctrl = peer_ctrl;
+        let mut provider = RemoteMediaProvider::from_split_streams(
+            SurfaceId(901),
+            901,
+            host_ctrl,
+            host_data,
+            Box::new(crate::media::RawBgraCodec::default()),
+            "media:workstation/stage.app.p1-1/v1".to_owned(),
+            Some("Spire".to_owned()),
+            Arc::new(move || {
+                let _ = woke_tx.send(());
+            }),
+        )
+        .expect("provider");
+
+        // Invalid prefix is rejected cleanly; valid `stage.app.*` is accepted.
+        write_ctrl_msg(
+            &mut peer_ctrl,
+            &PairedControlMsg::AudioEndpoint {
+                capability: "evil.cap/v1".to_owned(),
+            },
+        )
+        .expect("write invalid endpoint");
+        write_ctrl_msg(
+            &mut peer_ctrl,
+            &PairedControlMsg::AudioEndpoint {
+                capability: "stage.app.p1-1.rt/v1".to_owned(),
+            },
+        )
+        .expect("write valid endpoint");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let _ = provider.drain_mailbox();
+            if provider.audio_endpoint() == Some("stage.app.p1-1.rt/v1") {
+                break;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if woke_rx.recv_timeout(rem).is_err() {
+                break;
+            }
+        }
+        assert_eq!(provider.audio_endpoint(), Some("stage.app.p1-1.rt/v1"));
     }
 }

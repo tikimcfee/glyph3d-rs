@@ -323,7 +323,9 @@ pub(crate) fn dial_data_socket_split_with_timeout(
 }
 
 pub(in crate::app) fn media_error_tag(label_or_cap: &str, app_id: &str) -> &'static str {
-    if label_or_cap.contains("stage.desk.virtual") {
+    if label_or_cap.contains("stage.app.") || app_id == "glyph.app" {
+        "APP ERR"
+    } else if label_or_cap.contains("stage.desk.virtual") {
         "VIRT ERR"
     } else if label_or_cap.contains("stage.desk.") || app_id == "glyph.desk" {
         "DESK ERR"
@@ -332,8 +334,35 @@ pub(in crate::app) fn media_error_tag(label_or_cap: &str, app_id: &str) -> &'sta
     }
 }
 
-fn is_ephemeral_mon_target(capability: &str) -> bool {
-    capability.starts_with("stage.desk.mon.")
+fn is_ephemeral_media_target(capability: &str) -> bool {
+    capability.starts_with("stage.desk.mon.") || capability.starts_with("stage.app.")
+}
+
+/// Derive the canonical `StageApp::desk_audio` / `desk_rf_abr` key for an open
+/// [`RemoteMediaProvider`]:
+/// - Dedicated per-session `AudioEndpoint` (e.g. `stage.app.<id>.rt/v1`): `"{host}/{cap}"`
+/// - Standard `desk://` panes: `"{host}"` (mapped to `CAP_DESK_RT`)
+/// - Other media panes / `--no-audio` remote apps: `None`
+fn audio_key_for_media(media: &RemoteMediaProvider) -> Option<String> {
+    let host = media.remote_host()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    if let Some(cap) = media.audio_endpoint() {
+        return Some(format!("{host}/{cap}"));
+    }
+    if super::capture::is_desk_media_provider(media) {
+        return Some(host.to_owned());
+    }
+    None
+}
+
+/// Split an audio session key (`"{host}"` or `"{host}/{cap}"`) into `(host, capability)`.
+fn split_audio_key(key: &str) -> (&str, &str) {
+    match key.split_once('/') {
+        Some((host, cap)) if !host.is_empty() && !cap.is_empty() => (host, cap),
+        _ => (key, crate::media::CAP_DESK_RT),
+    }
 }
 
 impl StageApp {
@@ -480,11 +509,11 @@ impl StageApp {
             move || dial_data_socket_split(&sock, &host_owned, &cap_owned, "latest_wins"),
         )?;
         provider.set_remote_host(host_for_provider.clone());
-        let is_primary_desk = !is_ephemeral_mon_target(&cap_for_reconnect)
+        let is_primary_desk = !is_ephemeral_media_target(&cap_for_reconnect)
             && cap_for_reconnect.starts_with("stage.desk.");
-        // Ephemeral per-session sibling monitor endpoints (`stage.desk.mon.<pid>.<idx>/v1`) live
-        // only for the primary stream's session; offer in-place Reconnect on durable targets.
-        if !is_ephemeral_mon_target(&cap_for_reconnect) {
+        // Ephemeral per-session endpoints (`stage.desk.mon.*`, `stage.app.*`) live only for the
+        // session's lifetime; offer in-place Reconnect on durable targets.
+        if !is_ephemeral_media_target(&cap_for_reconnect) {
             provider.set_reconnect_target(host_for_provider, cap_for_reconnect);
         }
         provider.set_scale_factor(self.active_output_scale_factor());
@@ -613,10 +642,10 @@ impl StageApp {
         };
 
         let is_primary_desk =
-            !is_ephemeral_mon_target(&capability) && capability.starts_with("stage.desk.");
+            !is_ephemeral_media_target(&capability) && capability.starts_with("stage.desk.");
         new_provider.mark_already_registered();
         new_provider.set_remote_host(host.clone());
-        if !is_ephemeral_mon_target(&capability) {
+        if !is_ephemeral_media_target(&capability) {
             new_provider.set_reconnect_target(host.clone(), capability);
         }
         new_provider.set_scale_factor(carryover.scale_factor);
@@ -714,43 +743,40 @@ impl StageApp {
         changed
     }
 
-    /// Reconcile per-host `stage.desk.rt/v1` audio receivers with open `desk://` panes:
-    /// opens ONE low-latency 2.5 ms Opus audio receiver per remote host that has at least one open
-    /// desktop pane, and immediately tears it down when the last desktop pane for that host closes.
+    /// Reconcile RT Opus audio receivers with open `desk://` and remote GPU app (`stage.app.*`)
+    /// panes: opens ONE `stage.desk.rt/v1` receiver per host with open `desk://` panes and ONE
+    /// isolated `stage.app.<id>.rt/v1` receiver per app pane advertising [`PairedControlMsg::AudioEndpoint`],
+    /// immediately tearing each receiver down when its last pane closes.
     ///
-    /// Closed/failed audio clients remain as tombstones while a desktop pane stays open so video
-    /// frames (`drain_remote_stream_events`) never redial `stage.desk.rt/v1` in a loop (D2).
+    /// Closed/failed audio clients remain as tombstones while a matching pane stays open so video
+    /// frames (`drain_remote_stream_events`) never redial in a loop (D2).
     pub(super) fn sync_desk_audio_sessions(&mut self) {
-        let mut active_hosts = std::collections::HashSet::new();
+        let mut active_keys = std::collections::HashSet::new();
         for provider in self.providers.values() {
             if let HostProvider::RemoteMedia(m) = provider {
                 if !m.is_open() {
                     continue;
                 }
-                let is_desk = super::capture::is_desk_media_provider(m);
-                if is_desk {
-                    if let Some(host) = m.remote_host() {
-                        if !host.trim().is_empty() {
-                            active_hosts.insert(host.to_owned());
-                        }
-                    }
+                if let Some(key) = audio_key_for_media(m) {
+                    active_keys.insert(key);
                 }
             }
         }
 
         let sock = self.fleet.data_socket();
         let muted = self.desk_audio_muted;
-        reconcile_desk_audio_map(&mut self.desk_audio, &active_hosts, muted, |host| {
+        reconcile_desk_audio_map(&mut self.desk_audio, &active_keys, muted, |key| {
             let Some(sock) = sock.clone() else {
                 return Err("fleet bus did not advertise data_socket".to_owned());
             };
+            let (host, cap) = split_audio_key(key);
             let host_c = host.to_owned();
+            let cap_c = cap.to_owned();
             Ok(Box::new(move || {
-                dial_data_socket_split(&sock, &host_c, crate::media::CAP_DESK_RT, "datagram")
+                dial_data_socket_split(&sock, &host_c, &cap_c, "datagram")
             }))
         });
-        self.desk_rf_abr
-            .retain(|host, _| active_hosts.contains(host));
+        self.desk_rf_abr.retain(|key, _| active_keys.contains(key));
     }
 
     /// Piggybacked P2-3 receiver-driven cross-lane RF-canary ABR: reads each active host's
@@ -806,14 +832,10 @@ impl StageApp {
             if !media.is_open() {
                 continue;
             }
-            let is_desk = super::capture::is_desk_media_provider(media);
-            if !is_desk {
-                continue;
-            }
-            let Some(host) = media.remote_host() else {
+            let Some(key) = audio_key_for_media(media) else {
                 continue;
             };
-            if let Some((_, cap_kbps)) = target_caps.iter().find(|(h, _)| h == host) {
+            if let Some((_, cap_kbps)) = target_caps.iter().find(|(k, _)| *k == key) {
                 let _ = media.set_max_kbps(*cap_kbps);
             }
         }
@@ -1438,5 +1460,24 @@ mod rf_canary_abr_tests {
         app.sync_desk_audio_sessions();
         assert!(app.desk_audio.is_empty());
         assert!(app.desk_rf_abr.is_empty());
+    }
+
+    #[test]
+    fn app_media_audio_keys_error_tags_and_ephemeral_rules() {
+        assert_eq!(
+            split_audio_key("workstation"),
+            ("workstation", crate::media::CAP_DESK_RT)
+        );
+        assert_eq!(
+            split_audio_key("workstation/stage.app.p7-1.rt/v1"),
+            ("workstation", "stage.app.p7-1.rt/v1")
+        );
+        assert_eq!(
+            media_error_tag("media:workstation/stage.app.p7-1/v1", "glyph.app"),
+            "APP ERR"
+        );
+        assert!(is_ephemeral_media_target("stage.app.p7-1/v1"));
+        assert!(is_ephemeral_media_target("stage.desk.mon.123.1/v1"));
+        assert!(!is_ephemeral_media_target("stage.desk.screen/v1"));
     }
 }

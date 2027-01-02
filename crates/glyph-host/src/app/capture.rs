@@ -14,10 +14,24 @@ use crate::media::RemoteMediaProvider;
 use crate::providers::HostProvider;
 
 /// Canonical check for whether a [`RemoteMediaProvider`] is a streamed desktop (`desk://`)
-/// surface eligible for input capture and sibling-monitor handling.
+/// surface eligible for sibling-monitor (`DeskMonitors`) handling and host-wide `stage.desk.rt/v1`.
 #[must_use]
 pub(in crate::app) fn is_desk_media_provider(media: &RemoteMediaProvider) -> bool {
     media.app_id() == "glyph.desk" || media.label().contains("/stage.desk.")
+}
+
+/// Canonical check for whether a [`RemoteMediaProvider`] is a streamed single remote app
+/// (`stage.app.*` / `glyph.app`).
+#[must_use]
+pub(in crate::app) fn is_app_media_provider(media: &RemoteMediaProvider) -> bool {
+    media.app_id() == "glyph.app" || media.label().contains("/stage.app.")
+}
+
+/// Whether a [`RemoteMediaProvider`] is eligible for Stage input capture, `Cmd+Enter` OS
+/// fullscreen, and relative mouse lock (`desk://` or remote GPU `stage.app.*` panes).
+#[must_use]
+pub(in crate::app) fn is_capturable_media_provider(media: &RemoteMediaProvider) -> bool {
+    is_desk_media_provider(media) || is_app_media_provider(media)
 }
 
 /// Read-only view deciding whether input capture and relative pointer lock are in effect.
@@ -150,11 +164,12 @@ impl StageApp {
         }
     }
 
-    /// Whether `win_id` is an open `desk://` stream eligible for input capture.
+    /// Whether `win_id` is an open `desk://` or remote GPU app (`stage.app.*`) stream eligible
+    /// for input capture.
     #[must_use]
     pub(in crate::app) fn is_open_desk_window(&self, win_id: WindowId) -> bool {
         self.remote_media_for_window(win_id)
-            .is_some_and(|m| m.is_open() && is_desk_media_provider(m))
+            .is_some_and(|m| m.is_open() && is_capturable_media_provider(m))
     }
 
     /// Whether any Stage modal overlay is open on `output_id` (pausing capture while open).

@@ -1439,7 +1439,9 @@ fn presentation_feedback_reports_clock_id_and_presented_on_frame_done() {
     let pres = w.bind(reg, &evs, "wp_presentation", 1);
     let pres_evs = w.pump();
     assert!(
-        pres_evs.iter().any(|e| e.id == pres && e.name == "clock_id"),
+        pres_evs
+            .iter()
+            .any(|e| e.id == pres && e.name == "clock_id"),
         "wp_presentation must emit clock_id on bind"
     );
     let (win, _, _) = open_window(&mut w, reg, &evs);

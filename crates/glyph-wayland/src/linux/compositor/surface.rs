@@ -70,8 +70,7 @@ impl Pending {
             }
         }
         self.frames.extend(n.frames);
-        self.presentation_feedbacks
-            .extend(n.presentation_feedbacks);
+        self.presentation_feedbacks.extend(n.presentation_feedbacks);
         if n.input.is_some() {
             self.input = n.input;
         }
@@ -953,8 +952,11 @@ impl Compositor {
             };
             let sec = u64::try_from(ts.tv_sec).unwrap_or(0);
             let nsec = u32::try_from(ts.tv_nsec).unwrap_or(0);
-            let refresh_mhz = u64::try_from(self.output.refresh_mhz).unwrap_or(60_000).max(1);
-            let refresh_ns = u32::try_from(1_000_000_000_000u64 / refresh_mhz).unwrap_or(16_666_667);
+            let refresh_mhz = u64::try_from(self.output.refresh_mhz)
+                .unwrap_or(60_000)
+                .max(1);
+            let refresh_ns =
+                u32::try_from(1_000_000_000_000u64 / refresh_mhz).unwrap_or(16_666_667);
             self.presentation_seq = self.presentation_seq.wrapping_add(1);
             let seq = self.presentation_seq;
             let first_output = self

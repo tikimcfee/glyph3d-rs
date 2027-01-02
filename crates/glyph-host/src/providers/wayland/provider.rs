@@ -304,7 +304,8 @@ impl WaylandSurfaceProvider {
             | WaylandEvent::CursorSurface { .. }
             | WaylandEvent::ToplevelRequest { .. }
             | WaylandEvent::ClientConnected { .. }
-            | WaylandEvent::ClientError { .. } => {}
+            | WaylandEvent::ClientError { .. }
+            | WaylandEvent::PointerConstraint { .. } => {}
         }
     }
 

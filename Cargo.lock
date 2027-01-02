@@ -2013,6 +2013,7 @@ dependencies = [
  "clap",
  "glyph-media",
  "glyph-port",
+ "glyph-wayland",
  "image",
  "libc",
  "local-sock",
