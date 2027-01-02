@@ -1447,5 +1447,23 @@ mod tests {
             all_texts.iter().any(|t| t.contains("send via enter")),
             "live enter-to-send must submit (and restore on disconnected error): {all_texts:?}"
         );
+
+        // Per-pane font zoom (`Mod+=`/`-`/`0`) zooms the focused AgentChat window via HostProvider.
+        let base_px = app.providers[&chat_sid].font_px().expect("chat font_px");
+        let zoomed_in = app
+            .dispatch_content_zoom(crate::app::input::ZoomAction::In { repeat: false })
+            .expect("zoom in chat");
+        assert!(zoomed_in.changed);
+        assert!(zoomed_in.font_px > base_px);
+        assert_eq!(
+            app.providers[&chat_sid].font_px_override(),
+            Some(zoomed_in.font_px)
+        );
+        let reset = app
+            .dispatch_content_zoom(crate::app::input::ZoomAction::Reset)
+            .expect("zoom reset chat");
+        assert!(reset.changed);
+        assert_eq!(app.providers[&chat_sid].font_px_override(), None);
+        assert!((reset.font_px - base_px).abs() < 1e-3);
     }
 }

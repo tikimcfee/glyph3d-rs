@@ -15,25 +15,26 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use fleet_client::{
-    classify_prompt_origin, parse_peer_sender, summarize_system_prompt, FoldEntry, FoldEntryKind,
-    FoldToolCategory, FoldToolStatus, PromptOriginClass, TranscriptFold, TranscriptFollowState,
-    TranscriptFollower, TranscriptTarget, Wake,
+    classify_prompt_origin, extract_human_source_and_body, is_sys_notice_subtype,
+    parse_peer_sender, summarize_notice_subtype, summarize_system_prompt, system_prompt_badge,
+    FoldEntry, FoldEntryKind, FoldToolCategory, FoldToolStatus, PromptOriginClass, TranscriptFold,
+    TranscriptFollowState, TranscriptFollower, TranscriptTarget, Wake,
 };
 use glyph_port::{
     CompositorMessage, ContentKind, Modifiers, MouseButton, SurfaceInput, SurfaceMessage,
     SurfaceMeta, SurfaceProvider,
 };
 use glyph_ui::{
-    build_agent_chat_view, display_width, parse_chat_link_hit, AgentChatModel, ChatBlock,
-    ChatBlockKind, ChatComposerGeom, ChatFilterChip, ChatLineJoin, ChatPromptRole,
-    ChatSelectableLine, ChatTextPos, ChatTextSelection, ChatToolCategory, ChatToolItem,
-    ChatToolStatus, MultilineTextInput, ScrollAnchor, ScrollState, ScrollbarGeom, ScrollbarMetrics,
-    TextInputState, ThemeTokens, UiDrawList, CHAT_COMPOSER_HIT_ID, CHAT_COMPOSER_RESIZE_HIT_ID,
-    CHAT_COPY_BLOCK_HIT_PREFIX, CHAT_COPY_CALL_HIT_PREFIX, CHAT_COPY_CODE_HIT_PREFIX,
-    CHAT_FILTER_HIT_PREFIX, CHAT_JUMP_LATEST_HIT_ID, CHAT_JUMP_TERMINAL_HIT_ID,
-    CHAT_LINK_HIT_PREFIX, CHAT_LOAD_OLDER_HIT_ID, CHAT_SCROLLBAR_HIT_ID, CHAT_SEARCH_CLEAR_HIT_ID,
-    CHAT_SEARCH_HIT_ID, CHAT_SEND_HIT_ID, CHAT_TOGGLE_BLOCK_HIT_PREFIX,
-    CHAT_TOGGLE_CALL_HIT_PREFIX,
+    build_agent_chat_view_cached, display_width, parse_chat_link_hit, AgentChatModel, ChatBlock,
+    ChatBlockKind, ChatComposerGeom, ChatFilterChip, ChatLineJoin, ChatMarkdownCache,
+    ChatPromptRole, ChatSelectableLine, ChatTextPos, ChatTextSelection, ChatToolCategory,
+    ChatToolItem, ChatToolStatus, MultilineTextInput, ScrollAnchor, ScrollState, ScrollbarGeom,
+    ScrollbarMetrics, TextInputState, ThemeTokens, UiDrawList, CHAT_COMPOSER_HIT_ID,
+    CHAT_COMPOSER_RESIZE_HIT_ID, CHAT_COPY_BLOCK_HIT_PREFIX, CHAT_COPY_CALL_HIT_PREFIX,
+    CHAT_COPY_CODE_HIT_PREFIX, CHAT_FILTER_HIT_PREFIX, CHAT_JUMP_LATEST_HIT_ID,
+    CHAT_JUMP_TERMINAL_HIT_ID, CHAT_LINK_HIT_PREFIX, CHAT_LOAD_OLDER_HIT_ID, CHAT_RETRY_HIT_ID,
+    CHAT_SCROLLBAR_HIT_ID, CHAT_SEARCH_CLEAR_HIT_ID, CHAT_SEARCH_HIT_ID, CHAT_SEND_HIT_ID,
+    CHAT_TOGGLE_BLOCK_HIT_PREFIX, CHAT_TOGGLE_CALL_HIT_PREFIX,
 };
 use glyph_wm::{ConfigureSerial, SurfaceId};
 
@@ -56,6 +57,10 @@ const MULTI_CLICK_RADIUS_PX: f32 = 6.0;
 const COMPOSER_MIN_OVERRIDE_H: f32 = 46.0;
 /// Distance from live bottom (logical px) within which the user is treated as caught up.
 const LIVE_BOTTOM_EPS_PX: f32 = 24.0;
+/// Minimum/maximum logical font size (px) for per-pane Agent Chat zoom (`Mod+=`/`-`/`0`).
+const CHAT_MIN_FONT_PX: f32 = 10.0;
+const CHAT_MAX_FONT_PX: f32 = 22.0;
+
 /// Scroll distance above live bottom (logical px) at which the floating `↓ Latest` pill shows.
 const JUMP_LATEST_THRESHOLD_PX: f32 = 64.0;
 
@@ -118,35 +123,42 @@ pub enum AgentChatCommand {
     RequestPaste,
 }
 
-/// Active header chip filter controlling which transcript blocks appear in the chat timeline.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ChatFilter {
-    #[default]
+/// One toggle chip identifier in the multi-select Agent Chat filter bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatFilterAction {
+    /// Reset every filter category back to enabled.
     All,
-    /// Direct human prompts + assistant replies + notices (excludes fleet peer & sys events).
+    /// Direct human prompts + assistant replies + short notices.
     Talk,
-    /// Agent-to-agent (`peer` / `delivered`) messages.
+    /// Peer-agent / subagent messages.
     Fleet,
-    /// Harness / background task events (`task-notification` / `system`).
+    /// Harness / background task / reconciler / compaction / local-command system items.
     Sys,
-    Category(ChatToolCategory),
+    /// Thinking / reasoning blocks (including redacted thinking pills).
+    Think,
+    /// Master toggle controlling all tool categories together.
+    AllTools,
+    /// One specific tool call category.
+    Tool(ChatToolCategory),
 }
 
-impl ChatFilter {
+impl ChatFilterAction {
     fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "all" => Some(Self::All),
             "talk" => Some(Self::Talk),
             "fleet" => Some(Self::Fleet),
             "sys" => Some(Self::Sys),
-            "read" => Some(Self::Category(ChatToolCategory::Read)),
-            "edit" => Some(Self::Category(ChatToolCategory::Edit)),
-            "write" => Some(Self::Category(ChatToolCategory::Write)),
-            "command" => Some(Self::Category(ChatToolCategory::Command)),
-            "search" => Some(Self::Category(ChatToolCategory::Search)),
-            "agent" => Some(Self::Category(ChatToolCategory::Agent)),
-            "web" => Some(Self::Category(ChatToolCategory::Web)),
-            "other" => Some(Self::Category(ChatToolCategory::Other)),
+            "think" => Some(Self::Think),
+            "tools" => Some(Self::AllTools),
+            "read" => Some(Self::Tool(ChatToolCategory::Read)),
+            "edit" => Some(Self::Tool(ChatToolCategory::Edit)),
+            "write" => Some(Self::Tool(ChatToolCategory::Write)),
+            "command" => Some(Self::Tool(ChatToolCategory::Command)),
+            "search" => Some(Self::Tool(ChatToolCategory::Search)),
+            "agent" => Some(Self::Tool(ChatToolCategory::Agent)),
+            "web" => Some(Self::Tool(ChatToolCategory::Web)),
+            "other" => Some(Self::Tool(ChatToolCategory::Other)),
             _ => None,
         }
     }
@@ -161,6 +173,139 @@ impl ChatFilter {
             ChatToolCategory::Agent => "agent",
             ChatToolCategory::Web => "web",
             ChatToolCategory::Other => "other",
+        }
+    }
+}
+
+/// Independent multi-select toggle state for Agent Chat filter chips (defaults to all enabled).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChatFilterSet {
+    talk: bool,
+    fleet: bool,
+    sys: bool,
+    think: bool,
+    tools: [bool; ChatToolCategory::ALL.len()],
+}
+
+impl Default for ChatFilterSet {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl ChatFilterSet {
+    const fn all() -> Self {
+        Self {
+            talk: true,
+            fleet: true,
+            sys: true,
+            think: true,
+            tools: [true; ChatToolCategory::ALL.len()],
+        }
+    }
+
+    const fn none() -> Self {
+        Self {
+            talk: false,
+            fleet: false,
+            sys: false,
+            think: false,
+            tools: [false; ChatToolCategory::ALL.len()],
+        }
+    }
+
+    fn tool_index(cat: ChatToolCategory) -> usize {
+        ChatToolCategory::ALL
+            .iter()
+            .position(|&c| c == cat)
+            .unwrap_or(ChatToolCategory::ALL.len() - 1)
+    }
+
+    fn tool_enabled(&self, cat: ChatToolCategory) -> bool {
+        self.tools[Self::tool_index(cat)]
+    }
+
+    fn is_all_on(&self) -> bool {
+        self.talk && self.fleet && self.sys && self.think && self.tools.iter().all(|&on| on)
+    }
+
+    fn any_tool_on(&self) -> bool {
+        self.tools.iter().any(|&on| on)
+    }
+
+    fn solo_state(action: ChatFilterAction) -> Self {
+        let mut s = Self::none();
+        match action {
+            ChatFilterAction::All => return Self::all(),
+            ChatFilterAction::Talk => s.talk = true,
+            ChatFilterAction::Fleet => s.fleet = true,
+            ChatFilterAction::Sys => s.sys = true,
+            ChatFilterAction::Think => s.think = true,
+            ChatFilterAction::AllTools => s.tools = [true; ChatToolCategory::ALL.len()],
+            ChatFilterAction::Tool(cat) => s.tools[Self::tool_index(cat)] = true,
+        }
+        s
+    }
+
+    /// Apply a filter chip click: plain click toggles that chip independently (`All` re-enables
+    /// everything; `Tools` toggles all tool categories together); `Shift+Click` solos that chip
+    /// (and clicking again while soloed restores `All`). Returns `true` when state changed.
+    fn apply_click(&mut self, action: ChatFilterAction, solo: bool) -> bool {
+        let before = *self;
+        if solo {
+            let target = Self::solo_state(action);
+            if *self == target {
+                *self = Self::all();
+            } else {
+                *self = target;
+            }
+            return *self != before;
+        }
+        match action {
+            ChatFilterAction::All => *self = Self::all(),
+            ChatFilterAction::Talk => self.talk = !self.talk,
+            ChatFilterAction::Fleet => self.fleet = !self.fleet,
+            ChatFilterAction::Sys => self.sys = !self.sys,
+            ChatFilterAction::Think => self.think = !self.think,
+            ChatFilterAction::AllTools => {
+                let next = !self.any_tool_on();
+                self.tools = [next; ChatToolCategory::ALL.len()];
+            }
+            ChatFilterAction::Tool(cat) => {
+                let idx = Self::tool_index(cat);
+                self.tools[idx] = !self.tools[idx];
+            }
+        }
+        *self != before
+    }
+
+    fn matches_entry(&self, entry: &FoldEntry) -> bool {
+        match &entry.kind {
+            FoldEntryKind::UserPrompt { text, origin } => {
+                match classify_prompt_origin(origin.as_deref(), text) {
+                    PromptOriginClass::Human => self.talk,
+                    PromptOriginClass::Peer => self.fleet,
+                    PromptOriginClass::TaskNotification | PromptOriginClass::System => self.sys,
+                }
+            }
+            FoldEntryKind::AssistantText { .. } => self.talk,
+            FoldEntryKind::Notice { subtype, .. } => {
+                if is_sys_notice_subtype(subtype.as_deref()) {
+                    self.sys
+                } else {
+                    self.talk
+                }
+            }
+            FoldEntryKind::Thinking { .. } => self.think,
+            FoldEntryKind::ToolGroup { category, calls } => {
+                if calls.is_empty() {
+                    self.tool_enabled(map_tool_category(*category))
+                } else {
+                    calls
+                        .iter()
+                        .any(|c| self.tool_enabled(map_tool_category(c.category)))
+                }
+            }
         }
     }
 }
@@ -185,6 +330,7 @@ enum FoldSource {
         state: TranscriptFollowState,
         loading_older: bool,
         older_requests: usize,
+        retry_requests: usize,
         fold: Box<TranscriptFold>,
     },
 }
@@ -335,7 +481,7 @@ fn block_matches_search(block: &ChatBlock, query_lower: &str) -> bool {
                         .as_deref()
                         .is_some_and(|s| contains_case_insensitive(s, query_lower)),
                     ChatPromptRole::TaskNotification { summary }
-                    | ChatPromptRole::System { summary } => {
+                    | ChatPromptRole::System { summary, .. } => {
                         contains_case_insensitive(summary, query_lower)
                     }
                 }
@@ -354,43 +500,11 @@ fn block_matches_search(block: &ChatBlock, query_lower: &str) -> bool {
     }
 }
 
-fn entry_matches_filter(entry: &FoldEntry, filter: ChatFilter) -> bool {
-    match filter {
-        ChatFilter::All => true,
-        ChatFilter::Talk => match &entry.kind {
-            FoldEntryKind::UserPrompt { text, origin } => {
-                classify_prompt_origin(origin.as_deref(), text) == PromptOriginClass::Human
-            }
-            FoldEntryKind::AssistantText { .. } | FoldEntryKind::Notice { .. } => true,
-            FoldEntryKind::Thinking { .. } | FoldEntryKind::ToolGroup { .. } => false,
-        },
-        ChatFilter::Fleet => match &entry.kind {
-            FoldEntryKind::UserPrompt { text, origin } => {
-                classify_prompt_origin(origin.as_deref(), text) == PromptOriginClass::Peer
-            }
-            _ => false,
-        },
-        ChatFilter::Sys => match &entry.kind {
-            FoldEntryKind::UserPrompt { text, origin } => matches!(
-                classify_prompt_origin(origin.as_deref(), text),
-                PromptOriginClass::TaskNotification | PromptOriginClass::System
-            ),
-            _ => false,
-        },
-        ChatFilter::Category(cat) => match &entry.kind {
-            FoldEntryKind::ToolGroup { category, calls } => {
-                map_tool_category(*category) == cat
-                    || calls.iter().any(|c| map_tool_category(c.category) == cat)
-            }
-            _ => false,
-        },
-    }
-}
-
-fn build_filter_chips(entries: &[FoldEntry], active: ChatFilter) -> Vec<ChatFilterChip> {
+fn build_filter_chips(entries: &[FoldEntry], active: ChatFilterSet) -> Vec<ChatFilterChip> {
     let mut talk_count = 0usize;
     let mut fleet_count = 0usize;
     let mut sys_count = 0usize;
+    let mut think_count = 0usize;
     let mut cat_counts = [0usize; ChatToolCategory::ALL.len()];
 
     for entry in entries {
@@ -404,8 +518,18 @@ fn build_filter_chips(entries: &[FoldEntry], active: ChatFilter) -> Vec<ChatFilt
                     }
                 }
             }
-            FoldEntryKind::AssistantText { .. } | FoldEntryKind::Notice { .. } => {
+            FoldEntryKind::AssistantText { .. } => {
                 talk_count += 1;
+            }
+            FoldEntryKind::Notice { subtype, .. } => {
+                if is_sys_notice_subtype(subtype.as_deref()) {
+                    sys_count += 1;
+                } else {
+                    talk_count += 1;
+                }
+            }
+            FoldEntryKind::Thinking { .. } => {
+                think_count += 1;
             }
             FoldEntryKind::ToolGroup { category, calls } => {
                 if calls.is_empty() {
@@ -422,47 +546,67 @@ fn build_filter_chips(entries: &[FoldEntry], active: ChatFilter) -> Vec<ChatFilt
                     }
                 }
             }
-            FoldEntryKind::Thinking { .. } => {}
         }
     }
 
-    let mut chips = Vec::with_capacity(4 + ChatToolCategory::ALL.len());
+    let total_tools: usize = cat_counts.iter().sum();
+    let any_present_tool_on = ChatToolCategory::ALL
+        .iter()
+        .zip(&cat_counts)
+        .any(|(&cat, &count)| count > 0 && active.tool_enabled(cat));
+
+    let mut chips = Vec::with_capacity(6 + ChatToolCategory::ALL.len());
     chips.push(ChatFilterChip {
         id: "all".to_owned(),
         label: "All".to_owned(),
         count: entries.len(),
-        active: active == ChatFilter::All,
+        active: active.is_all_on(),
     });
     chips.push(ChatFilterChip {
         id: "talk".to_owned(),
         label: "Talk".to_owned(),
         count: talk_count,
-        active: active == ChatFilter::Talk,
+        active: active.talk,
     });
-    if fleet_count > 0 || active == ChatFilter::Fleet {
+    if fleet_count > 0 {
         chips.push(ChatFilterChip {
             id: "fleet".to_owned(),
             label: "Fleet".to_owned(),
             count: fleet_count,
-            active: active == ChatFilter::Fleet,
+            active: active.fleet,
         });
     }
-    if sys_count > 0 || active == ChatFilter::Sys {
+    if sys_count > 0 {
         chips.push(ChatFilterChip {
             id: "sys".to_owned(),
             label: "Sys".to_owned(),
             count: sys_count,
-            active: active == ChatFilter::Sys,
+            active: active.sys,
+        });
+    }
+    if think_count > 0 {
+        chips.push(ChatFilterChip {
+            id: "think".to_owned(),
+            label: "Think".to_owned(),
+            count: think_count,
+            active: active.think,
+        });
+    }
+    if total_tools > 0 {
+        chips.push(ChatFilterChip {
+            id: "tools".to_owned(),
+            label: "Tools".to_owned(),
+            count: total_tools,
+            active: any_present_tool_on,
         });
     }
     for (cat, &count) in ChatToolCategory::ALL.iter().zip(&cat_counts) {
-        let is_active = active == ChatFilter::Category(*cat);
-        if count > 0 || is_active {
+        if count > 0 {
             chips.push(ChatFilterChip {
-                id: ChatFilter::category_id(*cat).to_owned(),
+                id: ChatFilterAction::category_id(*cat).to_owned(),
                 label: cat.label().to_owned(),
                 count,
-                active: is_active,
+                active: active.tool_enabled(*cat),
             });
         }
     }
@@ -574,6 +718,9 @@ pub struct AgentChatProvider {
     binding: AgentChatBinding,
     meta: SurfaceMeta,
     source: FoldSource,
+    stream_sock: Option<PathBuf>,
+    control_sock: Option<PathBuf>,
+    wake: Option<Wake>,
     last_fold_gen: u64,
     last_follow_state: TranscriptFollowState,
     last_loading_older: bool,
@@ -585,8 +732,10 @@ pub struct AgentChatProvider {
     visible: bool,
     theme: ThemeTokens,
     font_px: f32,
+    font_px_override: Option<f32>,
     scroll: ScrollState,
-    active_filter: ChatFilter,
+    filters: ChatFilterSet,
+    md_cache: ChatMarkdownCache,
     expanded_blocks: HashSet<u64>,
     expanded_calls: HashSet<(u64, usize)>,
     /// Active reveal animations (`0.0..=1.0`) for blocks currently expanding/collapsing.
@@ -657,16 +806,20 @@ impl AgentChatProvider {
         control_sock: Option<PathBuf>,
         wake: Wake,
     ) -> Self {
-        let source = match stream_sock {
+        let source = match stream_sock.clone() {
             Some(stream) => FoldSource::Live(TranscriptFollower::start(
                 stream,
-                control_sock,
+                control_sock.clone(),
                 binding.transcript_target(),
-                wake,
+                Arc::clone(&wake),
             )),
             None => FoldSource::Offline,
         };
-        Self::with_source(surface_id, binding, source)
+        let mut provider = Self::with_source(surface_id, binding, source);
+        provider.stream_sock = stream_sock;
+        provider.control_sock = control_sock;
+        provider.wake = Some(wake);
+        provider
     }
 
     fn with_source(surface_id: SurfaceId, binding: AgentChatBinding, source: FoldSource) -> Self {
@@ -690,6 +843,9 @@ impl AgentChatProvider {
             binding,
             meta,
             source,
+            stream_sock: None,
+            control_sock: None,
+            wake: None,
             last_fold_gen: 0,
             last_follow_state: TranscriptFollowState::Connecting,
             last_loading_older: false,
@@ -699,10 +855,12 @@ impl AgentChatProvider {
             size: DEFAULT_CHAT_SIZE,
             focused: false,
             visible: true,
-            font_px: theme.font_px,
+            font_px: theme.font_px.clamp(CHAT_MIN_FONT_PX, CHAT_MAX_FONT_PX),
+            font_px_override: None,
             theme,
             scroll: ScrollState::new_anchored(ScrollAnchor::Bottom),
-            active_filter: ChatFilter::All,
+            filters: ChatFilterSet::all(),
+            md_cache: ChatMarkdownCache::new(),
             expanded_blocks: HashSet::new(),
             expanded_calls: HashSet::new(),
             block_reveals: HashMap::new(),
@@ -897,11 +1055,88 @@ impl AgentChatProvider {
         }
     }
 
+    /// Effective chat content font size in logical pixels (`font_px_override` or theme default).
+    #[must_use]
+    pub fn effective_font_px(&self) -> f32 {
+        self.font_px_override
+            .unwrap_or(self.theme.font_px)
+            .clamp(CHAT_MIN_FONT_PX, CHAT_MAX_FONT_PX)
+    }
+
+    /// Explicit per-pane font size override (`None` when following the theme default).
+    #[must_use]
+    pub const fn font_px_override(&self) -> Option<f32> {
+        self.font_px_override
+    }
+
+    /// Apply or clear (`None`) a per-pane font zoom override (`Mod+=`/`-`/`0`).
+    pub fn set_font_px_override(&mut self, override_px: Option<f32>) -> bool {
+        let next = match override_px {
+            Some(px) if px.is_finite() => Some(px.clamp(CHAT_MIN_FONT_PX, CHAT_MAX_FONT_PX)),
+            Some(_) => return false,
+            None => None,
+        };
+        let prev_effective = self.font_px;
+        if self.font_px_override == next {
+            return false;
+        }
+        self.font_px_override = next;
+        self.font_px = self.effective_font_px();
+        if self.composer_focused {
+            self.composer_scroll_to_caret = true;
+        }
+        self.dirty = true;
+        (self.font_px - prev_effective).abs() > 1e-3 || override_px.is_none()
+    }
+
+    fn can_retry_stream(&self) -> bool {
+        match &self.source {
+            FoldSource::Live(_) => self.stream_sock.is_some() && self.wake.is_some(),
+            FoldSource::Offline => false,
+            #[cfg(test)]
+            FoldSource::Test { .. } => true,
+        }
+    }
+
+    /// Restart the background [`TranscriptFollower`] after a terminal stream error (`Retry` chip).
+    pub fn retry_stream(&mut self) -> bool {
+        match &mut self.source {
+            FoldSource::Live(_) => {
+                let (Some(stream), Some(wake)) = (self.stream_sock.clone(), self.wake.clone())
+                else {
+                    return false;
+                };
+                self.source.stop();
+                self.source = FoldSource::Live(TranscriptFollower::start(
+                    stream,
+                    self.control_sock.clone(),
+                    self.binding.transcript_target(),
+                    wake,
+                ));
+                self.last_follow_state = TranscriptFollowState::Connecting;
+                self.dirty = true;
+                true
+            }
+            FoldSource::Offline => false,
+            #[cfg(test)]
+            FoldSource::Test {
+                state,
+                retry_requests,
+                ..
+            } => {
+                *retry_requests += 1;
+                *state = TranscriptFollowState::Connecting;
+                self.dirty = true;
+                true
+            }
+        }
+    }
+
     /// Sync current Stage [`ThemeTokens`] and rebuild the cached [`UiDrawList`] when dirty.
     pub fn sync_theme(&mut self, theme: &ThemeTokens) {
         if self.theme != *theme {
             self.theme = theme.clone();
-            self.font_px = theme.font_px;
+            self.font_px = self.effective_font_px();
             self.dirty = true;
         }
         let _ = self.rebuild_if_dirty();
@@ -1070,10 +1305,10 @@ impl AgentChatProvider {
         let offline = matches!(self.source, FoldSource::Offline);
 
         self.source.with_fold(|state, loading_older, fold| {
-            let filters = build_filter_chips(&fold.entries, self.active_filter);
+            let filters = build_filter_chips(&fold.entries, self.filters);
             let mut blocks = Vec::with_capacity(fold.entries.len());
             for entry in &fold.entries {
-                if !entry_matches_filter(entry, self.active_filter) {
+                if !self.filters.matches_entry(entry) {
                     continue;
                 }
                 let block = self.fold_entry_to_block(entry);
@@ -1105,54 +1340,85 @@ impl AgentChatProvider {
         let kind = match &entry.kind {
             FoldEntryKind::UserPrompt { text, origin } => {
                 let class = classify_prompt_origin(origin.as_deref(), text);
-                let (role, expanded, reveal) = match class {
-                    PromptOriginClass::Human => (ChatPromptRole::Human, true, 1.0),
-                    PromptOriginClass::Peer => (
-                        ChatPromptRole::Peer {
-                            sender: parse_peer_sender(text),
-                        },
-                        true,
-                        1.0,
-                    ),
+                match class {
+                    PromptOriginClass::Human => {
+                        let (extracted_origin, display_body) = extract_human_source_and_body(text);
+                        let display_origin = extracted_origin.or_else(|| {
+                            origin
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|o| {
+                                    !o.is_empty()
+                                        && !o.eq_ignore_ascii_case("human")
+                                        && !o.eq_ignore_ascii_case("user")
+                                })
+                                .map(str::to_owned)
+                        });
+                        ChatBlockKind::User {
+                            text: display_body.to_owned(),
+                            origin: display_origin,
+                            role: ChatPromptRole::Human,
+                            expanded: true,
+                            reveal: 1.0,
+                        }
+                    }
+                    PromptOriginClass::Peer => {
+                        let sender = parse_peer_sender(text).or_else(|| {
+                            origin
+                                .as_deref()
+                                .is_some_and(|o| o.eq_ignore_ascii_case("peer"))
+                                .then(|| "subagent".to_owned())
+                        });
+                        ChatBlockKind::User {
+                            text: text.clone(),
+                            origin: origin.clone(),
+                            role: ChatPromptRole::Peer { sender },
+                            expanded: true,
+                            reveal: 1.0,
+                        }
+                    }
                     PromptOriginClass::TaskNotification => {
                         let exp = self.expanded_blocks.contains(&entry.id);
                         let rev = self.block_reveal_value(entry.id, exp);
-                        (
-                            ChatPromptRole::TaskNotification {
+                        ChatBlockKind::User {
+                            text: text.clone(),
+                            origin: origin.clone(),
+                            role: ChatPromptRole::TaskNotification {
                                 summary: summarize_system_prompt(class, text),
                             },
-                            exp,
-                            rev,
-                        )
+                            expanded: exp,
+                            reveal: rev,
+                        }
                     }
                     PromptOriginClass::System => {
                         let exp = self.expanded_blocks.contains(&entry.id);
                         let rev = self.block_reveal_value(entry.id, exp);
-                        (
-                            ChatPromptRole::System {
+                        ChatBlockKind::User {
+                            text: text.clone(),
+                            origin: origin.clone(),
+                            role: ChatPromptRole::System {
+                                badge: system_prompt_badge(text).map(str::to_owned),
                                 summary: summarize_system_prompt(class, text),
                             },
-                            exp,
-                            rev,
-                        )
+                            expanded: exp,
+                            reveal: rev,
+                        }
                     }
-                };
-                ChatBlockKind::User {
-                    text: text.clone(),
-                    origin: origin.clone(),
-                    role,
-                    expanded,
-                    reveal,
                 }
             }
             FoldEntryKind::AssistantText { text } => {
                 ChatBlockKind::Assistant { text: text.clone() }
             }
-            FoldEntryKind::Thinking { text } => {
-                let expanded = self.expanded_blocks.contains(&entry.id);
-                let reveal = self.block_reveal_value(entry.id, expanded);
+            FoldEntryKind::Thinking { text, redacted } => {
+                let expanded = !*redacted && self.expanded_blocks.contains(&entry.id);
+                let reveal = if *redacted {
+                    0.0
+                } else {
+                    self.block_reveal_value(entry.id, expanded)
+                };
                 ChatBlockKind::Thinking {
                     text: text.clone(),
+                    redacted: *redacted,
                     expanded,
                     reveal,
                 }
@@ -1185,7 +1451,29 @@ impl AgentChatProvider {
                         .collect(),
                 }
             }
-            FoldEntryKind::Notice { text, .. } => ChatBlockKind::Notice { text: text.clone() },
+            FoldEntryKind::Notice { text, subtype, .. } => {
+                if is_sys_notice_subtype(subtype.as_deref()) {
+                    let exp = self.expanded_blocks.contains(&entry.id);
+                    let rev = self.block_reveal_value(entry.id, exp);
+                    let badge = match subtype.as_deref() {
+                        Some("compact_summary") => Some("SYS · compact".to_owned()),
+                        Some("local_command") => Some("SYS · cmd".to_owned()),
+                        _ => None,
+                    };
+                    ChatBlockKind::User {
+                        text: text.clone(),
+                        origin: subtype.clone(),
+                        role: ChatPromptRole::System {
+                            badge,
+                            summary: summarize_notice_subtype(subtype.as_deref(), text),
+                        },
+                        expanded: exp,
+                        reveal: rev,
+                    }
+                } else {
+                    ChatBlockKind::Notice { text: text.clone() }
+                }
+            }
         };
         ChatBlock {
             id: entry.id,
@@ -1276,6 +1564,8 @@ impl AgentChatProvider {
         let initial_show_jump = self.scroll.max_scroll_px() > LIVE_BOTTOM_EPS_PX
             && (self.scroll.offset_px() > JUMP_LATEST_THRESHOLD_PX || self.unread_below > 0);
         let initial_unread = self.unread_below;
+        let retry_available = matches!(self.last_follow_state, TranscriptFollowState::Error(_))
+            && self.can_retry_stream();
 
         let mut out = {
             let model = AgentChatModel {
@@ -1306,13 +1596,14 @@ impl AgentChatProvider {
                 copied_hit: self.copied_hit.as_deref(),
                 unread_below: initial_unread,
                 show_jump_latest: initial_show_jump,
+                retry_available,
                 has_older_history: projected.has_older_history,
                 loading_older: projected.loading_older,
                 scroll_offset_px: painted_view_top,
                 hovered_hit: self.hovered_hit.as_deref(),
                 font_px: self.font_px,
             };
-            build_agent_chat_view(&model, w, h, &self.theme)
+            build_agent_chat_view_cached(&model, w, h, &self.theme, &mut self.md_cache)
         };
         #[cfg(test)]
         let effective_content_h = out.content_height.max(self.test_min_content_height);
@@ -1407,13 +1698,14 @@ impl AgentChatProvider {
                 copied_hit: self.copied_hit.as_deref(),
                 unread_below: self.unread_below,
                 show_jump_latest: next_show_jump,
+                retry_available,
                 has_older_history: projected.has_older_history,
                 loading_older: projected.loading_older,
                 scroll_offset_px: adjusted_view_top,
                 hovered_hit: self.hovered_hit.as_deref(),
                 font_px: self.font_px,
             };
-            out = build_agent_chat_view(&model, w, h, &self.theme);
+            out = build_agent_chat_view_cached(&model, w, h, &self.theme, &mut self.md_cache);
         }
 
         #[cfg(test)]
@@ -1628,9 +1920,8 @@ impl AgentChatProvider {
         match hit.as_deref() {
             Some(id) if id.starts_with(CHAT_FILTER_HIT_PREFIX) => {
                 let suffix = &id[CHAT_FILTER_HIT_PREFIX.len()..];
-                if let Some(filter) = ChatFilter::parse(suffix) {
-                    if self.active_filter != filter {
-                        self.active_filter = filter;
+                if let Some(action) = ChatFilterAction::parse(suffix) {
+                    if self.filters.apply_click(action, mods.shift) {
                         self.scroll_anchor_pin = None;
                         self.timeline_selection = None;
                         self.unread_below = 0;
@@ -1638,6 +1929,9 @@ impl AgentChatProvider {
                         self.dirty = true;
                     }
                 }
+            }
+            Some(CHAT_RETRY_HIT_ID) => {
+                let _ = self.retry_stream();
             }
             Some(id)
                 if id.starts_with(CHAT_COPY_BLOCK_HIT_PREFIX)
@@ -1693,6 +1987,9 @@ impl AgentChatProvider {
             Some(CHAT_COMPOSER_RESIZE_HIT_ID) => {
                 if streak >= 2 {
                     if self.composer_height_override.take().is_some() {
+                        if self.composer_focused {
+                            self.composer_scroll_to_caret = true;
+                        }
                         self.dirty = true;
                     }
                     self.composer_resizing = false;
@@ -2281,6 +2578,9 @@ impl AgentChatProvider {
                         .is_none_or(|prev| (prev - next_h).abs() > 0.5)
                     {
                         self.composer_height_override = Some(next_h);
+                        if self.composer_focused {
+                            self.composer_scroll_to_caret = true;
+                        }
                         self.dirty = true;
                     }
                 } else if self.composer_dragging_sel {
@@ -2423,7 +2723,14 @@ impl SurfaceProvider for AgentChatProvider {
     fn handle_message(&mut self, msg: CompositorMessage) {
         match msg {
             CompositorMessage::Configure { configure, .. } => {
-                self.size = (configure.width.max(1.0), configure.height.max(1.0));
+                let next_size = (configure.width.max(1.0), configure.height.max(1.0));
+                if self.composer_focused
+                    && ((next_size.0 - self.size.0).abs() > 0.5
+                        || (next_size.1 - self.size.1).abs() > 0.5)
+                {
+                    self.composer_scroll_to_caret = true;
+                }
+                self.size = next_size;
                 self.focused = configure.flags.focused;
                 self.pending_ack = Some(configure.serial);
                 self.dirty = true;
@@ -2549,6 +2856,7 @@ mod tests {
                 abandoned: false,
                 kind: FoldEntryKind::Thinking {
                     text: "Inspecting anim.rs fan-out".to_owned(),
+                    redacted: false,
                 },
             },
             FoldEntry {
@@ -2625,6 +2933,7 @@ mod tests {
                 kind: FoldEntryKind::Notice {
                     text: "Context compacted".to_owned(),
                     omitted: false,
+                    subtype: None,
                 },
             },
         ];
@@ -2639,9 +2948,33 @@ mod tests {
                 state: TranscriptFollowState::Live,
                 loading_older: false,
                 older_requests: 0,
+                retry_requests: 0,
                 fold: Box::new(fold),
             },
         )
+    }
+
+    fn click_at_mods(p: &mut AgentChatProvider, x: f32, y: f32, mods: Modifiers) {
+        p.handle_message(CompositorMessage::Input {
+            surface: SurfaceId(42),
+            event: SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: true,
+                x,
+                y,
+                mods,
+            },
+        });
+        p.handle_message(CompositorMessage::Input {
+            surface: SurfaceId(42),
+            event: SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: false,
+                x,
+                y,
+                mods,
+            },
+        });
     }
 
     fn send_key(p: &mut AgentChatProvider, key: &str, text: Option<&str>, mods: Modifiers) {
@@ -2720,7 +3053,7 @@ mod tests {
             other => panic!("expected Command ToolGroup, got {other:?}"),
         }
 
-        // Filter chips: All (6), Talk (3), Edits (2 calls), Commands (1 call) — zero categories omitted.
+        // Multi-select filter chips default ALL on: All (6), Talk (3), Think (1), Tools (3), Edits (2), Commands (1).
         let summary: Vec<(&str, usize, bool)> = proj
             .filters
             .iter()
@@ -2730,49 +3063,97 @@ mod tests {
             summary,
             vec![
                 ("all", 6, true),
-                ("talk", 3, false),
-                ("edit", 2, false),
-                ("command", 1, false),
+                ("talk", 3, true),
+                ("think", 1, true),
+                ("tools", 3, true),
+                ("edit", 2, true),
+                ("command", 1, true),
             ]
         );
 
-        // Click filter chip "talk" -> only Human User, Assistant, Notice blocks remain and scroll resets to bottom.
+        // Plain click on "think" toggles ONLY Think off (Talk + Tools stay visible; All dims).
         p.test_min_content_height = 2000.0;
         p.test_hit_boxes = vec![
             UiHitBox {
+                id: format!("{CHAT_FILTER_HIT_PREFIX}all"),
+                rect: [10.0, 10.0, 40.0, 24.0],
+            },
+            UiHitBox {
                 id: format!("{CHAT_FILTER_HIT_PREFIX}talk"),
-                rect: [10.0, 10.0, 60.0, 24.0],
+                rect: [60.0, 10.0, 50.0, 24.0],
+            },
+            UiHitBox {
+                id: format!("{CHAT_FILTER_HIT_PREFIX}think"),
+                rect: [120.0, 10.0, 50.0, 24.0],
+            },
+            UiHitBox {
+                id: format!("{CHAT_FILTER_HIT_PREFIX}tools"),
+                rect: [180.0, 10.0, 50.0, 24.0],
             },
             UiHitBox {
                 id: format!("{CHAT_FILTER_HIT_PREFIX}edit"),
-                rect: [80.0, 10.0, 60.0, 24.0],
+                rect: [240.0, 10.0, 50.0, 24.0],
             },
         ];
         let _ = p.poll(0.0);
         p.scroll.scroll_to_top();
         assert!(!p.scroll.is_at_bottom());
 
-        click_at(&mut p, 20.0, 20.0);
+        click_at(&mut p, 140.0, 20.0); // toggle Think OFF
         assert!(
             p.scroll.is_at_bottom(),
-            "filter switch must reset scroll to bottom"
+            "filter toggle must reset scroll to bottom"
         );
-        let talk_proj = p.project_fold();
-        assert_eq!(talk_proj.blocks.len(), 3);
-        assert!(talk_proj.blocks.iter().all(|b| matches!(
-            b.kind,
-            ChatBlockKind::User {
-                role: ChatPromptRole::Human,
-                ..
-            } | ChatBlockKind::Assistant { .. }
-                | ChatBlockKind::Notice { .. }
-        )));
+        let no_think = p.project_fold();
+        assert_eq!(
+            no_think.blocks.iter().map(|b| b.id).collect::<Vec<_>>(),
+            vec![1, 3, 4, 5, 6]
+        );
+        assert!(
+            !no_think.filters[0].active,
+            "All chip dims when any filter is off"
+        );
 
-        // Click filter chip "edit" -> only Edit ToolGroup remains.
-        click_at(&mut p, 95.0, 20.0);
-        let edit_proj = p.project_fold();
-        assert_eq!(edit_proj.blocks.len(), 1);
-        assert_eq!(edit_proj.blocks[0].id, 3);
+        // Plain click on "tools" hides ALL tool groups at once -> only Talk remains.
+        click_at(&mut p, 200.0, 20.0);
+        let talk_only = p.project_fold();
+        assert_eq!(
+            talk_only.blocks.iter().map(|b| b.id).collect::<Vec<_>>(),
+            vec![1, 5, 6]
+        );
+
+        // Plain click on "edit" adds Edits back while Commands & Think stay off -> Talk + Edits combo!
+        click_at(&mut p, 260.0, 20.0);
+        let talk_plus_edits = p.project_fold();
+        assert_eq!(
+            talk_plus_edits
+                .blocks
+                .iter()
+                .map(|b| b.id)
+                .collect::<Vec<_>>(),
+            vec![1, 3, 5, 6]
+        );
+
+        // Shift+Click on "edit" solos ONLY Edit ToolGroup; Shift+Click again restores All!
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        click_at_mods(&mut p, 260.0, 20.0, shift);
+        let solo_edit = p.project_fold();
+        assert_eq!(
+            solo_edit.blocks.iter().map(|b| b.id).collect::<Vec<_>>(),
+            vec![3]
+        );
+        click_at_mods(&mut p, 260.0, 20.0, shift);
+        assert_eq!(p.project_fold().blocks.len(), 6);
+        assert!(p.filters.is_all_on());
+
+        // Plain click on "all" restores everything after toggling Talk off.
+        click_at(&mut p, 80.0, 20.0);
+        assert_eq!(p.project_fold().blocks.len(), 3);
+        click_at(&mut p, 25.0, 20.0);
+        assert_eq!(p.project_fold().blocks.len(), 6);
     }
 
     #[test]
@@ -2815,7 +3196,7 @@ mod tests {
         let mut p = make_provider_with_fold(fold);
         let proj = p.project_fold();
 
-        // Filter chips include Fleet (1) and Sys (2) while Talk stays strictly 3 (Human + Assistant + Notice).
+        // Filter chips include Fleet (1), Sys (2), Think (1), Tools (3) while Talk stays strictly 3.
         let chip_ids: Vec<(&str, usize)> = proj
             .filters
             .iter()
@@ -2828,6 +3209,8 @@ mod tests {
                 ("talk", 3),
                 ("fleet", 1),
                 ("sys", 2),
+                ("think", 1),
+                ("tools", 3),
                 ("edit", 2),
                 ("command", 1),
             ]
@@ -2861,27 +3244,32 @@ mod tests {
         }
         match &proj.blocks[8].kind {
             ChatBlockKind::User {
-                role: ChatPromptRole::System { summary },
+                role: ChatPromptRole::System { badge, summary },
                 expanded,
                 ..
             } => {
+                assert!(badge.is_none());
                 assert!(summary.contains("Compaction done"));
                 assert!(!*expanded);
             }
             other => panic!("expected System block, got {other:?}"),
         }
 
-        // Switching to Talk excludes Peer/Task/Sys; Fleet shows only Peer; Sys shows Task + System.
-        p.active_filter = ChatFilter::Talk;
+        // Multi-select combinations: Talk+Fleet, solo Fleet, solo Sys.
+        p.filters = ChatFilterSet {
+            talk: true,
+            fleet: true,
+            ..ChatFilterSet::none()
+        };
         assert_eq!(
             p.project_fold()
                 .blocks
                 .iter()
                 .map(|b| b.id)
                 .collect::<Vec<_>>(),
-            vec![1, 5, 6]
+            vec![1, 5, 6, 7]
         );
-        p.active_filter = ChatFilter::Fleet;
+        p.filters = ChatFilterSet::solo_state(ChatFilterAction::Fleet);
         assert_eq!(
             p.project_fold()
                 .blocks
@@ -2890,7 +3278,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![7]
         );
-        p.active_filter = ChatFilter::Sys;
+        p.filters = ChatFilterSet::solo_state(ChatFilterAction::Sys);
         assert_eq!(
             p.project_fold()
                 .blocks
@@ -2991,6 +3379,7 @@ mod tests {
                         })
                         .collect::<Vec<_>>()
                         .join("\n"),
+                    redacted: false,
                 }
             } else {
                 FoldEntryKind::AssistantText {
@@ -3793,5 +4182,234 @@ mod tests {
             comp_rect[1] + comp_rect[3] * 0.5,
         );
         assert!(p2.timeline_selection.is_none());
+    }
+
+    #[test]
+    fn reconciler_sys_notices_human_source_subagent_retry_and_per_pane_font_zoom() {
+        let mut fold = TranscriptFold::new();
+        fold.harness = "agy".to_owned();
+        fold.generation = 1;
+        fold.entries = vec![
+            FoldEntry {
+                id: 1,
+                timestamp: "11:00:01".to_owned(),
+                at: 10,
+                seq: 0,
+                abandoned: false,
+                kind: FoldEntryKind::UserPrompt {
+                    text: "[from a person on tablet-1]\nShip the chat polish.".to_owned(),
+                    origin: Some("human".to_owned()),
+                },
+            },
+            FoldEntry {
+                id: 2,
+                timestamp: "11:00:02".to_owned(),
+                at: 20,
+                seq: 0,
+                abandoned: false,
+                kind: FoldEntryKind::UserPrompt {
+                    text: "Subagent finished the lint sweep.".to_owned(),
+                    origin: Some("peer".to_owned()),
+                },
+            },
+            FoldEntry {
+                id: 3,
+                timestamp: "11:00:03".to_owned(),
+                at: 30,
+                seq: 0,
+                abandoned: false,
+                kind: FoldEntryKind::UserPrompt {
+                    text: "[from reconciler@hub-1] Check-in: task budget".to_owned(),
+                    origin: Some("peer".to_owned()),
+                },
+            },
+            FoldEntry {
+                id: 4,
+                timestamp: "11:00:04".to_owned(),
+                at: 40,
+                seq: 0,
+                abandoned: false,
+                kind: FoldEntryKind::Notice {
+                    text: "# Context summary\nAll prior steps preserved.".to_owned(),
+                    omitted: false,
+                    subtype: Some("compact_summary".to_owned()),
+                },
+            },
+            FoldEntry {
+                id: 5,
+                timestamp: "11:00:05".to_owned(),
+                at: 50,
+                seq: 0,
+                abandoned: false,
+                kind: FoldEntryKind::Thinking {
+                    text: "[redacted thinking]".to_owned(),
+                    redacted: true,
+                },
+            },
+        ];
+
+        let mut p = make_provider_with_fold(fold);
+        let proj = p.project_fold();
+        assert_eq!(proj.blocks.len(), 5);
+
+        // 1. Human `[from a person on tablet-1]` extracts host label and strips redundant prefix.
+        match &proj.blocks[0].kind {
+            ChatBlockKind::User {
+                text,
+                origin,
+                role: ChatPromptRole::Human,
+                ..
+            } => {
+                assert_eq!(origin.as_deref(), Some("tablet-1"));
+                assert_eq!(text, "Ship the chat polish.");
+            }
+            other => panic!("expected Human block, got {other:?}"),
+        }
+
+        // 2. `agy` `origin: "peer"` without `[from ...]` badges cleanly as `"subagent"`.
+        match &proj.blocks[1].kind {
+            ChatBlockKind::User {
+                role: ChatPromptRole::Peer { sender },
+                ..
+            } => assert_eq!(sender.as_deref(), Some("subagent")),
+            other => panic!("expected Peer subagent block, got {other:?}"),
+        }
+
+        // 3. Reconciler prompt classifies under `Sys` with `SYS · reconciler` badge, collapsed.
+        match &proj.blocks[2].kind {
+            ChatBlockKind::User {
+                role: ChatPromptRole::System { badge, summary },
+                expanded,
+                ..
+            } => {
+                assert_eq!(badge.as_deref(), Some("SYS · reconciler"));
+                assert!(summary.contains("Check-in"));
+                assert!(!*expanded);
+            }
+            other => panic!("expected reconciler System block, got {other:?}"),
+        }
+
+        // 4. `compact_summary` notice projects to collapsible `SYS · compact` card filtered under `Sys`.
+        match &proj.blocks[3].kind {
+            ChatBlockKind::User {
+                role: ChatPromptRole::System { badge, .. },
+                expanded,
+                ..
+            } => {
+                assert_eq!(badge.as_deref(), Some("SYS · compact"));
+                assert!(!*expanded);
+            }
+            other => panic!("expected compact_summary System block, got {other:?}"),
+        }
+
+        // 5. Redacted thinking carries `redacted: true` and stays unexpanded.
+        assert!(matches!(
+            proj.blocks[4].kind,
+            ChatBlockKind::Thinking {
+                redacted: true,
+                expanded: false,
+                ..
+            }
+        ));
+
+        // Sys filter contains BOTH reconciler (3) and compact_summary (4); Fleet contains ONLY subagent (2).
+        p.filters = ChatFilterSet::solo_state(ChatFilterAction::Sys);
+        assert_eq!(
+            p.project_fold()
+                .blocks
+                .iter()
+                .map(|b| b.id)
+                .collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        p.filters = ChatFilterSet::solo_state(ChatFilterAction::Fleet);
+        assert_eq!(
+            p.project_fold()
+                .blocks
+                .iter()
+                .map(|b| b.id)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+        p.filters = ChatFilterSet::all();
+
+        // 6. Terminal stream Error exposes `CHAT_RETRY_HIT_ID`; clicking it triggers `retry_stream`.
+        if let FoldSource::Test { state, .. } = &mut p.source {
+            *state = TranscriptFollowState::Error("stream closed".to_owned());
+        }
+        let _ = p.poll(0.0);
+        let retry_hb = p
+            .ui_draw_list()
+            .unwrap()
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == CHAT_RETRY_HIT_ID)
+            .expect("CHAT_RETRY_HIT_ID must appear when stream is in Error state")
+            .rect;
+        click_at(
+            &mut p,
+            retry_hb[0] + retry_hb[2] * 0.5,
+            retry_hb[1] + retry_hb[3] * 0.5,
+        );
+        if let FoldSource::Test {
+            state,
+            retry_requests,
+            ..
+        } = &p.source
+        {
+            assert_eq!(*retry_requests, 1);
+            assert_eq!(*state, TranscriptFollowState::Connecting);
+        }
+
+        // 7. Per-pane font zoom clamps cleanly, survives `sync_theme`, and resets with `None`.
+        let base_px = p.effective_font_px();
+        assert_eq!(p.font_px_override(), None);
+        assert!(p.set_font_px_override(Some(18.0)));
+        assert_eq!(p.font_px_override(), Some(18.0));
+        assert_eq!(p.effective_font_px(), 18.0);
+        let other_theme = ThemeTokens {
+            font_px: 12.0,
+            ..ThemeTokens::default()
+        };
+        p.sync_theme(&other_theme);
+        assert_eq!(
+            p.effective_font_px(),
+            18.0,
+            "sync_theme must preserve explicit per-pane font_px_override"
+        );
+        assert!(p.set_font_px_override(Some(99.0)));
+        assert_eq!(p.effective_font_px(), CHAT_MAX_FONT_PX);
+        assert!(p.set_font_px_override(None));
+        assert_eq!(p.font_px_override(), None);
+        assert_eq!(p.effective_font_px(), 12.0);
+        assert_ne!(base_px, 0.0);
+
+        // 8. Pane Configure resize keeps focused overflowing composer caret visible.
+        let long_draft = (1..=12)
+            .map(|i| format!("draft line {i} with enough characters to wrap on narrow panes"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        p.handle_message(CompositorMessage::Input {
+            surface: SurfaceId(42),
+            event: SurfaceInput::Paste(long_draft),
+        });
+        let _ = p.poll(0.0);
+        p.handle_message(CompositorMessage::Configure {
+            surface: SurfaceId(42),
+            configure: WindowConfigure {
+                serial: ConfigureSerial(9),
+                width: 320.0,
+                height: 360.0,
+                depth: 0.0,
+                flags: WindowStateFlags {
+                    focused: true,
+                    ..WindowStateFlags::default()
+                },
+            },
+        });
+        assert!(p.composer_scroll_to_caret);
+        let _ = p.poll(0.0);
+        assert!(!p.composer_scroll_to_caret);
+        assert!(p.composer.scroll_px() > 0.0);
     }
 }

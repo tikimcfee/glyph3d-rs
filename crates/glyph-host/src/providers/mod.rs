@@ -532,6 +532,7 @@ impl HostProvider {
     pub fn font_px(&self) -> Option<f32> {
         match self {
             Self::Terminal(t) => Some(t.effective_font_px()),
+            Self::AgentChat(c) => Some(c.effective_font_px()),
             _ => None,
         }
     }
@@ -541,6 +542,7 @@ impl HostProvider {
     pub fn font_px_override(&self) -> Option<f32> {
         match self {
             Self::Terminal(t) => t.font_size_override(),
+            Self::AgentChat(c) => c.font_px_override(),
             _ => None,
         }
     }
@@ -550,6 +552,7 @@ impl HostProvider {
     pub fn set_font_px_override(&mut self, override_px: Option<f32>) -> bool {
         match self {
             Self::Terminal(t) => t.set_font_size_override(override_px),
+            Self::AgentChat(c) => c.set_font_px_override(override_px),
             _ => false,
         }
     }
