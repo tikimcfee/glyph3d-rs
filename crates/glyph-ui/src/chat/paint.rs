@@ -3,13 +3,13 @@
 use std::collections::HashSet;
 
 use super::layout::{
-    copy_chip_width, filter_chip_label, filter_chip_width, is_mid_reveal, measure_timeline,
-    sanitize_reveal, tool_status_label, ChatChromeGeom, ChatComposerLayout, ChatMarkdownCache,
-    ChatTypo, MarkdownItem, MeasuredBlockContent, MeasuredGridRow, MeasuredTableCol,
-    MeasuredTableLayout, MeasuredTimeline, MeasuredToolRow, CARD_PAD_X, CARD_PAD_Y, CODE_PAD_X,
-    CODE_PAD_Y, FILTER_CHIP_GAP_X, FILTER_CHIP_GAP_Y, FILTER_CHIP_H, FILTER_MAX_ROWS, FILTER_PAD_Y,
-    LIST_PAD_TOP, META_GAP, META_ROW_H, REVEAL_MIN_VISIBLE, TABLE_CELL_PAD_Y, TABLE_PAD_X,
-    TABLE_STACK_ROW_GAP, TOOL_HEADER_H, TOOL_ROW_GAP,
+    copy_chip_width, filter_chip_label, filter_chip_width, grid_cell_line_bounds, is_mid_reveal,
+    measure_timeline, sanitize_reveal, tool_status_label, ChatChromeGeom, ChatComposerLayout,
+    ChatMarkdownCache, ChatTypo, MarkdownItem, MeasuredBlockContent, MeasuredGridRow,
+    MeasuredTableCol, MeasuredTableLayout, MeasuredTimeline, MeasuredToolRow, CARD_PAD_X,
+    CARD_PAD_Y, CODE_PAD_X, CODE_PAD_Y, FILTER_CHIP_GAP_X, FILTER_CHIP_GAP_Y, FILTER_CHIP_H,
+    FILTER_MAX_ROWS, FILTER_PAD_Y, LIST_PAD_TOP, META_GAP, META_ROW_H, REVEAL_MIN_VISIBLE,
+    TABLE_CELL_PAD_Y, TABLE_PAD_X, TABLE_STACK_ROW_GAP, TOOL_HEADER_H, TOOL_ROW_GAP,
 };
 use super::{
     AgentChatModel, AgentChatOutput, ChatBlockKind, ChatComposerGeom, ChatCopySnippet,
@@ -32,7 +32,7 @@ use crate::kit::style::{
 };
 use crate::kit::{z, Canvas, RowCursor, WrapRow};
 use crate::layout::clean_non_neg;
-use crate::markdown::{StyledLine, StyledRunKind, TableAlign, WrappedLinkSpan};
+use crate::markdown::{StyledLine, StyledRunKind, WrappedLinkSpan};
 use crate::multiline_input::caret_visual_pos_for_lines;
 use crate::scroll::{ScrollbarGeom, ScrollbarMetrics, SCROLLBAR_GUTTER_PX};
 use crate::text_input::{char_to_byte_idx, TextInputState};
@@ -650,10 +650,13 @@ impl<'a> ChatPainter<'a> {
             return;
         }
         let chip_h = FILTER_CHIP_H.min(inner[3]).max(14.0);
-        let mut flow = WrapRow::new(inner, chip_h, FILTER_CHIP_GAP_X, FILTER_CHIP_GAP_Y)
-            .with_max_rows(Some(FILTER_MAX_ROWS));
+        let max_rows = ((((inner[3] + FILTER_CHIP_GAP_Y) / (chip_h + FILTER_CHIP_GAP_Y)).floor())
+            as usize)
+            .clamp(1, FILTER_MAX_ROWS);
 
         let mut seen_ids: HashSet<&str> = HashSet::with_capacity(self.model.filters.len());
+        let mut items: Vec<(&str, String, f32, bool)> =
+            Vec::with_capacity(self.model.filters.len());
         for chip in self.model.filters {
             let id_trim = chip.id.trim();
             if id_trim.is_empty() || !seen_ids.insert(id_trim) {
@@ -664,9 +667,51 @@ impl<'a> ChatPainter<'a> {
                 continue;
             }
             let chip_w = filter_chip_width(&label, self.typo, t);
-            let Some(slot) = flow.next(chip_w) else {
+            items.push((id_trim, label, chip_w, chip.active));
+        }
+
+        let mut flow = WrapRow::new(inner, chip_h, FILTER_CHIP_GAP_X, FILTER_CHIP_GAP_Y)
+            .with_max_rows(Some(max_rows));
+        let mut placed: Vec<(usize, [f32; 4])> = Vec::with_capacity(items.len());
+        for (idx, (_, _, chip_w, _)) in items.iter().enumerate() {
+            let Some(slot) = flow.next(*chip_w) else {
                 break;
             };
+            placed.push((idx, slot));
+        }
+
+        // If any chips did not fit within `max_rows` (e.g. ultra-narrow/short panes), reserve an
+        // explicit `"+N"` overflow indicator pill so disabled filters are never dropped silently.
+        let mut overflow_badge: Option<(String, [f32; 4])> = None;
+        if placed.len() < items.len() {
+            let mut hidden = items.len() - placed.len();
+            let mut badge_label = format!("+{hidden}");
+            let mut badge_w = pill_width(t, &badge_label, self.typo.tiny_px, 12.0, 26.0, 56.0);
+            let mut badge_slot = placed.last().and_then(|&(_, last_slot)| {
+                let bx = last_slot[0] + last_slot[2] + FILTER_CHIP_GAP_X;
+                let rem = (inner[0] + inner[2] - bx).max(0.0);
+                (rem >= badge_w).then_some([bx, last_slot[1], badge_w, last_slot[3]])
+            });
+            while badge_slot.is_none() && !placed.is_empty() {
+                let (_, last_slot) = placed.pop().expect("non-empty");
+                hidden = items.len() - placed.len();
+                badge_label = format!("+{hidden}");
+                badge_w = pill_width(t, &badge_label, self.typo.tiny_px, 12.0, 26.0, 56.0);
+                let avail_here = (inner[0] + inner[2] - last_slot[0]).max(0.0);
+                if avail_here >= badge_w {
+                    badge_slot = Some([last_slot[0], last_slot[1], badge_w, last_slot[3]]);
+                }
+            }
+            if badge_slot.is_none() && inner[2] >= badge_w {
+                badge_slot = Some([inner[0], inner[1], badge_w, chip_h]);
+            }
+            if let Some(slot) = badge_slot {
+                overflow_badge = Some((badge_label, slot));
+            }
+        }
+
+        for (idx, slot) in placed {
+            let (id_trim, ref label, _, active) = items[idx];
             let hit_id = join_prefix_str(CHAT_FILTER_HIT_PREFIX, id_trim);
             let hovered = canvas.is_hovered(&hit_id);
             let tone = match id_trim {
@@ -681,15 +726,19 @@ impl<'a> ChatPainter<'a> {
                 "web" => self.palette.category_accent(ChatToolCategory::Web, t),
                 _ => t.accent,
             };
-            let style = chip_style_tinted(t, tone, chip.active, hovered);
+            let style = chip_style_tinted(t, tone, active, hovered);
             let _ = canvas.pill(
                 slot,
                 Some(&hit_id),
-                &label,
+                label,
                 self.typo.tiny_px,
                 style,
                 z::CONTROL,
             );
+        }
+        if let Some((label, slot)) = overflow_badge {
+            let style = badge_style(t.text_muted, t);
+            let _ = canvas.pill(slot, None, &label, self.typo.tiny_px, style, z::CONTROL);
         }
     }
 
@@ -2206,14 +2255,6 @@ impl<'a> ChatPainter<'a> {
                     0.0,
                     z::CARD_HEADER,
                 );
-                self.paint_selection_highlight(
-                    canvas,
-                    *sel_cursor,
-                    selectable_lines,
-                    ly,
-                    Z_SELECTION_HIGHLIGHT,
-                );
-                *sel_cursor += 1;
                 self.paint_grid_row(
                     canvas,
                     inner_x,
@@ -2224,6 +2265,8 @@ impl<'a> ChatPainter<'a> {
                     cell_line_h,
                     self.palette.sem.info,
                     true,
+                    sel_cursor,
+                    selectable_lines,
                 );
                 ly += header.height;
 
@@ -2244,14 +2287,6 @@ impl<'a> ChatPainter<'a> {
                             z::CARD_HEADER,
                         );
                     }
-                    self.paint_selection_highlight(
-                        canvas,
-                        *sel_cursor,
-                        selectable_lines,
-                        ly,
-                        Z_SELECTION_HIGHLIGHT,
-                    );
-                    *sel_cursor += 1;
                     self.paint_grid_row(
                         canvas,
                         inner_x,
@@ -2262,6 +2297,8 @@ impl<'a> ChatPainter<'a> {
                         cell_line_h,
                         body_color,
                         false,
+                        sel_cursor,
+                        selectable_lines,
                     );
                     ly += row.height;
                 }
@@ -2333,7 +2370,7 @@ impl<'a> ChatPainter<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "paints one multi-column wrapped GFM grid row with per-column alignment"
+        reason = "paints one multi-column wrapped GFM grid row with per-column alignment and selection"
     )]
     fn paint_grid_row(
         &mut self,
@@ -2346,6 +2383,8 @@ impl<'a> ChatPainter<'a> {
         line_h: f32,
         base_color: Color,
         force_bold: bool,
+        sel_cursor: &mut usize,
+        selectable_lines: &[ChatSelectableLine],
     ) {
         let adv = self.typo.advance(font_px);
         for (c, col) in columns.iter().enumerate() {
@@ -2355,14 +2394,17 @@ impl<'a> ChatPainter<'a> {
             let col_x = inner_x + col.x_offset;
             let mut sub_y = row_y + TABLE_CELL_PAD_Y;
             for line in cell_lines {
+                self.paint_selection_highlight(
+                    canvas,
+                    *sel_cursor,
+                    selectable_lines,
+                    sub_y,
+                    Z_SELECTION_HIGHLIGHT,
+                );
+                *sel_cursor += 1;
                 if !line.text.is_empty() && col.width > 1.0 {
-                    let line_px = (display_width(&line.text) as f32 * adv).min(col.width);
-                    let aligned_x = match col.align {
-                        TableAlign::Left => col_x,
-                        TableAlign::Center => col_x + ((col.width - line_px) * 0.5).max(0.0),
-                        TableAlign::Right => col_x + (col.width - line_px).max(0.0),
-                    };
-                    let aligned_avail = (col_x + col.width - aligned_x).max(0.0);
+                    let (aligned_x, aligned_avail) =
+                        grid_cell_line_bounds(col_x, col.width, col.align, &line.text, adv);
                     self.paint_styled_line(
                         canvas,
                         [aligned_x, sub_y],

@@ -28,7 +28,7 @@ pub(super) const FILTER_CHIP_H: f32 = 20.0;
 pub(super) const FILTER_CHIP_GAP_X: f32 = 5.0;
 pub(super) const FILTER_CHIP_GAP_Y: f32 = 4.0;
 pub(super) const FILTER_PAD_Y: f32 = 4.0;
-pub(super) const FILTER_MAX_ROWS: usize = 2;
+pub(super) const FILTER_MAX_ROWS: usize = 4;
 pub(super) const SEARCH_H: f32 = 32.0;
 pub(super) const WAITING_H: f32 = 28.0;
 pub(super) const COMPOSER_BASE_H: f32 = 46.0;
@@ -464,6 +464,11 @@ impl ChatChromeGeom {
         } else {
             let fpad_x = 10.0_f32.min(w * 0.06);
             let avail_w = (w - fpad_x * 2.0).max(0.0);
+            let max_rows_for_budget = ((((composer_y - top_y - min_list_h - FILTER_PAD_Y * 2.0)
+                + FILTER_CHIP_GAP_Y)
+                / (FILTER_CHIP_H + FILTER_CHIP_GAP_Y))
+                .floor() as isize)
+                .clamp(1, FILTER_MAX_ROWS as isize) as usize;
             let mut seen = HashSet::with_capacity(model.filters.len());
             let widths = model.filters.iter().filter_map(|chip| {
                 let id_trim = chip.id.trim();
@@ -481,7 +486,7 @@ impl ChatChromeGeom {
                 FILTER_CHIP_H,
                 FILTER_CHIP_GAP_X,
                 FILTER_CHIP_GAP_Y,
-                Some(FILTER_MAX_ROWS),
+                Some(max_rows_for_budget),
                 widths,
             );
             if rows == 0 {
@@ -623,11 +628,31 @@ pub(super) struct MeasuredTableCol {
     pub align: TableAlign,
 }
 
+/// Shared alignment bounds for one wrapped line inside a GFM [`MeasuredTableLayout::Grid`] cell,
+/// ensuring selectable line geometry and painted glyph coordinates match bit-for-bit.
+#[inline]
+pub(super) fn grid_cell_line_bounds(
+    col_x: f32,
+    col_w: f32,
+    align: TableAlign,
+    line_text: &str,
+    adv: f32,
+) -> (f32, f32) {
+    let line_px = (display_width(line_text) as f32 * adv).min(col_w);
+    let aligned_x = match align {
+        TableAlign::Left => col_x,
+        TableAlign::Center => col_x + ((col_w - line_px) * 0.5).max(0.0),
+        TableAlign::Right => col_x + (col_w - line_px).max(0.0),
+    };
+    let aligned_avail = (col_x + col_w - aligned_x).max(0.0);
+    (aligned_x, aligned_avail)
+}
+
 /// One wrapped multi-column row (header or body) in [`MeasuredTableLayout::Grid`].
 #[derive(Clone, Debug)]
 pub(super) struct MeasuredGridRow {
     pub cells: Vec<Vec<StyledLine>>,
-    pub plain_row: String,
+    pub cell_joins: Vec<Vec<ChatLineJoin>>,
     pub height: f32,
 }
 
@@ -732,7 +757,16 @@ impl MarkdownItem {
             | Self::Quote { lines, .. } => lines.len(),
             Self::CodeBlock { lines, .. } => lines.len(),
             Self::Table { layout, .. } => match layout {
-                MeasuredTableLayout::Grid { rows, .. } => 1 + rows.len(),
+                MeasuredTableLayout::Grid {
+                    columns,
+                    header,
+                    rows,
+                } => {
+                    let row_count = |r: &MeasuredGridRow| -> usize {
+                        r.cells.iter().take(columns.len()).map(Vec::len).sum()
+                    };
+                    row_count(header) + rows.iter().map(row_count).sum::<usize>()
+                }
                 MeasuredTableLayout::Stacked { rows } => rows.iter().map(|r| r.lines.len()).sum(),
             },
             Self::Rule { .. } | Self::Blank { .. } => 0,
@@ -1247,30 +1281,41 @@ fn measure_table_item(
         )]|
          -> MeasuredGridRow {
             let mut cells = Vec::with_capacity(col_count);
+            let mut cell_joins = Vec::with_capacity(col_count);
             let mut max_lines = 1usize;
             for (c, (plain, styles, links)) in cells_raw.iter().enumerate() {
                 let col_cols = typo.cols_in(columns[c].width, cell_font_px).max(1);
-                let wrapped = if plain.is_empty() {
-                    vec![StyledLine {
-                        text: String::new(),
-                        styles: Vec::new(),
-                        links: Vec::new(),
-                    }]
+                let (wrapped, joins) = if plain.is_empty() {
+                    (
+                        vec![StyledLine {
+                            text: String::new(),
+                            styles: Vec::new(),
+                            links: Vec::new(),
+                        }],
+                        vec![if c == 0 {
+                            ChatLineJoin::Newline
+                        } else {
+                            ChatLineJoin::Space
+                        }],
+                    )
                 } else {
-                    wrap_rich_text(plain, styles, links, col_cols)
+                    let w = wrap_rich_text(plain, styles, links, col_cols);
+                    let mut j = classify_wrapped_joins(plain, &w, |l| l.text.as_str());
+                    if c > 0 {
+                        if let Some(first) = j.first_mut() {
+                            *first = ChatLineJoin::Space;
+                        }
+                    }
+                    (w, j)
                 };
                 max_lines = max_lines.max(wrapped.len());
                 cells.push(wrapped);
+                cell_joins.push(joins);
             }
-            let plain_row = cells_raw
-                .iter()
-                .map(|(plain, _, _)| plain.as_str())
-                .collect::<Vec<_>>()
-                .join(" | ");
             let height = max_lines as f32 * cell_line_h + TABLE_CELL_PAD_Y * 2.0;
             MeasuredGridRow {
                 cells,
-                plain_row,
+                cell_joins,
                 height,
             }
         };
@@ -1759,35 +1804,46 @@ fn push_markdown_selectable_lines(
                 let w = (tw - TABLE_PAD_X * 2.0).max(0.0);
                 let mut ly = cy + 3.0;
                 match layout {
-                    MeasuredTableLayout::Grid { header, rows, .. } => {
-                        out.push(ChatSelectableLine {
-                            block_id,
-                            line_idx: *line_idx,
-                            content_y: ly,
-                            x,
-                            width: w,
-                            height: header.height,
-                            font_px: typo.code_px,
-                            char_advance: adv,
-                            text: header.plain_row.clone(),
-                            join_prev: ChatLineJoin::Newline,
-                        });
-                        *line_idx += 1;
+                    MeasuredTableLayout::Grid {
+                        columns,
+                        header,
+                        rows,
+                    } => {
+                        let mut push_grid_row = |row_y: f32, row: &MeasuredGridRow| {
+                            for (c, col) in columns.iter().enumerate() {
+                                let Some(cell_lines) = row.cells.get(c) else {
+                                    continue;
+                                };
+                                let joins = row.cell_joins.get(c);
+                                let col_x = x + col.x_offset;
+                                let mut sub_y = row_y + TABLE_CELL_PAD_Y;
+                                for (li, line) in cell_lines.iter().enumerate() {
+                                    let (aligned_x, aligned_avail) = grid_cell_line_bounds(
+                                        col_x, col.width, col.align, &line.text, adv,
+                                    );
+                                    out.push(ChatSelectableLine {
+                                        block_id,
+                                        line_idx: *line_idx,
+                                        content_y: sub_y,
+                                        x: aligned_x,
+                                        width: aligned_avail,
+                                        height: typo.code_line_h,
+                                        font_px: typo.code_px,
+                                        char_advance: adv,
+                                        text: line.text.clone(),
+                                        join_prev: joins
+                                            .and_then(|v| v.get(li).copied())
+                                            .unwrap_or(ChatLineJoin::Newline),
+                                    });
+                                    *line_idx += 1;
+                                    sub_y += typo.code_line_h;
+                                }
+                            }
+                        };
+                        push_grid_row(ly, header);
                         ly += header.height;
                         for row in rows {
-                            out.push(ChatSelectableLine {
-                                block_id,
-                                line_idx: *line_idx,
-                                content_y: ly,
-                                x,
-                                width: w,
-                                height: row.height,
-                                font_px: typo.code_px,
-                                char_advance: adv,
-                                text: row.plain_row.clone(),
-                                join_prev: ChatLineJoin::Newline,
-                            });
-                            *line_idx += 1;
+                            push_grid_row(ly, row);
                             ly += row.height;
                         }
                     }

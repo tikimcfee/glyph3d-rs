@@ -108,7 +108,7 @@ impl ChatToolCategory {
             Self::Search => "Searches",
             Self::Agent => "Agents",
             Self::Web => "Web",
-            Self::Other => "Tools",
+            Self::Other => "Misc",
         }
     }
 

@@ -1344,12 +1344,24 @@ fn gfm_table_wraps_multi_column_and_stacks_on_narrow_panes_with_zero_overflow_ac
                     .any(|h| parse_chat_link_hit(&h.id) == Some("https://example.org/chat")),
                 "table-{tname}-{width} missing clickable cell link"
             );
-            // Every inline code pill and rect stays strictly inside the card right edge.
+            // Every inline code pill, rect, and painted text run stays inside the card right edge.
             for r in &out.draw_list.clips[0].rects {
                 assert!(
                     r.rect[0] + r.rect[2] <= width + 0.5,
                     "table-{tname}-{width} rect overflowed right edge: {:?}",
                     r.rect
+                );
+            }
+            for txt in &out.draw_list.clips[0].texts {
+                let right = if let Some(mw) = txt.max_width {
+                    txt.pos[0] + mw
+                } else {
+                    txt.pos[0] + theme.text_width(&txt.text, txt.font_px)
+                };
+                assert!(
+                    right <= width + 1.5,
+                    "table-{tname}-{width} text {:?} overflowed right edge (right={right}, w={width})",
+                    txt.text
                 );
             }
         }
@@ -1448,7 +1460,7 @@ fn wrapped_filter_chips_retry_chip_redacted_thinking_and_reconciler_badge() {
     let out = build_agent_chat_view(&model, 420.0, 560.0, &theme);
     assert_strict_clean("filters-retry-redacted-reconciler", &out.draw_list, &theme);
 
-    // Filter chips wrapped onto 2 rows instead of silently dropping off right edge!
+    // All 9 filter chips wrap onto 2 rows with zero dropped chips!
     let filter_ys: Vec<f32> = out
         .draw_list
         .hit_boxes
@@ -1456,10 +1468,10 @@ fn wrapped_filter_chips_retry_chip_redacted_thinking_and_reconciler_badge() {
         .filter(|h| h.id.starts_with(CHAT_FILTER_HIT_PREFIX))
         .map(|h| h.rect[1])
         .collect();
-    assert!(
-        filter_ys.len() >= 8,
-        "expected wrapped chips, got {}",
-        filter_ys.len()
+    assert_eq!(
+        filter_ys.len(),
+        9,
+        "all 9 filter chips must remain reachable at 420px"
     );
     let min_y = filter_ys.iter().copied().fold(f32::INFINITY, f32::min);
     let max_y = filter_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -1502,6 +1514,11 @@ fn markdown_cache_reuses_measured_blocks_across_scroll_and_invalidates_on_resize
     let mut cache = ChatMarkdownCache::new();
 
     let out1 = build_agent_chat_view_cached(&model, 640.0, 500.0, &theme, &mut cache);
+    let out_uncached = build_agent_chat_view(&model, 640.0, 500.0, &theme);
+    assert_eq!(
+        out1.draw_list, out_uncached.draw_list,
+        "cached and uncached draw lists must match identically"
+    );
     let (hits1, misses1) = cache.stats();
     assert_eq!(hits1, 0);
     assert!(
@@ -1531,4 +1548,145 @@ fn markdown_cache_reuses_measured_blocks_across_scroll_and_invalidates_on_resize
     let (hits4, misses4) = cache.stats();
     assert_eq!(misses4, misses3 + 1);
     assert!(hits4 > hits2);
+}
+
+#[test]
+fn grid_table_selection_highlight_matches_painted_cell_coordinates() {
+    let theme = ThemeTokens::dark();
+    let filters = sample_filters();
+    let blocks = vec![ChatBlock {
+        id: 801,
+        timestamp: "19:30".into(),
+        abandoned: false,
+        kind: ChatBlockKind::Assistant {
+            text: "| Name | Value |\n|---|--:|\n| alpha | 12345 |".into(),
+        },
+    }];
+    let base_model = sample_model(&filters, &blocks);
+    let base_out = build_agent_chat_view(&base_model, 640.0, 420.0, &theme);
+
+    let cell_line = base_out
+        .selectable_lines
+        .iter()
+        .find(|l| l.text == "12345")
+        .expect("right-aligned cell '12345' must have its own selectable line");
+    let painted_12345 = base_out.draw_list.clips[0]
+        .texts
+        .iter()
+        .find(|t| t.text == "12345")
+        .expect("painted '12345' text");
+
+    let mut sel_model = base_model.clone();
+    sel_model.selection = Some(ChatTextSelection {
+        start: ChatTextPos {
+            block_id: cell_line.block_id,
+            line_idx: cell_line.line_idx,
+            char_col: 0,
+        },
+        end: ChatTextPos {
+            block_id: cell_line.block_id,
+            line_idx: cell_line.line_idx,
+            char_col: 5,
+        },
+    });
+    let sel_out = build_agent_chat_view(&sel_model, 640.0, 420.0, &theme);
+    assert_strict_clean("table-grid-selection", &sel_out.draw_list, &theme);
+
+    let sel_rect = sel_out.draw_list.clips[0]
+        .rects
+        .iter()
+        .find(|r| {
+            (r.fill[3] - 0.30).abs() < 0.01 && (r.z - paint::Z_SELECTION_HIGHLIGHT).abs() < 1e-3
+        })
+        .expect("selection highlight rect for '12345'")
+        .rect;
+
+    assert!(
+        (sel_rect[0] - painted_12345.pos[0]).abs() < 1.0,
+        "highlight x ({}) must match painted right-aligned cell x ({})",
+        sel_rect[0],
+        painted_12345.pos[0]
+    );
+    assert!(
+        painted_12345.pos[1] >= sel_rect[1] - 0.5
+            && painted_12345.pos[1] + painted_12345.font_px <= sel_rect[1] + sel_rect[3] + 0.5,
+        "painted cell vertical span ({}..{}) must lie inside highlight band ({}..{})",
+        painted_12345.pos[1],
+        painted_12345.pos[1] + painted_12345.font_px,
+        sel_rect[1],
+        sel_rect[1] + sel_rect[3]
+    );
+    assert!(
+        sel_rect[2] >= cell_line.char_advance * 4.5,
+        "highlight width ({}) must cover all 5 characters",
+        sel_rect[2]
+    );
+}
+
+#[test]
+fn full_14_filter_chips_all_reachable_at_420px_and_explicit_overflow_pill_when_cramped() {
+    let theme = ThemeTokens::dark();
+    let full_14: Vec<ChatFilterChip> = [
+        ("all", "All", 20),
+        ("talk", "Talk", 4),
+        ("fleet", "Fleet", 2),
+        ("sys", "Sys", 3),
+        ("think", "Think", 1),
+        ("tools", "Tools", 10),
+        ("read", "Reads", 2),
+        ("edit", "Edits", 1),
+        ("write", "Writes", 1),
+        ("command", "Commands", 2),
+        ("search", "Searches", 1),
+        ("agent", "Agents", 1),
+        ("web", "Web", 1),
+        ("other", "Misc", 1),
+    ]
+    .into_iter()
+    .map(|(id, label, count)| ChatFilterChip {
+        id: id.into(),
+        label: label.into(),
+        count,
+        active: true,
+    })
+    .collect();
+    assert_eq!(ChatToolCategory::Other.label(), "Misc");
+
+    let model = sample_model(&full_14, &[]);
+    let out_420 = build_agent_chat_view(&model, 420.0, 560.0, &theme);
+    assert_strict_clean("filters-14-at-420", &out_420.draw_list, &theme);
+    let hits_420 = out_420
+        .draw_list
+        .hit_boxes
+        .iter()
+        .filter(|h| h.id.starts_with(CHAT_FILTER_HIT_PREFIX))
+        .count();
+    assert_eq!(
+        hits_420, 14,
+        "all 14 filter chips must be reachable at 420px (zero silently dropped)"
+    );
+
+    // On an ultra-narrow & short pane where 4 rows cannot hold all 14 chips, an explicit `+N`
+    // overflow pill must render cleanly and account for every hidden chip.
+    let out_cramped = build_agent_chat_view(&model, 220.0, 240.0, &theme);
+    assert_strict_clean("filters-14-cramped", &out_cramped.draw_list, &theme);
+    let hits_cramped = out_cramped
+        .draw_list
+        .hit_boxes
+        .iter()
+        .filter(|h| h.id.starts_with(CHAT_FILTER_HIT_PREFIX))
+        .count();
+    assert!(
+        hits_cramped < 14,
+        "cramped 220x240 pane should exercise filter overflow"
+    );
+    let expected_badge = format!("+{}", 14 - hits_cramped);
+    assert!(
+        out_cramped
+            .draw_list
+            .texts
+            .iter()
+            .any(|t| t.text == expected_badge),
+        "cramped pane must paint explicit overflow badge {expected_badge:?}"
+    );
 }

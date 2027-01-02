@@ -254,9 +254,15 @@ impl ChatFilterSet {
     }
 
     /// Apply a filter chip click: plain click toggles that chip independently (`All` re-enables
-    /// everything; `Tools` toggles all tool categories together); `Shift+Click` solos that chip
-    /// (and clicking again while soloed restores `All`). Returns `true` when state changed.
-    fn apply_click(&mut self, action: ChatFilterAction, solo: bool) -> bool {
+    /// everything; `Tools` toggles all tool categories based on `present_tools` — matching the
+    /// exact active predicate displayed on the `Tools` chip); `Shift+Click` solos that chip (and
+    /// clicking again while soloed restores `All`). Returns `true` when state changed.
+    fn apply_click(
+        &mut self,
+        action: ChatFilterAction,
+        solo: bool,
+        present_tools: [bool; ChatToolCategory::ALL.len()],
+    ) -> bool {
         let before = *self;
         if solo {
             let target = Self::solo_state(action);
@@ -274,7 +280,16 @@ impl ChatFilterSet {
             ChatFilterAction::Sys => self.sys = !self.sys,
             ChatFilterAction::Think => self.think = !self.think,
             ChatFilterAction::AllTools => {
-                let next = !self.any_tool_on();
+                let any_present = present_tools.iter().any(|&p| p);
+                let currently_on = if any_present {
+                    present_tools
+                        .iter()
+                        .zip(&self.tools)
+                        .any(|(&present, &enabled)| present && enabled)
+                } else {
+                    self.any_tool_on()
+                };
+                let next = !currently_on;
                 self.tools = [next; ChatToolCategory::ALL.len()];
             }
             ChatFilterAction::Tool(cat) => {
@@ -504,6 +519,22 @@ fn block_matches_search(block: &ChatBlock, query_lower: &str) -> bool {
                     .is_some_and(|o| contains_case_insensitive(o, query_lower))
         }),
     }
+}
+
+fn present_tool_mask(entries: &[FoldEntry]) -> [bool; ChatToolCategory::ALL.len()] {
+    let mut present = [false; ChatToolCategory::ALL.len()];
+    for entry in entries {
+        if let FoldEntryKind::ToolGroup { category, calls } = &entry.kind {
+            if calls.is_empty() {
+                present[ChatFilterSet::tool_index(map_tool_category(*category))] = true;
+            } else {
+                for call in calls {
+                    present[ChatFilterSet::tool_index(map_tool_category(call.category))] = true;
+                }
+            }
+        }
+    }
+    present
 }
 
 fn build_filter_chips(entries: &[FoldEntry], active: ChatFilterSet) -> Vec<ChatFilterChip> {
@@ -1078,16 +1109,24 @@ impl AgentChatProvider {
             None => None,
         };
         let prev_effective = self.font_px;
+        let next_effective = next
+            .unwrap_or(self.theme.font_px)
+            .clamp(CHAT_MIN_FONT_PX, CHAT_MAX_FONT_PX);
+        // Zooming into an already-saturated clamp when no change occurs must be a clean no-op
+        // instead of silently pinning `font_px_override` to the clamped theme size.
+        if next.is_some() && (next_effective - prev_effective).abs() <= 1e-3 {
+            return false;
+        }
         if self.font_px_override == next {
             return false;
         }
         self.font_px_override = next;
-        self.font_px = self.effective_font_px();
+        self.font_px = next_effective;
         if self.composer_focused {
             self.composer_scroll_to_caret = true;
         }
         self.dirty = true;
-        (self.font_px - prev_effective).abs() > 1e-3 || override_px.is_none()
+        true
     }
 
     fn can_retry_stream(&self) -> bool {
@@ -1114,6 +1153,10 @@ impl AgentChatProvider {
                     self.binding.transcript_target(),
                     wake,
                 ));
+                self.last_fold_gen = u64::MAX;
+                self.last_first_block_id = None;
+                self.last_tail_block_id = None;
+                self.unread_below = 0;
                 self.last_follow_state = TranscriptFollowState::Connecting;
                 self.dirty = true;
                 true
@@ -1127,6 +1170,10 @@ impl AgentChatProvider {
             } => {
                 *retry_requests += 1;
                 *state = TranscriptFollowState::Connecting;
+                self.last_fold_gen = u64::MAX;
+                self.last_first_block_id = None;
+                self.last_tail_block_id = None;
+                self.unread_below = 0;
                 self.dirty = true;
                 true
             }
@@ -1835,30 +1882,45 @@ impl AgentChatProvider {
             return None;
         }
         let content_y = y - self.last_layout.list_rect[1] + self.scroll.view_top_px();
-        let line_idx = if let Some(exact) = self.last_selectable_lines.iter().position(|line| {
-            content_y >= line.content_y && content_y <= line.content_y + line.height
-        }) {
+        let horiz_dist = |line: &ChatSelectableLine| -> f32 {
+            if x < line.x {
+                line.x - x
+            } else if x > line.x + line.width {
+                x - (line.x + line.width)
+            } else {
+                0.0
+            }
+        };
+        let vert_dist = |line: &ChatSelectableLine| -> f32 {
+            if content_y < line.content_y {
+                line.content_y - content_y
+            } else if content_y > line.content_y + line.height {
+                content_y - (line.content_y + line.height)
+            } else {
+                0.0
+            }
+        };
+
+        // Pick the line covering `content_y` with smallest horizontal distance to `x` so multi-
+        // column GFM table rows resolve clicks to the exact column cell under the pointer.
+        let line_idx = if let Some((exact, _)) = self
+            .last_selectable_lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                content_y >= line.content_y && content_y <= line.content_y + line.height
+            })
+            .min_by(|(_, a), (_, b)| horiz_dist(a).total_cmp(&horiz_dist(b)))
+        {
             exact
         } else if allow_nearest {
             self.last_selectable_lines
                 .iter()
                 .enumerate()
                 .min_by(|(_, a), (_, b)| {
-                    let da = if content_y < a.content_y {
-                        a.content_y - content_y
-                    } else if content_y > a.content_y + a.height {
-                        content_y - (a.content_y + a.height)
-                    } else {
-                        0.0
-                    };
-                    let db = if content_y < b.content_y {
-                        b.content_y - content_y
-                    } else if content_y > b.content_y + b.height {
-                        content_y - (b.content_y + b.height)
-                    } else {
-                        0.0
-                    };
-                    da.total_cmp(&db)
+                    vert_dist(a)
+                        .total_cmp(&vert_dist(b))
+                        .then_with(|| horiz_dist(a).total_cmp(&horiz_dist(b)))
                 })
                 .map(|(i, _)| i)?
         } else {
@@ -1934,7 +1996,10 @@ impl AgentChatProvider {
             Some(id) if id.starts_with(CHAT_FILTER_HIT_PREFIX) => {
                 let suffix = &id[CHAT_FILTER_HIT_PREFIX.len()..];
                 if let Some(action) = ChatFilterAction::parse(suffix) {
-                    if self.filters.apply_click(action, mods.shift) {
+                    let present_tools = self
+                        .source
+                        .with_fold(|_, _, fold| present_tool_mask(&fold.entries));
+                    if self.filters.apply_click(action, mods.shift, present_tools) {
                         self.scroll_anchor_pin = None;
                         self.timeline_selection = None;
                         self.unread_below = 0;
@@ -4424,5 +4489,199 @@ mod tests {
         let _ = p.poll(0.0);
         assert!(!p.composer_scroll_to_caret);
         assert!(p.composer.scroll_px() > 0.0);
+    }
+
+    #[test]
+    fn fix_round_table_col2_hit_tools_present_toggle_misc_label_zoom_cap_and_retry_reset() {
+        // 1. D1: Double-clicking column 2 ("12345") in a multi-column GFM grid table selects
+        //    "12345", NOT column 1 ("alpha").
+        let mut table_fold = TranscriptFold::new();
+        table_fold.generation = 1;
+        table_fold.entries = vec![FoldEntry {
+            id: 1,
+            timestamp: "12:00:00".to_owned(),
+            at: 10,
+            seq: 0,
+            abandoned: false,
+            kind: FoldEntryKind::AssistantText {
+                text: "| Name | Value |\n|---|--:|\n| alpha | 12345 |".to_owned(),
+            },
+        }];
+        let mut p_tbl = make_provider_with_fold(table_fold);
+        p_tbl.size = (640.0, 420.0);
+        let _ = p_tbl.poll(0.0);
+        let painted_12345 = p_tbl.ui_draw_list().unwrap().clips[0]
+            .texts
+            .iter()
+            .find(|t| t.text == "12345")
+            .expect("painted '12345' in table")
+            .pos;
+        let click_x = painted_12345[0] + 10.0;
+        let click_y = painted_12345[1] + 6.0;
+        // Double-click at column 2 coordinates.
+        click_at(&mut p_tbl, click_x, click_y);
+        click_at(&mut p_tbl, click_x, click_y);
+        assert_eq!(
+            p_tbl.extract_timeline_selection().as_deref(),
+            Some("12345"),
+            "double-clicking column 2 must select '12345'"
+        );
+
+        // 2. D2 + D5: Transcript with only Edit, Command, and Other calls labels Other as "Misc"
+        //    (distinct from master "Tools"), and clicking "Tools" once after toggling all present
+        //    categories off immediately re-enables them on the FIRST click.
+        let mut tool_fold = TranscriptFold::new();
+        tool_fold.generation = 1;
+        tool_fold.entries = vec![
+            FoldEntry {
+                id: 10,
+                timestamp: "12:01:00".to_owned(),
+                at: 10,
+                seq: 0,
+                abandoned: false,
+                kind: FoldEntryKind::ToolGroup {
+                    category: FoldToolCategory::Edit,
+                    calls: vec![FoldToolCall {
+                        call_id: "c1".into(),
+                        name: "edit_file".into(),
+                        action: "edit".into(),
+                        category: FoldToolCategory::Edit,
+                        target: "src/lib.rs".into(),
+                        status: FoldToolStatus::Ok,
+                        ..FoldToolCall::default()
+                    }],
+                },
+            },
+            FoldEntry {
+                id: 11,
+                timestamp: "12:01:01".to_owned(),
+                at: 20,
+                seq: 1,
+                abandoned: false,
+                kind: FoldEntryKind::ToolGroup {
+                    category: FoldToolCategory::Command,
+                    calls: vec![FoldToolCall {
+                        call_id: "c2".into(),
+                        name: "run_command".into(),
+                        action: "bash".into(),
+                        category: FoldToolCategory::Command,
+                        target: "cargo test".into(),
+                        status: FoldToolStatus::Ok,
+                        ..FoldToolCall::default()
+                    }],
+                },
+            },
+            FoldEntry {
+                id: 12,
+                timestamp: "12:01:02".to_owned(),
+                at: 30,
+                seq: 2,
+                abandoned: false,
+                kind: FoldEntryKind::ToolGroup {
+                    category: FoldToolCategory::Other,
+                    calls: vec![FoldToolCall {
+                        call_id: "c3".into(),
+                        name: "custom_tool".into(),
+                        action: "other".into(),
+                        category: FoldToolCategory::Other,
+                        target: "custom".into(),
+                        status: FoldToolStatus::Ok,
+                        ..FoldToolCall::default()
+                    }],
+                },
+            },
+        ];
+        let mut p_tools = make_provider_with_fold(tool_fold);
+        let _ = p_tools.poll(0.0);
+        let chips_initial = p_tools
+            .source
+            .with_fold(|_, _, fold| build_filter_chips(&fold.entries, p_tools.filters));
+        assert_eq!(
+            chips_initial.iter().filter(|c| c.label == "Tools").count(),
+            1,
+            "only the master chip should be labelled 'Tools'"
+        );
+        assert!(
+            chips_initial
+                .iter()
+                .any(|c| c.id == "other" && c.label == "Misc"),
+            "Other category chip must be labelled 'Misc'"
+        );
+
+        // Click Edits, Commands, and Misc off individually.
+        for chip_id in ["edit", "command", "other"] {
+            let hb = p_tools
+                .ui_draw_list()
+                .unwrap()
+                .hit_boxes
+                .iter()
+                .find(|h| h.id == format!("{CHAT_FILTER_HIT_PREFIX}{chip_id}"))
+                .expect("tool category chip hit box")
+                .rect;
+            click_at(&mut p_tools, hb[0] + hb[2] * 0.5, hb[1] + hb[3] * 0.5);
+            let _ = p_tools.poll(0.0);
+        }
+        assert!(
+            p_tools.project_fold().blocks.is_empty(),
+            "all present tool blocks should now be filtered out"
+        );
+        let chips_off = p_tools
+            .source
+            .with_fold(|_, _, fold| build_filter_chips(&fold.entries, p_tools.filters));
+        let tools_chip_off = chips_off.iter().find(|c| c.id == "tools").unwrap();
+        assert!(
+            !tools_chip_off.active,
+            "Tools master chip must show inactive when all present categories are off"
+        );
+
+        // ONE click on Tools must turn all present categories back ON immediately.
+        let tools_hb = p_tools
+            .ui_draw_list()
+            .unwrap()
+            .hit_boxes
+            .iter()
+            .find(|h| h.id == format!("{CHAT_FILTER_HIT_PREFIX}tools"))
+            .expect("Tools master chip hit box")
+            .rect;
+        click_at(
+            &mut p_tools,
+            tools_hb[0] + tools_hb[2] * 0.5,
+            tools_hb[1] + tools_hb[3] * 0.5,
+        );
+        let _ = p_tools.poll(0.0);
+        assert_eq!(
+            p_tools.project_fold().blocks.len(),
+            3,
+            "single click on inactive Tools chip must re-enable all present tool categories"
+        );
+
+        // 3. D6: Zooming in at an already-saturated 22px theme font cap returns false without
+        //    pinning `font_px_override`.
+        let max_theme = ThemeTokens {
+            font_px: CHAT_MAX_FONT_PX,
+            ..ThemeTokens::default()
+        };
+        p_tools.sync_theme(&max_theme);
+        assert_eq!(p_tools.font_px_override(), None);
+        assert!(!p_tools.set_font_px_override(Some(CHAT_MAX_FONT_PX + 2.0)));
+        assert_eq!(
+            p_tools.font_px_override(),
+            None,
+            "saturated zoom-in must not pin font_px_override"
+        );
+
+        // 4. #7: `retry_stream` resets fold generation and unread tracking cleanly.
+        p_tools.last_fold_gen = 5;
+        p_tools.last_first_block_id = Some(10);
+        p_tools.last_tail_block_id = Some(12);
+        p_tools.unread_below = 4;
+        if let FoldSource::Test { state, .. } = &mut p_tools.source {
+            *state = TranscriptFollowState::Error("closed".to_owned());
+        }
+        assert!(p_tools.retry_stream());
+        assert_eq!(p_tools.last_fold_gen, u64::MAX);
+        assert_eq!(p_tools.last_first_block_id, None);
+        assert_eq!(p_tools.last_tail_block_id, None);
+        assert_eq!(p_tools.unread_below, 0);
     }
 }
