@@ -5,12 +5,59 @@ use glyph_port::{Modifiers, SurfaceInput};
 
 use super::keyboard::{flag, ModKey};
 
-/// A modifier key: what it acts as here, and the key the remote sees.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A modifier key, by its W3C `KeyboardEvent.key` and `code`.
+///
+/// The two can name different modifiers, and either can be right: with `Alt` and `Super` swapped
+/// the key does what its name says, while `Alt` pressed under `Shift` is named `Meta` by xkb's
+/// default layout and is still `Alt`. So a key may be either, and the modifiers the OS reports
+/// decide.
+#[derive(Clone, Debug)]
 struct ModifierKey {
-    acts_as: ModKey,
-    /// Its W3C `KeyboardEvent.code`.
+    key: String,
     code: String,
+}
+
+impl ModifierKey {
+    fn left(modifier: ModKey) -> Self {
+        let (key, code) = match modifier {
+            ModKey::Ctrl => ("Control", "ControlLeft"),
+            ModKey::Alt => ("Alt", "AltLeft"),
+            ModKey::Shift => ("Shift", "ShiftLeft"),
+            ModKey::Super => ("Meta", "MetaLeft"),
+        };
+        Self {
+            key: key.to_owned(),
+            code: code.to_owned(),
+        }
+    }
+
+    /// The modifiers this key can be: what its code says first, then what its name says.
+    fn names(&self) -> impl Iterator<Item = ModKey> + '_ {
+        [&self.code, &self.key]
+            .into_iter()
+            .filter_map(|n| modifier_named(n))
+    }
+
+    /// Which of the modifiers in `held` this key is.
+    fn acts_as(&self, mut held: Modifiers) -> Option<ModKey> {
+        self.names().find(|&m| *flag(&mut held, m))
+    }
+
+    /// Whether the remote, which goes by the code, sees a Meta key.
+    fn is_meta(&self) -> bool {
+        modifier_named(&self.code) == Some(ModKey::Super)
+    }
+
+    fn event(&self, pressed: bool) -> SurfaceInput {
+        SurfaceInput::Key {
+            key: self.key.clone(),
+            code: Some(self.code.clone()),
+            text: None,
+            pressed,
+            repeat: false,
+            mods: Modifiers::default(),
+        }
+    }
 }
 
 /// The modifiers sent to one remote machine.
@@ -40,18 +87,9 @@ impl RemoteModifiers {
                 pressed,
                 mods,
                 ..
-            } => match modifier_of(code.as_deref(), key) {
-                Some(acts_as) => {
-                    let key = ModifierKey {
-                        acts_as,
-                        code: code.as_deref().unwrap_or(left_code(acts_as)).to_owned(),
-                    };
-                    if *pressed {
-                        (Vec::new(), self.modifier_pressed(key))
-                    } else {
-                        self.modifier_released(&key)
-                    }
-                }
+            } => match modifier_key(key, code.as_deref()) {
+                Some(key) if *pressed => (Vec::new(), self.modifier_pressed(key)),
+                Some(key) => self.modifier_released(&key),
                 None if *pressed => (self.match_to(*mods), true),
                 None => (Vec::new(), true),
             },
@@ -79,13 +117,14 @@ impl RemoteModifiers {
 
     /// A modifier key went down: whether to send the press.
     fn modifier_pressed(&mut self, key: ModifierKey) -> bool {
-        if is_meta(&key.code) {
-            if !self.is_down(key.acts_as) {
+        let known = self.down.iter().any(|d| d.code == key.code);
+        if key.is_meta() {
+            if !known {
                 self.meta_waiting.get_or_insert(key);
             }
             return false;
         }
-        if !self.down.contains(&key) {
+        if !known {
             self.down.push(key);
         }
         true
@@ -94,64 +133,58 @@ impl RemoteModifiers {
     /// A modifier key went up. The remote may know the modifier by another key (the left one,
     /// when [`Self::match_to`] pressed it): then that one goes up instead.
     fn modifier_released(&mut self, key: &ModifierKey) -> (Vec<SurfaceInput>, bool) {
-        if is_meta(&key.code) {
+        if key.is_meta() {
             self.meta_waiting = None;
         }
-        if let Some(i) = self.down.iter().position(|d| d == key) {
+        if let Some(i) = self.down.iter().position(|d| d.code == key.code) {
             self.down.remove(i);
             return (Vec::new(), true);
         }
-        let mut out = Vec::new();
-        self.release(key.acts_as, &mut out);
-        let forward = out.is_empty() && !is_meta(&key.code);
+        let out = self.release(|d| d.names().any(|m| key.names().any(|k| k == m)));
+        let forward = out.is_empty() && !key.is_meta();
         (out, forward)
     }
 
-    /// Press what `mods` has and the remote lacks, and release what it has and `mods` lacks.
+    /// Release what the remote has and `mods` lacks, and press what `mods` has and it lacks.
     fn match_to(&mut self, mut mods: Modifiers) -> Vec<SurfaceInput> {
-        let mut out = Vec::new();
-        for acts_as in [ModKey::Ctrl, ModKey::Alt, ModKey::Shift, ModKey::Super] {
-            if !*flag(&mut mods, acts_as) {
-                self.release(acts_as, &mut out);
-            } else if !self.is_down(acts_as) {
+        // AltGr is held without being reported.
+        let mut out = self.release(|d| d.code != "AltRight" && d.acts_as(mods).is_none());
+        for modifier in [ModKey::Ctrl, ModKey::Alt, ModKey::Shift, ModKey::Super] {
+            if *flag(&mut mods, modifier)
+                && !self.down.iter().any(|d| d.acts_as(mods) == Some(modifier))
+            {
                 let key = self
                     .meta_waiting
-                    .take_if(|k| k.acts_as == acts_as)
-                    .unwrap_or_else(|| ModifierKey {
-                        acts_as,
-                        code: left_code(acts_as).to_owned(),
-                    });
-                out.push(modifier_event(&key, true));
+                    .take_if(|k| k.acts_as(mods) == Some(modifier))
+                    .unwrap_or_else(|| ModifierKey::left(modifier));
+                out.push(key.event(true));
                 self.down.push(key);
             }
         }
         out
     }
 
-    fn is_down(&self, acts_as: ModKey) -> bool {
-        self.down.iter().any(|d| d.acts_as == acts_as)
-    }
-
-    /// Release what acts as `acts_as`, except `AltGr`: it is held without being reported.
-    fn release(&mut self, acts_as: ModKey, out: &mut Vec<SurfaceInput>) {
+    /// Release the keys `which` picks: their events.
+    fn release(&mut self, which: impl Fn(&ModifierKey) -> bool) -> Vec<SurfaceInput> {
+        let mut out = Vec::new();
         self.down.retain(|d| {
-            let up = d.acts_as == acts_as && d.code != "AltRight";
+            let up = which(d);
             if up {
-                out.push(modifier_event(d, false));
+                out.push(d.event(false));
             }
             !up
         });
+        out
     }
 }
 
-/// The modifier a key acts as: by its W3C key (a remapped key is what the OS reports), else by
-/// its W3C code.
-fn modifier_of(code: Option<&str>, key: &str) -> Option<ModKey> {
-    modifier_named(key).or_else(|| code.and_then(modifier_named))
-}
-
-fn is_meta(code: &str) -> bool {
-    modifier_named(code) == Some(ModKey::Super)
+/// The modifier key an event is for, if it is one by its name or its code.
+fn modifier_key(key: &str, code: Option<&str>) -> Option<ModifierKey> {
+    let named = modifier_named(key).or_else(|| code.and_then(modifier_named))?;
+    Some(ModifierKey {
+        key: key.to_owned(),
+        code: code.map_or_else(|| ModifierKey::left(named).code, str::to_owned),
+    })
 }
 
 fn modifier_named(name: &str) -> Option<ModKey> {
@@ -161,32 +194,6 @@ fn modifier_named(name: &str) -> Option<ModKey> {
         "Shift" | "ShiftLeft" | "ShiftRight" => Some(ModKey::Shift),
         "Meta" | "MetaLeft" | "MetaRight" => Some(ModKey::Super),
         _ => None,
-    }
-}
-
-const fn left_code(key: ModKey) -> &'static str {
-    match key {
-        ModKey::Ctrl => "ControlLeft",
-        ModKey::Alt => "AltLeft",
-        ModKey::Shift => "ShiftLeft",
-        ModKey::Super => "MetaLeft",
-    }
-}
-
-fn modifier_event(key: &ModifierKey, pressed: bool) -> SurfaceInput {
-    let name = match key.acts_as {
-        ModKey::Ctrl => "Control",
-        ModKey::Alt => "Alt",
-        ModKey::Shift => "Shift",
-        ModKey::Super => "Meta",
-    };
-    SurfaceInput::Key {
-        key: name.to_owned(),
-        code: Some(key.code.clone()),
-        text: None,
-        pressed,
-        repeat: false,
-        mods: Modifiers::default(),
     }
 }
 
@@ -285,6 +292,8 @@ mod tests {
             sent(
                 &mut remote,
                 &[
+                    key("MetaLeft", true, CMD),
+                    key("MetaLeft", false, NONE),
                     key("MetaRight", true, CMD),
                     key("KeyC", true, CMD),
                     key("KeyC", false, CMD),
@@ -442,6 +451,119 @@ mod tests {
             ),
             ["+CapsLock", "+KeyC", "-CapsLock"]
         );
+    }
+
+    #[test]
+    fn alt_pressed_under_shift_is_alt_though_xkb_names_it_meta() {
+        let shift = Modifiers {
+            shift: true,
+            ..NONE
+        };
+        let shift_alt = Modifiers { alt: true, ..shift };
+        let all = Modifiers {
+            super_key: true,
+            ..shift_alt
+        };
+        let alt = |pressed, mods| SurfaceInput::Key {
+            key: "Meta".to_owned(),
+            code: Some("AltLeft".to_owned()),
+            text: None,
+            pressed,
+            repeat: false,
+            mods,
+        };
+        assert_eq!(
+            sent(
+                &mut RemoteModifiers::default(),
+                &[
+                    key("ShiftLeft", true, shift),
+                    alt(true, shift_alt),
+                    key("Tab", true, shift_alt),
+                    key("MetaLeft", true, all),
+                    key("KeyK", true, all),
+                    key("MetaLeft", false, shift_alt),
+                    alt(false, shift),
+                ]
+            ),
+            [
+                "+ShiftLeft",
+                "+AltLeft",
+                "+Tab",
+                "+MetaLeft",
+                "+KeyK",
+                "-MetaLeft",
+                "-AltLeft"
+            ]
+        );
+    }
+
+    /// Every sequence of six presses and releases of four modifier keys and one plain key, where
+    /// each release may also be lost on the way.
+    #[test]
+    fn in_every_short_sequence_the_remote_types_what_was_typed_and_no_meta_is_tapped() {
+        const KEYS: [(&str, ModKey); 4] = [
+            ("MetaLeft", ModKey::Super),
+            ("MetaRight", ModKey::Super),
+            ("ShiftLeft", ModKey::Shift),
+            ("ControlRight", ModKey::Ctrl),
+        ];
+        const ACTIONS: u32 = 9; // toggle each key, toggle it and lose a release, type C
+        const STEPS: u32 = 6;
+        let mut typed = 0;
+        for sequence in 0..ACTIONS.pow(STEPS) {
+            let mut remote = RemoteModifiers::default();
+            let mut here = [false; 4];
+            let mut there: Vec<String> = Vec::new();
+            let mut meta_used = true;
+            for step in 0..STEPS {
+                let action = (sequence / ACTIONS.pow(step) % ACTIONS) as usize;
+                let plain = action == 8;
+                let (i, lose) = (action % 4, action >= 4);
+                let mut pressed = true;
+                if !plain {
+                    here[i] = !here[i];
+                    pressed = here[i];
+                    if lose && !pressed {
+                        continue;
+                    }
+                }
+                let mut mods = NONE;
+                for (k, (_, m)) in KEYS.iter().enumerate() {
+                    *flag(&mut mods, *m) |= here[k];
+                }
+                let code = if plain { "KeyC" } else { KEYS[i].0 };
+                let event = key(code, pressed, mods);
+                let (mut events, forward) = remote.admit(&event);
+                events.extend(forward.then_some(event));
+                for event in &events {
+                    let SurfaceInput::Key {
+                        code: Some(code),
+                        pressed,
+                        ..
+                    } = event
+                    else {
+                        unreachable!("only keys are sent")
+                    };
+                    let is_meta = code.starts_with("Meta");
+                    if code == "KeyC" {
+                        meta_used = true;
+                        typed += 1;
+                        let mut has = NONE;
+                        for m in there.iter().filter_map(|c| modifier_named(c)) {
+                            *flag(&mut has, m) = true;
+                        }
+                        assert_eq!(has, mods, "typed with other modifiers in {sequence}");
+                    } else if *pressed {
+                        there.push(code.clone());
+                        meta_used &= !is_meta;
+                    } else {
+                        there.retain(|c| c != code);
+                        assert!(!is_meta || meta_used, "a lone Meta tap in {sequence}");
+                    }
+                }
+            }
+        }
+        assert!(typed > 100_000, "the sequences typed something: {typed}");
     }
 
     #[test]
