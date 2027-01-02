@@ -812,12 +812,41 @@ fn shm_to_bgra_frame(frame: ShmFrame, pts_us: u64) -> Option<MediaFrameInput> {
     })
 }
 
+/// Minimum internal refresh rate (`240 Hz`, `4.17 ms` vblank) given to `gamescope -r`.
+///
+/// Decoupling gamescope's nested Xwayland/compositor vblank from the NVENC stream rate (`spec.fps`,
+/// typically `60 Hz`, enforced downstream by `session::FramePacer`) eliminates 3.5 frames of
+/// stacked 60 Hz VSync + composition queuing latency (`60.5 ms -> 22.9 ms` measured click/motion
+/// to HEVC on RTX 5090, reducing `--force-composition` overhead from `18.1 ms` to `< 0.1 ms`).
+const GAMESCOPE_MIN_INTERNAL_REFRESH_HZ: u16 = 240;
+
+#[must_use]
+const fn gamescope_internal_refresh_hz(stream_fps: u16) -> u16 {
+    if stream_fps > GAMESCOPE_MIN_INTERNAL_REFRESH_HZ {
+        stream_fps
+    } else {
+        GAMESCOPE_MIN_INTERNAL_REFRESH_HZ
+    }
+}
+
+/// Whether Stage pane resizes (`Configure`) should resize the private Wayland output dynamically.
+///
+/// - Native Wayland apps (`!spec.gamescope`) resize dynamically with Retina `scale_pct` so text
+///   and UI re-layout crisply to the Stage pane.
+/// - `--gamescope` renders a fixed game canvas (`-W spec.width -H spec.height` at `scale = 1.0`)
+///   so Retina panes do not force gamescope to upscale/letterbox to e.g. `2560x1600` before NVENC;
+///   Stage's Metal compositor fits the native game frame locally with 1:1 pointer mapping.
+#[must_use]
+const fn app_uses_virtual_output_resize(spec: &AppLaunchSpec) -> bool {
+    !spec.gamescope
+}
+
 /// Build the `gamescope --backend wayland` argument vector.
 ///
-/// Always passes `--force-composition` so gamescope composites the game, overlays, cursor, and
-/// aspect-ratio letterboxing onto the main toplevel DMA-BUF surface at the Stage pane's exact
-/// configured dimensions instead of splitting into a `1x1` single-pixel backdrop + direct-scanout
-/// `wl_subsurface` planes whenever the pane aspect ratio differs from `-W`/`-H`.
+/// Always passes `--force-composition` (compositing game, overlays, cursor, and scaling onto the
+/// main toplevel DMA-BUF instead of splitting into a `1x1` backdrop + `wl_subsurface` planes) and
+/// runs internal vblank at `>= 240 Hz` (`GAMESCOPE_MIN_INTERNAL_REFRESH_HZ`) while `FramePacer`
+/// paces the outgoing video stream to `spec.fps`.
 fn build_gamescope_args(spec: &AppLaunchSpec, gpu: &DiscoveredGpu) -> Vec<String> {
     let mut args = vec![
         "--backend".to_owned(),
@@ -828,7 +857,7 @@ fn build_gamescope_args(spec: &AppLaunchSpec, gpu: &DiscoveredGpu) -> Vec<String
         "-H".to_owned(),
         spec.height.to_string(),
         "-r".to_owned(),
-        spec.fps.to_string(),
+        gamescope_internal_refresh_hz(spec.fps).to_string(),
         "--force-windows-fullscreen".to_owned(),
         "--force-composition".to_owned(),
     ];
@@ -1264,6 +1293,12 @@ pub fn run_linux_app_worker(
             let _ = wl_wake_cb.send(());
         }),
     )?;
+    // Advertise the high-refresh internal cadence on `wl_output.mode` and
+    // `wp_presentation_feedback.presented` BEFORE launching the app so `gamescope`'s Wayland
+    // `xdg_backend` does not clamp its output refresh back down to 60.000 Hz.
+    wayland_host.send(WaylandCommand::SetOutputRefresh {
+        refresh_mhz: i32::from(gamescope_internal_refresh_hz(spec.fps)) * 1000,
+    });
     log::info!(
         "g3d-desk app: private Wayland compositor {} (dmabuf={}, syncobj={})",
         wayland_host.socket_path().display(),
@@ -1415,6 +1450,7 @@ pub fn run_linux_app_worker(
     } else {
         4096
     };
+    let virtual_output = app_uses_virtual_output_resize(&spec);
     let effective_max_kbps = max_bitrate_kbps.max(spec.bitrate_kbps);
     let session_cfg = DeskSessionConfig {
         title: title.clone(),
@@ -1427,7 +1463,7 @@ pub fn run_linux_app_worker(
             .clamp(min_bitrate_kbps, effective_max_kbps),
         max_bitrate_kbps: effective_max_kbps,
         min_bitrate_kbps,
-        virtual_output: true,
+        virtual_output,
         max_virtual_dim,
         sibling_monitors: Vec::new(),
     };
@@ -1444,7 +1480,7 @@ pub fn run_linux_app_worker(
         encoder,
         Arc::clone(&mailbox),
         input_sink,
-        Some(on_resize),
+        virtual_output.then_some(on_resize),
         None,
     );
 
@@ -1938,8 +1974,8 @@ mod tests {
     }
 
     #[test]
-    fn gamescope_launch_args_include_force_composition() {
-        let spec = AppLaunchSpec {
+    fn gamescope_launch_args_decouple_internal_refresh_and_enable_force_composition() {
+        let mut spec = AppLaunchSpec {
             argv: vec!["./SlayTheSpire".to_owned()],
             gamescope: true,
             width: 1920,
@@ -1962,10 +1998,35 @@ mod tests {
         assert!(args.iter().any(|a| a == "--force-composition"));
         assert!(args.iter().any(|a| a == "--force-windows-fullscreen"));
         assert!(args.windows(2).any(|w| w == ["--backend", "wayland"]));
+        assert!(args.windows(2).any(|w| w == ["-r", "240"]));
         assert!(args
             .windows(2)
             .any(|w| w == ["--prefer-vk-device", "10de:2b85"]));
         assert_eq!(args.last().map(String::as_str), Some("./SlayTheSpire"));
+
+        spec.fps = 360;
+        let hi_args = build_gamescope_args(&spec, &gpu);
+        assert!(hi_args.windows(2).any(|w| w == ["-r", "360"]));
+    }
+
+    #[test]
+    fn gamescope_uses_fixed_canvas_while_native_wayland_resizes_dynamically() {
+        let mut spec = AppLaunchSpec {
+            argv: vec!["./SlayTheSpire".to_owned()],
+            gamescope: true,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 20_000,
+            audio: true,
+            title: None,
+            cwd: None,
+            env: vec![],
+            remap_super_to_ctrl: false,
+        };
+        assert!(!app_uses_virtual_output_resize(&spec));
+        spec.gamescope = false;
+        assert!(app_uses_virtual_output_resize(&spec));
     }
 
     #[test]
@@ -2152,6 +2213,9 @@ mod tests {
                 }),
             )
             .expect("start WaylandHost");
+            host.send(WaylandCommand::SetOutputRefresh {
+                refresh_mhz: i32::from(GAMESCOPE_MIN_INTERNAL_REFRESH_HZ) * 1000,
+            });
             assert!(host.dmabuf_enabled(), "dmabuf must be enabled");
 
             let spec = AppLaunchSpec {

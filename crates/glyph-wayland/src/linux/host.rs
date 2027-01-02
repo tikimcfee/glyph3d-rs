@@ -563,6 +563,9 @@ fn apply(srv: &mut Server, comp: &mut Compositor, cmd: WaylandCommand) {
                 comp.set_scale(core, scale);
             }
         }
+        WaylandCommand::SetOutputRefresh { refresh_mhz } => {
+            comp.set_output_refresh(core, refresh_mhz);
+        }
         WaylandCommand::SetSelection { text } => {
             comp.set_host_selection(core, Board::Clipboard, text)
         }

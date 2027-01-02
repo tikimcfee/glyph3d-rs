@@ -268,6 +268,20 @@ impl Compositor {
         }
     }
 
+    /// Update the advertised output refresh rate in millihertz (`wl_output.mode` and
+    /// `wp_presentation_feedback.presented`). Non-positive values are ignored.
+    pub fn set_output_refresh(&mut self, core: &mut Core, refresh_mhz: i32) {
+        if refresh_mhz <= 0 || self.output.refresh_mhz == refresh_mhz {
+            return;
+        }
+        self.output.refresh_mhz = refresh_mhz;
+        for (c, id) in self.outputs.clone() {
+            if let Some(o) = core.obj(c, id) {
+                self.send_output(core, c, id, o.version);
+            }
+        }
+    }
+
     /// The output's scale changed: tell fractional-scale objects (`preferred_scale` in 120ths)
     /// and, when the integer scale (the fractional one rounded up) changed, every surface
     /// (`preferred_buffer_scale`) and wl_output (`scale` + `done`). A non-finite or non-positive

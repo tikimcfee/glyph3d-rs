@@ -1465,6 +1465,32 @@ fn presentation_feedback_reports_clock_id_and_presented_on_frame_done() {
         evs.iter().any(|e| e.id == fb && e.name == "presented"),
         "wp_presentation_feedback must emit presented on frame_done"
     );
+
+    // Updating output refresh to 240 Hz re-advertises wl_output.mode and updates presented refresh_ns.
+    w.comp.set_output_refresh(&mut w.srv.core, 0);
+    w.comp.set_output_refresh(&mut w.srv.core, 240_000);
+    let mode_evs = w.pump();
+    assert!(
+        mode_evs
+            .iter()
+            .any(|e| { e.name == "mode" && e.args.get(3).is_some_and(|v| v.as_int() == 240_000) }),
+        "set_output_refresh must re-emit wl_output.mode at 240_000 mHz"
+    );
+    let fb2 = w.c.alloc(&wp_presentation_feedback::INTERFACE);
+    w.c.req(
+        pres,
+        wp_presentation::REQ_FEEDBACK,
+        vec![Value::Object(win.surf), Value::NewId(fb2)],
+    );
+    w.c.req(win.surf, wl_surface::REQ_COMMIT, vec![]);
+    w.pump();
+    w.comp.frame_done(&mut w.srv.core, (1, win.surf), 50);
+    let evs2 = w.pump();
+    let presented = evs2
+        .iter()
+        .find(|e| e.id == fb2 && e.name == "presented")
+        .expect("second presentation feedback must emit presented");
+    assert_eq!(presented.args[3].as_uint(), 4_166_666);
 }
 
 #[test]

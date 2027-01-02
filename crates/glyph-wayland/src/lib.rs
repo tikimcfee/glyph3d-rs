@@ -412,6 +412,11 @@ pub enum WaylandCommand {
     SetOutputScale {
         scale: f64,
     },
+    /// Advertise the output refresh rate in millihertz (updates `wl_output.mode` and
+    /// `wp_presentation_feedback.presented` `refresh_ns`; values `<= 0` are ignored).
+    SetOutputRefresh {
+        refresh_mhz: i32,
+    },
     SetSelection {
         text: String,
     },
