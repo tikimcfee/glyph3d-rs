@@ -7,6 +7,17 @@
 
 use glyph_wm::{OutputId, WindowId};
 
+use super::StageApp;
+use crate::media::RemoteMediaProvider;
+use crate::providers::HostProvider;
+
+/// Canonical check for whether a [`RemoteMediaProvider`] is a streamed desktop (`desk://`)
+/// surface eligible for input capture and sibling-monitor handling.
+#[must_use]
+pub(in crate::app) fn is_desk_media_provider(media: &RemoteMediaProvider) -> bool {
+    media.app_id() == "glyph.desk" || media.label().contains("/stage.desk.")
+}
+
 /// Read-only view deciding whether input capture and relative pointer lock are in effect.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::app) struct CaptureView {
@@ -107,6 +118,336 @@ pub(in crate::app) const fn reconcile_os_fullscreen(
         (OsFullscreenEffect::Exit, false)
     } else {
         (OsFullscreenEffect::None, false)
+    }
+}
+
+impl StageApp {
+    /// Look up the [`RemoteMediaProvider`] backing `win_id`, if any.
+    pub(in crate::app) fn remote_media_for_window(
+        &self,
+        win_id: WindowId,
+    ) -> Option<&RemoteMediaProvider> {
+        let sid = self.wm.windows.get(&win_id)?.surface;
+        match self.providers.get(&sid)? {
+            HostProvider::RemoteMedia(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Mutable counterpart to [`Self::remote_media_for_window`].
+    pub(in crate::app) fn remote_media_for_window_mut(
+        &mut self,
+        win_id: WindowId,
+    ) -> Option<&mut RemoteMediaProvider> {
+        let sid = self.wm.windows.get(&win_id)?.surface;
+        match self.providers.get_mut(&sid)? {
+            HostProvider::RemoteMedia(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Whether `win_id` is an open `desk://` stream eligible for input capture.
+    #[must_use]
+    pub(in crate::app) fn is_open_desk_window(&self, win_id: WindowId) -> bool {
+        self.remote_media_for_window(win_id)
+            .is_some_and(|m| m.is_open() && is_desk_media_provider(m))
+    }
+
+    /// Whether any Stage modal overlay is open on `output_id` (pausing capture while open).
+    #[must_use]
+    pub(in crate::app) fn any_modal_open_on(&self, output_id: OutputId) -> bool {
+        self.palette_open_on(output_id)
+            || self.spawn_modal_open_on(output_id)
+            || (self.context_menu.is_open() && self.context_menu.output() == Some(output_id))
+            || self.viewer_open_on(output_id)
+            || self.guide_open_on(output_id)
+            || self.settings_open_on(output_id)
+    }
+
+    /// The Stage fullscreen window currently presented on `output_id`'s active workspace, if any.
+    #[must_use]
+    pub(in crate::app) fn fullscreen_window_on_output(
+        &self,
+        output_id: OutputId,
+    ) -> Option<WindowId> {
+        let out = self.wm.outputs.get(&output_id)?;
+        let ws = self.wm.workspaces.get(&out.active_workspace)?;
+        ws.fullscreen_window
+    }
+
+    /// Build the read-only [`CaptureView`] used to derive active capture & relative mouse state.
+    #[must_use]
+    pub(in crate::app) fn capture_view(&self) -> CaptureView {
+        let captured_window = self.input_capture;
+        let captured_is_open_desk =
+            captured_window.is_some_and(|w| self.is_open_desk_window(w));
+        let captured_output = captured_window.and_then(|w| self.output_of_window(w));
+        let remote_cursor_hidden = captured_window
+            .and_then(|w| self.remote_media_for_window(w))
+            .is_some_and(RemoteMediaProvider::cursor_hidden);
+        CaptureView {
+            captured_window,
+            captured_is_open_desk,
+            focused_window: self.wm.seat.keyboard_focus,
+            captured_output,
+            os_focused_output: self.app_os_focused_output,
+            window_shown: captured_window.is_some_and(|w| self.wm.window_shown(w)),
+            modal_open: captured_output.is_some_and(|o| self.any_modal_open_on(o)),
+            remote_cursor_hidden,
+            auto_relative_mouse: self.live_config.desk.auto_relative_mouse,
+            manual_relative_mouse: self.manual_relative_mouse,
+        }
+    }
+
+    /// Derived `(OutputId, WindowId)` where input capture is currently in effect.
+    #[must_use]
+    pub(in crate::app) fn active_capture_window(&self) -> Option<(OutputId, WindowId)> {
+        active_capture(&self.capture_view())
+    }
+
+    /// Derived captured [`WindowId`] in effect on `output_id`, if any.
+    #[must_use]
+    pub(in crate::app) fn active_capture_on(&self, output_id: OutputId) -> Option<WindowId> {
+        self.active_capture_window()
+            .filter(|(o, _)| *o == output_id)
+            .map(|(_, w)| w)
+    }
+
+    /// Whether `output_id` is currently fullscreen-captured (hides outer dock & minimap).
+    #[must_use]
+    pub(in crate::app) fn is_fullscreen_captured_on(&self, output_id: OutputId) -> bool {
+        self.active_capture_on(output_id)
+            .is_some_and(|win| self.fullscreen_window_on_output(output_id) == Some(win))
+    }
+
+    /// Whether OS relative pointer lock is currently engaged on `output_id`.
+    #[must_use]
+    pub(in crate::app) fn is_relative_mouse_locked_on(&self, output_id: OutputId) -> bool {
+        self.relative_lock_active
+            .is_some_and(|(o, _)| o == output_id)
+    }
+
+    /// Toggle input capture on the focused `desk://` window (no-op on other surfaces when
+    /// uncaptured; always releases when capture is already set).
+    pub(in crate::app) fn toggle_input_capture(&mut self) {
+        if self.input_capture.is_some() {
+            self.input_capture = None;
+            self.manual_relative_mouse = false;
+            self.sync_capture_state();
+            return;
+        }
+        if let Some(win) = self.wm.seat.keyboard_focus {
+            if self.is_open_desk_window(win) {
+                self.input_capture = Some(win);
+                self.sync_capture_state();
+            }
+        }
+    }
+
+    /// Toggle explicit relative mouse lock for the captured (or focused `desk://`) stream.
+    pub(in crate::app) fn toggle_relative_mouse(&mut self) {
+        if self.input_capture.is_some() {
+            self.manual_relative_mouse = !self.manual_relative_mouse;
+            self.sync_capture_state();
+            return;
+        }
+        if let Some(win) = self.wm.seat.keyboard_focus {
+            if self.is_open_desk_window(win) {
+                self.input_capture = Some(win);
+                self.manual_relative_mouse = true;
+                self.sync_capture_state();
+            }
+        }
+    }
+
+    /// Dismiss the non-clickable entry/resume banner on the first discrete input forwarded to
+    /// the captured stream (non-modifier key press, button press, or scroll — never motion).
+    pub(in crate::app) fn dismiss_capture_banner_on_discrete_input(&mut self, output_id: OutputId) {
+        if self.capture_banner_visible {
+            self.capture_banner_visible = false;
+            self.screens.mark_redraw(output_id);
+        }
+    }
+
+    /// Reconcile derived capture & relative-mouse state with OS side effects (remote
+    /// `release_keys()` / `set_pointer_relative()`, OS `CursorGrabMode::Locked`, local IME,
+    /// entry/resume banner, and redraws). Safe and cheap to call on every transition.
+    pub(in crate::app) fn sync_capture_state(&mut self) {
+        let captured_is_open_desk = self
+            .input_capture
+            .is_some_and(|w| self.is_open_desk_window(w));
+        if should_clear_capture(
+            self.input_capture,
+            captured_is_open_desk,
+            self.wm.seat.keyboard_focus,
+        ) {
+            self.input_capture = None;
+            self.manual_relative_mouse = false;
+        }
+
+        let view = self.capture_view();
+        let now_active = active_capture(&view);
+        let now_rel = active_relative_mouse(&view);
+
+        // Edge: capture paused or ended on a previously active `(out, win)`.
+        if let Some((old_out, old_win)) = self.capture_was_active {
+            if now_active != Some((old_out, old_win)) {
+                self.release_relative_mouse_lock();
+                if let Some(media) = self.remote_media_for_window_mut(old_win) {
+                    media.release_keys();
+                    media.set_pointer_relative(false);
+                }
+                self.captured_buttons.clear();
+                self.capture_banner_visible = false;
+                self.screens.set_ime_allowed(old_out, true);
+                self.screens.mark_redraw(old_out);
+            }
+        }
+
+        // Edge: capture entered or resumed on `(out, win)`.
+        if let Some((out, win)) = now_active {
+            if self.capture_was_active != Some((out, win)) {
+                let _ = self.kill_arm.cancel();
+                self.alt_orbit_drag = None;
+                let _ = self.cancel_window_drag();
+                self.leave_hover();
+                self.screens.set_ime_allowed(out, false);
+                self.capture_banner_visible = true;
+                self.screens.mark_redraw(out);
+            }
+        }
+        self.capture_was_active = now_active;
+
+        // Reconcile relative pointer lock against derived `now_rel`.
+        if self.relative_lock_active != now_rel {
+            if self.relative_lock_active.is_some() {
+                self.release_relative_mouse_lock();
+            }
+            if let Some((out, win)) = now_rel {
+                match self.screens.set_relative_pointer_lock(out, true) {
+                    Ok(()) => {
+                        if let Some(out_state) = self.outputs.get_mut(&out) {
+                            out_state.cursor_hidden = true;
+                        }
+                        if let Some(media) = self.remote_media_for_window_mut(win) {
+                            media.set_pointer_relative(true);
+                        }
+                        self.relative_lock_active = Some((out, win));
+                    }
+                    Err(err) => {
+                        log::warn!("glyph-host: relative pointer lock failed on {out:?}: {err}");
+                        let _ = self.screens.set_relative_pointer_lock(out, false);
+                        if let Some(out_state) = self.outputs.get_mut(&out) {
+                            out_state.cursor_hidden = false;
+                        }
+                        if let Some(media) = self.remote_media_for_window_mut(win) {
+                            media.set_pointer_relative(false);
+                        }
+                        self.manual_relative_mouse = false;
+                    }
+                }
+                self.screens.mark_redraw(out);
+            }
+        }
+
+        self.sync_macos_option_as_alt();
+    }
+
+    /// Unconditionally release any active OS relative pointer lock and restore cursor visibility.
+    pub(in crate::app) fn release_relative_mouse_lock(&mut self) {
+        let Some((out, win)) = self.relative_lock_active.take() else {
+            return;
+        };
+        let _ = self.screens.set_relative_pointer_lock(out, false);
+        if let Some(out_state) = self.outputs.get_mut(&out) {
+            out_state.cursor_hidden = false;
+            out_state.custom_cursor_hash = None;
+        }
+        if let Some(media) = self.remote_media_for_window_mut(win) {
+            media.set_pointer_relative(false);
+        }
+        self.screens.mark_redraw(out);
+    }
+
+    /// Teardown safety net (`on_exiting` / `Drop`): always free and show the local pointer and
+    /// release remote keys so Stage never exits leaving the OS cursor locked or hidden.
+    pub(in crate::app) fn release_capture_on_shutdown(&mut self) {
+        self.release_relative_mouse_lock();
+        if let Some((out, win)) = self.capture_was_active.take() {
+            if let Some(media) = self.remote_media_for_window_mut(win) {
+                media.release_keys();
+                media.set_pointer_relative(false);
+            }
+            self.screens.set_ime_allowed(out, true);
+        } else if let Some(win) = self.input_capture {
+            if let Some(media) = self.remote_media_for_window_mut(win) {
+                media.release_keys();
+                media.set_pointer_relative(false);
+            }
+        }
+        self.input_capture = None;
+        self.manual_relative_mouse = false;
+        self.capture_banner_visible = false;
+        self.captured_buttons.clear();
+    }
+
+    /// Forward raw relative mouse deltas (`DeviceEvent::MouseMotion`) while relative pointer
+    /// lock is engaged on the captured desktop stream.
+    pub(in crate::app) fn on_device_mouse_motion(&mut self, dx: f64, dy: f64) {
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+            return;
+        }
+        let Some((out, win)) = self.relative_lock_active else {
+            return;
+        };
+        if self.active_capture_on(out) != Some(win) {
+            self.sync_capture_state();
+            return;
+        }
+        if let Some(media) = self.remote_media_for_window_mut(win) {
+            media.move_pointer_by(dx as f32, dy as f32);
+        }
+    }
+
+    /// Reconcile OS fullscreen ownership on `output_id` after Stage fullscreen changes.
+    pub(in crate::app) fn reconcile_output_os_fullscreen(
+        &mut self,
+        output_id: OutputId,
+        just_entered_stage_fullscreen: bool,
+    ) {
+        let stage_fs = self.fullscreen_window_on_output(output_id).is_some();
+        let os_fs = self.screens.is_os_fullscreen(output_id);
+        let owned = self
+            .outputs
+            .get(&output_id)
+            .is_some_and(|o| o.os_fullscreen_owned_by_cmd_enter);
+        let (effect, next_owned) =
+            reconcile_os_fullscreen(stage_fs, os_fs, owned, just_entered_stage_fullscreen);
+        if let Some(out) = self.outputs.get_mut(&output_id) {
+            out.os_fullscreen_owned_by_cmd_enter = next_owned;
+        }
+        match effect {
+            OsFullscreenEffect::Enter => self.screens.set_os_fullscreen(output_id, true),
+            OsFullscreenEffect::Exit => self.screens.set_os_fullscreen(output_id, false),
+            OsFullscreenEffect::None => {}
+        }
+    }
+
+    /// Reconcile OS fullscreen ownership across all outputs (e.g. after a fullscreen window
+    /// closes, moves outputs, or a workspace switch leaves Stage fullscreen).
+    pub(in crate::app) fn reconcile_all_outputs_os_fullscreen(&mut self) {
+        let outputs: Vec<OutputId> = self.outputs.keys().copied().collect();
+        for output_id in outputs {
+            self.reconcile_output_os_fullscreen(output_id, false);
+        }
+    }
+
+    /// Forget `Cmd+Enter` OS fullscreen ownership on `output_id` after the user manually left
+    /// OS fullscreen (e.g. macOS green button).
+    pub(in crate::app) fn clear_os_fullscreen_ownership(&mut self, output_id: OutputId) {
+        if let Some(out) = self.outputs.get_mut(&output_id) {
+            out.os_fullscreen_owned_by_cmd_enter = false;
+        }
     }
 }
 

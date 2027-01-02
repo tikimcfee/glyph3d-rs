@@ -88,6 +88,7 @@ impl StageApp {
         self.set_output_cursor(output_id, winit::window::CursorIcon::Default);
         self.context_menu
             .open(output_id, (pt.x, pt.y), target, &facts);
+        self.sync_capture_state();
         self.screens.mark_redraw_all();
     }
 
@@ -97,6 +98,7 @@ impl StageApp {
             return;
         };
         self.finish_context_menu_close(&target);
+        self.sync_capture_state();
     }
 
     fn finish_context_menu_close(&mut self, target: &MenuTarget) {

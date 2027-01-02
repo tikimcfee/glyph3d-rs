@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use glam::Vec2;
 use glyph_port::MouseButton;
-use glyph_wm::{CameraProjection, OutputId, WmAction};
+use glyph_wm::{CameraProjection, OutputId, WindowId, WmAction};
 use winit::event::MouseScrollDelta;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{CursorIcon, WindowId as WinitWindowId};
@@ -59,7 +59,11 @@ impl StageApp {
                 .dock_for(output_id)
                 .is_some_and(crate::dock::DockController::is_pointer_active),
             window_dragging: self.drag.is_active(),
-            captured_surface: false,
+            captured_surface: self.pointer_targets_captured_surface(
+                output_id,
+                pt,
+                !self.captured_buttons.is_empty(),
+            ),
         };
         for stage in route_motion(&view) {
             let consumed = match stage {
@@ -77,7 +81,10 @@ impl StageApp {
                     self.context_menu_motion(output_id, pt);
                     true
                 }
-                MotionStage::CapturedSurface => true,
+                MotionStage::CapturedSurface => {
+                    self.captured_motion(event_loop, output_id, pt);
+                    true
+                }
                 MotionStage::ViewerCapture | MotionStage::ViewerHover => {
                     self.viewer_motion(output_id, pt)
                 }
@@ -626,7 +633,11 @@ impl StageApp {
             window_dragging: self.drag.is_active(),
             over_popup: self.over_popup(output_id, pt),
             has_screen: self.screens.get(output_id).is_some(),
-            captured_surface: false,
+            captured_surface: self.pointer_targets_captured_surface(
+                output_id,
+                pt,
+                !pressed && self.captured_buttons.contains(&btn),
+            ),
         }
     }
 
@@ -718,7 +729,10 @@ impl StageApp {
                 self.context_menu_button(output_id, pt, pressed, btn);
                 true
             }
-            ButtonStage::CapturedSurface => true,
+            ButtonStage::CapturedSurface => {
+                self.captured_button(output_id, pt, pressed, btn);
+                true
+            }
             ButtonStage::ContextMenuOpen => {
                 let window = match self.context_spot(output_id, pt) {
                     Some(
@@ -1305,12 +1319,15 @@ impl StageApp {
             settings_here: self.settings_open_on(output_id),
             alt: self.modifiers.alt_key(),
             has_screen: self.screens.get(output_id).is_some(),
-            captured_surface: false,
+            captured_surface: self.pointer_targets_captured_surface(output_id, pt, false),
         };
         for stage in route_wheel(&view) {
             let consumed = match stage {
                 WheelStage::Palette => self.palette_wheel(output_id, delta),
-                WheelStage::CapturedSurface => true,
+                WheelStage::CapturedSurface => {
+                    self.captured_wheel(output_id, pt, dx, dy);
+                    true
+                }
                 WheelStage::Viewer => self.viewer_wheel(output_id, pt, delta),
                 WheelStage::Guide => self.guide_wheel(output_id, pt, delta),
                 WheelStage::Settings => self.settings_wheel(output_id, pt, delta),
@@ -1459,6 +1476,165 @@ impl StageApp {
             self.route_surface_events(vec![ev]);
             self.screens.mark_redraw(output_id);
         }
+    }
+
+    /// Whether a pointer event at `pt` on `output_id` belongs directly to the captured `desk://`
+    /// stream: always true when fullscreen-captured, relative-locked, or `force_held` (e.g. an
+    /// active multi-button chord dragged outside tiled bounds); otherwise true when `pt` lands
+    /// inside the captured window's body.
+    fn pointer_targets_captured_surface(
+        &self,
+        output_id: OutputId,
+        pt: Vec2,
+        force_held: bool,
+    ) -> bool {
+        let Some(cap_win) = self.active_capture_on(output_id) else {
+            return false;
+        };
+        if force_held
+            || self.is_fullscreen_captured_on(output_id)
+            || self.is_relative_mouse_locked_on(output_id)
+        {
+            return true;
+        }
+        let Some(cap_sid) = self.wm.windows.get(&cap_win).map(|w| w.surface) else {
+            return false;
+        };
+        let Some((viewport, camera)) = self.output_view(output_id) else {
+            return false;
+        };
+        let popups = self.active_popup_hit_regions(output_id);
+        let hud = output::hit_regions(&self.outputs, output_id);
+        self.pointer_router.is_over_window_surface(
+            output_id,
+            pt,
+            viewport,
+            &camera,
+            &self.wm,
+            hud,
+            &popups,
+            self.live_config.theme.titlebar_height,
+            cap_win,
+            cap_sid,
+        )
+    }
+
+    fn captured_local_pos(&mut self, output_id: OutputId, win_id: WindowId, pt: Vec2) -> Vec2 {
+        if let Some((viewport, camera)) = self.output_view(output_id) {
+            if let Some(local) = self.pointer_router.project_onto_window_content(
+                pt,
+                viewport,
+                &camera,
+                &self.wm,
+                self.live_config.theme.titlebar_height,
+                win_id,
+            ) {
+                self.last_captured_local_pos = local;
+                return local;
+            }
+        }
+        self.last_captured_local_pos
+    }
+
+    fn captured_motion(
+        &mut self,
+        event_loop: Option<&ActiveEventLoop>,
+        output_id: OutputId,
+        pt: Vec2,
+    ) {
+        if self.is_relative_mouse_locked_on(output_id) {
+            return;
+        }
+        let Some(cap_win) = self.active_capture_on(output_id) else {
+            return;
+        };
+        let Some(cap_sid) = self.wm.windows.get(&cap_win).map(|w| w.surface) else {
+            return;
+        };
+        let local = self.captured_local_pos(output_id, cap_win, pt);
+        let mods = self.modifiers.modifiers();
+        self.route_surface_events(vec![(
+            cap_sid,
+            glyph_port::SurfaceInput::PointerMotion {
+                x: local.x,
+                y: local.y,
+                mods,
+            },
+        )]);
+        if let Some(HostProvider::RemoteMedia(media)) = self.providers.get(&cap_sid) {
+            if let (Some(host), Some(shape)) = (media.remote_host(), media.cursor_shape()) {
+                let host = host.to_owned();
+                let shape = shape.clone();
+                let _ = self.set_output_remote_cursor(event_loop, output_id, &host, &shape);
+            }
+        }
+    }
+
+    fn captured_button(
+        &mut self,
+        output_id: OutputId,
+        pt: Vec2,
+        pressed: bool,
+        btn: MouseButton,
+    ) {
+        let Some(cap_win) = self.active_capture_on(output_id) else {
+            return;
+        };
+        let Some(cap_sid) = self.wm.windows.get(&cap_win).map(|w| w.surface) else {
+            return;
+        };
+        if pressed {
+            if !self.captured_buttons.contains(&btn) {
+                self.captured_buttons.push(btn);
+            }
+            self.dismiss_capture_banner_on_discrete_input(output_id);
+        } else {
+            self.captured_buttons.retain(|&b| b != btn);
+        }
+        let local = if self.is_relative_mouse_locked_on(output_id) {
+            self.last_captured_local_pos
+        } else {
+            self.captured_local_pos(output_id, cap_win, pt)
+        };
+        let mods = self.modifiers.modifiers();
+        self.route_surface_events(vec![(
+            cap_sid,
+            glyph_port::SurfaceInput::PointerButton {
+                button: btn,
+                pressed,
+                x: local.x,
+                y: local.y,
+                mods,
+            },
+        )]);
+        self.screens.mark_redraw(output_id);
+    }
+
+    fn captured_wheel(&mut self, output_id: OutputId, pt: Vec2, dx: f32, dy: f32) {
+        let Some(cap_win) = self.active_capture_on(output_id) else {
+            return;
+        };
+        let Some(cap_sid) = self.wm.windows.get(&cap_win).map(|w| w.surface) else {
+            return;
+        };
+        self.dismiss_capture_banner_on_discrete_input(output_id);
+        let local = if self.is_relative_mouse_locked_on(output_id) {
+            self.last_captured_local_pos
+        } else {
+            self.captured_local_pos(output_id, cap_win, pt)
+        };
+        let mods = self.modifiers.modifiers();
+        self.route_surface_events(vec![(
+            cap_sid,
+            glyph_port::SurfaceInput::Scroll {
+                dx,
+                dy,
+                x: local.x,
+                y: local.y,
+                mods,
+            },
+        )]);
+        self.screens.mark_redraw(output_id);
     }
 }
 

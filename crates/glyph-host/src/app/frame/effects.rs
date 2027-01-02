@@ -180,6 +180,8 @@ impl StageApp {
         }
         if policy.should_sync_providers() {
             self.sync_provider_output_state();
+            self.reconcile_all_outputs_os_fullscreen();
+            self.sync_capture_state();
         }
     }
 
@@ -351,6 +353,7 @@ impl StageApp {
             ctrl.broadcast_event(&WmEvent::WindowClosed { window });
         }
         self.sync_desk_audio_sessions();
+        self.sync_capture_state();
         self.screens.mark_redraw_all();
     }
 
@@ -413,6 +416,7 @@ impl StageApp {
         if let Some(ctrl) = &self.control_server {
             ctrl.broadcast_event(&WmEvent::FocusChanged { window: current });
         }
+        self.sync_capture_state();
         self.screens.mark_redraw_all();
     }
 

@@ -591,6 +591,7 @@ impl StageApp {
             .filter(|id| self.wm.outputs.contains_key(id))
             .or_else(|| self.active_control_output());
         self.modal_outputs.viewer = resolved;
+        self.sync_capture_state();
     }
 
     pub(super) fn apply_viewer_outcome(&mut self, output_id: OutputId, outcome: ViewerOutcome) {
@@ -609,6 +610,7 @@ impl StageApp {
             }
             ViewerOutcome::Closed => {
                 self.modal_outputs.viewer = None;
+                self.sync_capture_state();
                 self.screens.mark_redraw_all();
             }
             ViewerOutcome::OpenLink {
@@ -796,6 +798,7 @@ impl StageApp {
             }
             GuideOutcome::Closed => {
                 self.modal_outputs.guide = None;
+                self.sync_capture_state();
                 self.screens.mark_redraw_all();
             }
             GuideOutcome::OpenLink { target, raw } => {

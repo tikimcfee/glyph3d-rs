@@ -198,6 +198,7 @@ impl StageApp {
             }
             SettingsOutcome::Closed => {
                 self.modal_outputs.settings = None;
+                self.sync_capture_state();
                 self.screens.mark_redraw_all();
             }
             SettingsOutcome::ApplyConfig {
@@ -241,6 +242,7 @@ impl StageApp {
                 &self.live_config.theme,
             );
         }
+        self.sync_capture_state();
     }
 
     /// What opening the palette (or the rename prompt) ends first: arms, drags, the context

@@ -185,6 +185,18 @@ pub struct ScreenSet {
     pub(super) attention_requests: HashMap<OutputId, usize>,
     #[cfg(test)]
     pub(super) can_raise_override: Option<bool>,
+    #[cfg(test)]
+    pub(super) test_os_fullscreen: HashMap<OutputId, bool>,
+    #[cfg(test)]
+    pub(super) test_os_fullscreen_log: Vec<(OutputId, bool)>,
+    #[cfg(test)]
+    pub(super) test_ime_allowed: HashMap<OutputId, bool>,
+    #[cfg(test)]
+    pub(super) test_pointer_locked: HashMap<OutputId, bool>,
+    #[cfg(test)]
+    pub(super) test_pointer_lock_log: Vec<(OutputId, bool)>,
+    #[cfg(test)]
+    pub(super) test_lock_should_fail: bool,
     #[cfg(target_os = "macos")]
     macos_option_as_alt: MacosOptionAsAlt,
     #[cfg(target_os = "macos")]
@@ -222,6 +234,18 @@ impl ScreenSet {
             attention_requests: HashMap::new(),
             #[cfg(test)]
             can_raise_override: None,
+            #[cfg(test)]
+            test_os_fullscreen: HashMap::new(),
+            #[cfg(test)]
+            test_os_fullscreen_log: Vec::new(),
+            #[cfg(test)]
+            test_ime_allowed: HashMap::new(),
+            #[cfg(test)]
+            test_pointer_locked: HashMap::new(),
+            #[cfg(test)]
+            test_pointer_lock_log: Vec::new(),
+            #[cfg(test)]
+            test_lock_should_fail: false,
             #[cfg(target_os = "macos")]
             macos_option_as_alt: MacosOptionAsAlt::Both,
             #[cfg(target_os = "macos")]
@@ -837,6 +861,100 @@ impl ScreenSet {
     #[must_use]
     pub const fn traffic_light_band_height(&self) -> f32 {
         self.traffic_light_layout.band_height
+    }
+
+    /// Whether `output_id`'s OS window is currently in OS-level fullscreen.
+    #[must_use]
+    pub fn is_os_fullscreen(&self, output_id: OutputId) -> bool {
+        if let Some(screen) = self.screens.get(&output_id) {
+            return screen.window.fullscreen().is_some()
+                || is_macos_native_fullscreen(&screen.window).unwrap_or(false);
+        }
+        #[cfg(test)]
+        {
+            self.test_os_fullscreen
+                .get(&output_id)
+                .copied()
+                .unwrap_or(false)
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    /// Enter or leave OS-level borderless fullscreen on `output_id`.
+    pub fn set_os_fullscreen(&mut self, output_id: OutputId, fullscreen: bool) {
+        if let Some(screen) = self.screens.get(&output_id) {
+            screen.window.set_fullscreen(
+                fullscreen.then_some(winit::window::Fullscreen::Borderless(None)),
+            );
+        }
+        #[cfg(test)]
+        {
+            self.test_os_fullscreen.insert(output_id, fullscreen);
+            self.test_os_fullscreen_log.push((output_id, fullscreen));
+        }
+    }
+
+    /// Enable or disable OS IME composition on `output_id` (disabled while capturing `desk://`
+    /// so raw physical keys reach the remote OS without local dead-key interception).
+    pub fn set_ime_allowed(&mut self, output_id: OutputId, allowed: bool) {
+        if let Some(screen) = self.screens.get(&output_id) {
+            screen.window.set_ime_allowed(allowed);
+        }
+        #[cfg(test)]
+        {
+            self.test_ime_allowed.insert(output_id, allowed);
+        }
+    }
+
+    /// Engage or release OS relative pointer lock (`CursorGrabMode::Locked`) and cursor hiding
+    /// on `output_id`. Unlocking is infallible and always restores cursor visibility.
+    pub fn set_relative_pointer_lock(
+        &mut self,
+        output_id: OutputId,
+        locked: bool,
+    ) -> Result<(), String> {
+        #[cfg(test)]
+        if locked && self.test_lock_should_fail {
+            return Err("test pointer lock failure".to_owned());
+        }
+        if let Some(screen) = self.screens.get(&output_id) {
+            if locked {
+                // On macOS, `set_cursor_position` re-associates mouse and cursor position, so
+                // warp once to the window centre BEFORE calling `set_cursor_grab(Locked)`.
+                #[cfg(target_os = "macos")]
+                {
+                    let (w, h) = screen.logical_size;
+                    let _ = screen
+                        .window
+                        .set_cursor_position(winit::dpi::LogicalPosition::new(
+                            f64::from(w) * 0.5,
+                            f64::from(h) * 0.5,
+                        ));
+                }
+                if let Err(err) = screen
+                    .window
+                    .set_cursor_grab(winit::window::CursorGrabMode::Locked)
+                {
+                    screen.window.set_cursor_visible(true);
+                    return Err(format!("{err}"));
+                }
+                screen.window.set_cursor_visible(false);
+            } else {
+                let _ = screen
+                    .window
+                    .set_cursor_grab(winit::window::CursorGrabMode::None);
+                screen.window.set_cursor_visible(true);
+            }
+        }
+        #[cfg(test)]
+        {
+            self.test_pointer_locked.insert(output_id, locked);
+            self.test_pointer_lock_log.push((output_id, locked));
+        }
+        Ok(())
     }
 }
 

@@ -154,6 +154,9 @@ impl<K: PartialEq, V: Clone> BoundedLruCache<K, V> {
 
 impl StageApp {
     pub(super) fn set_output_cursor(&mut self, output_id: OutputId, icon: CursorIcon) {
+        if self.is_relative_mouse_locked_on(output_id) {
+            return;
+        }
         let Some(out) = self.outputs.get_mut(&output_id) else {
             return;
         };
@@ -178,6 +181,9 @@ impl StageApp {
         host: &str,
         shape: &crate::media::RemoteCursorShape,
     ) -> bool {
+        if self.is_relative_mouse_locked_on(output_id) {
+            return false;
+        }
         let Some(out) = self.outputs.get_mut(&output_id) else {
             return false;
         };
@@ -395,6 +401,7 @@ impl StageApp {
             _ => {}
         }
 
+        self.sync_capture_state();
         self.on_output_input_activity(output_id, retry_input);
     }
 
@@ -470,6 +477,7 @@ impl StageApp {
         if self.wm.seat.keyboard_focus == prev_focus {
             self.send_focus_to_focused_window(true);
         }
+        self.sync_capture_state();
     }
 
     /// Losing focus ends every hold on `output_id`, and clears global app-level focus/keys ONLY
@@ -532,7 +540,7 @@ impl StageApp {
             }
             self.wayland.release_all_keys();
             self.send_focus_to_focused_window(false);
-            self.sync_macos_option_as_alt();
+            self.sync_capture_state();
         }
     }
 

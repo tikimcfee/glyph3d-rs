@@ -189,7 +189,7 @@ impl StageApp {
             mods,
         };
         self.apply_key_route(&ctx, route);
-        self.sync_macos_option_as_alt();
+        self.sync_capture_state();
     }
 
     pub(super) fn build_key_view(
@@ -211,6 +211,12 @@ impl StageApp {
         let viewer_blocked_by_other_search = !viewer_search && (guide_search || settings_search);
         let guide_blocked_by_settings_search = !guide_search && settings_search;
         let ui_text_focused = self.active_ui_text_target_on(output_id).is_some();
+        let input_captured = self.active_capture_on(output_id).is_some();
+        let is_capture_toggle = code.is_some_and(|c| {
+            self.keybinds
+                .primary_chord(crate::keybinds::KeybindAction::ToggleInputCapture)
+                .is_some_and(|ch| ch.matches(c, mods))
+        });
         let looked_up = code.and_then(|c| self.keybinds.lookup_command(c, mods));
         let keybind = looked_up
             .filter(|cmd| self.should_intercept_keybind_on(output_id, cmd, ui_text_focused));
@@ -258,8 +264,8 @@ impl StageApp {
             keybind,
             focus_moved_since_press: press_window.is_some_and(|w| focus != Some(w)),
             focused_has_press: press_window.is_some_and(|w| focus == Some(w)),
-            input_captured: false,
-            is_capture_toggle: false,
+            input_captured,
+            is_capture_toggle,
         }
     }
 
@@ -381,6 +387,12 @@ impl StageApp {
                         self.swallowed_keys.remove(&c);
                     }
                     _ => {}
+                }
+                if pressed
+                    && self.active_capture_on(output_id).is_some()
+                    && !code.is_some_and(crate::keybinds::is_modifier_keycode)
+                {
+                    self.dismiss_capture_banner_on_discrete_input(output_id);
                 }
                 let input = event.to_surface_input(mods);
                 self.route_focused_key_input(output_id, input);

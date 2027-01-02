@@ -186,8 +186,7 @@ impl StageApp {
                     }
                     // Only honor `DeskMonitors` sibling-pane announcements from `desk://` streams
                     // (`D15`), never arbitrary non-desk `media://` streams.
-                    let is_desk =
-                        media.app_id() == "glyph.desk" || media.label().contains("/stage.desk.");
+                    let is_desk = crate::app::capture::is_desk_media_provider(media);
                     if let Some(reason) = media.take_close_reason() {
                         let tag = if media.label().contains("/stage.desk.virtual/") {
                             "VIRT ERR"
@@ -210,6 +209,9 @@ impl StageApp {
                 }
                 _ => {}
             }
+        }
+        if any || !cursor_changed.is_empty() || !ended.is_empty() {
+            self.sync_capture_state();
         }
         let mut hovered_cursors_refreshed = 0;
         for sid in cursor_changed {

@@ -34,6 +34,7 @@ impl StageApp {
         self.leave_hover();
         self.fleet.request_refresh();
         self.modal_outputs.spawn_modal = output_id.or_else(|| self.active_control_output());
+        self.sync_capture_state();
 
         let home_dir = std::env::var_os("HOME").map(PathBuf::from);
         let focused_cwd = self.focused_terminal_cwd();
@@ -164,7 +165,7 @@ impl StageApp {
             SpawnModalOutcome::Closed => {
                 self.modal_outputs.spawn_modal = None;
                 self.spawn_modal_pointer_captured = false;
-                self.sync_macos_option_as_alt();
+                self.sync_capture_state();
                 self.screens.mark_redraw_all();
             }
             SpawnModalOutcome::RefreshRoster => {

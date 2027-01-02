@@ -373,4 +373,49 @@ impl PointerRouter {
             _ => None,
         }
     }
+
+    /// Project logical `screen_px` onto `window`'s content coordinates without mutating hover or
+    /// drag state (used for direct forwarding to an input-captured desktop stream).
+    #[must_use]
+    pub fn project_onto_window_content(
+        &self,
+        screen_px: Vec2,
+        viewport: (f32, f32),
+        camera: &StageCamera,
+        wm: &WmState,
+        titlebar_height: f32,
+        window: WindowId,
+    ) -> Option<Vec2> {
+        RayScene::new(viewport, camera, wm, titlebar_height)
+            .project_onto_window_content(screen_px, window)
+    }
+
+    /// Whether logical `screen_px` resolves directly onto `(window, surface)`'s body (not a
+    /// HUD layer, popup, title bar, or another window).
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pure hit-test helper shares the exact immutable inputs of route_button_with_popups"
+    )]
+    pub fn is_over_window_surface(
+        &self,
+        output_id: OutputId,
+        screen_px: Vec2,
+        viewport: (f32, f32),
+        camera: &StageCamera,
+        wm: &WmState,
+        hud_layers: &[HudHitRegion],
+        popups: &[PopupHitRegion],
+        titlebar_height: f32,
+        window: WindowId,
+        surface: SurfaceId,
+    ) -> bool {
+        let scene = HitTestScene {
+            output_id,
+            ray_scene: RayScene::new(viewport, camera, wm, titlebar_height),
+            hud_layers,
+            popups,
+        };
+        scene.resolve_detailed(screen_px).owner == Some(HoverOwner::WindowSurface(window, surface))
+    }
 }

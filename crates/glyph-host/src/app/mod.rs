@@ -54,7 +54,7 @@ use glyph_wm::{
 };
 use term_session::{Snapshot, TermInfo, TerminalDirectory, Ticket};
 use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
+use winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::KeyCode;
 use winit::window::{CursorIcon, WindowId as WinitWindowId};
@@ -303,6 +303,24 @@ pub struct StageApp {
     /// Which Stage OS window currently holds OS keyboard focus (`None` while another OS app is
     /// focused or before the first `Focused(true)` event).
     app_os_focused_output: Option<OutputId>,
+    /// Single owner of input-capture intent (`desk://` pane). Whether capture is currently in
+    /// effect is derived via [`Self::active_capture_window`], never stored.
+    input_capture: Option<WindowId>,
+    /// Non-clickable entry/resume banner visibility (dismissed on first discrete forwarded input).
+    capture_banner_visible: bool,
+    /// Explicit user toggle for relative mouse lock (`ToggleRelativeMouse`).
+    manual_relative_mouse: bool,
+    /// Edge-detection cache of the last active `(output, window)` so [`Self::sync_capture_state`]
+    /// fires `release_keys()` / IME / banner side effects strictly on transitions.
+    capture_was_active: Option<(OutputId, WindowId)>,
+    /// Output and window currently holding a live OS `CursorGrabMode::Locked` + remote relative
+    /// pointer mode (`set_pointer_relative(true)`).
+    relative_lock_active: Option<(OutputId, WindowId)>,
+    /// Mouse buttons currently pressed on the captured desktop surface (supports simultaneous
+    /// multi-button chords such as Right+Left).
+    captured_buttons: Vec<glyph_port::MouseButton>,
+    /// Last projected surface-local pointer position on the captured desktop stream.
+    last_captured_local_pos: Vec2,
     pending_agent_spawns: HashMap<u64, PendingAgentSpawn>,
     /// In-flight `OP_SEND` fleet requests dispatched from an `AgentChatProvider` composer
     /// (`ticket -> (surface_id, sent_text)` so failed sends restore the user's draft).
@@ -496,6 +514,13 @@ impl StageApp {
             spawn_modal_pointer_captured: false,
             modal_outputs: ModalOutputs::default(),
             app_os_focused_output: None,
+            input_capture: None,
+            capture_banner_visible: false,
+            manual_relative_mouse: false,
+            capture_was_active: None,
+            relative_lock_active: None,
+            captured_buttons: Vec::new(),
+            last_captured_local_pos: Vec2::ZERO,
             pending_agent_spawns: HashMap::new(),
             pending_chat_sends: HashMap::new(),
             chat_companions: HashMap::new(),
@@ -671,6 +696,7 @@ impl StageApp {
     pub(super) fn close_palette(&mut self) {
         self.palette.close();
         self.modal_outputs.palette = None;
+        self.sync_capture_state();
     }
 
     /// True when `output_id` is currently in Overview mode.
@@ -762,6 +788,8 @@ impl StageApp {
     pub(super) fn sync_macos_option_as_alt(&mut self) {
         let mode = if self.active_ui_text_target().is_some() {
             crate::live_config::MacosOptionAsAlt::None
+        } else if self.active_capture_window().is_some() {
+            crate::live_config::MacosOptionAsAlt::Both
         } else {
             self.live_config.terminal.macos_option_as_alt
         };
@@ -771,6 +799,7 @@ impl StageApp {
 
 impl Drop for StageApp {
     fn drop(&mut self) {
+        self.release_capture_on_shutdown();
         if self.booted
             && !self.shutting_down
             && !self.persist_disabled
@@ -785,6 +814,7 @@ impl Drop for StageApp {
 impl StageApp {
     #[inline(never)]
     fn on_exiting(&mut self) {
+        self.release_capture_on_shutdown();
         // Flush any dirty debounced layout before latching `shutting_down` so OS-initiated exits
         // bypassing `CloseRequested` (e.g. macOS Cmd+Q) never drop recent layout changes.
         if self.booted && !self.shutting_down && self.autosave.is_dirty() {
@@ -915,6 +945,17 @@ impl ApplicationHandler<HostUserEvent> for WinitBridge<'_> {
         event: WindowEvent,
     ) {
         self.0.on_window_event(event_loop, window_id, event);
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+            self.0.on_device_mouse_motion(dx, dy);
+        }
     }
 }
 

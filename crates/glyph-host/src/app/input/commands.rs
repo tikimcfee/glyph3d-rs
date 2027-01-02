@@ -121,11 +121,38 @@ impl StageApp {
                 | WmAction::FocusOutput(_)
                 | WmAction::FocusNextOutput { .. }
         );
+        let is_toggle_fullscreen = matches!(action, WmAction::ToggleFullscreen);
+        let toggle_fs_output = is_toggle_fullscreen
+            .then(|| {
+                self.wm
+                    .seat
+                    .keyboard_focus
+                    .and_then(|w| self.output_of_window(w))
+                    .or(self.wm.seat.active_output)
+            })
+            .flatten();
+        let was_stage_fullscreen = toggle_fs_output
+            .is_some_and(|out| self.fullscreen_window_on_output(out).is_some());
         let prev_active_output = self.wm.seat.active_output;
         let prev_keyboard_focus = self.wm.seat.keyboard_focus;
         self.wm.dispatch(action);
         if let Some(win_id) = cross_output_moved {
             self.animator.snap_window(&self.wm, win_id);
+        }
+        if let Some(out) = toggle_fs_output {
+            let now_fs_win = self.fullscreen_window_on_output(out);
+            let just_entered = !was_stage_fullscreen && now_fs_win.is_some();
+            self.reconcile_output_os_fullscreen(out, just_entered);
+            if just_entered {
+                if let Some(win) = now_fs_win {
+                    if self.live_config.desk.auto_capture_on_fullscreen
+                        && self.is_open_desk_window(win)
+                    {
+                        self.input_capture = Some(win);
+                        self.sync_capture_state();
+                    }
+                }
+            }
         }
         // When `keyboard_focus` changes, `focus_changed` raises the target output; handle the
         // unchanged-focus cases (empty-to-empty output switch or moving the already-focused
@@ -298,8 +325,8 @@ impl StageApp {
                 self.diagnostics.record("info", "desk", label.to_owned());
                 self.screens.mark_redraw_all();
             }
-            HostKeyCommand::ToggleInputCapture => {}
-            HostKeyCommand::ToggleRelativeMouse => {}
+            HostKeyCommand::ToggleInputCapture => self.toggle_input_capture(),
+            HostKeyCommand::ToggleRelativeMouse => self.toggle_relative_mouse(),
             HostKeyCommand::QuitStage => {
                 if let Some(el) = event_loop {
                     el.exit();
@@ -395,6 +422,14 @@ impl StageApp {
             .and_then(|win_id| self.wm.windows.get(&win_id))
             .and_then(|win| self.providers.get(&win.surface));
         match cmd {
+            HostKeyCommand::ToggleInputCapture => {
+                self.input_capture.is_some()
+                    || self
+                        .wm
+                        .seat
+                        .keyboard_focus
+                        .is_some_and(|w| self.is_open_desk_window(w))
+            }
             HostKeyCommand::Copy => {
                 ui_text_focused
                     || focused_provider.is_some_and(|p| {
@@ -639,6 +674,7 @@ impl StageApp {
         if self.settings_open_on(output_id) {
             self.settings.close();
             self.modal_outputs.settings = None;
+            self.sync_capture_state();
             return;
         }
         self.prepare_modal_overlay_open(output_id);
@@ -649,6 +685,7 @@ impl StageApp {
             self.settings.open();
         }
         self.modal_outputs.settings = Some(output_id);
+        self.sync_capture_state();
     }
 
     /// Opening the User Guide ends a kill arm, drags, palette, and active Settings recording
@@ -657,6 +694,7 @@ impl StageApp {
         if self.guide_open_on(output_id) {
             let _ = self.guide.set_open(false, None);
             self.modal_outputs.guide = None;
+            self.sync_capture_state();
             return;
         }
         self.prepare_modal_overlay_open(output_id);
@@ -667,5 +705,6 @@ impl StageApp {
             self.guide.toggle();
         }
         self.modal_outputs.guide = Some(output_id);
+        self.sync_capture_state();
     }
 }

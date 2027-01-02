@@ -496,7 +496,7 @@ impl StageApp {
                 if !m.is_open() {
                     continue;
                 }
-                let is_desk = m.app_id() == "glyph.desk" || m.label().contains("/stage.desk.");
+                let is_desk = super::capture::is_desk_media_provider(m);
                 if is_desk {
                     if let Some(host) = m.remote_host() {
                         if !host.trim().is_empty() {
