@@ -265,6 +265,7 @@ pub fn command_glyph(command: &HostKeyCommand, label: &str) -> &'static str {
         HostKeyCommand::SpawnRepoScene | HostKeyCommand::SpawnRepoAt(_) => "⎇",
         HostKeyCommand::ToggleGuide => "≡",
         HostKeyCommand::LaunchApp(_) | HostKeyCommand::LaunchTerminalApp { .. } => "▣",
+        HostKeyCommand::OpenUrl(_) => "↗",
         HostKeyCommand::ToggleSettings => "⚙",
         HostKeyCommand::TogglePerfHud => "◔",
         HostKeyCommand::SaveState => "↓",
@@ -322,6 +323,7 @@ pub fn categorize_command(command: &HostKeyCommand, label: &str) -> PaletteCateg
         | HostKeyCommand::ToggleGuide => PaletteCategory::ReposAndDocs,
         HostKeyCommand::LaunchApp(_)
         | HostKeyCommand::LaunchTerminalApp { .. }
+        | HostKeyCommand::OpenUrl(_)
         | HostKeyCommand::KillApp(_)
         | HostKeyCommand::ToggleSettings
         | HostKeyCommand::TogglePerfHud

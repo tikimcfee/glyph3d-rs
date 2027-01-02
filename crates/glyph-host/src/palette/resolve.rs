@@ -16,6 +16,167 @@ use super::controller::{CommandPalette, RenamePrompt};
 /// What the empty query row says: the prefixes it knows.
 pub const PALETTE_PLACEHOLDER: &str = "Search commands, @agents, #workspaces, /repos, > run";
 
+/// Conservative allowlist of common public web TLDs for bare-domain omnibar detection
+/// (deliberately excludes source/config extensions like `.rs`, `.toml`, `.json`, `.md`, `.sh`).
+const BARE_WEB_TLDS: &[&str] = &[
+    "ai", "app", "au", "ca", "ch", "cloud", "co", "com", "de", "dev", "edu", "eu", "fr", "gg",
+    "gov", "info", "io", "jp", "me", "net", "news", "nl", "org", "page", "se", "site", "social",
+    "tech", "tv", "uk", "us", "wiki", "xyz",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ParsedPaletteUrl {
+    pub(super) url: String,
+    pub(super) explicit: bool,
+}
+
+fn has_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn is_valid_hostname_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn split_authority_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (ip, after) = rest.split_once(']')?;
+        if ip.is_empty() {
+            return None;
+        }
+        if after.is_empty() {
+            return Some((authority, None));
+        }
+        let port = after.strip_prefix(':')?;
+        return has_valid_port(port).then_some((&authority[..=ip.len() + 1], Some(port)));
+    }
+    if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') || !has_valid_port(port) {
+            return None;
+        }
+        return Some((host, Some(port)));
+    }
+    Some((authority, None))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+}
+
+fn normalize_http_scheme(raw: &str) -> Option<String> {
+    if raw.len() > 8 && raw[..8].eq_ignore_ascii_case("https://") {
+        return Some(format!("https://{}", &raw[8..]));
+    }
+    if raw.len() > 7 && raw[..7].eq_ignore_ascii_case("http://") {
+        return Some(format!("http://{}", &raw[7..]));
+    }
+    None
+}
+
+fn validate_http_url(url: &str) -> Option<String> {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let normalized = normalize_http_scheme(url)?;
+    let after = normalized
+        .strip_prefix("https://")
+        .or_else(|| normalized.strip_prefix("http://"))?;
+    let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let (host, _) = split_authority_host_port(host_port)?;
+    if host.is_empty() || host.len() > 253 {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// Parse an explicit `web <target>` query into a normalized `http(s)://` URL.
+pub(super) fn parse_explicit_web_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    if trimmed.contains("://") {
+        return validate_http_url(trimmed);
+    }
+    // Reject non-http schemes like `javascript:alert(1)`, `data:...`, `file:...` while still
+    // allowing `host:port` (e.g. `localhost:3000`, `127.0.0.1:8200/docs`).
+    let authority = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains(':') && split_authority_host_port(authority).is_none() {
+        return None;
+    }
+    let (host, _) = split_authority_host_port(authority)?;
+    if is_loopback_host(host) {
+        return validate_http_url(&format!("http://{trimmed}"));
+    }
+    if host.len() > 253 || !host.contains('.') {
+        return None;
+    }
+    if !host.split('.').all(is_valid_hostname_label) {
+        return None;
+    }
+    validate_http_url(&format!("https://{trimmed}"))
+}
+
+/// Detect a direct URL or web domain typed bare in the omnibar (e.g. `github.com`,
+/// `https://glyph3d.dev`, `localhost:3000`, `docs.rs/serde`), refusing code/config filenames.
+pub(super) fn parse_bare_palette_url(raw: &str) -> Option<ParsedPaletteUrl> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    if trimmed.contains("://") {
+        return validate_http_url(trimmed).map(|url| ParsedPaletteUrl {
+            url,
+            explicit: true,
+        });
+    }
+    if trimmed.starts_with(['.', '/', '~', '-', '@', '#', '>']) {
+        return None;
+    }
+    let authority = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    let has_path_or_query = trimmed.len() > authority.len();
+    let (host, port) = split_authority_host_port(authority)?;
+    if is_loopback_host(host) {
+        // Require a port or path for bare loopback so plain "localhost" searches don't surprise.
+        if port.is_some() || has_path_or_query {
+            return validate_http_url(&format!("http://{trimmed}")).map(|url| ParsedPaletteUrl {
+                url,
+                explicit: false,
+            });
+        }
+        return None;
+    }
+    if host.len() > 253 {
+        return None;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 || !labels.iter().all(|l| is_valid_hostname_label(l)) {
+        return None;
+    }
+    let tld = labels.last()?.to_ascii_lowercase();
+    let allowed_tld = BARE_WEB_TLDS.binary_search(&tld.as_str()).is_ok()
+        || (tld == "rs" && (host.eq_ignore_ascii_case("docs.rs") || has_path_or_query));
+    if !allowed_tld {
+        return None;
+    }
+    validate_http_url(&format!("https://{trimmed}")).map(|url| ParsedPaletteUrl {
+        url,
+        explicit: false,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum ResolvedAction {
     Execute {
@@ -76,6 +237,20 @@ impl ResolvedRow {
         }
     }
 
+    /// Opens an `http(s)://` URL in `glyph-web` (or host browser fallback).
+    fn open_url(url: String) -> Self {
+        Self {
+            label: format!("Open Web: {url}"),
+            category: PaletteCategory::AppsAndStage.label().to_owned(),
+            shortcut: "web".to_owned(),
+            glyph: "↗",
+            action: ResolvedAction::Execute {
+                command: HostKeyCommand::OpenUrl(url),
+                record_label: None,
+            },
+        }
+    }
+
     fn entry(&self, index: usize) -> PaletteEntry {
         PaletteEntry::Item {
             index,
@@ -106,19 +281,20 @@ pub(super) struct ResolvedView {
 
 impl CommandPalette {
     /// Every command `scope` shows that matches `query_str`, best first.
+    /// Returns `true` when the top-ranked result is a direct (non-fuzzy) live-pane jump.
     fn append_ranked_matches(
         &self,
         query_str: &str,
         scope: PaletteScope,
         out: &mut Vec<ResolvedRow>,
-    ) {
+    ) -> bool {
         let mut scratch = self.fuzzy_scratch.borrow_mut();
         scratch.prepare_query(
             query_str,
             crate::fuzzy::QueryMode::Fuzzy,
             crate::fuzzy::CaseMode::Insensitive,
         );
-        let mut scored: Vec<(i32, usize, ResolvedRow)> = Vec::new();
+        let mut scored: Vec<(i32, usize, bool, ResolvedRow)> = Vec::new();
         for (ord, (c, cat, blob, live_kind)) in self.catalog.all_items().into_iter().enumerate() {
             if !scope_admits(scope, cat, self.catalog.is_recent(&c.label)) {
                 continue;
@@ -137,6 +313,14 @@ impl CommandPalette {
                     },
                     explicit => explicit,
                 };
+                let is_direct_live = effective_kind != super::catalog::LiveTargetKind::None
+                    && matches!(
+                        hit.tier,
+                        crate::fuzzy::CatalogMatchTier::Exact
+                            | crate::fuzzy::CatalogMatchTier::Prefix
+                            | crate::fuzzy::CatalogMatchTier::WordBoundary
+                            | crate::fuzzy::CatalogMatchTier::Substring
+                    );
                 // Within-tier live jump ranking:
                 // - Plain label tiers are >=600 pts apart (`exact`=5000, `prefix`=3800..4000,
                 //   `word-boundary`=2850..3000, `substring`=1850..2000+) and label length
@@ -173,16 +357,19 @@ impl CommandPalette {
                 scored.push((
                     hit.score.saturating_add(live_bonus),
                     ord,
+                    is_direct_live,
                     ResolvedRow::command(c, cat),
                 ));
             }
         }
         scored.sort_by(|a, b| {
             b.0.cmp(&a.0)
-                .then_with(|| a.2.label.len().cmp(&b.2.label.len()))
+                .then_with(|| a.3.label.len().cmp(&b.3.label.len()))
                 .then_with(|| a.1.cmp(&b.1))
         });
-        out.extend(scored.into_iter().map(|(_, _, r)| r));
+        let top_is_direct_live = scored.first().is_some_and(|(_, _, direct, _)| *direct);
+        out.extend(scored.into_iter().map(|(_, _, _, r)| r));
+        top_is_direct_live
     }
 
     fn synthesize_run_row(cmd_str: &str) -> ResolvedRow {
@@ -419,9 +606,58 @@ impl CommandPalette {
             return Self::flat_view(rows, total_count, true);
         }
 
+        // Explicit `web <url>` prefix (case-insensitive `web `, UTF-8 boundary safe).
+        if !prefixed
+            && trimmed_start
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("web "))
+        {
+            let rest = trimmed_start[4..].trim();
+            if rest.is_empty() {
+                return Self::flat_view(
+                    vec![ResolvedRow::hint(
+                        "Open Web: <url> (e.g. github.com)".to_owned(),
+                        PaletteCategory::AppsAndStage,
+                        "hint",
+                    )],
+                    total_count,
+                    false,
+                );
+            }
+            return match parse_explicit_web_url(rest) {
+                Some(url) => {
+                    let mut rows = vec![ResolvedRow::open_url(url)];
+                    self.append_ranked_matches(rest, scope, &mut rows);
+                    Self::flat_view(rows, total_count, true)
+                }
+                None => Self::flat_view(
+                    vec![ResolvedRow::hint(
+                        "Open Web: enter an http(s) URL or domain (e.g. github.com)".to_owned(),
+                        PaletteCategory::AppsAndStage,
+                        "hint",
+                    )],
+                    total_count,
+                    false,
+                ),
+            };
+        }
+
         // Standard non-empty query -> flat fuzzy-ranked list within the scope.
         let mut rows = Vec::new();
-        self.append_ranked_matches(trimmed, scope, &mut rows);
+        let top_is_direct_live = self.append_ranked_matches(trimmed, scope, &mut rows);
+
+        // Bare URL / domain detection (`github.com`, `https://...`, `localhost:3000`,
+        // `docs.rs/serde`) in `All` or `Run` scope.
+        if !prefixed && matches!(scope, PaletteScope::All | PaletteScope::Run) {
+            if let Some(parsed) = parse_bare_palette_url(trimmed) {
+                let row = ResolvedRow::open_url(parsed.url);
+                if parsed.explicit || !top_is_direct_live {
+                    rows.insert(0, row);
+                } else {
+                    rows.insert(1.min(rows.len()), row);
+                }
+            }
+        }
 
         // In the `> Run` scope (chosen via chip, Tab, or Alt/Ctrl+7), also offer to run typed
         // commands directly — after any matching catalog items, or as the sole row when none match.

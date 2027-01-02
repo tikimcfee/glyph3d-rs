@@ -99,6 +99,9 @@ pub enum HostKeyCommand {
         title: String,
         argv: Vec<String>,
     },
+    /// Open an `http(s)://` URL in `glyph-web` (embedded via Stage `SurfacePort` when installed
+    /// and bound) or fall back to the host system browser.
+    OpenUrl(String),
     /// Force-refresh the write-through application launcher cache.
     RefreshAppCache,
     /// Terminate a tracked child process launched by this host (by exact PID).

@@ -2888,6 +2888,75 @@ fn tiled_terminal_keeps_allocated_slot_frame_on_zoomed_constraints_while_floatin
 }
 
 #[test]
+fn tiled_non_stepped_window_with_large_min_size_fits_narrow_and_short_splits() {
+    let mut s = WmState::new();
+    s.gap = 10.0;
+    s.pad = 10.0;
+    s.centering = Centering::Never;
+    let (_o, _w) = s.add_output("laptop", (1000.0, 600.0), 2.0);
+    s.drain_effects();
+
+    // Non-stepped embedded app (like `machine-agents` with standalone min_size 740x520).
+    let mut spec_app = WindowSpec::new(SurfaceId(10), "Agents", "machine-agents");
+    spec_app.constraints = SizeConstraints {
+        min_width: 740.0,
+        min_height: 520.0,
+        ..SizeConstraints::default()
+    };
+    let app = s.open_window(spec_app).expect("open app");
+    let term = open(&mut s, 11);
+    let effects = s.drain_effects();
+
+    // Side-by-side split in 980px usable width -> 485px each (< 740px min_width):
+    // tiled bounds and Configure must stay at the allocated 485x580 slot (zero clipping).
+    close(s.windows[&app].bounds.width, 485.0);
+    close(s.windows[&app].bounds.height, 580.0);
+    let last_app_cfg = effects
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            WmEffect::ConfigureWindow {
+                window, configure, ..
+            } if *window == app => Some(*configure),
+            _ => None,
+        })
+        .expect("app ConfigureWindow");
+    close(last_app_cfg.width, 485.0);
+    close(last_app_cfg.height, 580.0);
+
+    // Move `term` stacked into the same column -> vertical split in 580px height -> 285px each
+    // (< 520px min_height): tiled height must fit 285px without overflowing or clipping bottom UI.
+    s.dispatch(WmAction::FocusWindow(term));
+    s.dispatch(WmAction::ConsumeOrExpel(Side::Left));
+    let v_effects = s.drain_effects();
+    close(s.windows[&app].bounds.height, 285.0);
+    let last_v_cfg = v_effects
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            WmEffect::ConfigureWindow {
+                window, configure, ..
+            } if *window == app => Some(*configure),
+            _ => None,
+        })
+        .expect("app vertical split ConfigureWindow");
+    close(last_v_cfg.height, 285.0);
+
+    // Floating still honors the app's min_width/min_height constraints.
+    s.dispatch(WmAction::FocusWindow(app));
+    s.dispatch(WmAction::ToggleFloating);
+    s.dispatch(WmAction::ResizeFloating {
+        window: app,
+        x: 20.0,
+        y: 20.0,
+        width: 300.0,
+        height: 200.0,
+    });
+    assert!(s.windows[&app].bounds.width >= 740.0);
+    assert!(s.windows[&app].bounds.height >= 520.0);
+}
+
+#[test]
 fn layer_cache_tracks_layer_mutations_resize_and_direct_relayout() {
     let mut s = WmState::new();
     let (o, _) = s.add_output("DP-1", (1600.0, 1000.0), 1.0);

@@ -609,6 +609,73 @@ fn bind_surface_port_sets_ports_launcher_and_terminal_env_and_respects_none() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn open_url_command_dispatches_to_glyph_web_with_surface_socket_and_rejects_bad_schemes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = private_dir("open-url-web");
+    let sock = dir.0.join("surface-web.sock");
+    let out_file = dir.0.join("captured-args.txt");
+    let stub = dir.0.join("glyph-web-stub");
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\nprintf 'SURF=%s\\n' \"$GLYPH_STAGE_SURFACE_SOCKET\" > \"{}\"\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"{}\"; done\n",
+            out_file.display(),
+            out_file.display()
+        ),
+    )
+    .expect("write stub");
+    let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&stub, perms).unwrap();
+
+    let mut app = test_app(&dir.0);
+    app.opts.surface_socket = Some(sock.clone());
+    app.bind_surface_port();
+
+    // 1. Unsafe scheme is rejected cleanly via diagnostic notice without spawning.
+    let out_id = app.wm.seat.active_output.expect("active output");
+    app.dispatch_host_key_command(
+        None,
+        out_id,
+        crate::input::HostKeyCommand::OpenUrl("javascript:alert(1)".to_owned()),
+    );
+    assert!(!out_file.exists());
+    assert!(
+        app.diagnostics
+            .recent_events()
+            .iter()
+            .any(|e| e.category == "web" && e.message.contains("javascript:alert(1)")),
+        "unsafe OpenUrl must record a web diagnostic error"
+    );
+
+    // 2. Valid https URL spawns glyph-web with --surface-socket and GLYPH_STAGE_SURFACE_SOCKET.
+    app.open_url_command_with("https://github.com".to_owned(), Some(stub));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        app.reap_tracked_apps();
+        if out_file.exists() && app.launcher.list_running().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let captured = std::fs::read_to_string(&out_file).expect("stub output");
+    let lines: Vec<&str> = captured.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            format!("SURF={}", sock.display()),
+            "open".to_owned(),
+            "--surface-socket".to_owned(),
+            sock.display().to_string(),
+            "https://github.com".to_owned(),
+        ]
+    );
+    drop(app.frame_ring.take());
+}
+
 #[test]
 fn spawn_terminal_supports_split_and_explicit_cwd() {
     let dir = private_dir("ctl-split-cwd");

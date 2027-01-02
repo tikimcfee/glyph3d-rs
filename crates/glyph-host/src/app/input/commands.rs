@@ -239,6 +239,7 @@ impl StageApp {
             HostKeyCommand::LaunchTerminalApp { title, argv } => {
                 let _ = self.spawn_terminal(Some(title), Some(argv));
             }
+            HostKeyCommand::OpenUrl(url) => self.open_url_command(url),
             HostKeyCommand::RefreshAppCache => {
                 let apps = self.launcher.refresh(true).to_vec();
                 self.palette.set_launcher_apps(&apps);
@@ -512,6 +513,56 @@ impl StageApp {
                     "launching app failed"
                 );
                 self.record_diagnostic_error("app", "APP ERR", format!("launch {argv:?}: {err}"));
+            }
+        }
+    }
+
+    fn open_url_command(&mut self, url: String) {
+        let glyph_web = crate::launcher::resolve_glyph_web_executable();
+        self.open_url_command_with(url, glyph_web);
+    }
+
+    pub(in crate::app) fn open_url_command_with(
+        &mut self,
+        url: String,
+        glyph_web: Option<std::path::PathBuf>,
+    ) {
+        let surface_sock = self.frame_ring.as_ref().map(|r| r.socket_path());
+        let (argv, uses_glyph_web) = match crate::launcher::plan_open_url_argv(
+            &url,
+            glyph_web.as_deref(),
+            surface_sock,
+            cfg!(target_os = "macos"),
+        ) {
+            Ok(planned) => planned,
+            Err(err) => {
+                self.record_diagnostic_error("web", "WEB ERR", format!("open {url:?}: {err}"));
+                return;
+            }
+        };
+        match self.launcher.spawn_native_app(&argv) {
+            Ok(info) => {
+                let via = if uses_glyph_web {
+                    "glyph-web"
+                } else {
+                    "system browser"
+                };
+                self.diagnostics.record(
+                    "info",
+                    "web",
+                    format!("opening {url} via {via} (pid {})", info.pid),
+                );
+                self.dismiss_transient_notice_on_user_action();
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "glyph_host::web",
+                    url = %url,
+                    ?argv,
+                    error = %err,
+                    "opening URL failed"
+                );
+                self.record_diagnostic_error("web", "WEB ERR", format!("open {url}: {err}"));
             }
         }
     }

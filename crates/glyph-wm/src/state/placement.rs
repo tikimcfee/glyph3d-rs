@@ -450,11 +450,10 @@ impl WmState {
             };
             // Floating windows always clamp & snap to their `SizeConstraints` (accounting for
             // `titlebar_height` so `step_y` snaps content height rather than outer height).
-            // Tiled and fullscreen windows with discrete cell-step constraints (e.g. terminals)
-            // keep their allocated slot bounds fixed so live font-size zoom reflows `cols × rows`
-            // inside a steady tiled frame and never clips rightmost columns in narrow splits.
-            let discrete_stepped =
-                win.constraints.step_x.is_some() || win.constraints.step_y.is_some();
+            // Tiled and fullscreen windows stay anchored to their allocated slot bounds (ignoring
+            // `min_width`/`min_height` and discrete cell steps) so embedded `glyph-app` panes,
+            // web panes, Wayland apps, and zoomed terminals reflow to fit narrow/short splits
+            // instead of configuring oversized and clipping against their slot.
             let (cw, ch) = if is_floating {
                 Self::fit_floating_size(
                     win.constraints,
@@ -463,20 +462,18 @@ impl WmState {
                     out_size,
                     titlebar_height,
                 )
-            } else if is_fullscreen || discrete_stepped {
+            } else {
                 let mut w = p.bounds.width.max(1.0);
                 let mut h = p.bounds.height.max(1.0);
                 if !is_fullscreen {
                     if let Some(mw) = win.constraints.max_width {
-                        w = w.min(mw.max(win.constraints.min_width));
+                        w = w.min(mw.max(1.0));
                     }
                     if let Some(mh) = win.constraints.max_height {
-                        h = h.min(mh.max(win.constraints.min_height));
+                        h = h.min(mh.max(1.0));
                     }
                 }
                 (w, h)
-            } else {
-                win.constraints.clamp_size(p.bounds.width, p.bounds.height)
             };
             win.pose = p.pose;
             win.bounds = Bounds3D::volume(cw, ch, p.bounds.depth);

@@ -223,6 +223,154 @@ pub(super) struct TrackedChild {
     pub(super) child: Child,
 }
 
+/// Whether `path` points to a regular executable file (following symlinks).
+pub(super) fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolve a bare executable name (no path separators) against `PATH`, then standard user install
+/// dirs (`$HOME/.local/bin`, and on macOS `/opt/homebrew/bin` and `/usr/local/bin`) so GUI-launched
+/// Stage bundles with a minimal `PATH` can still launch tools like `machine-agents` or `glyph-web`.
+#[must_use]
+pub fn resolve_bare_executable_with_env(
+    program: &str,
+    path_env: Option<&OsStr>,
+    home: Option<&OsStr>,
+    is_macos: bool,
+) -> Option<PathBuf> {
+    if program.is_empty() || program.contains('/') || program.contains('\\') {
+        return None;
+    }
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let cand = dir.join(program);
+            if is_executable_file(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    if let Some(home) = home.filter(|h| !h.is_empty()) {
+        let local_bin = PathBuf::from(home).join(".local/bin").join(program);
+        if is_executable_file(&local_bin) {
+            return Some(local_bin);
+        }
+    }
+    if is_macos {
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            let cand = Path::new(dir).join(program);
+            if is_executable_file(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve a bare executable name using the current process environment.
+#[must_use]
+pub fn resolve_bare_executable(program: &str) -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME");
+    resolve_bare_executable_with_env(
+        program,
+        path_env.as_deref(),
+        home.as_deref(),
+        cfg!(target_os = "macos"),
+    )
+}
+
+/// Locate the optional `glyph-web` binary without any compile-time dependency on CEF:
+/// checks `PATH`, `$HOME/.local/bin/glyph-web`, and (on macOS)
+/// `$HOME/.local/share/glyph-web/GlyphWeb.app/Contents/MacOS/GlyphWeb`.
+#[must_use]
+pub fn resolve_glyph_web_executable_with_env(
+    path_env: Option<&OsStr>,
+    home: Option<&OsStr>,
+    is_macos: bool,
+) -> Option<PathBuf> {
+    if let Some(found) = resolve_bare_executable_with_env("glyph-web", path_env, home, is_macos) {
+        return Some(found);
+    }
+    if is_macos {
+        if let Some(home) = home.filter(|h| !h.is_empty()) {
+            let bundle_bin = PathBuf::from(home)
+                .join(".local/share/glyph-web/GlyphWeb.app/Contents/MacOS/GlyphWeb");
+            if is_executable_file(&bundle_bin) {
+                return Some(bundle_bin);
+            }
+        }
+    }
+    None
+}
+
+/// Locate the optional `glyph-web` binary using the current process environment.
+#[must_use]
+pub fn resolve_glyph_web_executable() -> Option<PathBuf> {
+    let path_env = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME");
+    resolve_glyph_web_executable_with_env(
+        path_env.as_deref(),
+        home.as_deref(),
+        cfg!(target_os = "macos"),
+    )
+}
+
+/// Build the argv to open an `http(s)://` URL: uses `glyph-web open --surface-socket <sock> <url>`
+/// when both `glyph-web` and a bound Stage `SurfacePort` socket are available, otherwise falls
+/// back to the host OS browser (`open` on macOS, `xdg-open` on Linux).
+///
+/// Returns `(argv, uses_glyph_web)`.
+pub fn plan_open_url_argv(
+    url: &str,
+    glyph_web_bin: Option<&Path>,
+    surface_socket: Option<&Path>,
+    is_macos: bool,
+) -> Result<(Vec<String>, bool), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("URL must not be empty or contain whitespace/control characters".to_owned());
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| "URL must start with http:// or https://".to_owned())?;
+    let host_part = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host_part.is_empty() {
+        return Err("URL is missing a host".to_owned());
+    }
+    if let (Some(bin), Some(sock)) = (glyph_web_bin, surface_socket) {
+        return Ok((
+            vec![
+                bin.to_string_lossy().into_owned(),
+                "open".to_owned(),
+                "--surface-socket".to_owned(),
+                sock.to_string_lossy().into_owned(),
+                trimmed.to_owned(),
+            ],
+            true,
+        ));
+    }
+    let opener = if is_macos { "open" } else { "xdg-open" };
+    Ok((vec![opener.to_owned(), trimmed.to_owned()], false))
+}
+
 /// Registry of child processes launched by this host, enabling non-blocking reaping and
 /// exact-PID termination strictly scoped to owned children (never arbitrary OS PIDs).
 #[derive(Default)]
@@ -426,8 +574,11 @@ impl TrackedProcessRegistry {
         }
         let isolated = isolate_app_launch(argv, profile_root)?;
         check_argv(&isolated.argv)?;
+        let resolved_prog = resolve_bare_executable(&isolated.argv[0])
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| isolated.argv[0].clone());
         let cmd = build_isolated_wayland_command(
-            &isolated.argv[0],
+            &resolved_prog,
             &isolated.argv[1..],
             wayland_display,
             runtime_dir,
@@ -442,8 +593,8 @@ impl TrackedProcessRegistry {
         )
     }
 
-    /// Starts a native app as it is: no nested display, no isolated profile.
-    #[cfg(any(test, target_os = "macos"))]
+    /// Starts a native app or detached helper as-is: no nested Wayland display, no isolated
+    /// profile (resolving bare binary names against user bin dirs when omitted from `PATH`).
     pub(super) fn spawn_native_app(
         &mut self,
         argv: &[String],
@@ -451,7 +602,10 @@ impl TrackedProcessRegistry {
         working_dir: Option<&Path>,
     ) -> Result<TrackedAppInfo, String> {
         check_argv(argv)?;
-        let mut cmd = Command::new(&argv[0]);
+        let mut cmd = match resolve_bare_executable(&argv[0]) {
+            Some(resolved) => Command::new(resolved),
+            None => Command::new(&argv[0]),
+        };
         cmd.args(&argv[1..]);
         self.spawn_tracked(cmd, argv.to_vec(), None, app_log_dir, working_dir)
     }

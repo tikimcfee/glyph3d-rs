@@ -1831,19 +1831,26 @@ mod tests {
     }
 
     #[test]
-    fn oversized_min_width_window_preserves_slot_clamped_clip_and_nan_never_latches() {
+    fn oversized_bounds_preserves_slot_clamped_clip_and_nan_never_latches() {
         let mut wm = WmState::new();
         wm.add_output("out-1", (1600.0, 900.0), 1.0);
-        let mut spec = WindowSpec::new(SurfaceId(10), "wide", "glyph.wayland");
-        spec.constraints.min_width = 1200.0;
-        let w1 = wm.open_window(spec).expect("w1");
+        let w1 = wm
+            .open_window(WindowSpec::new(SurfaceId(10), "wide", "glyph.wayland"))
+            .expect("w1");
         let _w2 = wm
             .open_window(WindowSpec::new(SurfaceId(11), "b", "glyph.terminal"))
             .expect("w2");
+        // Simulate a window whose visual bounds exceed its slot-clamped ClipBox (e.g. a stubborn
+        // client committing wider than its tiled slot): animator must preserve `win.clip` verbatim
+        // rather than regenerating a wider clip from `win.bounds`.
+        {
+            let win1 = wm.windows.get_mut(&w1).unwrap();
+            win1.bounds.width = win1.local_rect.width + 400.0;
+        }
         let win1 = &wm.windows[&w1];
         assert!(
             win1.bounds.width > win1.local_rect.width,
-            "min_width exceeds half-screen slot"
+            "simulated bounds exceed half-screen slot"
         );
         let mut anim = WindowAnimator::new();
         anim.snap_all(&wm);

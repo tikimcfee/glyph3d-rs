@@ -1804,3 +1804,114 @@ fn front_of_stack_and_active_tab_outrank_back_layers_unless_back_matches_more_di
         );
     }
 }
+
+#[test]
+fn omnibar_opens_urls_and_domains_without_hijacking_filenames_or_unsafe_schemes() {
+    let mut p = CommandPalette::new(StageModKey::Super);
+    p.set_launcher_apps(&[]);
+
+    // 1. Bare web domain (`github.com`) -> row 0 OpenUrl("https://github.com").
+    p.open();
+    type_str(&mut p, "github.com");
+    let m = p.model();
+    assert_eq!(
+        model_items(&m).first(),
+        Some(&("Open Web: https://github.com".to_owned(), "web".to_owned()))
+    );
+    assert_eq!(
+        p.handle_key(&press("Enter", None)),
+        PaletteOutcome::Execute(HostKeyCommand::OpenUrl("https://github.com".to_owned()))
+    );
+
+    // 2. Explicit https/http URLs, subdomains + paths, loopback ports, and docs.rs.
+    for (query, expected) in [
+        (
+            "https://github.com/tikimcfee/glyph3d-rs",
+            "https://github.com/tikimcfee/glyph3d-rs",
+        ),
+        ("HTTP://Example.COM/Path", "http://Example.COM/Path"),
+        ("app.slack.com/client", "https://app.slack.com/client"),
+        ("localhost:3000", "http://localhost:3000"),
+        ("127.0.0.1:8200/docs", "http://127.0.0.1:8200/docs"),
+        ("docs.rs", "https://docs.rs"),
+        ("docs.rs/serde", "https://docs.rs/serde"),
+        ("glyph3d.dev", "https://glyph3d.dev"),
+        ("GITHUB.COM", "https://GITHUB.COM"),
+        (
+            "api.glyph3d.dev:8443/v1?x=1",
+            "https://api.glyph3d.dev:8443/v1?x=1",
+        ),
+        ("web app.slack.com", "https://app.slack.com"),
+        ("web localhost:8080", "http://localhost:8080"),
+        ("web https://example.com/a", "https://example.com/a"),
+    ] {
+        p.open();
+        type_str(&mut p, query);
+        assert_eq!(
+            p.handle_key(&press("Enter", None)),
+            PaletteOutcome::Execute(HostKeyCommand::OpenUrl(expected.to_owned())),
+            "query {query:?} must resolve to OpenUrl({expected:?})"
+        );
+    }
+
+    // 3. Source/config filenames, malformed hosts, scoped queries, and non-http schemes must
+    //    NEVER resolve to OpenUrl.
+    for non_url in [
+        "main.rs",
+        "resolve.rs",
+        "config.toml",
+        "README.md",
+        "package.json",
+        "localhost",
+        "-bad.com",
+        "bad-.com",
+        "example.com:0",
+        "example.com:99999",
+        "@github.com",
+        "#github.com",
+        "/docs.rs",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "web javascript:alert(1)",
+        "web file:///etc/passwd",
+        "web ",
+    ] {
+        p.open();
+        type_str(&mut p, non_url);
+        let outcome = p.handle_key(&press("Enter", None));
+        assert!(
+            !matches!(outcome, PaletteOutcome::Execute(HostKeyCommand::OpenUrl(_))),
+            "{non_url:?} must never execute OpenUrl, got {outcome:?}"
+        );
+    }
+
+    // 4. When an open pane literally matches `github.com`, bare `github.com` keeps the live jump
+    //    at row 0 and places `Open Web: https://github.com` right below at row 1, while explicit
+    //    `web github.com` and `https://github.com` always place `Open Web` at row 0.
+    let w_gh = glyph_wm::WindowId(77);
+    p.set_dynamic_entries(vec![PaletteDynamicEntry {
+        command: PaletteCommand {
+            label: "Pane: github.com".to_owned(),
+            shortcut: "jump".to_owned(),
+            command: HostKeyCommand::Wm(WmAction::FocusWindow(w_gh)),
+        },
+        search_blob: Some("github.com web".to_owned()),
+        live_kind: LiveTargetKind::OpenFront,
+    }]);
+
+    p.open();
+    type_str(&mut p, "github.com");
+    let items = model_items(&p.model());
+    assert_eq!(items[0].0, "Pane: github.com");
+    assert_eq!(items[1].0, "Open Web: https://github.com");
+
+    for explicit_q in ["web github.com", "https://github.com"] {
+        p.open();
+        type_str(&mut p, explicit_q);
+        let items = model_items(&p.model());
+        assert_eq!(
+            items[0].0, "Open Web: https://github.com",
+            "explicit {explicit_q:?} must always open a fresh web pane at row 0"
+        );
+    }
+}

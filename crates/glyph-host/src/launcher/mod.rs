@@ -343,8 +343,7 @@ impl AppLauncher {
         )
     }
 
-    /// Starts a macOS app, which needs no nested Wayland display.
-    #[cfg(target_os = "macos")]
+    /// Starts a native app or detached helper without nested Wayland isolation.
     pub fn spawn_native_app(&mut self, argv: &[String]) -> Result<TrackedAppInfo, String> {
         let working_dir = self.working_dir_for_argv(argv);
         self.registry
@@ -1873,5 +1872,147 @@ NoDisplay=true
         assert_eq!(content2, "SOCK=UNSET|SURF=UNSET");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_bare_and_glyph_web_executable_handles_minimal_path_and_macos_bundle() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("glyph-launcher-resolve-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let path_dir = root.join("path-bin");
+        let home = root.join("home");
+        let local_bin = home.join(".local/bin");
+        let mac_bundle = home.join(".local/share/glyph-web/GlyphWeb.app/Contents/MacOS");
+        fs::create_dir_all(&path_dir).unwrap();
+        fs::create_dir_all(&local_bin).unwrap();
+        fs::create_dir_all(&mac_bundle).unwrap();
+
+        let make_exec = |p: &Path| {
+            fs::write(p, b"#!/bin/sh\n").unwrap();
+            let mut perms = fs::metadata(p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(p, perms).unwrap();
+        };
+
+        // Non-executable file in ~/.local/bin is ignored.
+        let non_exec = local_bin.join("machine-agents");
+        fs::write(&non_exec, b"not exec").unwrap();
+        assert_eq!(
+            resolve_bare_executable_with_env(
+                "machine-agents",
+                Some(path_dir.as_os_str()),
+                Some(home.as_os_str()),
+                true,
+            ),
+            None
+        );
+
+        // Making ~/.local/bin/machine-agents executable resolves even when PATH omits ~/.local/bin.
+        make_exec(&non_exec);
+        assert_eq!(
+            resolve_bare_executable_with_env(
+                "machine-agents",
+                Some(path_dir.as_os_str()),
+                Some(home.as_os_str()),
+                true,
+            ),
+            Some(non_exec.clone())
+        );
+
+        // Explicit path with `/` is never re-resolved.
+        assert_eq!(
+            resolve_bare_executable_with_env(
+                "/usr/bin/env",
+                Some(path_dir.as_os_str()),
+                Some(home.as_os_str()),
+                true,
+            ),
+            None
+        );
+
+        // macOS GlyphWeb.app bundle fallback resolves when neither PATH nor ~/.local/bin has it.
+        let bundle_exec = mac_bundle.join("GlyphWeb");
+        make_exec(&bundle_exec);
+        assert_eq!(
+            resolve_glyph_web_executable_with_env(
+                Some(path_dir.as_os_str()),
+                Some(home.as_os_str()),
+                false,
+            ),
+            None,
+            "Linux should not probe macOS .app bundle"
+        );
+        assert_eq!(
+            resolve_glyph_web_executable_with_env(
+                Some(path_dir.as_os_str()),
+                Some(home.as_os_str()),
+                true,
+            ),
+            Some(bundle_exec)
+        );
+
+        // ~/.local/bin/glyph-web takes priority over bundle fallback; PATH takes priority over both.
+        let local_web = local_bin.join("glyph-web");
+        make_exec(&local_web);
+        assert_eq!(
+            resolve_glyph_web_executable_with_env(
+                Some(path_dir.as_os_str()),
+                Some(home.as_os_str()),
+                true,
+            ),
+            Some(local_web)
+        );
+        let path_web = path_dir.join("glyph-web");
+        make_exec(&path_web);
+        assert_eq!(
+            resolve_glyph_web_executable_with_env(
+                Some(path_dir.as_os_str()),
+                Some(home.as_os_str()),
+                true,
+            ),
+            Some(path_web)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plan_open_url_argv_prefers_glyph_web_and_falls_back_cleanly() {
+        let bin = Path::new("/opt/bin/glyph-web");
+        let sock = Path::new("/tmp/glyph-stage-default-surface.sock");
+
+        let (argv, uses_web) =
+            plan_open_url_argv("https://github.com", Some(bin), Some(sock), true).unwrap();
+        assert!(uses_web);
+        assert_eq!(
+            argv,
+            vec![
+                "/opt/bin/glyph-web",
+                "open",
+                "--surface-socket",
+                "/tmp/glyph-stage-default-surface.sock",
+                "https://github.com"
+            ]
+        );
+
+        // Missing glyph-web or missing SurfacePort falls back to OS browser.
+        let (argv_mac, uses_web_mac) =
+            plan_open_url_argv("https://github.com", None, Some(sock), true).unwrap();
+        assert!(!uses_web_mac);
+        assert_eq!(argv_mac, vec!["open", "https://github.com"]);
+
+        let (argv_lin, uses_web_lin) =
+            plan_open_url_argv("http://localhost:3000", Some(bin), None, false).unwrap();
+        assert!(!uses_web_lin);
+        assert_eq!(argv_lin, vec!["xdg-open", "http://localhost:3000"]);
+
+        // Unsafe or malformed schemes are rejected.
+        assert!(plan_open_url_argv("javascript:alert(1)", Some(bin), Some(sock), true).is_err());
+        assert!(plan_open_url_argv("file:///etc/passwd", Some(bin), Some(sock), true).is_err());
+        assert!(plan_open_url_argv("https://", Some(bin), Some(sock), true).is_err());
+        assert!(plan_open_url_argv("https://a b.com", Some(bin), Some(sock), true).is_err());
     }
 }
