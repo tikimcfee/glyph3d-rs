@@ -103,6 +103,41 @@ fn dmabuf_chunk_is_valid(
     stride > 0 && (stride as u32) >= row_bytes
 }
 
+/// Validate that a DMA-BUF's kernel-reported backing size (`fstat(2)` `st_size`) covers the
+/// negotiated `width x height` 32-bit pixel plane at `(offset, stride)`.
+///
+/// Drops shrunk transitional buffers from out-of-band resizes before NVENC's EGLImage import;
+/// synthetic or driver FDs that report `backing_bytes == 0` pass through once geometry arithmetic
+/// itself is valid.
+#[must_use]
+fn dmabuf_backing_size_is_valid(
+    backing_bytes: u64,
+    offset: u32,
+    stride: u32,
+    width: u32,
+    height: u32,
+) -> bool {
+    if width == 0 || height == 0 || stride == 0 {
+        return false;
+    }
+    let Some(row_bytes) = u64::from(width).checked_mul(4) else {
+        return false;
+    };
+    if u64::from(stride) < row_bytes {
+        return false;
+    }
+    let Some(body_bytes) = u64::from(stride).checked_mul(u64::from(height - 1)) else {
+        return false;
+    };
+    let Some(needed) = u64::from(offset)
+        .checked_add(body_bytes)
+        .and_then(|v| v.checked_add(row_bytes))
+    else {
+        return false;
+    };
+    backing_bytes == 0 || backing_bytes >= needed
+}
+
 /// Choose a concrete DRM modifier during PipeWire `SPA_VIDEO_FLAG_MODIFIER_FIXATION_REQUIRED`:
 /// prefer a non-linear GPU-native tiled modifier supported by EGL, then linear (`0`), then any
 /// intersecting modifier.
@@ -159,8 +194,8 @@ fn clamp_damage_rects(raw: &[(i32, i32, u32, u32)], width: u16, height: u16) -> 
 }
 
 /// Duplicate a PipeWire DMA-BUF descriptor with `FD_CLOEXEC` and query its unique kernel
-/// `(st_dev, st_ino)` identity via `fstat(2)`.
-fn dup_dmabuf_fd_with_identity(raw_fd: i32) -> Option<(OwnedFd, u64, u64)> {
+/// `(st_dev, st_ino, backing_bytes)` identity via `fstat(2)`.
+fn dup_dmabuf_fd_with_identity(raw_fd: i32) -> Option<(OwnedFd, u64, u64, u64)> {
     if raw_fd < 0 {
         return None;
     }
@@ -177,7 +212,7 @@ fn dup_dmabuf_fd_with_identity(raw_fd: i32) -> Option<(OwnedFd, u64, u64)> {
     if unsafe { libc::fstat(dup_fd, &raw mut st) } != 0 {
         return None;
     }
-    Some((owned, st.st_dev, st.st_ino))
+    Some((owned, st.st_dev, st.st_ino, st.st_size.max(0) as u64))
 }
 
 /// Extract `SPA_META_VideoDamage` raw rectangles from one PipeWire buffer.
@@ -503,6 +538,20 @@ impl FormatNegotiationState {
     }
 }
 
+/// Build PipeWire stream properties for ScreenCast video capture.
+///
+/// Sets `node.dont-reconnect = "true"` so WirePlumber never auto-relinks a dropped monitor
+/// ScreenCast stream onto an unrelated webcam node (preventing fatal `"no more input formats"`).
+#[must_use]
+fn build_screencast_stream_props() -> pw::properties::PropertiesBox {
+    properties! {
+        *pw::keys::MEDIA_TYPE => "Video",
+        *pw::keys::MEDIA_CATEGORY => "Capture",
+        *pw::keys::MEDIA_ROLE => "ScreenCast",
+        *pw::keys::NODE_DONT_RECONNECT => "true",
+    }
+}
+
 struct StreamState {
     idx: usize,
     format: spa::param::video::VideoInfoRaw,
@@ -514,6 +563,7 @@ struct StreamState {
     preferred_size: (u32, u32),
     target_fps: u16,
     egl_modifiers: Vec<u64>,
+    dmabuf_size_mismatch_drops: u64,
     /// The pointer, shared by every monitor's stream on this thread.
     cursor: Rc<RefCell<DeskCursor>>,
     /// Every monitor's mailbox; this stream's is `mailboxes[idx]`.
@@ -598,11 +648,7 @@ fn run_pw_loop(
         let stream = pw::stream::StreamRc::new(
             core.clone(),
             &format!("g3d-desk-mon-{idx}"),
-            properties! {
-                *pw::keys::MEDIA_TYPE => "Video",
-                *pw::keys::MEDIA_CATEGORY => "Capture",
-                *pw::keys::MEDIA_ROLE => "ScreenCast",
-            },
+            build_screencast_stream_props(),
         )
         .map_err(|e| format!("StreamRc::new({idx}): {e}"))?;
 
@@ -618,6 +664,7 @@ fn run_pw_loop(
             preferred_size: target.initial_size,
             target_fps,
             egl_modifiers: egl_modifiers.clone(),
+            dmabuf_size_mismatch_drops: 0,
             cursor: Rc::clone(&cursor),
             mailboxes: Rc::clone(&mailboxes),
             mailbox: target.mailbox,
@@ -767,6 +814,7 @@ fn run_pw_loop(
                 st.format = parsed;
                 st.has_format = true;
                 st.has_modifier = has_mod;
+                st.dmabuf_size_mismatch_drops = 0;
                 st.negotiation.on_format_ready();
                 log::info!(
                     "g3d-desk PipeWire mon[{}] format: {:?} {}x{} @ {}/{} dmabuf={} mod=0x{:016x}",
@@ -863,9 +911,34 @@ fn run_pw_loop(
                         let stride_i32 = chunk.stride();
                         let raw_fd = d0.fd();
                         if dmabuf_chunk_is_valid(flags_bits, raw_fd, offset, size, stride_i32, w) {
-                            if let Some((owned_fd, dev_id, inode)) =
+                            if let Some((owned_fd, dev_id, inode, backing_bytes)) =
                                 dup_dmabuf_fd_with_identity(raw_fd)
                             {
+                                if !dmabuf_backing_size_is_valid(
+                                    backing_bytes,
+                                    offset,
+                                    stride_i32 as u32,
+                                    w,
+                                    h,
+                                ) {
+                                    st.dmabuf_size_mismatch_drops =
+                                        st.dmabuf_size_mismatch_drops.saturating_add(1);
+                                    if st.dmabuf_size_mismatch_drops == 1
+                                        || st.dmabuf_size_mismatch_drops % 60 == 0
+                                    {
+                                        log::warn!(
+                                            "g3d-desk PipeWire mon[{}]: dropping undersized DMA-BUF (backing={}B for {}x{} stride={} offset={}, drops={})",
+                                            st.idx,
+                                            backing_bytes,
+                                            w,
+                                            h,
+                                            stride_i32,
+                                            offset,
+                                            st.dmabuf_size_mismatch_drops,
+                                        );
+                                    }
+                                    return;
+                                }
                                 let drm_modifier = if st.has_modifier {
                                     st.format.modifier()
                                 } else {
@@ -2153,5 +2226,80 @@ mod tests {
         assert!(!st.on_format_cleared(true, false, true, false));
         st.on_format_ready();
         assert!(!st.on_format_cleared(true, true, false, false));
+    }
+
+    #[test]
+    fn dmabuf_backing_size_guard_rejects_shrunk_zero_and_overflow_buffers() {
+        // Exact full-size 3808x2328 RGBA/BGRA buffer (35,460,096 bytes) and tiled-padded buffer.
+        let full_stride = 3808 * 4;
+        let full_bytes = u64::from(full_stride) * 2328;
+        assert!(dmabuf_backing_size_is_valid(
+            full_bytes,
+            0,
+            full_stride,
+            3808,
+            2328
+        ));
+        let padded_stride = full_stride + 256;
+        let padded_bytes = u64::from(padded_stride) * 2328 + 4096 * 64;
+        assert!(dmabuf_backing_size_is_valid(
+            padded_bytes,
+            0,
+            padded_stride,
+            3808,
+            2328
+        ));
+        // Tight backing that was enough for unpadded stride must fail once stride is wider.
+        assert!(!dmabuf_backing_size_is_valid(
+            full_bytes + 4096 * 64,
+            0,
+            padded_stride,
+            3808,
+            2328
+        ));
+        // Synthetic/driver FD reporting 0 bytes passes through when geometry itself is valid.
+        assert!(dmabuf_backing_size_is_valid(0, 0, full_stride, 3808, 2328));
+
+        // Exact reproduction of cross-worker shrink bug: 1904x1164 backing vs 3808x2328 format!
+        let shrunk_bytes = 1904u64 * 4 * 1164;
+        assert!(!dmabuf_backing_size_is_valid(
+            shrunk_bytes,
+            0,
+            full_stride,
+            3808,
+            2328
+        ));
+        // Non-zero offset pushing required bytes past backing size must fail.
+        assert!(!dmabuf_backing_size_is_valid(
+            full_bytes,
+            64,
+            full_stride,
+            3808,
+            2328
+        ));
+        // Zero dimensions, zero stride, or stride < width * 4 must fail even with backing_bytes == 0.
+        assert!(!dmabuf_backing_size_is_valid(0, 0, full_stride, 0, 2328));
+        assert!(!dmabuf_backing_size_is_valid(0, 0, full_stride, 3808, 0));
+        assert!(!dmabuf_backing_size_is_valid(0, 0, 0, 3808, 2328));
+        assert!(!dmabuf_backing_size_is_valid(
+            full_bytes, 0, 1024, 3808, 2328
+        ));
+        // Arithmetic overflow must return false cleanly without panicking.
+        assert!(!dmabuf_backing_size_is_valid(
+            u64::MAX,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX
+        ));
+    }
+
+    #[test]
+    fn screencast_stream_props_disable_wireplumber_auto_reconnect() {
+        let props = build_screencast_stream_props();
+        assert_eq!(props.get(*pw::keys::MEDIA_TYPE), Some("Video"));
+        assert_eq!(props.get(*pw::keys::MEDIA_CATEGORY), Some("Capture"));
+        assert_eq!(props.get(*pw::keys::MEDIA_ROLE), Some("ScreenCast"));
+        assert_eq!(props.get(*pw::keys::NODE_DONT_RECONNECT), Some("true"));
     }
 }
