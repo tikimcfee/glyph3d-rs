@@ -82,6 +82,7 @@ impl PwAudioThreadHandle {
                 join: Some(join),
             }),
             Ok(Err(err)) => {
+                let _ = quit_tx.send(());
                 let _ = join.join();
                 Err(err)
             }

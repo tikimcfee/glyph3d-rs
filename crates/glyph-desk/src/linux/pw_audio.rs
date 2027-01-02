@@ -135,20 +135,24 @@ fn run_isolated_null_sink(
         .map_err(|e| format!("pw core.sync (null-sink): {e}"))?;
     let ready_tx_done = ready_tx.clone();
     let ready_tx_err = ready_tx.clone();
+    let loop_weak_err = mainloop.downgrade();
     let sink_label = sink_name.to_owned();
     let _core_listener = core
         .add_listener_local()
         .done(move |id, seq| {
             if id == pw::core::PW_ID_CORE && seq == sync_seq {
-                let _ = ready_tx_done.send(Ok(()));
+                let _ = ready_tx_done.try_send(Ok(()));
             }
         })
         .error(move |id, _seq, res, msg| {
-            // Report errors on ANY PipeWire object (core or adapter proxy) so a failed null-sink
-            // creation never falls through to `core.sync` and leaks app audio to host speakers.
-            let _ = ready_tx_err.send(Err(format!(
+            // Report errors on ANY PipeWire object (core or adapter proxy) and quit the mainloop
+            // immediately so `PwAudioThreadHandle::spawn` never hangs waiting to join (R2).
+            let _ = ready_tx_err.try_send(Err(format!(
                 "pw null-sink {sink_label:?} object {id} error {res}: {msg}"
             )));
+            if let Some(ml) = loop_weak_err.upgrade() {
+                ml.quit();
+            }
         })
         .register();
 

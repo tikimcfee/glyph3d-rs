@@ -231,7 +231,13 @@ pub fn run_rt_audio_worker_for_sink(
         },
     );
 
-    let stop = external_stop.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let stop = Arc::new(AtomicBool::new(false));
+    let is_stopped = || {
+        stop.load(Ordering::Acquire)
+            || external_stop
+                .as_ref()
+                .is_some_and(|ext| ext.load(Ordering::Acquire))
+    };
     let audio_enabled = Arc::new(AtomicBool::new(true));
     let red_reset = Arc::new(AtomicBool::new(false));
     let ctrl_shutdown_ctl = ctrl_reader.try_clone().ok();
@@ -327,7 +333,7 @@ pub fn run_rt_audio_worker_for_sink(
     let mut timestamp_48k: u32 = 0;
     let mut packets_sent: u64 = 0;
 
-    while !stop.load(Ordering::Acquire) {
+    while !is_stopped() {
         let pcm = match pcm_rx.recv_timeout(Duration::from_millis(50)) {
             Ok(p) => p,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -1177,5 +1183,44 @@ mod tests {
         join_res
             .expect("worker thread panicked")
             .expect("worker returned error");
+    }
+
+    #[test]
+    fn rt_audio_worker_viewer_disconnect_does_not_mutate_external_stop() {
+        let (srv_ctrl, client_ctrl) = UnixStream::pair().expect("ctrl pair");
+        let (srv_data, client_data) = UnixStream::pair().expect("data pair");
+        let ext_stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&ext_stop);
+
+        let worker = thread::spawn(move || {
+            run_rt_audio_worker_for_sink(
+                srv_ctrl,
+                srv_data,
+                "closing-viewer",
+                None,
+                true,
+                Some(worker_stop),
+            )
+        });
+
+        // Viewer closes the audio channel on its own; worker must exit cleanly WITHOUT flipping
+        // the caller's shared `external_stop` flag (R1).
+        drop(client_ctrl);
+        drop(client_data);
+
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = done_tx.send(worker.join());
+        });
+        let join_res = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("rt audio worker did not exit after viewer closed audio");
+        join_res
+            .expect("worker thread panicked")
+            .expect("worker returned error");
+        assert!(
+            !ext_stop.load(Ordering::Acquire),
+            "audio session teardown must never mutate read-only external_stop (R1)"
+        );
     }
 }
