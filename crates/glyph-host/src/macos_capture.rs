@@ -26,7 +26,6 @@
 #[cfg(any(target_os = "macos", test))]
 use std::collections::HashSet;
 
-#[cfg(any(target_os = "macos", test))]
 use glyph_port::Modifiers;
 use winit::event::ElementState;
 use winit::event_loop::EventLoopProxy;
@@ -229,6 +228,7 @@ pub(crate) fn strip_macos_menu_equivalents() -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TapKeyEvent {
     pub(crate) code: KeyCode,
+    pub(crate) mods: Modifiers,
     pub(crate) pressed: bool,
     pub(crate) repeat: bool,
 }
@@ -578,6 +578,7 @@ impl EventTapState {
                 self.taken_keys.insert(code);
                 return TapAction::TakeAndForward(TapKeyEvent {
                     code,
+                    mods,
                     pressed: true,
                     repeat: false,
                 });
@@ -588,6 +589,7 @@ impl EventTapState {
             if self.taken_keys.contains(&code) {
                 return TapAction::TakeAndForward(TapKeyEvent {
                     code,
+                    mods,
                     pressed: true,
                     repeat: true,
                 });
@@ -597,6 +599,7 @@ impl EventTapState {
         if self.taken_keys.remove(&code) {
             return TapAction::TakeAndForward(TapKeyEvent {
                 code,
+                mods,
                 pressed: false,
                 repeat: false,
             });
@@ -1250,6 +1253,7 @@ mod tests {
             st.on_key(KeyCode::ArrowLeft, ctrl, true, false),
             TapAction::TakeAndForward(TapKeyEvent {
                 code: KeyCode::ArrowLeft,
+                mods: ctrl,
                 pressed: true,
                 repeat: false,
             })
@@ -1258,6 +1262,7 @@ mod tests {
             st.on_key(KeyCode::ArrowLeft, ctrl, true, true),
             TapAction::TakeAndForward(TapKeyEvent {
                 code: KeyCode::ArrowLeft,
+                mods: ctrl,
                 pressed: true,
                 repeat: true,
             })
@@ -1266,6 +1271,7 @@ mod tests {
             st.on_key(KeyCode::ArrowLeft, Modifiers::default(), false, false),
             TapAction::TakeAndForward(TapKeyEvent {
                 code: KeyCode::ArrowLeft,
+                mods: Modifiers::default(),
                 pressed: false,
                 repeat: false,
             })

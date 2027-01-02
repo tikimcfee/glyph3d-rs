@@ -545,6 +545,10 @@ impl StageApp {
             };
             out
         };
+        // Sync the CGEvent's authoritative modifier snapshot before routing so a tap event
+        // arriving ahead of a queued winit `FlagsChanged` (e.g. after a main-thread hitch)
+        // never drops its modifier on the remote.
+        self.modifiers.on_reported(ev.mods);
         let parts = crate::macos_capture::tap_key_to_key_parts(ev);
         self.on_key_parts(event_loop, output_id, &parts);
     }

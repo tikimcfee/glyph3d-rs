@@ -1590,6 +1590,15 @@ fn macos_event_tap_keys_route_through_on_key_parts_with_remote_modifiers_and_cal
     assert!(app.test_event_tap_running);
     assert!(app.capture_banner_visible);
 
+    let super_mods = glyph_port::Modifiers {
+        super_key: true,
+        ..Default::default()
+    };
+    let ctrl_mods = glyph_port::Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+
     // 1. Cmd+Space: Cmd arrives via winit FlagsChanged, Space via tap -> RemoteModifiers flushes
     // MetaLeft + Space cleanly and dismisses the entry banner.
     key_on(&mut app, out, KeyCode::SuperLeft, true, false);
@@ -1597,6 +1606,7 @@ fn macos_event_tap_keys_route_through_on_key_parts_with_remote_modifiers_and_cal
         None,
         TapKeyEvent {
             code: KeyCode::Space,
+            mods: super_mods,
             pressed: true,
             repeat: false,
         },
@@ -1609,6 +1619,7 @@ fn macos_event_tap_keys_route_through_on_key_parts_with_remote_modifiers_and_cal
         None,
         TapKeyEvent {
             code: KeyCode::Space,
+            mods: super_mods,
             pressed: false,
             repeat: false,
         },
@@ -1619,40 +1630,87 @@ fn macos_event_tap_keys_route_through_on_key_parts_with_remote_modifiers_and_cal
         ["+MetaLeft", "+Space", "-Space", "-MetaLeft"]
     );
 
-    // 2. Ctrl+ArrowLeft: Ctrl via winit, ArrowLeft via tap -> delivered once with ControlLeft.
+    // 2. Hitch ordering (tap ahead of winit FlagsChanged): Ctrl+ArrowLeft arrives via the tap
+    // proxy BEFORE winit's queued ControlLeft press -> modifiers.on_reported(ev.mods) ensures
+    // RemoteModifiers sends +ControlLeft ahead of +ArrowLeft (never a plain ArrowLeft).
+    assert_eq!(app.modifiers.modifiers(), glyph_port::Modifiers::default());
+    app.on_macos_tap_key(
+        None,
+        TapKeyEvent {
+            code: KeyCode::ArrowLeft,
+            mods: ctrl_mods,
+            pressed: true,
+            repeat: false,
+        },
+    );
     key_on(&mut app, out, KeyCode::ControlLeft, true, false);
     app.on_macos_tap_key(
         None,
         TapKeyEvent {
             code: KeyCode::ArrowLeft,
-            pressed: true,
-            repeat: false,
-        },
-    );
-    app.on_macos_tap_key(
-        None,
-        TapKeyEvent {
-            code: KeyCode::ArrowLeft,
+            mods: ctrl_mods,
             pressed: false,
             repeat: false,
         },
     );
     key_on(&mut app, out, KeyCode::ControlLeft, false, false);
+    let ctrl_left_seq = keys_sent(&mut host, "-ControlLeft");
     assert_eq!(
-        keys_sent(&mut host, "-ControlLeft"),
-        ["+ControlLeft", "+ArrowLeft", "-ArrowLeft", "-ControlLeft"]
+        ctrl_left_seq,
+        [
+            "+ControlLeft",
+            "+ArrowLeft",
+            "+ControlLeft",
+            "-ArrowLeft",
+            "-ControlLeft"
+        ],
+        "tap event arriving before queued Ctrl FlagsChanged must still press ControlLeft first"
     );
 
-    // 3. Stale queued tap press arriving after blur is dropped (never reaches local Stage or stream).
+    // Same hitch ordering for Cmd+Space arriving before SuperLeft FlagsChanged: +MetaLeft
+    // precedes +Space and the delayed SuperLeft press does not double-send or strand MetaLeft.
+    app.on_macos_tap_key(
+        None,
+        TapKeyEvent {
+            code: KeyCode::Space,
+            mods: super_mods,
+            pressed: true,
+            repeat: false,
+        },
+    );
+    key_on(&mut app, out, KeyCode::SuperLeft, true, false);
+    app.on_macos_tap_key(
+        None,
+        TapKeyEvent {
+            code: KeyCode::Space,
+            mods: super_mods,
+            pressed: false,
+            repeat: false,
+        },
+    );
+    key_on(&mut app, out, KeyCode::SuperLeft, false, false);
+    assert_eq!(
+        keys_sent(&mut host, "-MetaLeft"),
+        ["+MetaLeft", "+Space", "-Space", "-MetaLeft"]
+    );
+
+    // 3. Stale queued tap press arriving after blur is dropped (never reaches local Stage,
+    // remote stream, or modifier tracker).
     app.on_focus_lost(out);
     let _ = read_ctrl_until(&mut host, |m| matches!(m, PairedControlMsg::ReleaseKeys));
     app.on_macos_tap_key(
         None,
         TapKeyEvent {
             code: KeyCode::Space,
+            mods: super_mods,
             pressed: true,
             repeat: false,
         },
+    );
+    assert_eq!(
+        app.modifiers.modifiers(),
+        glyph_port::Modifiers::default(),
+        "stale dropped tap event after blur must not taint ModifierTracker"
     );
     app.on_focus_gained(out);
     assert!(app.test_event_tap_running);
