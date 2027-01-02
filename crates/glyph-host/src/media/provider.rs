@@ -42,6 +42,7 @@ use glyph_port::{
 use glyph_wm::SurfaceId;
 use local_sock::pipe::SelfPipe;
 
+use crate::input::RemoteModifiers;
 use crate::providers::pixels::{AckMode, PixelSurface, SurfaceLifecycle};
 
 use super::fence::SurfaceLease;
@@ -251,6 +252,7 @@ pub struct RemoteMediaProvider {
     active_gpu_lease: Option<SurfaceLease>,
     retired_gpu_leases: Vec<SurfaceLease>,
     last_visible_sent: Option<bool>,
+    modifiers: RemoteModifiers,
     last_pace_hz_sent: Option<u16>,
     last_configure_serial: u64,
     last_configure_logical: (f32, f32),
@@ -834,6 +836,7 @@ impl RemoteMediaProvider {
             active_gpu_lease: None,
             retired_gpu_leases: Vec::new(),
             last_visible_sent: None,
+            modifiers: RemoteModifiers::default(),
             last_pace_hz_sent: None,
             last_configure_serial: 0,
             last_configure_logical: (0.0, 0.0),
@@ -1082,6 +1085,12 @@ impl RemoteMediaProvider {
             return;
         }
         let _ = self.ctrl_outbound.push(msg);
+    }
+
+    /// Tell the host to release every key and button it holds for this stream.
+    fn release_keys(&mut self) {
+        self.modifiers.released_all();
+        self.send_ctrl(PairedControlMsg::ReleaseKeys);
     }
 
     /// Drain the off-thread 1-slot latest-wins mailbox into pending upload slots **BEFORE**
@@ -1353,7 +1362,7 @@ impl SurfaceProvider for RemoteMediaProvider {
                 if self.last_visible_sent != Some(visible) {
                     self.last_visible_sent = Some(visible);
                     if !visible {
-                        self.send_ctrl(PairedControlMsg::ReleaseKeys);
+                        self.release_keys();
                     }
                     self.send_ctrl(PairedControlMsg::Visibility { visible });
                     if visible && was_hidden {
@@ -1366,11 +1375,17 @@ impl SurfaceProvider for RemoteMediaProvider {
                 }
             }
             CompositorMessage::Input { event, .. } => {
-                let mapped = self.map_pointer_event(event);
-                self.send_ctrl(PairedControlMsg::Input { event: mapped });
+                let (before, forward) = self.modifiers.admit(&event);
+                for event in before {
+                    self.send_ctrl(PairedControlMsg::Input { event });
+                }
+                if forward {
+                    let mapped = self.map_pointer_event(event);
+                    self.send_ctrl(PairedControlMsg::Input { event: mapped });
+                }
             }
             CompositorMessage::CloseRequested { .. } => {
-                self.send_ctrl(PairedControlMsg::ReleaseKeys);
+                self.release_keys();
                 self.send_ctrl(PairedControlMsg::Close);
                 self.lifecycle.mark_closed_by_compositor();
                 if let Some(active) = self.active_gpu_lease.take() {
@@ -1378,7 +1393,7 @@ impl SurfaceProvider for RemoteMediaProvider {
                 }
             }
             CompositorMessage::Focus { focused: false, .. } => {
-                self.send_ctrl(PairedControlMsg::ReleaseKeys);
+                self.release_keys();
             }
             CompositorMessage::Focus { focused: true, .. } => {}
         }

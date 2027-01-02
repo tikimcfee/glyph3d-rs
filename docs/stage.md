@@ -309,6 +309,9 @@ glyph or a cluster (a letter under combining marks, an emoji sequence) is drawn,
   `glyph-host/src/remote_scene.rs`; opened by `ConnectRemoteStream` (`app/remote_stream.rs`,
   handling direct Unix / loopback TCP as well as `data://`, `media://`, `desk://`, and `scene://`
   over `data.sock`) or from the Dock's per-host `[DESK]` / `[VIRT]` controls and Command Palette.
+  A streamed desktop gets every modifier as it is pressed except Meta, which waits until a key,
+  a button or the wheel uses it (`RemoteModifiers`, `glyph-host/src/input/remote_modifiers.rs`):
+  a Meta the local OS or Stage used never reaches the remote as a lone tap.
   Direct unauthenticated TCP remains loopback-only.
 
 Shaders and stage.json also reload live (`live_config.rs`): a WGSL edit is validated before it

@@ -1,11 +1,18 @@
 //! Unit tests for Wayland output scaling, acquire-hold discrete input classification, and
 //! focused key/IME redraw scheduling.
 
+use std::os::unix::net::UnixStream;
+
 use glyph_port::{Modifiers, MouseButton, SurfaceInput};
 use glyph_wm::{SplitPlacement, WmAction};
 
+use winit::event::ElementState;
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+
 use super::{wayland_output_size, window_event_acquire_retry_input, AcquireRetryInput};
 use crate::app::control::tests::{private_dir, test_app};
+use crate::app::StageApp;
+use crate::input::KeyParts;
 use crate::providers::HostProvider;
 use crate::screens::physical_to_logical;
 
@@ -334,4 +341,132 @@ fn focused_key_and_ime_do_not_unconditionally_mark_redraw_but_selection_clear_an
     );
     assert!(app.screens.needs_redraw(out_a));
     assert_eq!(app.screens.redraw_requests(out_b), req_b_sel);
+}
+
+/// A Stage with a streamed desktop focused, and the desktop's ends of the control and data
+/// channels (the stream closes when either is dropped).
+fn streamed_desktop(dir: &std::path::Path) -> (StageApp, UnixStream, UnixStream) {
+    use std::sync::Arc;
+
+    let mut app = test_app(dir);
+    let (ctrl, host) = UnixStream::pair().expect("ctrl pair");
+    let (data, host_data) = UnixStream::pair().expect("data pair");
+    let sid = app.alloc_surface_id();
+    let tex = app.alloc_texture_id();
+    let media = crate::media::RemoteMediaProvider::from_split_streams(
+        sid,
+        tex,
+        ctrl,
+        data,
+        Box::new(glyph_media::RawBgraCodec::new()),
+        "media:peer/stage.desk.screen/v1".to_owned(),
+        Some("desk".to_owned()),
+        Arc::new(|| {}),
+    )
+    .expect("remote media");
+    let (win, _) = app
+        .register_provider_window_split(
+            HostProvider::RemoteMedia(Box::new(media)),
+            None,
+            SplitPlacement::Default,
+            true,
+        )
+        .expect("register the stream");
+    app.wm.dispatch(WmAction::FocusWindow(win));
+    app.drain_wm_effects();
+    assert_eq!(app.wm.seat.keyboard_focus, Some(win));
+    (app, host, host_data)
+}
+
+/// Deliver one key as winit would: its own event, for a key that types nothing.
+fn key(app: &mut StageApp, code: KeyCode, pressed: bool) {
+    let out = *app.wm.outputs.keys().next().expect("output");
+    let named = match code {
+        KeyCode::SuperLeft => NamedKey::Super,
+        KeyCode::ControlLeft => NamedKey::Control,
+        _ => NamedKey::F20,
+    };
+    app.on_key_parts(
+        None,
+        out,
+        &KeyParts {
+            physical_key: PhysicalKey::Code(code),
+            logical_key: Key::Named(named),
+            text: None,
+            state: if pressed {
+                ElementState::Pressed
+            } else {
+                ElementState::Released
+            },
+            repeat: false,
+        },
+    );
+}
+
+/// The keys the desktop got, up to and with the press of `last`.
+fn keys_sent(host: &mut UnixStream, last: &str) -> Vec<String> {
+    use crate::media::{read_ctrl_msg, PairedControlMsg};
+
+    let mut got = Vec::new();
+    while got.last().map(String::as_str) != Some(last) {
+        if let PairedControlMsg::Input {
+            event: SurfaceInput::Key { code, pressed, .. },
+        } = read_ctrl_msg(host).expect("control message")
+        {
+            let sign = if pressed { '+' } else { '-' };
+            got.push(format!("{sign}{}", code.expect("code")));
+        }
+    }
+    got
+}
+
+#[test]
+fn a_chord_stage_takes_over_a_streamed_desktop_sends_it_nothing() {
+    let dir = private_dir("desk-chord");
+    let (mut app, mut host, _data) = streamed_desktop(&dir.0);
+    // Cmd+K opens the palette over the stream, and again closes it.
+    for open in [true, false] {
+        key(&mut app, KeyCode::SuperLeft, true);
+        key(&mut app, KeyCode::KeyK, true);
+        key(&mut app, KeyCode::KeyK, false);
+        key(&mut app, KeyCode::SuperLeft, false);
+        assert_eq!(app.palette.is_open(), open);
+    }
+    key(&mut app, KeyCode::KeyA, true);
+    assert_eq!(keys_sent(&mut host, "+KeyA"), ["+KeyA"]);
+}
+
+#[test]
+fn a_key_held_on_a_streamed_desktop_is_released_there_while_the_palette_is_open() {
+    let dir = private_dir("desk-held");
+    let (mut app, mut host, _data) = streamed_desktop(&dir.0);
+    let out = *app.wm.outputs.keys().next().expect("output");
+    key(&mut app, KeyCode::ControlLeft, true);
+    app.open_palette_with_prefix(out, None);
+    key(&mut app, KeyCode::ControlLeft, false);
+    app.close_palette();
+    key(&mut app, KeyCode::KeyA, true);
+    assert_eq!(
+        keys_sent(&mut host, "+KeyA"),
+        ["+ControlLeft", "-ControlLeft", "+KeyA"]
+    );
+}
+
+#[test]
+fn cmd_held_while_focus_moves_into_a_streamed_desktop_reaches_it_with_the_next_key() {
+    let dir = private_dir("desk-entry");
+    let (mut app, mut host, _data) = streamed_desktop(&dir.0);
+    let desk = app.wm.seat.keyboard_focus.expect("the stream");
+    app.wm.seat.set_keyboard_focus(None);
+    key(&mut app, KeyCode::SuperLeft, true);
+    app.wm.dispatch(WmAction::FocusWindow(desk));
+    app.drain_wm_effects();
+    key(&mut app, KeyCode::KeyC, true);
+    key(&mut app, KeyCode::KeyC, false);
+    key(&mut app, KeyCode::SuperLeft, false);
+    key(&mut app, KeyCode::KeyA, true);
+    assert_eq!(
+        keys_sent(&mut host, "+KeyA"),
+        ["+MetaLeft", "+KeyC", "-KeyC", "-MetaLeft", "+KeyA"]
+    );
 }

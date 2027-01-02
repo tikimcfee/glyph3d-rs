@@ -51,6 +51,8 @@ pub(super) struct KeyView {
     pub(super) keybind: Option<HostKeyCommand>,
     /// Keyboard focus moved since this key's press reached a window.
     pub(super) focus_moved_since_press: bool,
+    /// The focused window got this key's press and not yet its release.
+    pub(super) focused_has_press: bool,
 }
 
 /// Clipboard / line-editing chord intercepted when a Stage UI text field has focus.
@@ -197,6 +199,10 @@ pub(super) fn route_key(v: &KeyView) -> (KeyRoute, bool) {
 
 pub(super) fn route_key_for_os(v: &KeyView, is_macos: bool) -> (KeyRoute, bool) {
     let dismiss_notice = v.pressed && !v.palette_open && !v.code.is_some_and(is_modifier_keycode);
+    // Whatever Stage has opened since the press: a remote machine would hold the key down.
+    if !v.pressed && v.focused_has_press {
+        return (KeyRoute::Focused, false);
+    }
     if v.settings_recording && !v.palette_open {
         return (KeyRoute::SettingsRecord, false);
     }

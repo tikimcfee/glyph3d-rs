@@ -177,6 +177,10 @@ impl StageApp {
         if route.swallows_press() && pressed {
             if let Some(c) = code {
                 self.swallowed_keys.insert(c);
+                // A new press: the release a window still waited for was lost.
+                if !event.repeat {
+                    self.key_press_window.remove(&c);
+                }
             }
         }
         let ctx = KeyDispatchCtx {
@@ -213,6 +217,8 @@ impl StageApp {
         let looked_up = code.and_then(|c| self.keybinds.lookup_command(c, mods));
         let keybind = looked_up
             .filter(|cmd| self.should_intercept_keybind_on(output_id, cmd, ui_text_focused));
+        let focus = self.wm.seat.keyboard_focus;
+        let press_window = code.and_then(|c| self.key_press_window.get(&c).copied());
         KeyView {
             pressed,
             repeat: event.repeat,
@@ -253,9 +259,8 @@ impl StageApp {
                 .is_some_and(crate::dock::DockController::is_dragging),
             window_dragging: self.drag.is_active(),
             keybind,
-            focus_moved_since_press: code
-                .and_then(|c| self.key_press_window.get(&c))
-                .is_some_and(|w| self.wm.seat.keyboard_focus != Some(*w)),
+            focus_moved_since_press: press_window.is_some_and(|w| focus != Some(w)),
+            focused_has_press: press_window.is_some_and(|w| focus == Some(w)),
         }
     }
 
@@ -374,6 +379,7 @@ impl StageApp {
                     },
                     (Some(c), false, _) => {
                         self.key_press_window.remove(&c);
+                        self.swallowed_keys.remove(&c);
                     }
                     _ => {}
                 }

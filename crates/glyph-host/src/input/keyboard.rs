@@ -18,8 +18,8 @@ pub fn modifiers_from_winit(state: ModifiersState) -> Modifiers {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ModKey {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ModKey {
     Ctrl,
     Alt,
     Shift,
@@ -36,7 +36,7 @@ fn mod_key_of(code: KeyCode) -> Option<ModKey> {
     }
 }
 
-fn flag(m: &mut Modifiers, key: ModKey) -> &mut bool {
+pub(super) fn flag(m: &mut Modifiers, key: ModKey) -> &mut bool {
     match key {
         ModKey::Ctrl => &mut m.ctrl,
         ModKey::Alt => &mut m.alt,

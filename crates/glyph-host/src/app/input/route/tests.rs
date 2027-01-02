@@ -191,6 +191,61 @@ fn a_held_key_repeats_only_into_the_window_that_got_the_press() {
 }
 
 #[test]
+fn a_window_that_got_a_press_gets_the_release_whatever_opened_since() {
+    let held = KeyView {
+        focused_has_press: true,
+        ..release(KeyCode::ControlLeft)
+    };
+    let opened: [(&str, KeyView); 5] = [
+        (
+            "palette",
+            KeyView {
+                palette_open: true,
+                ..held.clone()
+            },
+        ),
+        (
+            "spawn modal",
+            KeyView {
+                spawn_modal_open: true,
+                ..held.clone()
+            },
+        ),
+        (
+            "settings editor",
+            KeyView {
+                settings_open: true,
+                settings_editing_text: true,
+                ..held.clone()
+            },
+        ),
+        (
+            "keybind recorder",
+            KeyView {
+                settings_open: true,
+                settings_recording: true,
+                ..held.clone()
+            },
+        ),
+        (
+            "a repeat Stage took",
+            KeyView {
+                swallowed: true,
+                ..held.clone()
+            },
+        ),
+    ];
+    for (what, view) in opened {
+        assert_eq!(route_key(&view).0, KeyRoute::Focused, "{what}");
+        let not_the_windows = KeyView {
+            focused_has_press: false,
+            ..view
+        };
+        assert_ne!(route_key(&not_the_windows).0, KeyRoute::Focused, "{what}");
+    }
+}
+
+#[test]
 fn only_moving_and_resizing_repeat_their_command() {
     use glyph_wm::Direction;
     let cases = [

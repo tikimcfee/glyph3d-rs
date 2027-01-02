@@ -4,6 +4,7 @@
 mod commands;
 mod hit_test;
 mod keyboard;
+mod remote_modifiers;
 mod router;
 
 #[cfg(test)]
@@ -14,6 +15,7 @@ pub(crate) use self::hit_test::resolve_hit;
 pub use self::hit_test::*;
 pub(crate) use self::keyboard::typed_text;
 pub use self::keyboard::*;
+pub use self::remote_modifiers::RemoteModifiers;
 pub use self::router::*;
 
 #[cfg(test)]
