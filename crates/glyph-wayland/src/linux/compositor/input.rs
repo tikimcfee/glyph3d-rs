@@ -223,56 +223,47 @@ impl Compositor {
         self.input.keyboards.get(&c).cloned().unwrap_or_default()
     }
 
-    /// Activate any unspent pointer constraint waiting on `k` (called on `pointer_enter` and on
-    /// `lock_pointer`/`confine_pointer` when `k` already holds pointer focus).
-    pub(crate) fn activate_pointer_constraint(&mut self, core: &mut Core, k: SurfKey) {
-        let mut activated: Option<(ClientId, u32, bool)> = None;
+    fn transition_pointer_constraint(&mut self, core: &mut Core, k: SurfKey, activate: bool) {
+        let mut found: Option<(ClientId, u32, bool)> = None;
         for pc in &mut self.input.constraints {
-            if pc.client == k.0 && pc.surface == k.1 && !pc.active && !pc.spent {
-                pc.active = true;
-                activated = Some((pc.client, pc.obj_id, pc.locked));
+            let matches = if activate {
+                !pc.active && !pc.spent
+            } else {
+                pc.active
+            };
+            if pc.client == k.0 && pc.surface == k.1 && matches {
+                pc.active = activate;
+                if !activate && pc.lifetime == zwp_pointer_constraints_v1::LIFETIME_ONESHOT {
+                    pc.spent = true;
+                }
+                found = Some((pc.client, pc.obj_id, pc.locked));
                 break;
             }
         }
-        if let Some((c, obj_id, locked)) = activated {
-            let ev = if locked {
-                zwp_locked_pointer_v1::EVT_LOCKED
-            } else {
-                zwp_confined_pointer_v1::EVT_CONFINED
+        if let Some((c, obj_id, locked)) = found {
+            let ev = match (locked, activate) {
+                (true, true) => zwp_locked_pointer_v1::EVT_LOCKED,
+                (true, false) => zwp_locked_pointer_v1::EVT_UNLOCKED,
+                (false, true) => zwp_confined_pointer_v1::EVT_CONFINED,
+                (false, false) => zwp_confined_pointer_v1::EVT_UNCONFINED,
             };
             let _ = core.send(c, obj_id, ev, vec![]);
             self.events.push(UiEvent::PointerConstraint {
                 surface: k,
-                locked: true,
+                locked: activate,
             });
         }
     }
 
+    /// Activate any unspent pointer constraint waiting on `k` (called on `pointer_enter` and on
+    /// `lock_pointer`/`confine_pointer` when `k` already holds pointer focus).
+    pub(crate) fn activate_pointer_constraint(&mut self, core: &mut Core, k: SurfKey) {
+        self.transition_pointer_constraint(core, k, true);
+    }
+
     /// Deactivate any active pointer constraint on `k` (called on `pointer_leave`).
     pub(crate) fn deactivate_pointer_constraint(&mut self, core: &mut Core, k: SurfKey) {
-        let mut deactivated: Option<(ClientId, u32, bool)> = None;
-        for pc in &mut self.input.constraints {
-            if pc.client == k.0 && pc.surface == k.1 && pc.active {
-                pc.active = false;
-                if pc.lifetime == zwp_pointer_constraints_v1::LIFETIME_ONESHOT {
-                    pc.spent = true;
-                }
-                deactivated = Some((pc.client, pc.obj_id, pc.locked));
-                break;
-            }
-        }
-        if let Some((c, obj_id, locked)) = deactivated {
-            let ev = if locked {
-                zwp_locked_pointer_v1::EVT_UNLOCKED
-            } else {
-                zwp_confined_pointer_v1::EVT_UNCONFINED
-            };
-            let _ = core.send(c, obj_id, ev, vec![]);
-            self.events.push(UiEvent::PointerConstraint {
-                surface: k,
-                locked: false,
-            });
-        }
+        self.transition_pointer_constraint(core, k, false);
     }
 
     /// True iff `k` is currently a live `wl_surface` object owned by client `k.0`.

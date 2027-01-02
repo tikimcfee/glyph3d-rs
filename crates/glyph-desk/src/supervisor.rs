@@ -923,13 +923,28 @@ fn handle_app_ctl_stream(
         },
         AppCtlRequest::Stop { id } => match registry.get_pid(&id) {
             Some(pid) => {
-                if let Ok(raw) = libc::pid_t::try_from(pid) {
-                    if raw > 0 {
+                let signaled = match libc::pid_t::try_from(pid) {
+                    Ok(raw) if raw > 0 => {
                         // SAFETY: `pid` is our own tracked app worker child process.
-                        let _ = unsafe { libc::kill(raw, libc::SIGTERM) };
+                        if unsafe { libc::kill(raw, libc::SIGTERM) } == 0 {
+                            Ok(())
+                        } else {
+                            let err = std::io::Error::last_os_error();
+                            if err.raw_os_error() == Some(libc::ESRCH) {
+                                Ok(())
+                            } else {
+                                Err(format!(
+                                    "failed to signal app worker {id} (pid {pid}): {err}"
+                                ))
+                            }
+                        }
                     }
+                    _ => Err(format!("invalid tracked pid {pid} for app worker {id}")),
+                };
+                match signaled {
+                    Ok(()) => AppCtlReply::Stopped { id },
+                    Err(message) => AppCtlReply::Error { message },
                 }
-                AppCtlReply::Stopped { id }
             }
             None => AppCtlReply::Error {
                 message: format!("unknown remote app session {id:?}"),

@@ -1763,6 +1763,7 @@ impl RemoteMediaProvider {
             if self.cursor_shape.take().is_some() {
                 self.cursor_shape_dirty = true;
             }
+            let _ = self.audio_endpoint.take();
             if let Some(active) = self.active_gpu_lease.take() {
                 self.retired_gpu_leases.push(active);
             }
