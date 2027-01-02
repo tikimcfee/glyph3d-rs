@@ -154,7 +154,7 @@ impl StageApp {
 
     /// Route one key from its parts: a real `KeyEvent`'s ([`Self::on_key`]) or a synthetic
     /// key's (`app/input/inject.rs`). Everything a key does starts here.
-    pub(super) fn on_key_parts(
+    pub(in crate::app) fn on_key_parts(
         &mut self,
         event_loop: Option<&ActiveEventLoop>,
         output_id: OutputId,

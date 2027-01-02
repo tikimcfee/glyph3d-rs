@@ -30,6 +30,7 @@ mod launcher;
 mod links;
 mod live_config;
 mod logging;
+mod macos_capture;
 #[cfg(target_os = "macos")]
 mod macos_display_link;
 mod macos_traffic_lights;

@@ -2125,6 +2125,7 @@ dependencies = [
  "agent-manager-core",
  "agent-wire",
  "arboard",
+ "block2 0.6.2",
  "clap",
  "fleet-client",
  "glam",
@@ -3263,6 +3264,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags 2.13.1",
+ "block2 0.6.2",
  "objc2 0.6.4",
  "objc2-core-foundation",
  "objc2-core-graphics",

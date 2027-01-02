@@ -332,7 +332,7 @@ impl StageApp {
                     el.exit();
                 }
             }
-            HostKeyCommand::HideStage => {}
+            HostKeyCommand::HideStage => crate::macos_capture::hide_macos_application(),
             HostKeyCommand::TogglePerfHud => {
                 let mut next = self.debug_overlay;
                 next.toggle_perf_hud();

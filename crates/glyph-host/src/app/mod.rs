@@ -55,7 +55,7 @@ use glyph_wm::{
 use term_session::{Snapshot, TermInfo, TerminalDirectory, Ticket};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::KeyCode;
 use winit::window::{CursorIcon, WindowId as WinitWindowId};
 
@@ -140,6 +140,16 @@ pub enum HostUserEvent {
         timestamp: f64,
         duration: f64,
     },
+    /// macOS `CapsLock` toggle observed by the zero-permission local `FlagsChanged` monitor
+    /// (since `winit 0.30.13` drops `CapsLock` inside `WinitView::update_modifiers`).
+    #[cfg_attr(
+        not(target_os = "macos"),
+        expect(
+            dead_code,
+            reason = "constructed by macOS local FlagsChanged monitor and cross-platform tests"
+        )
+    )]
+    MacosCapsLock,
 }
 
 /// Destination for an asynchronous host clipboard read queued by [`HostClipboard::request_read_target`].
@@ -321,6 +331,10 @@ pub struct StageApp {
     captured_buttons: Vec<glyph_port::MouseButton>,
     /// Last projected surface-local pointer position on the captured desktop stream.
     last_captured_local_pos: Vec2,
+    /// Proxy kept for installing the macOS local `CapsLock` monitor on `on_resumed`.
+    event_loop_proxy: Option<EventLoopProxy<HostUserEvent>>,
+    /// Active macOS local `FlagsChanged` monitor handle (removed on exit/drop; no-op on Linux).
+    macos_caps_monitor: crate::macos_capture::MacosCapsLockMonitor,
     pending_agent_spawns: HashMap<u64, PendingAgentSpawn>,
     /// In-flight `OP_SEND` fleet requests dispatched from an `AgentChatProvider` composer
     /// (`ticket -> (surface_id, sent_text)` so failed sends restore the user's draft).
@@ -521,6 +535,8 @@ impl StageApp {
             relative_lock_active: None,
             captured_buttons: Vec::new(),
             last_captured_local_pos: Vec2::ZERO,
+            event_loop_proxy: None,
+            macos_caps_monitor: crate::macos_capture::MacosCapsLockMonitor::default(),
             pending_agent_spawns: HashMap::new(),
             pending_chat_sends: HashMap::new(),
             chat_companions: HashMap::new(),
@@ -795,10 +811,32 @@ impl StageApp {
         };
         self.screens.sync_macos_option_as_alt(mode);
     }
+    pub(super) fn on_macos_caps_lock_toggle(&mut self, event_loop: Option<&ActiveEventLoop>) {
+        let Some(output_id) = self.app_os_focused_output.or(self.wm.seat.active_output) else {
+            return;
+        };
+        for state in [
+            winit::event::ElementState::Pressed,
+            winit::event::ElementState::Released,
+        ] {
+            self.on_key_parts(
+                event_loop,
+                output_id,
+                &crate::input::KeyParts {
+                    physical_key: winit::keyboard::PhysicalKey::Code(KeyCode::CapsLock),
+                    logical_key: winit::keyboard::Key::Named(winit::keyboard::NamedKey::CapsLock),
+                    text: None,
+                    state,
+                    repeat: false,
+                },
+            );
+        }
+    }
 }
 
 impl Drop for StageApp {
     fn drop(&mut self) {
+        self.macos_caps_monitor.stop();
         self.release_capture_on_shutdown();
         if self.booted
             && !self.shutting_down
@@ -814,6 +852,7 @@ impl Drop for StageApp {
 impl StageApp {
     #[inline(never)]
     fn on_exiting(&mut self) {
+        self.macos_caps_monitor.stop();
         self.release_capture_on_shutdown();
         // Flush any dirty debounced layout before latching `shutting_down` so OS-initiated exits
         // bypassing `CloseRequested` (e.g. macOS Cmd+Q) never drop recent layout changes.
@@ -872,6 +911,14 @@ impl StageApp {
             log::error!("glyph-host: boot failed: {err}");
             self.boot_error = Some(err);
             event_loop.exit();
+            return;
+        }
+        let stripped = crate::macos_capture::strip_macos_menu_equivalents();
+        if stripped > 0 {
+            log::debug!("glyph-host: stripped {stripped} default macOS menu key equivalents");
+        }
+        if let Some(proxy) = self.event_loop_proxy.clone() {
+            self.macos_caps_monitor = crate::macos_capture::MacosCapsLockMonitor::install(proxy);
         }
     }
 
@@ -892,6 +939,11 @@ impl StageApp {
             } => {
                 if self.booted {
                     self.handle_output_vsync(output_id, timestamp, duration);
+                }
+            }
+            HostUserEvent::MacosCapsLock => {
+                if self.booted {
+                    self.on_macos_caps_lock_toggle(Some(event_loop));
                 }
             }
         }
@@ -974,6 +1026,7 @@ pub fn run_stage_app(opts: StageOptions) -> Result<(), String> {
         log::warn!("glyph-host: cannot watch termination signals: {err}");
     }
     let mut app = StageApp::new(opts, wake, AppLauncher::with_default_path());
+    app.event_loop_proxy = Some(event_loop.create_proxy());
     app.screens.set_event_loop_proxy(event_loop.create_proxy());
     let mut bridge = WinitBridge(&mut app);
     event_loop
