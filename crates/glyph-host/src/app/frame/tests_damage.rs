@@ -1112,20 +1112,65 @@ fn desk_stream_host_close_reason_keeps_pane_in_place_and_supports_reconnect_and_
         "in-place reconnect must not emit duplicate SurfaceMessage::Register"
     );
 
+    // Focused in-place reconnect must replay Focus(true) so RemoteModifiers synthesizes held
+    // modifiers on Scroll (e.g. Ctrl+wheel) immediately without cycling focus away and back.
+    assert_eq!(app.wm.seat.keyboard_focus, Some(win_id));
+    let _ = app.route_surface_events(vec![(
+        sid,
+        SurfaceInput::Scroll {
+            dx: 0.0,
+            dy: 1.0,
+            x: 100.0,
+            y: 100.0,
+            mods: Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        },
+    )]);
+    let mut saw_ctrl_press_before_scroll = false;
+    for _ in 0..6 {
+        match read_ctrl_msg(&mut new_ctrl_peer) {
+            Ok(PairedControlMsg::Input {
+                event:
+                    SurfaceInput::Key {
+                        key, pressed: true, ..
+                    },
+            }) if key == "Control" => {
+                saw_ctrl_press_before_scroll = true;
+            }
+            Ok(PairedControlMsg::Input {
+                event: SurfaceInput::Scroll { .. },
+            }) => break,
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
+    assert!(
+        saw_ctrl_press_before_scroll,
+        "reconnected focused pane must carry Focus(true) so RemoteModifiers syncs Ctrl on Scroll"
+    );
+
     // Disconnect again, render the card, and click the Close pill to destroy the pane cleanly.
     write_ctrl_msg(&mut new_ctrl_peer, &PairedControlMsg::close()).expect("close 2");
     drop(new_ctrl_peer);
     let deadline3 = Instant::now() + Duration::from_secs(2);
+    let mut disconnected2 = false;
     while Instant::now() < deadline3 {
         let _ = app.tick_frame(clock + Duration::from_millis(32));
         if matches!(
             app.providers.get(&sid),
             Some(HostProvider::RemoteMedia(m)) if m.is_disconnected()
         ) {
+            disconnected2 = true;
             break;
         }
         std::thread::yield_now();
     }
+    assert!(
+        disconnected2,
+        "second disconnect must enter disconnected state before clicking Close"
+    );
     let _ = app.prepare_base_windows(out_a);
     let close_x = close_hb.rect[0] + close_hb.rect[2] * 0.5;
     let close_y = close_hb.rect[1] + close_hb.rect[3] * 0.5;
@@ -1270,4 +1315,54 @@ fn disconnected_desk_pane_enter_reconnect_error_and_ephemeral_sibling_behavior()
         "ephemeral sibling monitor must omit Reconnect button"
     );
     assert!(sdl.hit_boxes.iter().any(|h| h.id == MEDIA_CLOSE_HIT_ID));
+
+    // 3. A disconnected sibling belonging to a different host must survive when `"peer"` reconnects.
+    let (o_ctrl, mut o_ctrl_peer) = UnixStream::pair().expect("other sibling ctrl");
+    let (o_data, o_data_peer) = UnixStream::pair().expect("other sibling data");
+    let (o_tx, o_rx) = mpsc::channel();
+    let (o_sid, o_tex) = (app.alloc_surface_id(), app.alloc_texture_id());
+    let mut other_sibling = crate::media::RemoteMediaProvider::from_split_streams(
+        o_sid,
+        o_tex,
+        o_ctrl,
+        o_data,
+        Box::new(glyph_media::RawBgraCodec::new()),
+        "media:other-host/stage.desk.mon.77.1/v1".to_owned(),
+        Some("other-host monitor 2".to_owned()),
+        Arc::new(move || {
+            let _ = o_tx.send(());
+        }),
+    )
+    .expect("other sibling");
+    other_sibling.set_remote_host("other-host".to_owned());
+    let (o_win, _) = app
+        .register_provider_window_split(
+            HostProvider::RemoteMedia(Box::new(other_sibling)),
+            Some(ws_a1),
+            SplitPlacement::Default,
+            false,
+        )
+        .expect("register other sibling");
+    let _ = app.tick_frame(clock + Duration::from_millis(64));
+    write_ctrl_msg(&mut o_ctrl_peer, &PairedControlMsg::close()).expect("close other sibling");
+    drop(o_ctrl_peer);
+    drop(o_data_peer);
+    o_rx.recv_timeout(Duration::from_secs(2))
+        .expect("other sibling disconnect wake");
+    let _ = app.tick_frame(clock + Duration::from_millis(80));
+    assert!(app.wm.windows.contains_key(&o_win));
+
+    // Reconnecting `"peer"`'s primary desk pane must close `"peer"`'s dead sibling card so
+    // siblings never pile up across reconnects, while leaving `"other-host"`'s pane untouched.
+    let (rec_ctrl, _rec_ctrl_peer) = UnixStream::pair().expect("rec ctrl");
+    let (rec_data, _rec_data_peer) = UnixStream::pair().expect("rec data");
+    assert!(app.reconnect_remote_media_surface_with_opener(sid, move || Ok((rec_ctrl, rec_data))));
+    assert!(
+        !app.wm.windows.contains_key(&s_win) && !app.providers.contains_key(&s_sid),
+        "primary reconnect must clean up disconnected sibling monitor panes for the same host"
+    );
+    assert!(
+        app.wm.windows.contains_key(&o_win) && app.providers.contains_key(&o_sid),
+        "primary reconnect must not close sibling panes belonging to other hosts"
+    );
 }

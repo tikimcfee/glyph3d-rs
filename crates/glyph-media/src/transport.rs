@@ -380,8 +380,10 @@ pub struct CtrlWriterConfig {
 /// Spawn the canonical dedicated `ctrl_fd` writer thread for a [`PriorityCtrlQueue`].
 ///
 /// Any write error or timeout immediately marks `ctl` closed, closes `queue`, invokes
-/// `on_error()`, shuts down both sockets, and calls `wake()` so `[len][json]` framing is never
-/// torn and peers observe a clean disconnect.
+/// `on_error()`, shuts down the write half of `ctrl_fd` plus `data_fd` (`Shutdown::Write` +
+/// [`SplitStreamCtl::shutdown_data`], preserving any already-buffered inbound control frames such
+/// as `Close { reason }` for a `ctrl_fd` reader to drain), and calls `wake()` so `[len][json]`
+/// framing is never torn and peers observe a clean disconnect.
 #[must_use]
 pub fn spawn_ctrl_writer<M, P, E>(
     cfg: CtrlWriterConfig,
@@ -447,6 +449,20 @@ pub struct PollReady {
 /// # Errors
 /// Returns an OS error if `poll(2)` fails with a non-`EINTR` errno.
 pub fn poll_fd_or_wake(data_fd: RawFd, wake_fd: RawFd) -> io::Result<PollReady> {
+    poll_fd_or_wake_timeout(data_fd, wake_fd, None)
+}
+
+/// Block in `poll(2)` until `data_fd` or `wake_fd` becomes readable, or until `timeout` elapses
+/// (`None` waits indefinitely; `EINTR` retries against the original deadline).
+///
+/// # Errors
+/// Returns an OS error if `poll(2)` fails with a non-`EINTR` errno.
+pub fn poll_fd_or_wake_timeout(
+    data_fd: RawFd,
+    wake_fd: RawFd,
+    timeout: Option<std::time::Duration>,
+) -> io::Result<PollReady> {
+    let deadline = timeout.map(|d| std::time::Instant::now() + d);
     let mut fds = [
         libc::pollfd {
             fd: data_fd,
@@ -460,14 +476,31 @@ pub fn poll_fd_or_wake(data_fd: RawFd, wake_fd: RawFd) -> io::Result<PollReady> 
         },
     ];
     loop {
+        let timeout_ms: libc::c_int = match deadline {
+            None => -1,
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    0
+                } else {
+                    rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int
+                }
+            }
+        };
         // SAFETY: `fds` is a valid 2-element `pollfd` array with live descriptors.
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             return Err(err);
+        }
+        if rc == 0 {
+            return Ok(PollReady {
+                data_ready: false,
+                wake_ready: false,
+            });
         }
         let mask = libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
         return Ok(PollReady {

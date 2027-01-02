@@ -196,13 +196,10 @@ impl StageApp {
                     // (`D15`), never arbitrary non-desk `media://` streams.
                     let is_desk = crate::app::capture::is_desk_media_provider(media);
                     if let Some(reason) = media.take_close_reason() {
-                        let tag = if media.label().contains("/stage.desk.virtual/") {
-                            "VIRT ERR"
-                        } else if is_desk {
-                            "DESK ERR"
-                        } else {
-                            "MEDIA ERR"
-                        };
+                        let tag = crate::app::remote_stream::media_error_tag(
+                            media.label(),
+                            media.app_id(),
+                        );
                         ended.push((tag, format!("{} closed: {reason}", media.label())));
                     }
                     let specs = media.take_pending_monitors();
@@ -230,10 +227,20 @@ impl StageApp {
                     }
                 }
                 if let Some(oid) = self.shown_output_of_surface(sid) {
-                    if self
-                        .outputs
-                        .get(&oid)
-                        .is_some_and(|o| o.custom_cursor_hash.is_some() || o.cursor_hidden)
+                    let hovering_other_live_media = matches!(
+                        self.pointer_router.hovered(),
+                        Some(crate::input::HoverOwner::WindowSurface(_, hsid))
+                            if hsid != sid
+                                && matches!(
+                                    self.providers.get(&hsid),
+                                    Some(HostProvider::RemoteMedia(m)) if m.is_open()
+                                )
+                    );
+                    if !hovering_other_live_media
+                        && self
+                            .outputs
+                            .get(&oid)
+                            .is_some_and(|o| o.custom_cursor_hash.is_some() || o.cursor_hidden)
                     {
                         self.set_output_cursor(oid, winit::window::CursorIcon::Default);
                     }

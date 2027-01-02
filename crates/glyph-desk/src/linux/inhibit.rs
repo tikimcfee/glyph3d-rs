@@ -14,9 +14,14 @@
 //! - **Wake on connect:** calls `org.freedesktop.ScreenSaver.SimulateUserActivity()` once on
 //!   session start so a dimmed or DPMS-cycling display wakes immediately.
 
+use std::time::Duration;
+
 use zbus::blocking::Connection;
 
 const APP_NAME: &str = "g3d-desk";
+/// Bound every D-Bus inhibit/wake/uninhibit call so a frozen desktop power/screensaver daemon can
+/// never stall `g3d-desk` startup or worker exit on `Drop`.
+const DBUS_INHIBIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SCREENSAVER_DEST: &str = "org.freedesktop.ScreenSaver";
 const SCREENSAVER_PATH: &str = "/org/freedesktop/ScreenSaver";
@@ -40,7 +45,10 @@ struct DbusInhibitBackend {
 
 impl DbusInhibitBackend {
     fn connect() -> Result<Self, String> {
-        let conn = Connection::session().map_err(|e| format!("session D-Bus connect: {e}"))?;
+        let conn = zbus::blocking::connection::Builder::session()
+            .map(|b| b.method_timeout(DBUS_INHIBIT_TIMEOUT))
+            .and_then(zbus::blocking::connection::Builder::build)
+            .map_err(|e| format!("session D-Bus connect: {e}"))?;
         Ok(Self { conn })
     }
 

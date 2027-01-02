@@ -322,18 +322,14 @@ pub(crate) fn dial_data_socket_split_with_timeout(
         .map_err(|e| format!("data.sock split open failed: {e}"))
 }
 
-fn media_error_tag(capability: &str, app_id: &str) -> &'static str {
-    if capability.starts_with("stage.desk.virtual") {
+pub(in crate::app) fn media_error_tag(label_or_cap: &str, app_id: &str) -> &'static str {
+    if label_or_cap.contains("stage.desk.virtual") {
         "VIRT ERR"
-    } else if capability.starts_with("stage.desk.") || app_id == "glyph.desk" {
+    } else if label_or_cap.contains("stage.desk.") || app_id == "glyph.desk" {
         "DESK ERR"
     } else {
         "MEDIA ERR"
     }
-}
-
-fn is_desk_media(m: &RemoteMediaProvider) -> bool {
-    m.app_id() == "glyph.desk" || m.label().contains("/stage.desk.")
 }
 
 fn is_ephemeral_mon_target(capability: &str) -> bool {
@@ -484,6 +480,8 @@ impl StageApp {
             move || dial_data_socket_split(&sock, &host_owned, &cap_owned, "latest_wins"),
         )?;
         provider.set_remote_host(host_for_provider.clone());
+        let is_primary_desk = !is_ephemeral_mon_target(&cap_for_reconnect)
+            && cap_for_reconnect.starts_with("stage.desk.");
         // Ephemeral per-session sibling monitor endpoints (`stage.desk.mon.<pid>.<idx>/v1`) live
         // only for the primary stream's session; offer in-place Reconnect on durable targets.
         if !is_ephemeral_mon_target(&cap_for_reconnect) {
@@ -494,6 +492,9 @@ impl StageApp {
             .register_provider_window(HostProvider::RemoteMedia(Box::new(provider)), None)
             .ok_or_else(|| "no active workspace available to host remote media stream".to_owned());
         if res.is_ok() {
+            if is_primary_desk {
+                self.close_disconnected_desk_siblings(&host_for_retry);
+            }
             // Clear any closed audio tombstone when the user opens a fresh desktop pane so audio
             // gets one clean retry on reconnect without redialing at video frame rate (D2).
             if self
@@ -506,6 +507,33 @@ impl StageApp {
             self.sync_desk_audio_sessions();
         }
         res
+    }
+
+    /// Close disconnected ephemeral sibling monitor panes (`stage.desk.mon.*`) for `host` before
+    /// a newly connected or reconnected primary desk stream spawns a fresh sibling set, preventing
+    /// dead sibling cards from piling up across reconnects.
+    fn close_disconnected_desk_siblings(&mut self, host: &str) {
+        let stale_wins: Vec<WindowId> = self
+            .providers
+            .iter()
+            .filter_map(|(&sid, provider)| match provider {
+                HostProvider::RemoteMedia(m)
+                    if m.is_disconnected()
+                        && m.remote_host() == Some(host)
+                        && m.label().contains("/stage.desk.mon.") =>
+                {
+                    self.wm.surface_window.get(&sid).copied()
+                }
+                _ => None,
+            })
+            .collect();
+        if stale_wins.is_empty() {
+            return;
+        }
+        for win_id in stale_wins {
+            self.dispatch_wm_action(WmAction::CloseWindow(win_id));
+        }
+        self.drain_wm_effects();
     }
 
     /// Reconnect a disconnected [`RemoteMediaProvider`] in-place on its existing `SurfaceId` and
@@ -584,6 +612,8 @@ impl StageApp {
             }
         };
 
+        let is_primary_desk =
+            !is_ephemeral_mon_target(&capability) && capability.starts_with("stage.desk.");
         new_provider.mark_already_registered();
         new_provider.set_remote_host(host.clone());
         if !is_ephemeral_mon_target(&capability) {
@@ -612,6 +642,18 @@ impl StageApp {
                 visible,
             });
         }
+        let is_focused = carryover.focused
+            || self
+                .wm
+                .surface_window
+                .get(&sid)
+                .is_some_and(|wid| self.wm.seat.keyboard_focus == Some(*wid));
+        if is_focused {
+            new_provider.handle_message(CompositorMessage::Focus {
+                surface: sid,
+                focused: true,
+            });
+        }
 
         if let Some(mut old_provider) = self
             .providers
@@ -624,6 +666,9 @@ impl StageApp {
             }
             self.schedule_pending_gpu_releases();
         }
+        if is_primary_desk {
+            self.close_disconnected_desk_siblings(&host);
+        }
         if self
             .desk_audio
             .get(&host)
@@ -632,6 +677,7 @@ impl StageApp {
             self.desk_audio.remove(&host);
         }
         self.sync_desk_audio_sessions();
+        self.sync_capture_state();
         self.mark_surface_output_if_shown(sid);
         true
     }
@@ -760,7 +806,7 @@ impl StageApp {
             if !media.is_open() {
                 continue;
             }
-            let is_desk = is_desk_media(media);
+            let is_desk = super::capture::is_desk_media_provider(media);
             if !is_desk {
                 continue;
             }

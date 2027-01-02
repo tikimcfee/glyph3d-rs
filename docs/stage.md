@@ -323,6 +323,10 @@ glyph or a cluster (a letter under combining marks, an emoji sequence) is drawn,
   relative mouse locks and hides the local cursor via `CursorGrabMode::Locked` +
   `DeviceEvent::MouseMotion` when the remote hides its pointer (`desk.auto_relative_mouse`) or
   via `"Toggle Relative Mouse"`.
+  Unexpected remote-media disconnects keep the pane open in-place with a native `glyph-ui`
+  disconnected card (`glyph-host/src/media/disconnected_ui.rs`) showing the sanitized `Close`
+  reason plus in-place `Reconnect` (`Enter`/`r`, omitted on ephemeral `stage.desk.mon.*` siblings)
+  and `Close` actions; user-initiated closes remain immediate and silent.
   Direct unauthenticated TCP remains loopback-only.
 
 Shaders and stage.json also reload live (`live_config.rs`): a WGSL edit is validated before it

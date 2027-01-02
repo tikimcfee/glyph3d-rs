@@ -32,8 +32,8 @@ use std::time::{Duration, Instant};
 use agent_dp_wire::{read_data_frame, write_data_frame, DataFrame, ResetDirection};
 use glyph_compose::Nv12ColorRange;
 use glyph_media::transport::{
-    poll_fd_or_wake, spawn_ctrl_writer, BoundedQueue, CtrlQueuePolicy, CtrlWriterConfig,
-    PriorityCtrlQueue, SplitStreamCtl,
+    poll_fd_or_wake, poll_fd_or_wake_timeout, spawn_ctrl_writer, BoundedQueue, CtrlQueuePolicy,
+    CtrlWriterConfig, PriorityCtrlQueue, SplitStreamCtl,
 };
 use glyph_port::{
     CompositorMessage, ContentKind, ExternalTextureDesc, GpuSurfaceHandle, MouseButton,
@@ -59,6 +59,13 @@ use super::{create_media_decoder, CodecId, DecodedSurface, MediaDecoder};
 
 /// Bounded write timeout on the dedicated background `ctrl_fd` / `data_fd` writer threads.
 const MEDIA_SOCK_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounded drain window on `ctrl_fd` after `data_fd` closes (or `ctrl_fd` writes fail) so a
+/// structured `PairedControlMsg::Close { reason }` traveling across an independent QUIC stream
+/// still arrives without hanging teardown on a silent peer.
+const MEDIA_CTRL_POST_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+/// Cap on non-`Close` control frames drained after `ctl.is_closed()` so a chatty peer cannot keep
+/// the detached session thread alive indefinitely while a disconnected card stays open.
+const MAX_POST_CLOSE_CTRL_FRAMES: usize = 8;
 /// Maximum queued outbound control messages on `ctrl_fd`.
 const MEDIA_CTRL_QUEUE_CAP: usize = 256;
 /// Maximum queued outbound `SurfaceInput` events on `ctrl_fd`.
@@ -112,7 +119,19 @@ pub(crate) struct RemoteMediaCarryover {
     pub(crate) scale_factor: f32,
     pub(crate) pace_hz: Option<u16>,
     pub(crate) visible: Option<bool>,
+    pub(crate) focused: bool,
     pub(crate) max_kbps: u32,
+}
+
+fn is_disallowed_reason_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
 }
 
 fn sanitize_host_close_reason(reason: Option<String>) -> String {
@@ -121,7 +140,7 @@ fn sanitize_host_close_reason(reason: Option<String>) -> String {
     };
     let cleaned: String = raw
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| if is_disallowed_reason_char(c) { ' ' } else { c })
         .collect();
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
@@ -361,6 +380,7 @@ pub struct RemoteMediaProvider {
     active_gpu_lease: Option<SurfaceLease>,
     retired_gpu_leases: Vec<SurfaceLease>,
     last_visible_sent: Option<bool>,
+    last_focused: bool,
     modifiers: RemoteModifiers,
     pointer_relative: bool,
     last_pace_hz_sent: Option<u16>,
@@ -557,7 +577,7 @@ impl RemoteMediaProvider {
                         return;
                     }
                 };
-                let _ = ctrl_reader.set_read_timeout(Some(MEDIA_SOCK_WRITE_TIMEOUT));
+                let _ = ctrl_reader.set_read_timeout(None);
                 let _ = data_reader.set_read_timeout(None);
                 let _ = ctrl_writer.set_write_timeout(Some(MEDIA_SOCK_WRITE_TIMEOUT));
                 let _ = data_writer.set_write_timeout(Some(MEDIA_SOCK_WRITE_TIMEOUT));
@@ -608,9 +628,12 @@ impl RemoteMediaProvider {
                     .ok();
 
                 // Dedicated ctrl_fd reader thread (`Hello` title + codec validation, `Close`).
-                // Polls `[ctrl_reader, ctrl_wake_pipe]` so when `data_fd` closes first, any
-                // already-buffered `PairedControlMsg::Close { reason }` on `ctrl_fd` is drained
-                // before teardown shuts down the control socket.
+                // Live sessions wait without an artificial read timeout; once `ctl.is_closed()`
+                // flips (e.g. `data_fd` EOF or `ctrl_fd` write error), the reader enters a
+                // bounded drain window (`MEDIA_CTRL_POST_CLOSE_DRAIN_TIMEOUT` /
+                // `MAX_POST_CLOSE_CTRL_FRAMES`) so an in-flight `PairedControlMsg::Close { reason }`
+                // arriving on the independent control stream still upgrades the disconnected card
+                // without hanging teardown on a silent or chatty peer.
                 let auto_select = fixed_decoder.is_none();
                 let cr_mailbox = Arc::clone(&bg_mailbox);
                 let cr_ctrl_out = Arc::clone(&bg_ctrl_out);
@@ -622,38 +645,71 @@ impl RemoteMediaProvider {
                 let cr_label = bg_label.clone();
                 let ctrl_r_join = thread::Builder::new()
                     .name(format!("stage-media-ctrl-{sid_num}"))
-                    .spawn(move || loop {
-                        if cr_ctl.is_shutdown() {
-                            break;
-                        }
-                        let ready = match poll_fd_or_wake(
-                            ctrl_reader.as_raw_fd(),
-                            cr_ctrl_wake_pipe.read_fd(),
-                        ) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                cr_mailbox.close(format!("poll media control channel: {e}"));
-                                cr_ctrl_out.close();
-                                cr_data_out.close();
-                                cr_ctl.mark_closed_and_shutdown();
-                                cr_wake_pipe.signal();
-                                cr_wake();
-                                break;
-                            }
-                        };
-                        if ready.wake_ready {
-                            cr_ctrl_wake_pipe.drain();
+                    .spawn(move || {
+                        let mut post_close_deadline: Option<Instant> = None;
+                        let mut post_close_frames: usize = 0;
+                        loop {
                             if cr_ctl.is_shutdown() {
                                 break;
                             }
-                        }
-                        if !ready.data_ready {
-                            if cr_ctl.is_closed() {
-                                break;
+                            let poll_timeout = if cr_ctl.is_closed() {
+                                let deadline = *post_close_deadline.get_or_insert_with(|| {
+                                    Instant::now() + MEDIA_CTRL_POST_CLOSE_DRAIN_TIMEOUT
+                                });
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                if remaining.is_zero()
+                                    || post_close_frames >= MAX_POST_CLOSE_CTRL_FRAMES
+                                {
+                                    break;
+                                }
+                                let _ = ctrl_reader.set_read_timeout(Some(remaining));
+                                Some(remaining)
+                            } else {
+                                None
+                            };
+                            let ready = match poll_fd_or_wake_timeout(
+                                ctrl_reader.as_raw_fd(),
+                                cr_ctrl_wake_pipe.read_fd(),
+                                poll_timeout,
+                            ) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    cr_mailbox.close(format!("poll media control channel: {e}"));
+                                    cr_ctrl_out.close();
+                                    cr_data_out.close();
+                                    cr_ctl.mark_closed_and_shutdown();
+                                    cr_wake_pipe.signal();
+                                    cr_wake();
+                                    break;
+                                }
+                            };
+                            if ready.wake_ready {
+                                cr_ctrl_wake_pipe.drain();
+                                if cr_ctl.is_shutdown() {
+                                    break;
+                                }
                             }
-                            continue;
-                        }
-                        match read_ctrl_msg(&mut ctrl_reader) {
+                            if !ready.data_ready {
+                                if cr_ctl.is_closed()
+                                    && post_close_deadline.is_some_and(|d| Instant::now() >= d)
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if cr_ctl.is_closed() {
+                                let deadline = *post_close_deadline.get_or_insert_with(|| {
+                                    Instant::now() + MEDIA_CTRL_POST_CLOSE_DRAIN_TIMEOUT
+                                });
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                if remaining.is_zero()
+                                    || post_close_frames >= MAX_POST_CLOSE_CTRL_FRAMES
+                                {
+                                    break;
+                                }
+                                let _ = ctrl_reader.set_read_timeout(Some(remaining));
+                            }
+                            match read_ctrl_msg(&mut ctrl_reader) {
                             Ok(PairedControlMsg::Hello {
                                 meta,
                                 codec_id,
@@ -823,10 +879,12 @@ impl RemoteMediaProvider {
                             }
                             Ok(_) => {}
                         }
-                        if cr_ctl.is_closed() {
-                            // Keep draining only already-ready control frames without blocking on
-                            // an idle socket after the data stream has closed.
-                            cr_ctrl_wake_pipe.signal();
+                            if cr_ctl.is_closed() {
+                                post_close_frames += 1;
+                                if post_close_frames >= MAX_POST_CLOSE_CTRL_FRAMES {
+                                    break;
+                                }
+                            }
                         }
                     })
                     .ok();
@@ -1013,6 +1071,7 @@ impl RemoteMediaProvider {
             active_gpu_lease: None,
             retired_gpu_leases: Vec::new(),
             last_visible_sent: None,
+            last_focused: false,
             modifiers: RemoteModifiers::default(),
             pointer_relative: false,
             last_pace_hz_sent: None,
@@ -1096,6 +1155,7 @@ impl RemoteMediaProvider {
             scale_factor: self.scale_factor,
             pace_hz: self.last_pace_hz_sent,
             visible: self.last_visible_sent,
+            focused: self.last_focused,
             max_kbps: self.max_kbps,
         }
     }
@@ -1650,6 +1710,8 @@ impl RemoteMediaProvider {
                 .take()
                 .unwrap_or_else(|| "no reason recorded".to_owned());
             changed |= self.record_close_reason(reason, true);
+            self.modifiers.released_all();
+            self.pointer_relative = false;
             self.pending_nv12 = None;
             self.pending_gpu = None;
             let _ = self.pixels.take_frame();
@@ -1819,7 +1881,13 @@ impl SurfaceProvider for RemoteMediaProvider {
                 CompositorMessage::Input { event, .. } => {
                     self.handle_disconnected_input(event);
                 }
-                CompositorMessage::Focus { .. } => {}
+                CompositorMessage::Focus { focused, .. } => {
+                    self.last_focused = focused;
+                    self.modifiers.set_focused(focused);
+                    if !focused {
+                        self.modifiers.released_all();
+                    }
+                }
             }
             return;
         }
@@ -1874,6 +1942,7 @@ impl SurfaceProvider for RemoteMediaProvider {
                 }
             }
             CompositorMessage::Focus { focused, .. } => {
+                self.last_focused = focused;
                 self.modifiers.set_focused(focused);
                 if !focused {
                     self.release_keys();
@@ -1985,7 +2054,7 @@ mod tests {
             ch.push(PairedControlMsg::PointerDelta { dx: 1.0, dy: -2.0 });
             ch.push(key_msg(true));
         }
-        ch.push(PairedControlMsg::Close);
+        ch.push(PairedControlMsg::close());
         let (mut x, mut y, mut queued) = (0.0, 0.0, 0);
         while let Some(msg) = ch.pop() {
             match msg {
@@ -1993,7 +2062,7 @@ mod tests {
                     x += dx;
                     y += dy;
                 }
-                PairedControlMsg::Close => break,
+                PairedControlMsg::Close { .. } => break,
                 _ => {}
             }
             queued += 1;
@@ -2011,9 +2080,9 @@ mod tests {
         for _ in 0..MEDIA_INPUT_QUEUE_CAP * 2 {
             ch.push(key_msg(true));
         }
-        ch.push(PairedControlMsg::Close);
+        ch.push(PairedControlMsg::close());
         let got: Vec<_> = std::iter::from_fn(|| match ch.pop() {
-            Some(PairedControlMsg::Close) | None => None,
+            Some(PairedControlMsg::Close { .. }) | None => None,
             msg => msg,
         })
         .collect();
@@ -2771,7 +2840,7 @@ mod tests {
             },
         });
 
-        let long_dirty = format!("PipeWire\n\r\tcapture error: {}", "x".repeat(300));
+        let long_dirty = format!("PipeWire\n\r\t\u{202E}capture error: {}", "x".repeat(300));
         write_ctrl_msg(
             &mut peer_ctrl,
             &PairedControlMsg::close_with_reason(Some(long_dirty)),
@@ -2804,8 +2873,8 @@ mod tests {
             "unexpected reason: {reason:?}"
         );
         assert!(
-            !reason.chars().any(char::is_control),
-            "control characters must be stripped: {reason:?}"
+            !reason.chars().any(is_disallowed_reason_char),
+            "control and bidi format characters must be stripped: {reason:?}"
         );
         assert!(reason.contains('…'), "overlong reason must be truncated");
 
@@ -2980,6 +3049,98 @@ mod tests {
             saw_host_reason,
             "expected structured host close reason, got {:?}",
             provider.disconnected_reason()
+        );
+    }
+
+    /// Deterministically proves (even on Linux where `SHUT_RDWR` keeps already-queued bytes
+    /// readable) that `ctrl_reader` stays open in its bounded post-close drain window after
+    /// `data_fd` EOF, receives a `PairedControlMsg::Close { reason }` written *after* `data_fd`
+    /// already closed and transitioned the provider to disconnected, and upgrades both
+    /// `disconnected_reason()` and `take_close_reason()`.
+    #[test]
+    fn late_host_close_reason_arriving_after_data_eof_upgrades_disconnected_card() {
+        use std::sync::mpsc;
+
+        let (mut peer_ctrl, host_ctrl) = UnixStream::pair().expect("ctrl pair");
+        let (peer_data, host_data) = UnixStream::pair().expect("data pair");
+        let (woke_tx, woke_rx) = mpsc::channel();
+
+        let mut provider = RemoteMediaProvider::from_split_streams(
+            SurfaceId(93),
+            930,
+            host_ctrl,
+            host_data,
+            Box::new(RawBgraCodec::new()),
+            "media:workstation/stage.desk.screen/v1".to_owned(),
+            None,
+            Arc::new(move || {
+                let _ = woke_tx.send(());
+            }),
+        )
+        .expect("provider");
+
+        // Step 1: Tear down `data_fd` FIRST and wait until the provider actually observes the
+        // data-EOF disconnect (`"data channel lost"`).
+        drop(peer_data);
+        let deadline1 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline1 {
+            let _ = provider.drain_mailbox();
+            if provider.is_disconnected() {
+                break;
+            }
+            let remaining = deadline1.saturating_duration_since(Instant::now());
+            if woke_rx.recv_timeout(remaining).is_err() {
+                break;
+            }
+        }
+        assert!(
+            provider.is_disconnected(),
+            "data_fd EOF must transition provider to disconnected"
+        );
+        let initial = provider
+            .take_close_reason()
+            .expect("initial disconnect reason");
+        assert!(
+            initial.contains("data channel lost"),
+            "expected initial data-EOF reason, got {initial:?}"
+        );
+
+        // Step 2: Only AFTER data EOF was observed, deliver the host's structured Close frame on
+        // `ctrl_fd` (modeling independent QUIC stream arrival order).
+        let host_err = "PipeWire capture error (monitor 0): no more input formats";
+        write_ctrl_msg(
+            &mut peer_ctrl,
+            &PairedControlMsg::close_with_reason(Some(host_err.to_owned())),
+        )
+        .expect("write late Close");
+        drop(peer_ctrl);
+
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        let mut upgraded = false;
+        while Instant::now() < deadline2 {
+            let _ = provider.drain_mailbox();
+            if provider
+                .disconnected_reason()
+                .is_some_and(|r| r.contains(host_err))
+            {
+                upgraded = true;
+                break;
+            }
+            let remaining = deadline2.saturating_duration_since(Instant::now());
+            if woke_rx.recv_timeout(remaining).is_err() {
+                break;
+            }
+        }
+        assert!(
+            upgraded,
+            "late host Close reason must upgrade disconnected card, got {:?}",
+            provider.disconnected_reason()
+        );
+        assert!(
+            provider
+                .take_close_reason()
+                .is_some_and(|r| r.contains(host_err)),
+            "late host Close reason must also surface to StageDiagnostics"
         );
     }
 }
