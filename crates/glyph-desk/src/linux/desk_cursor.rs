@@ -4,6 +4,9 @@
 //! cursor, which it also does when the pointer is on another monitor. So the pointer is hidden
 //! when no monitor has it, and that is what a viewer is told (a 0x0 `CursorShape`): a game hides
 //! the pointer while the mouse turns its camera.
+//!
+//! A monitor nobody streams can't say it has the pointer. Someone moving it there at the desk
+//! looks like hiding it, until the viewer's mouse moves it back.
 
 use glyph_media::PairedControlMsg;
 
@@ -22,6 +25,8 @@ pub(super) enum CursorNews {
 pub(super) struct DeskCursor {
     /// Whether each monitor has the pointer; `None` until its stream has said.
     here: Vec<Option<bool>>,
+    /// The monitor that had the pointer last: the one whose viewer is told when it is hidden.
+    last: Option<usize>,
     /// Hash of the shape each monitor's viewer was last sent ([`HIDDEN`] when told it is hidden).
     sent: Vec<Option<u64>>,
     /// How the pointer looks when it is shown.
@@ -34,6 +39,7 @@ impl DeskCursor {
     pub(super) fn new(monitors: usize) -> Self {
         Self {
             here: vec![None; monitors],
+            last: None,
             sent: vec![None; monitors],
             shape: None,
         }
@@ -49,12 +55,12 @@ impl DeskCursor {
         if let CursorNews::Shape(shape) = &news {
             self.shape = Some(shape.clone());
         }
-        let mut out = Vec::new();
         if news == CursorNews::Away {
-            if self.here.iter().all(|h| *h == Some(false)) {
-                self.tell(idx, hidden_shape(), &mut out);
-            }
-        } else if let Some(shape) = self.shape.clone() {
+            return self.hidden_if_nowhere(idx);
+        }
+        self.last = Some(idx);
+        let mut out = Vec::new();
+        if let Some(shape) = self.shape.clone() {
             // A monitor told the pointer is hidden hears that it isn't, wherever it is now.
             for i in 0..self.sent.len() {
                 if i == idx || self.sent[i] == Some(HIDDEN) {
@@ -65,9 +71,20 @@ impl DeskCursor {
         out
     }
 
-    /// Monitor `idx` is no longer streamed: it says nothing more.
-    pub(super) fn stream_ended(&mut self, idx: usize) {
+    /// Monitor `idx` is no longer streamed and says nothing more: the messages to send.
+    pub(super) fn stream_ended(&mut self, idx: usize) -> Vec<(usize, PairedControlMsg)> {
         self.here[idx] = Some(false);
+        self.hidden_if_nowhere(idx)
+    }
+
+    /// Tell the viewer of the monitor that had the pointer last, or else of `idx`, once no
+    /// monitor has it. The streams say so in any order.
+    fn hidden_if_nowhere(&mut self, idx: usize) -> Vec<(usize, PairedControlMsg)> {
+        let mut out = Vec::new();
+        if self.here.iter().all(|h| *h == Some(false)) {
+            self.tell(self.last.unwrap_or(idx), hidden_shape(), &mut out);
+        }
+        out
     }
 
     fn tell(
@@ -198,8 +215,28 @@ mod tests {
     #[test]
     fn a_monitor_no_longer_streamed_does_not_keep_the_pointer_shown() {
         let mut cursor = DeskCursor::new(2);
-        let _ = sent(&mut cursor, vec![(0, Here), (1, Shape(shape(7)))]);
-        cursor.stream_ended(1);
-        assert_eq!(sent(&mut cursor, vec![(0, Away)]), [vec![(0, HIDDEN)]]);
+        let _ = sent(&mut cursor, vec![(1, Here), (0, Shape(shape(7)))]);
+        assert_eq!(sent(&mut cursor, vec![(0, Away)]), [vec![]]);
+        let told = cursor.stream_ended(1);
+        assert_eq!(told, [(0, hidden_shape())]);
+    }
+
+    #[test]
+    fn the_monitor_the_pointer_was_hidden_on_is_told_whichever_stream_says_so_last() {
+        let mut cursor = DeskCursor::new(2);
+        assert_eq!(
+            sent(
+                &mut cursor,
+                vec![
+                    (0, Shape(shape(7))),
+                    // It crosses to the other monitor and is hidden there, and only then does
+                    // the first say it left.
+                    (1, Shape(shape(7))),
+                    (1, Away),
+                    (0, Away),
+                ]
+            ),
+            [vec![(0, 7)], vec![(1, 7)], vec![], vec![(1, HIDDEN)]]
+        );
     }
 }

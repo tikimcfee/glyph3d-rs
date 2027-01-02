@@ -242,7 +242,8 @@ impl CtrlQueuePolicy<PairedControlMsg> for MediaCtrlPolicy {
 }
 
 /// Drop what the remote misses least from a full input queue: a move to a point, since a later
-/// one replaces it; else a movement, added to the next so the sum still arrives; else a press.
+/// one replaces it; else a movement, added to the next so the sum still arrives (past what was
+/// between them, which a link stalled for this long has made late anyway); else a press.
 /// Never what [`must_arrive`]: presses bound how many of those there can be.
 fn make_room(input: &mut VecDeque<PairedControlMsg>) {
     let is_motion = |m: &PairedControlMsg| {

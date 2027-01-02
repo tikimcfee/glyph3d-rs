@@ -571,6 +571,7 @@ fn run_pw_loop(
                 log::info!("g3d-desk PipeWire mon[{}]: {old:?} -> {new:?}", st.idx);
                 if matches!(new, pw::stream::StreamState::Error(_)) {
                     st.mailbox.close();
+                    tell(&st.mailboxes, st.cursor.borrow_mut().stream_ended(st.idx));
                 }
             })
             .param_changed(|stream, st, id, param| {
@@ -905,7 +906,7 @@ fn run_pw_loop(
         PwCmd::Disconnect { idx } => {
             if let Some(stream) = streams_cmd.get(idx) {
                 let _ = stream.disconnect();
-                cursor.borrow_mut().stream_ended(idx);
+                tell(&mailboxes, cursor.borrow_mut().stream_ended(idx));
             }
         }
         PwCmd::Resize { idx, width, height } => {
@@ -1395,6 +1396,13 @@ fn fnv1a_64(parts: &[&[u8]]) -> u64 {
         }
     }
     h
+}
+
+/// Send each monitor's viewer its message.
+fn tell(mailboxes: &[Arc<FrameMailbox>], msgs: Vec<(usize, PairedControlMsg)>) {
+    for (idx, msg) in msgs {
+        mailboxes[idx].push_outbound_ctrl(msg);
+    }
 }
 
 /// What `buffer` says about the pointer, if its stream reports one at all.
