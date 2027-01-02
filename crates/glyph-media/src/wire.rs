@@ -351,7 +351,7 @@ pub enum PairedControlMsg {
     PointerMode {
         relative: bool,
     },
-    /// Viewer -> host: move the pointer by this much, in the viewer's unaccelerated mouse units.
+    /// Viewer -> host: move the pointer by this much, as the viewer's OS reports the mouse.
     PointerDelta {
         dx: f32,
         dy: f32,

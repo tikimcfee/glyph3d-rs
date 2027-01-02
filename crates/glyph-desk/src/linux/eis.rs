@@ -143,7 +143,8 @@ impl EisCommandQueue {
                 {
                     *sum_x += dx;
                     *sum_y += dy;
-                } else if s.queue.len() < MAX_QUEUED_EVENTS {
+                } else {
+                    // Never more than one between two other commands, whose number is bounded.
                     s.queue.push_back(EisCmd::MoveBy { dx, dy });
                 }
             }

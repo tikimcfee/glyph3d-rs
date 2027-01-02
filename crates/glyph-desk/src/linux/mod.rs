@@ -1,5 +1,6 @@
 //! Linux Wayland (`kwin_wayland` / `xdg-desktop-portal-kde`) multi-monitor capture & EIS backend.
 
+mod desk_cursor;
 mod eis;
 mod kscreen;
 mod portal;

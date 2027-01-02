@@ -209,21 +209,7 @@ impl CtrlQueuePolicy<PairedControlMsg> for MediaCtrlPolicy {
                     _ => {}
                 }
                 if input.len() >= MEDIA_INPUT_QUEUE_CAP {
-                    let motion = input.iter().position(|m| {
-                        matches!(
-                            m,
-                            PairedControlMsg::PointerDelta { .. }
-                                | PairedControlMsg::Input {
-                                    event: SurfaceInput::PointerMotion { .. }
-                                }
-                        )
-                    });
-                    // Never a release or a pointer mode: the remote would hold the key, or read
-                    // the pointer wrong, from then on. Presses bound how many there can be.
-                    let drop = motion.or_else(|| input.iter().position(|m| !must_arrive(m)));
-                    if let Some(pos) = drop {
-                        input.remove(pos);
-                    }
+                    make_room(input);
                 }
                 input.push_back(msg);
             }
@@ -252,6 +238,48 @@ impl CtrlQueuePolicy<PairedControlMsg> for MediaCtrlPolicy {
                 control.push_back(other);
             }
         }
+    }
+}
+
+/// Drop what the remote misses least from a full input queue: a move to a point, since a later
+/// one replaces it; else a movement, added to the next so the sum still arrives; else a press.
+/// Never what [`must_arrive`]: presses bound how many of those there can be.
+fn make_room(input: &mut VecDeque<PairedControlMsg>) {
+    let is_motion = |m: &PairedControlMsg| {
+        matches!(
+            m,
+            PairedControlMsg::Input {
+                event: SurfaceInput::PointerMotion { .. }
+            }
+        )
+    };
+    if let Some(pos) = input.iter().position(is_motion) {
+        input.remove(pos);
+        return;
+    }
+    let mut deltas = input
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| matches!(m, PairedControlMsg::PointerDelta { .. }))
+        .map(|(i, _)| i);
+    if let (Some(first), Some(next)) = (deltas.next(), deltas.next()) {
+        if let Some(PairedControlMsg::PointerDelta { dx, dy }) = input.remove(first) {
+            if let Some(PairedControlMsg::PointerDelta {
+                dx: sum_x,
+                dy: sum_y,
+            }) = input.get_mut(next - 1)
+            {
+                *sum_x += dx;
+                *sum_y += dy;
+            }
+        }
+        return;
+    }
+    let press = |m: &PairedControlMsg| {
+        !must_arrive(m) && !matches!(m, PairedControlMsg::PointerDelta { .. })
+    };
+    if let Some(pos) = input.iter().position(press) {
+        input.remove(pos);
     }
 }
 
@@ -1545,6 +1573,31 @@ mod tests {
             got,
             [relative, delta(4.0, -3.0), key_msg(true), delta(7.0, 0.0)]
         );
+    }
+
+    #[test]
+    fn a_full_queue_still_delivers_the_whole_movement() {
+        let ch = MediaCtrlChannel::new();
+        let pairs = MEDIA_INPUT_QUEUE_CAP * 2;
+        for _ in 0..pairs {
+            ch.push(PairedControlMsg::PointerDelta { dx: 1.0, dy: -2.0 });
+            ch.push(key_msg(true));
+        }
+        ch.push(PairedControlMsg::Close);
+        let (mut x, mut y, mut queued) = (0.0, 0.0, 0);
+        while let Some(msg) = ch.pop() {
+            match msg {
+                PairedControlMsg::PointerDelta { dx, dy } => {
+                    x += dx;
+                    y += dy;
+                }
+                PairedControlMsg::Close => break,
+                _ => {}
+            }
+            queued += 1;
+        }
+        assert!(queued <= MEDIA_INPUT_QUEUE_CAP, "{queued}");
+        assert_eq!((x, y), (pairs as f32, -2.0 * pairs as f32));
     }
 
     #[test]

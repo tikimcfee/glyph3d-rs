@@ -11,7 +11,9 @@
 //! - Supports per-stream disconnect (`disconnect_stream(idx)`) and virtual-monitor resize
 //!   (`request_resize(idx, w, h)`).
 
+use std::cell::RefCell;
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::thread;
 
@@ -24,11 +26,12 @@ use glyph_media::wire::monotonic_clock_us;
 use glyph_media::{base64_encode, bgra_to_rgba, MediaColorInfo, MediaFrameInput, PairedControlMsg};
 use pipewire as pw;
 use pw::{properties::properties, spa};
-use spa::buffer::meta::{MetaCursor, MetaVideoDamage};
+use spa::buffer::meta::{MetaBitmap, MetaCursor, MetaVideoDamage};
 use spa::buffer::DataType;
 use spa::param::video::VideoFormat;
 use spa::pod::Pod;
 
+use super::desk_cursor::{CursorNews, DeskCursor};
 use crate::session::FrameMailbox;
 
 /// Maximum `SPA_META_VideoDamage` rectangles retained per frame (bounds allocation/work).
@@ -461,7 +464,10 @@ struct StreamState {
     preferred_size: (u32, u32),
     target_fps: u16,
     egl_modifiers: Vec<u64>,
-    last_cursor_hash: Option<u64>,
+    /// The pointer, shared by every monitor's stream on this thread.
+    cursor: Rc<RefCell<DeskCursor>>,
+    /// Every monitor's mailbox; this stream's is `mailboxes[idx]`.
+    mailboxes: Rc<[Arc<FrameMailbox>]>,
     mailbox: Arc<FrameMailbox>,
 }
 
@@ -531,6 +537,9 @@ fn run_pw_loop(
         mods
     };
 
+    let cursor = Rc::new(RefCell::new(DeskCursor::new(targets.len())));
+    let mailboxes: Rc<[Arc<FrameMailbox>]> =
+        targets.iter().map(|t| Arc::clone(&t.mailbox)).collect();
     for (idx, target) in targets.into_iter().enumerate() {
         let stream = pw::stream::StreamRc::new(
             core.clone(),
@@ -551,7 +560,8 @@ fn run_pw_loop(
             preferred_size: target.initial_size,
             target_fps,
             egl_modifiers: egl_modifiers.clone(),
-            last_cursor_hash: None,
+            cursor: Rc::clone(&cursor),
+            mailboxes: Rc::clone(&mailboxes),
             mailbox: target.mailbox,
         };
 
@@ -694,7 +704,16 @@ fn run_pw_loop(
                         if !can_emit {
                             return None;
                         }
-                        extract_cursor_shape(buf, &mut st.last_cursor_hash)
+                        let told = st.cursor.borrow_mut().observe(st.idx, cursor_news(buf)?);
+                        let mut own = None;
+                        for (idx, msg) in told {
+                            if idx == st.idx {
+                                own = Some(msg);
+                            } else {
+                                st.mailboxes[idx].push_outbound_ctrl(msg);
+                            }
+                        }
+                        own
                     },
                     |buf| {
                         if !can_emit {
@@ -886,6 +905,7 @@ fn run_pw_loop(
         PwCmd::Disconnect { idx } => {
             if let Some(stream) = streams_cmd.get(idx) {
                 let _ = stream.disconnect();
+                cursor.borrow_mut().stream_ended(idx);
             }
         }
         PwCmd::Resize { idx, width, height } => {
@@ -1377,34 +1397,25 @@ fn fnv1a_64(parts: &[&[u8]]) -> u64 {
     h
 }
 
-fn extract_cursor_shape(
-    buffer: &pw::buffer::Buffer<'_>,
-    last_hash: &mut Option<u64>,
-) -> Option<PairedControlMsg> {
+/// What `buffer` says about the pointer, if its stream reports one at all.
+fn cursor_news(buffer: &pw::buffer::Buffer<'_>) -> Option<CursorNews> {
     let cursor = buffer.find_meta::<MetaCursor>()?;
     if !cursor.is_valid() {
-        return None;
+        return Some(CursorNews::Away);
     }
-    let bm = cursor.bitmap()?;
-    if !bm.is_valid() {
-        return None;
+    let Some(bm) = cursor.bitmap().filter(|bm| bm.is_valid()) else {
+        return Some(CursorNews::Here);
+    };
+    if bm.size().width == 0 || bm.size().height == 0 {
+        return Some(CursorNews::Away);
     }
+    Some(cursor_shape(cursor, bm).map_or(CursorNews::Here, CursorNews::Shape))
+}
+
+/// The pointer's picture as a `CursorShape`; `None` for one too large or cut short.
+fn cursor_shape(cursor: &MetaCursor, bm: &MetaBitmap) -> Option<PairedControlMsg> {
     let src_w = bm.size().width as usize;
     let src_h = bm.size().height as usize;
-    if src_w == 0 || src_h == 0 {
-        if *last_hash == Some(0) {
-            return None;
-        }
-        *last_hash = Some(0);
-        return Some(PairedControlMsg::CursorShape {
-            hash: 0,
-            width: 0,
-            height: 0,
-            hotspot_x: 0,
-            hotspot_y: 0,
-            rgba_b64: String::new(),
-        });
-    }
     if src_w > 256 || src_h > 256 {
         return None;
     }
@@ -1462,10 +1473,6 @@ fn extract_cursor_shape(
         &out_rgba,
     ])
     .max(1);
-    if *last_hash == Some(hash) {
-        return None;
-    }
-    *last_hash = Some(hash);
 
     Some(PairedControlMsg::CursorShape {
         hash,
