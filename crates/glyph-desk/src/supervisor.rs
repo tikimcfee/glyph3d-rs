@@ -54,6 +54,11 @@ pub(crate) fn send_shutdown_close(
     let _ = data_stream.shutdown(Shutdown::Both);
 }
 use crate::data_sock::{AcceptError, DataSockListener, RegisterError};
+#[cfg(not(target_os = "linux"))]
+use crate::display::NoopDisplayBackend;
+#[cfg(target_os = "linux")]
+use crate::display::WorkerDisplayClient;
+use crate::display::{serve_worker_display_ipc, DisplayController, VirtualSlotId};
 use crate::idle_policy::IdleInhibitGrace;
 #[cfg(target_os = "linux")]
 use crate::session::MultiMonitorWorkerConfig;
@@ -627,6 +632,12 @@ pub(crate) fn run_serve(opts: ServeOpts, custom_capability: Option<&str>) -> Res
 
     #[cfg(target_os = "linux")]
     let app_registry = Arc::new(AppRegistry::new());
+    #[cfg(target_os = "linux")]
+    let display_controller = Arc::new(DisplayController::new(Arc::new(
+        crate::linux::kde_backend::KdeOutputBackend::new(),
+    )));
+    #[cfg(not(target_os = "linux"))]
+    let display_controller = Arc::new(DisplayController::new(Arc::new(NoopDisplayBackend)));
 
     let handles: Vec<_> = specs
         .into_iter()
@@ -640,7 +651,12 @@ pub(crate) fn run_serve(opts: ServeOpts, custom_capability: Option<&str>) -> Res
                     Arc::clone(&app_registry),
                 );
             }
-            spawn_accept_thread(spec, opts.clone(), Arc::clone(&stop))
+            spawn_accept_thread(
+                spec,
+                opts.clone(),
+                Arc::clone(&stop),
+                Arc::clone(&display_controller),
+            )
         })
         .collect();
 
@@ -656,6 +672,7 @@ fn spawn_accept_thread(
     spec: CapabilitySpec,
     opts: ServeOpts,
     stop: Arc<StopSignal>,
+    display_controller: Arc<DisplayController>,
 ) -> thread::JoinHandle<()> {
     thread::Builder::new()
         .name(format!("g3d-desk-accept-{}", spec.mode.as_str()))
@@ -712,15 +729,16 @@ fn spawn_accept_thread(
                             let opts_c = opts.clone();
                             let caller = notice.caller;
                             let stop_c = Arc::clone(&stop);
+                            let display_c = Arc::clone(&display_controller);
                             let mode = spec.mode;
                             let slot = stop.enter_reaper();
                             if thread::Builder::new()
                                 .name(format!("g3d-desk-reap-{}", mode.as_str()))
                                 .spawn(move || {
                                     let _slot = slot;
-                                    if let Err(err) =
-                                        spawn_ephemeral_worker(mode, &caller, fds, &opts_c, &stop_c)
-                                    {
+                                    if let Err(err) = spawn_ephemeral_worker(
+                                        mode, &caller, fds, &opts_c, &stop_c, &display_c,
+                                    ) {
                                         log::warn!(
                                             "g3d-desk: worker ({}) failed: {err}",
                                             mode.as_str()
@@ -801,16 +819,45 @@ impl Drop for ChildReaper {
     }
 }
 
+/// RAII lease ensuring an allocated [`VirtualSlotId`] is ALWAYS released via idempotent
+/// [`DisplayController::finish_virtual_close`] after the worker process exits (or if spawn/IPC
+/// fails before wait). Declared before [`ChildReaper`] so the child is killed and reaped first.
+struct VirtualSlotLease {
+    controller: Arc<DisplayController>,
+    slot: VirtualSlotId,
+}
+
+impl Drop for VirtualSlotLease {
+    fn drop(&mut self) {
+        self.controller.finish_virtual_close(self.slot);
+    }
+}
+
 /// Spawn `g3d-desk worker` as a separate child process, hand over the accepted `data.sock` FDs
 /// over an anonymous kernel `UnixStream::pair()` (zero `/tmp` paths, zero chmod race, zero
-/// zombies — D12), and wait for it to exit so its GPU VRAM drops to `0 MiB`.
+/// zombies — D12), serve display topology IPC for `screen`/`virtual` workers over that same
+/// socketpair, and wait for exit so its GPU VRAM drops to `0 MiB`.
 fn spawn_ephemeral_worker(
     mode: WorkerMode,
     caller: &str,
     fds: Vec<OwnedFd>,
     opts: &ServeOpts,
     stop: &Arc<StopSignal>,
+    display_controller: &Arc<DisplayController>,
 ) -> Result<(), String> {
+    let use_display_ipc =
+        matches!(mode, WorkerMode::Screen | WorkerMode::Virtual) && !opts.test_pattern;
+    let slot_lease = if use_display_ipc && mode == WorkerMode::Virtual {
+        let slot = display_controller.allocate_virtual_slot();
+        Some(VirtualSlotLease {
+            controller: Arc::clone(display_controller),
+            slot,
+        })
+    } else {
+        None
+    };
+    let assigned_slot = slot_lease.as_ref().map(|lease| lease.slot);
+
     let exe = resolve_self_exe()?;
     let (parent_ipc, child_ipc) =
         UnixStream::pair().map_err(|e| format!("create worker socketpair: {e}"))?;
@@ -877,11 +924,24 @@ fn spawn_ephemeral_worker(
     send_with_fds(&parent_ipc, b"G3DW", &borrowed)
         .map_err(|e| format!("pass {} FDs to worker: {e}", borrowed.len()))?;
     drop(fds);
-    drop(parent_ipc);
+
+    if use_display_ipc {
+        if let Err(err) = serve_worker_display_ipc(parent_ipc, display_controller, assigned_slot) {
+            log::warn!(
+                "g3d-desk: display IPC loop ({}, caller={caller}) failed: {err}",
+                mode.as_str()
+            );
+        }
+    } else {
+        drop(parent_ipc);
+    }
 
     let status = child
         .wait_clean()
         .map_err(|e| format!("wait worker: {e}"))?;
+    // Idempotent crash-safety cleanup runs strictly AFTER the worker process has exited (so its
+    // portal D-Bus connection has closed even after `SIGKILL`).
+    drop(slot_lease);
     log::info!(
         "g3d-desk: worker ({}, caller={caller}) exited with {status} (VRAM reclaimed)",
         mode.as_str()
@@ -1186,11 +1246,11 @@ pub(crate) fn run_worker(
     if n == 0 || &magic[..n] != b"G3DW" {
         return Err("worker received invalid IPC handshake".to_owned());
     }
-    drop(ipc);
 
     match mode {
         WorkerMode::App => unreachable!("handled above"),
         WorkerMode::Snapshot => {
+            drop(ipc);
             let mut it = fds.into_iter();
             let stream_fd = it
                 .next()
@@ -1212,6 +1272,7 @@ pub(crate) fn run_worker(
             }
         }
         WorkerMode::Rt => {
+            drop(ipc);
             let mut it = fds.into_iter();
             let ctrl_fd = it
                 .next()
@@ -1238,15 +1299,31 @@ pub(crate) fn run_worker(
             let ctrl_stream = UnixStream::from(ctrl_fd);
             let data_stream = UnixStream::from(data_fd);
             if opts.test_pattern {
+                drop(ipc);
                 run_test_pattern_worker(mode, caller, ctrl_stream, data_stream, &opts, &stop)
             } else {
                 #[cfg(target_os = "linux")]
                 {
+                    let display_client = match WorkerDisplayClient::connect_from_ipc(ipc) {
+                        Ok(Some(client)) => Some(Arc::new(client)),
+                        Ok(None) => None,
+                        Err(err) => {
+                            log::warn!(
+                                "g3d-desk: display IPC handshake failed ({err}); continuing standalone"
+                            );
+                            None
+                        }
+                    };
+                    let virtual_slot = display_client
+                        .as_ref()
+                        .and_then(|c| c.assigned_slot())
+                        .map(|s| s.0);
                     crate::linux::run_linux_desk_worker(
                         ctrl_stream,
                         data_stream,
                         MultiMonitorWorkerConfig {
                             virtual_output: mode == WorkerMode::Virtual,
+                            virtual_slot,
                             caller: caller.to_owned(),
                             data_sock_path: opts.data_sock,
                             codec_id: opts.codec.to_codec_id(),
@@ -1257,10 +1334,12 @@ pub(crate) fn run_worker(
                             inhibit_grace: opts.inhibit_grace,
                         },
                         Some(Arc::clone(&stop)),
+                        display_client,
                     )
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
+                    drop(ipc);
                     let _ = (caller, ctrl_stream, data_stream);
                     Err(
                         "OS desktop capture for this platform lands in Phase 3; use --test-pattern to verify VideoToolbox end-to-end".to_owned(),

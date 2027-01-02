@@ -13,6 +13,7 @@
 
 mod app_ctl;
 mod data_sock;
+mod display;
 mod idle_policy;
 #[cfg(target_os = "linux")]
 mod linux;

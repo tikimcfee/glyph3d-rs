@@ -1376,6 +1376,7 @@ pub struct DeskMonitorInfo {
 #[derive(Clone, Debug)]
 pub struct MultiMonitorWorkerConfig {
     pub virtual_output: bool,
+    pub virtual_slot: Option<u32>,
     pub caller: String,
     pub data_sock_path: PathBuf,
     pub codec_id: CodecId,
@@ -1524,6 +1525,30 @@ pub fn watch_ctrl_hangup_during_setup(
         stop_pipe,
         join: Some(join),
     })
+}
+
+#[cfg_attr(
+    all(not(target_os = "linux"), not(test)),
+    expect(
+        dead_code,
+        reason = "platform-neutral multi-monitor worker seam (wired on Linux; macOS ScreenCaptureKit lands in Phase 3)"
+    )
+)]
+fn format_primary_monitor_title(
+    host: &str,
+    cfg: &MultiMonitorWorkerConfig,
+    monitor_count: usize,
+) -> String {
+    if cfg.virtual_output {
+        match cfg.virtual_slot {
+            Some(slot) => format!("{host} virtual {slot} ({})", cfg.caller),
+            None => format!("{host} virtual ({})", cfg.caller),
+        }
+    } else if monitor_count > 1 {
+        format!("{host} monitor 1")
+    } else {
+        format!("{host} desktop ({})", cfg.caller)
+    }
 }
 
 /// Platform-neutral multi-monitor desktop worker orchestration (`1..N` monitors).
@@ -1735,13 +1760,7 @@ pub(crate) fn run_multi_monitor_desk_worker<B: DeskHostBackend + 'static>(
     let sink0 = backend.input_sink(0);
     let on_virtual_resize = backend.virtual_resize_callback();
 
-    let title0 = if cfg.virtual_output {
-        format!("{host} virtual ({})", cfg.caller)
-    } else if monitors.len() > 1 {
-        format!("{host} monitor 1")
-    } else {
-        format!("{host} desktop ({})", cfg.caller)
-    };
+    let title0 = format_primary_monitor_title(&host, &cfg, monitors.len());
 
     let mb0 = backend.mailbox(0);
     if let Some(ref obs) = activity_obs {
@@ -3940,6 +3959,7 @@ mod tests {
                 mon0_host_data,
                 MultiMonitorWorkerConfig {
                     virtual_output: false,
+                    virtual_slot: None,
                     caller: "viewer".to_owned(),
                     data_sock_path: sock_bg,
                     codec_id: CodecId::Raw,
@@ -4003,5 +4023,44 @@ mod tests {
         let _ = server_done_tx.send(());
         server.join().expect("fake data.sock server joined");
         drop(dir);
+    }
+
+    #[test]
+    fn primary_monitor_title_includes_virtual_slot_number_when_assigned() {
+        let mut cfg = MultiMonitorWorkerConfig {
+            virtual_output: true,
+            virtual_slot: Some(1),
+            caller: "viewer".to_owned(),
+            data_sock_path: PathBuf::from("/tmp/unused.sock"),
+            codec_id: CodecId::Raw,
+            target_fps: 60,
+            bitrate_kbps: 8_000,
+            min_bitrate_kbps: 2_000,
+            max_bitrate_kbps: 20_000,
+            inhibit_grace: IdleInhibitGrace::default(),
+        };
+        assert_eq!(
+            format_primary_monitor_title("workstation", &cfg, 1),
+            "workstation virtual 1 (viewer)"
+        );
+        cfg.virtual_slot = Some(2);
+        assert_eq!(
+            format_primary_monitor_title("workstation", &cfg, 1),
+            "workstation virtual 2 (viewer)"
+        );
+        cfg.virtual_slot = None;
+        assert_eq!(
+            format_primary_monitor_title("workstation", &cfg, 1),
+            "workstation virtual (viewer)"
+        );
+        cfg.virtual_output = false;
+        assert_eq!(
+            format_primary_monitor_title("workstation", &cfg, 1),
+            "workstation desktop (viewer)"
+        );
+        assert_eq!(
+            format_primary_monitor_title("workstation", &cfg, 2),
+            "workstation monitor 1"
+        );
     }
 }
