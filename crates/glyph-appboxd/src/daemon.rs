@@ -22,7 +22,7 @@ use crate::lifecycle::{
 };
 use crate::remote_relay::{ControlPortNotifier, VsockRemoteRelay};
 
-/// NDJSON request sent by `glyph-appbox` CLI to `glyph-appboxd`.
+/// NDJSON request sent by `glyph-appbox` CLI to `glyph-appbox`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum DaemonRequest {
@@ -41,7 +41,7 @@ pub enum DaemonRequest {
     Shutdown,
 }
 
-/// NDJSON reply returned by `glyph-appboxd`.
+/// NDJSON reply returned by `glyph-appbox`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonResponse {
     pub ok: bool,
@@ -248,6 +248,29 @@ struct TrackedProc {
 }
 
 const MAX_DAEMON_REQ_BYTES: u64 = 64 * 1024;
+
+static SIG_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_term_signal(_sig: libc::c_int) {
+    SIG_SHUTDOWN.store(true, Ordering::Relaxed);
+}
+
+/// Install async-signal-safe `SIGTERM`/`SIGINT` handlers so graceful `stop_clean()` runs on signal.
+pub fn install_signal_handlers() {
+    SIG_SHUTDOWN.store(false, Ordering::Relaxed);
+    #[cfg(unix)]
+    {
+        // SAFETY: `on_term_signal` only performs an atomic store (async-signal-safe).
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_term_signal as *const () as usize;
+            libc::sigemptyset(&raw mut sa.sa_mask);
+            sa.sa_flags = 0;
+            let _ = libc::sigaction(libc::SIGTERM, &raw const sa, std::ptr::null_mut());
+            let _ = libc::sigaction(libc::SIGINT, &raw const sa, std::ptr::null_mut());
+        }
+    }
+}
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const CTL_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const CTL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -302,23 +325,39 @@ impl SupervisedVm {
         let _ = ctl.set_write_timeout(Some(CTL_WRITE_TIMEOUT));
     }
 
+    /// Drop a dead/desynced `:5000` control channel and clear stale tracked PIDs so zero-idle
+    /// shutdown cannot wedge on un-reapable process records.
+    fn clear_ctl_and_procs(&mut self, reason: &str) {
+        self.ctl = None;
+        if !self.procs.is_empty() {
+            eprintln!(
+                "glyph-appbox: {reason}; clearing {} untracked guest process(es)",
+                self.procs.len()
+            );
+            self.procs.clear();
+        }
+    }
+
     /// Non-blockingly drain any queued async guest notifications (`ProcExit`, etc.) on `:5000`.
     fn drain_ctl_notifications(&mut self) {
-        let Some(ctl) = self.ctl.as_mut() else {
-            return;
-        };
-        while ctl.has_readable_data() {
-            match read_message(ctl) {
-                Ok(CtlMessage::ProcExit { pid, .. }) => {
-                    self.procs.retain(|p| p.pid != pid);
-                }
-                Ok(CtlMessage::Pong { .. } | CtlMessage::OpenUri { .. }) => {}
-                Ok(_) => break,
-                Err(_) => {
-                    self.ctl = None;
-                    break;
+        let mut lost = false;
+        if let Some(ctl) = self.ctl.as_mut() {
+            while ctl.has_readable_data() {
+                match read_message(ctl) {
+                    Ok(CtlMessage::ProcExit { pid, .. }) => {
+                        self.procs.retain(|p| p.pid != pid);
+                    }
+                    Ok(CtlMessage::Pong { .. } | CtlMessage::OpenUri { .. }) => {}
+                    Ok(_) => break,
+                    Err(_) => {
+                        lost = true;
+                        break;
+                    }
                 }
             }
+        }
+        if lost {
+            self.clear_ctl_and_procs("control channel closed/errored during notification drain");
         }
     }
 
@@ -514,6 +553,7 @@ impl DaemonState {
                     })
                 });
                 DaemonResponse::ok(serde_json::json!({
+                    "running": true,
                     "pid": std::process::id(),
                     "group": self.cfg.stage_group,
                     "linux_vm": vm_info,
@@ -548,7 +588,7 @@ impl DaemonState {
                         env,
                     },
                 ) {
-                    sup.ctl = None;
+                    sup.clear_ctl_and_procs("control write failed during Exec");
                     return DaemonResponse::err(format!("failed sending Exec: {e}"));
                 }
                 match read_exec_reply(ctl, &mut sup.procs) {
@@ -559,7 +599,7 @@ impl DaemonState {
                     Err(ExecReplyError::Guest(message)) => DaemonResponse::err(message),
                     Err(ExecReplyError::Transport(message)) => {
                         // Drop potentially desynced control stream; next Run re-establishes epoch.
-                        sup.ctl = None;
+                        sup.clear_ctl_and_procs("control transport error during Exec");
                         DaemonResponse::err(message)
                     }
                 }
@@ -675,7 +715,7 @@ pub fn run_daemon_with_options(cfg: AppBoxConfig, opts: ServeOptions) -> Result<
         opts.exit_when_idle,
     );
 
-    while !shutdown.load(Ordering::Acquire) {
+    while !shutdown.load(Ordering::Acquire) && !SIG_SHUTDOWN.load(Ordering::Relaxed) {
         if let Some(ref monitor) = power_monitor {
             for ev in monitor.drain_events() {
                 let mut st = state
@@ -702,7 +742,7 @@ pub fn run_daemon_with_options(cfg: AppBoxConfig, opts: ServeOptions) -> Result<
                             }
                             Err(e) => {
                                 eprintln!("glyph-appbox: epoch resync after wake failed: {e}");
-                                sup.ctl = None;
+                                sup.clear_ctl_and_procs("epoch resync after wake failed");
                             }
                         }
                     }
@@ -745,10 +785,30 @@ pub fn run_daemon_with_options(cfg: AppBoxConfig, opts: ServeOptions) -> Result<
         };
 
         if idle.should_exit(Instant::now(), tracked_procs, active_relays) {
-            eprintln!(
-                "glyph-appbox: idle grace elapsed with zero active guest work; shutting down"
-            );
-            break;
+            // Drain any client already queued in the kernel accept backlog before closing down.
+            let mut served_late_client = false;
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        if verify_peer_uid(&stream, expected_uid).is_err() {
+                            continue;
+                        }
+                        handle_client_stream(stream, &state, &shutdown);
+                        idle.note_request(Instant::now());
+                        served_late_client = true;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            if !served_late_client && !shutdown.load(Ordering::Acquire) {
+                eprintln!(
+                    "glyph-appbox: idle grace elapsed with zero active guest work; shutting down"
+                );
+                break;
+            }
+            continue;
         }
 
         match listener.accept() {
@@ -777,6 +837,9 @@ pub fn run_daemon_with_options(cfg: AppBoxConfig, opts: ServeOptions) -> Result<
         }
     }
 
+    // Stop accepting new clients immediately BEFORE slow VM shutdown so callers arriving during
+    // `stop_clean()` get `ECONNREFUSED` (`NotRunning`) instead of hanging in backlog -> EOF.
+    drop(listener);
     if let Ok(mut st) = state.lock() {
         if let Some(mut sup) = st.linux_vm.take() {
             sup.stop_clean();
@@ -992,5 +1055,21 @@ mod tests {
         let unsafe_sock = PathBuf::from(format!("/tmp/abx-unsafe-{}.sock", std::process::id()));
         let trust = try_send_daemon_request_to(&unsafe_sock, &DaemonRequest::Ping);
         assert!(matches!(trust, Err(DaemonClientError::Other(_))));
+    }
+
+    #[test]
+    fn ctl_loss_clears_stale_procs_so_zero_idle_can_exit() {
+        let t0 = Instant::now();
+        let opts = ServeOptions::zero_idle(Duration::from_secs(5), Duration::from_secs(15));
+        let mut idle = IdleTracker::new(opts, t0);
+        idle.note_request(t0);
+        let mut procs = vec![TrackedProc {
+            pid: 42,
+            argv: vec!["foot".to_owned()],
+        }];
+        assert!(!idle.should_exit(t0 + Duration::from_secs(10), procs.len(), 0));
+        procs.clear();
+        assert!(!idle.should_exit(t0 + Duration::from_secs(10), procs.len(), 0));
+        assert!(idle.should_exit(t0 + Duration::from_secs(15), procs.len(), 0));
     }
 }

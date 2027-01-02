@@ -202,7 +202,7 @@ pub fn runtime_socket_dir() -> Result<PathBuf, String> {
     }
 }
 
-/// Control socket path for `glyph-appboxd` (`<runtime_dir>/appbox-<group>.sock`), verified against
+/// Control socket path for `glyph-appbox` (`<runtime_dir>/appbox-<group>.sock`), verified against
 /// the platform `sun_path` limit.
 pub fn daemon_socket_path(group: &str) -> Result<PathBuf, String> {
     let dir = runtime_socket_dir()?;

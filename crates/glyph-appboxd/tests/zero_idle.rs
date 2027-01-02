@@ -123,7 +123,8 @@ fn run_autostarts_zero_idle_daemon_and_no_autostart_refuses_when_stopped() {
     std::fs::write(
         &cfg_path,
         format!(
-            "stage_group = \"{group}\"\nkernel_path = \"{}\"\n",
+            "stage_group = \"{group}\"\ndata_dir = \"{}\"\nkernel_path = \"{}\"\n",
+            cfg_dir.join("data").display(),
             cfg_dir.join("missing-kernel").display()
         ),
     )
@@ -177,7 +178,12 @@ fn run_autostarts_zero_idle_daemon_and_no_autostart_refuses_when_stopped() {
         .output()
         .expect("status");
     assert!(status.status.success());
-    assert!(String::from_utf8_lossy(&status.stdout).contains("\"pid\""));
+    let st_out = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        st_out.contains("\"pid\"")
+            && (st_out.contains("\"running\": true") || st_out.contains("\"running\":true")),
+        "status: {st_out}"
+    );
 
     let stop = Command::new(env!("CARGO_BIN_EXE_glyph-appbox"))
         .args(["--group", &group, "stop", "--daemon"])
@@ -186,4 +192,50 @@ fn run_autostarts_zero_idle_daemon_and_no_autostart_refuses_when_stopped() {
     assert!(stop.status.success());
 
     let _ = std::fs::remove_dir_all(&cfg_dir);
+}
+
+#[test]
+fn serve_exits_cleanly_and_removes_socket_on_sigterm() {
+    let group = format!("zt-{}", std::process::id());
+    let sock = daemon_socket_path(&group).expect("socket path");
+    let _ = std::fs::remove_file(&sock);
+
+    let child = Command::new(env!("CARGO_BIN_EXE_glyph-appbox"))
+        .args(["--group", &group, "serve"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn glyph-appbox serve");
+    let pid = child.id();
+    let mut guard = DaemonGroupGuard {
+        group: group.clone(),
+        child: Some(child),
+    };
+
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    while !sock.exists() && Instant::now() < ready_deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(sock.exists(), "serve socket never appeared");
+
+    // SAFETY: `pid` is the live child process we just spawned.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(rc, 0, "SIGTERM send failed");
+
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    let mut status = None;
+    while Instant::now() < exit_deadline {
+        if let Some(st) = guard.child.as_mut().unwrap().try_wait().unwrap() {
+            status = Some(st);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let st = status.expect("serve did not exit cleanly after SIGTERM");
+    assert!(
+        st.success(),
+        "expected clean exit 0 after SIGTERM, got {st}"
+    );
+    assert!(!sock.exists(), "socket remained after SIGTERM cleanup");
 }

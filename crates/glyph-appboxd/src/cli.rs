@@ -9,14 +9,14 @@ use clap::{Parser, Subcommand};
 
 use crate::config::AppBoxConfig;
 use crate::daemon::{
-    run_daemon_with_options, send_daemon_request, try_send_daemon_request, DaemonClientError,
-    DaemonRequest, DaemonResponse, ServeOptions,
+    install_signal_handlers, run_daemon_with_options, send_daemon_request, try_send_daemon_request,
+    DaemonClientError, DaemonRequest, DaemonResponse, ServeOptions,
 };
 use crate::doctor::{collect_doctor_report, format_doctor_report};
 use crate::image::{init_data_dir, inspect_images};
 use crate::spikes::{run_spike1, run_spike3, run_spike4, AllSpikesReport};
 
-const AUTOSTART_TIMEOUT: Duration = Duration::from_secs(5);
+const AUTOSTART_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IDLE_GRACE_SECS: u64 = 5;
 const DEFAULT_STARTUP_GRACE_SECS: u64 = 15;
 
@@ -184,6 +184,7 @@ fn run_command(
             idle_grace_secs,
             startup_grace_secs,
         } => {
+            install_signal_handlers();
             let opts = ServeOptions {
                 exit_when_idle,
                 idle_grace: Duration::from_secs(idle_grace_secs),
@@ -329,41 +330,73 @@ fn send_or_autostart_request(
         .map_err(|e| format!("failed resolving glyph-appbox executable path: {e}"))?;
     let exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
 
-    let mut cmd = Command::new(&exe);
-    if let Some(cfg_path) = config_path {
-        cmd.arg("--config").arg(cfg_path);
-    }
-    cmd.arg("--group")
-        .arg(&cfg.stage_group)
-        .args(["serve", "--exit-when-idle"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let open_daemon_stderr = || -> Stdio {
+        cfg.resolved_data_dir()
+            .ok()
+            .and_then(|dir| {
+                std::fs::create_dir_all(&dir).ok()?;
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dir.join("daemon.log"))
+                    .ok()
+            })
+            .map_or_else(Stdio::null, Stdio::from)
+    };
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed auto-starting {} serve: {e}", exe.display()))?;
+    let spawn_serve = || -> Result<std::process::Child, String> {
+        let mut cmd = Command::new(&exe);
+        if let Some(cfg_path) = config_path {
+            cmd.arg("--config").arg(cfg_path);
+        }
+        cmd.arg("--group")
+            .arg(&cfg.stage_group)
+            .args(["serve", "--exit-when-idle"])
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(open_daemon_stderr());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Put the auto-started supervisor in its own process group so caller Ctrl-C or
+            // shell/launcher job teardown never kills a running VM mid-session.
+            cmd.process_group(0);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("failed auto-starting {} serve: {e}", exe.display()))
+    };
 
+    let mut child = Some(spawn_serve()?);
+    let mut last_exit: Option<std::process::ExitStatus> = None;
+    let mut next_respawn = Instant::now() + Duration::from_millis(150);
     let deadline = Instant::now() + AUTOSTART_TIMEOUT;
+
     loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            // Another concurrent caller may have bound the socket just before our child did;
-            // probe Ping once before declaring failure.
-            if try_send_daemon_request(&cfg.stage_group, &DaemonRequest::Ping).is_ok() {
-                break;
+        if let Some(ref mut ch) = child {
+            if let Ok(Some(status)) = ch.try_wait() {
+                last_exit = Some(status);
+                child = None;
+                next_respawn = Instant::now() + Duration::from_millis(150);
             }
-            return Err(format!(
-                "auto-started `glyph-appbox serve` exited immediately with {status}"
-            ));
         }
         match try_send_daemon_request(&cfg.stage_group, &DaemonRequest::Ping) {
             Ok(resp) if resp.ok => break,
             Ok(_) | Err(DaemonClientError::NotRunning(_)) => {
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    if let Some(status) = last_exit {
+                        return Err(format!(
+                            "auto-started `glyph-appbox serve` exited with {status} (see daemon.log)"
+                        ));
+                    }
                     return Err(format!(
-                        "timed out after {}s waiting for auto-started `glyph-appbox serve`",
+                        "timed out after {}s waiting for auto-started `glyph-appbox serve`                          (child will self-exit after startup grace)",
                         AUTOSTART_TIMEOUT.as_secs()
                     ));
+                }
+                if child.is_none() && now >= next_respawn {
+                    child = Some(spawn_serve()?);
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
