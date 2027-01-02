@@ -1014,6 +1014,27 @@ impl KeybindRegistry {
             .map_or_else(|| "Unbound".to_owned(), KeyChord::format_display)
     }
 
+    /// Effective local release chord while input capture is active.
+    ///
+    /// Returns the user's configured `ToggleInputCapture` chord when bound, or falls back to the
+    /// built-in default (`Ctrl+Alt+Super+Backspace`) whenever `overrides.toggle_input_capture` is
+    /// unbound (`None`), guaranteeing there is always a local escape hatch out of capture.
+    #[must_use]
+    pub fn effective_capture_release_chord(&self) -> KeyChord {
+        self.primary_chord(KeybindAction::ToggleInputCapture)
+            .or_else(|| {
+                KeybindAction::ToggleInputCapture
+                    .default_chord_for_os(self.wm_mod, cfg!(target_os = "macos"))
+            })
+            .unwrap_or(KeyChord {
+                code: KeyCode::Backspace,
+                ctrl: true,
+                alt: true,
+                shift: false,
+                super_key: true,
+            })
+    }
+
     /// Display string for a [`HostKeyCommand`]'s current primary shortcut (for palette hints).
     #[must_use]
     pub fn shortcut_hint_for_command(&self, cmd: &HostKeyCommand) -> Option<String> {

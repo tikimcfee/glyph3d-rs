@@ -98,28 +98,30 @@ pub(in crate::app) enum OsFullscreenEffect {
 
 /// Reconcile OS fullscreen ownership for one output.
 ///
-/// - Entering Stage fullscreen takes OS fullscreen only if the output is not already OS-fullscreen
-///   (manual green-button fullscreen is never stolen or later undone).
-/// - While Stage fullscreen stays active, ownership is preserved across asynchronous Wayland
-///   configure and macOS Space animations.
-/// - Leaving Stage fullscreen exits OS fullscreen only if `Cmd+Enter` was what entered it.
+/// - Entering Stage fullscreen via `Cmd+Enter` on `win` takes OS fullscreen only if no window
+///   currently owns it and the output is not already in manual OS fullscreen (green-button
+///   fullscreen is never stolen or later undone).
+/// - Ownership tracks *which* window took OS fullscreen, so switching to another workspace while
+///   `owner` stays its workspace's `fullscreen_window` preserves OS fullscreen.
+/// - Leaving OS fullscreen happens only when `owner` stops being its workspace's
+///   `fullscreen_window` on this output or closes.
 #[must_use]
 pub(in crate::app) const fn reconcile_os_fullscreen(
-    stage_fullscreen_active: bool,
+    owner: Option<WindowId>,
+    owner_still_fullscreen: bool,
     os_fullscreen_now: bool,
-    owned_by_cmd_enter: bool,
-    just_entered_stage_fullscreen: bool,
-) -> (OsFullscreenEffect, bool) {
-    if stage_fullscreen_active {
-        if just_entered_stage_fullscreen && !os_fullscreen_now {
-            (OsFullscreenEffect::Enter, true)
-        } else {
-            (OsFullscreenEffect::None, owned_by_cmd_enter)
+    cmd_enter_entered_window: Option<WindowId>,
+) -> (OsFullscreenEffect, Option<WindowId>) {
+    if let Some(win) = cmd_enter_entered_window {
+        if owner.is_none() && !os_fullscreen_now {
+            return (OsFullscreenEffect::Enter, Some(win));
         }
-    } else if owned_by_cmd_enter {
-        (OsFullscreenEffect::Exit, false)
-    } else {
-        (OsFullscreenEffect::None, false)
+        return (OsFullscreenEffect::None, owner);
+    }
+    match owner {
+        Some(w) if owner_still_fullscreen => (OsFullscreenEffect::None, Some(w)),
+        Some(_) => (OsFullscreenEffect::Exit, None),
+        None => (OsFullscreenEffect::None, None),
     }
 }
 
@@ -229,12 +231,16 @@ impl StageApp {
     }
 
     /// Toggle input capture on the focused `desk://` window (no-op on other surfaces when
-    /// uncaptured; always releases when capture is already set).
+    /// uncaptured; always releases when capture is already set). Control-socket input injection
+    /// may release capture, never turn it on.
     pub(in crate::app) fn toggle_input_capture(&mut self) {
         if self.input_capture.is_some() {
             self.input_capture = None;
             self.manual_relative_mouse = false;
             self.sync_capture_state();
+            return;
+        }
+        if self.in_control_input {
             return;
         }
         if let Some(win) = self.wm.seat.keyboard_focus {
@@ -246,7 +252,16 @@ impl StageApp {
     }
 
     /// Toggle explicit relative mouse lock for the captured (or focused `desk://`) stream.
+    /// Control-socket input injection may disable manual lock, never enable capture or lock.
     pub(in crate::app) fn toggle_relative_mouse(&mut self) {
+        if self.in_control_input {
+            if self.manual_relative_mouse {
+                self.manual_relative_mouse = false;
+                self.sync_capture_state();
+            }
+            return;
+        }
+        self.relative_lock_refused = None;
         if self.input_capture.is_some() {
             self.manual_relative_mouse = !self.manual_relative_mouse;
             self.sync_capture_state();
@@ -319,35 +334,46 @@ impl StageApp {
         }
         self.capture_was_active = now_active;
 
+        // Forget a refused lock target once the desired target changes (e.g. blur/resume,
+        // cursor unhide/re-hide, or switching windows) so a later transition can retry cleanly.
+        if self.relative_lock_refused != now_rel {
+            self.relative_lock_refused = None;
+        }
+
         // Reconcile relative pointer lock against derived `now_rel`.
         if self.relative_lock_active != now_rel {
             if self.relative_lock_active.is_some() {
                 self.release_relative_mouse_lock();
             }
             if let Some((out, win)) = now_rel {
-                match self.screens.set_relative_pointer_lock(out, true) {
-                    Ok(()) => {
-                        if let Some(out_state) = self.outputs.get_mut(&out) {
-                            out_state.cursor_hidden = true;
+                if self.relative_lock_refused != Some((out, win)) {
+                    match self.screens.set_relative_pointer_lock(out, true) {
+                        Ok(()) => {
+                            if let Some(out_state) = self.outputs.get_mut(&out) {
+                                out_state.cursor_hidden = true;
+                            }
+                            if let Some(media) = self.remote_media_for_window_mut(win) {
+                                media.set_pointer_relative(true);
+                            }
+                            self.relative_lock_active = Some((out, win));
                         }
-                        if let Some(media) = self.remote_media_for_window_mut(win) {
-                            media.set_pointer_relative(true);
+                        Err(err) => {
+                            log::warn!(
+                                "glyph-host: relative pointer lock failed on {out:?}: {err}"
+                            );
+                            let _ = self.screens.set_relative_pointer_lock(out, false);
+                            if let Some(out_state) = self.outputs.get_mut(&out) {
+                                out_state.cursor_hidden = false;
+                            }
+                            if let Some(media) = self.remote_media_for_window_mut(win) {
+                                media.set_pointer_relative(false);
+                            }
+                            self.manual_relative_mouse = false;
+                            self.relative_lock_refused = Some((out, win));
                         }
-                        self.relative_lock_active = Some((out, win));
                     }
-                    Err(err) => {
-                        log::warn!("glyph-host: relative pointer lock failed on {out:?}: {err}");
-                        let _ = self.screens.set_relative_pointer_lock(out, false);
-                        if let Some(out_state) = self.outputs.get_mut(&out) {
-                            out_state.cursor_hidden = false;
-                        }
-                        if let Some(media) = self.remote_media_for_window_mut(win) {
-                            media.set_pointer_relative(false);
-                        }
-                        self.manual_relative_mouse = false;
-                    }
+                    self.screens.mark_redraw(out);
                 }
-                self.screens.mark_redraw(out);
             }
         }
 
@@ -388,6 +414,7 @@ impl StageApp {
         }
         self.input_capture = None;
         self.manual_relative_mouse = false;
+        self.relative_lock_refused = None;
         self.capture_banner_visible = false;
         self.captured_buttons.clear();
     }
@@ -410,22 +437,41 @@ impl StageApp {
         }
     }
 
-    /// Reconcile OS fullscreen ownership on `output_id` after Stage fullscreen changes.
+    /// Whether `win` still lives on `output_id` and is its workspace's `fullscreen_window`
+    /// (even if `output_id` is currently viewing another workspace).
+    #[must_use]
+    fn is_window_fullscreen_on_output(&self, output_id: OutputId, win: WindowId) -> bool {
+        let Some(&ws_id) = self.wm.window_workspace.get(&win) else {
+            return false;
+        };
+        let Some(out) = self.wm.outputs.get(&output_id) else {
+            return false;
+        };
+        out.workspaces.contains(&ws_id)
+            && self
+                .wm
+                .workspaces
+                .get(&ws_id)
+                .is_some_and(|ws| ws.fullscreen_window == Some(win))
+    }
+
+    /// Reconcile OS fullscreen ownership on `output_id` after Stage fullscreen or window changes.
     pub(in crate::app) fn reconcile_output_os_fullscreen(
         &mut self,
         output_id: OutputId,
-        just_entered_stage_fullscreen: bool,
+        cmd_enter_entered_window: Option<WindowId>,
     ) {
-        let stage_fs = self.fullscreen_window_on_output(output_id).is_some();
         let os_fs = self.screens.is_os_fullscreen(output_id);
-        let owned = self
+        let owner = self
             .outputs
             .get(&output_id)
-            .is_some_and(|o| o.os_fullscreen_owned_by_cmd_enter);
-        let (effect, next_owned) =
-            reconcile_os_fullscreen(stage_fs, os_fs, owned, just_entered_stage_fullscreen);
+            .and_then(|o| o.os_fullscreen_owner);
+        let owner_still_fs =
+            owner.is_some_and(|w| self.is_window_fullscreen_on_output(output_id, w));
+        let (effect, next_owner) =
+            reconcile_os_fullscreen(owner, owner_still_fs, os_fs, cmd_enter_entered_window);
         if let Some(out) = self.outputs.get_mut(&output_id) {
-            out.os_fullscreen_owned_by_cmd_enter = next_owned;
+            out.os_fullscreen_owner = next_owner;
         }
         match effect {
             OsFullscreenEffect::Enter => self.screens.set_os_fullscreen(output_id, true),
@@ -435,11 +481,11 @@ impl StageApp {
     }
 
     /// Reconcile OS fullscreen ownership across all outputs (e.g. after a fullscreen window
-    /// closes, moves outputs, or a workspace switch leaves Stage fullscreen).
+    /// leaves fullscreen, moves outputs, or closes).
     pub(in crate::app) fn reconcile_all_outputs_os_fullscreen(&mut self) {
         let outputs: Vec<OutputId> = self.outputs.keys().copied().collect();
         for output_id in outputs {
-            self.reconcile_output_os_fullscreen(output_id, false);
+            self.reconcile_output_os_fullscreen(output_id, None);
         }
     }
 }
@@ -572,7 +618,7 @@ impl StageApp {
     /// OS fullscreen (e.g. macOS green button).
     pub(in crate::app) fn clear_os_fullscreen_ownership(&mut self, output_id: OutputId) {
         if let Some(out) = self.outputs.get_mut(&output_id) {
-            out.os_fullscreen_owned_by_cmd_enter = false;
+            out.os_fullscreen_owner = None;
         }
     }
 }
@@ -714,31 +760,37 @@ mod tests {
 
     #[test]
     fn os_fullscreen_reconcile_only_exits_what_cmd_enter_entered() {
-        // Windowed -> Cmd+Enter enters OS fullscreen and takes ownership.
+        let w1 = WindowId(1);
+        // Windowed -> Cmd+Enter enters OS fullscreen and records w1 as owner.
         assert_eq!(
-            reconcile_os_fullscreen(true, false, false, true),
-            (OsFullscreenEffect::Enter, true)
+            reconcile_os_fullscreen(None, false, false, Some(w1)),
+            (OsFullscreenEffect::Enter, Some(w1))
         );
         // While async Wayland configure or macOS Space animation runs, ownership sticks.
         assert_eq!(
-            reconcile_os_fullscreen(true, false, true, false),
-            (OsFullscreenEffect::None, true)
+            reconcile_os_fullscreen(Some(w1), true, false, None),
+            (OsFullscreenEffect::None, Some(w1))
         );
-        // Leaving Stage fullscreen exits owned OS fullscreen.
+        // Switching to another workspace keeps OS fullscreen as long as w1 stays fullscreen.
         assert_eq!(
-            reconcile_os_fullscreen(false, true, true, false),
-            (OsFullscreenEffect::Exit, false)
+            reconcile_os_fullscreen(Some(w1), true, true, None),
+            (OsFullscreenEffect::None, Some(w1))
+        );
+        // Once w1 leaves fullscreen or closes, owned OS fullscreen exits.
+        assert_eq!(
+            reconcile_os_fullscreen(Some(w1), false, true, None),
+            (OsFullscreenEffect::Exit, None)
         );
 
         // Already in manual OS fullscreen (green button) -> Cmd+Enter does NOT own it.
         assert_eq!(
-            reconcile_os_fullscreen(true, true, false, true),
-            (OsFullscreenEffect::None, false)
+            reconcile_os_fullscreen(None, false, true, Some(w1)),
+            (OsFullscreenEffect::None, None)
         );
         // Leaving Stage fullscreen leaves manual OS fullscreen untouched.
         assert_eq!(
-            reconcile_os_fullscreen(false, true, false, false),
-            (OsFullscreenEffect::None, false)
+            reconcile_os_fullscreen(None, false, true, None),
+            (OsFullscreenEffect::None, None)
         );
     }
 

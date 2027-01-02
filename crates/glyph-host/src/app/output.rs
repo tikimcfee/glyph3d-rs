@@ -132,9 +132,10 @@ pub(super) struct OutputState {
     pub(super) user_orbited_3d: bool,
     /// Per-output Rex-style terminal cursor comet-trail spring tracker (`0 Hz` at rest).
     pub(super) cursor_trail: crate::cursor_trail::CursorTrailController,
-    /// Whether `Cmd+Enter` (`ToggleFullscreen`) put this output's OS window into OS fullscreen,
-    /// so leaving Stage fullscreen restores it (manual green-button fullscreen is left alone).
-    pub(super) os_fullscreen_owned_by_cmd_enter: bool,
+    /// The window whose `Cmd+Enter` (`ToggleFullscreen`) put this output's OS window into OS
+    /// fullscreen, so OS fullscreen exits only when that window leaves fullscreen or closes
+    /// (switching workspaces while that window stays fullscreen keeps OS fullscreen intact).
+    pub(super) os_fullscreen_owner: Option<WindowId>,
 }
 
 impl OutputState {
@@ -172,7 +173,7 @@ impl OutputState {
             dock_scroll_bounds: DockListScrollBounds::default(),
             user_orbited_3d: false,
             cursor_trail: crate::cursor_trail::CursorTrailController::new(),
-            os_fullscreen_owned_by_cmd_enter: false,
+            os_fullscreen_owner: None,
         }
     }
 
@@ -335,7 +336,7 @@ mod tests {
             },
             user_orbited_3d: true,
             cursor_trail: crate::cursor_trail::CursorTrailController::new(),
-            os_fullscreen_owned_by_cmd_enter: false,
+            os_fullscreen_owner: None,
         }
     }
 

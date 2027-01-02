@@ -355,7 +355,10 @@ impl StageApp {
                 )
             };
             let banner_label = self.capture_banner_visible.then(|| {
-                let chord = self.keybinds.display_for(KeybindAction::ToggleInputCapture);
+                let chord = self
+                    .keybinds
+                    .effective_capture_release_chord()
+                    .format_display();
                 format!("INPUT CAPTURED · {chord} to release")
             });
             let dl = crate::app::capture::build_capture_overlay_draw_list(

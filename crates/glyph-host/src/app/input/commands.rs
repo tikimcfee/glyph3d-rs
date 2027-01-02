@@ -121,38 +121,11 @@ impl StageApp {
                 | WmAction::FocusOutput(_)
                 | WmAction::FocusNextOutput { .. }
         );
-        let is_toggle_fullscreen = matches!(action, WmAction::ToggleFullscreen);
-        let toggle_fs_output = is_toggle_fullscreen
-            .then(|| {
-                self.wm
-                    .seat
-                    .keyboard_focus
-                    .and_then(|w| self.output_of_window(w))
-                    .or(self.wm.seat.active_output)
-            })
-            .flatten();
-        let was_stage_fullscreen =
-            toggle_fs_output.is_some_and(|out| self.fullscreen_window_on_output(out).is_some());
         let prev_active_output = self.wm.seat.active_output;
         let prev_keyboard_focus = self.wm.seat.keyboard_focus;
         self.wm.dispatch(action);
         if let Some(win_id) = cross_output_moved {
             self.animator.snap_window(&self.wm, win_id);
-        }
-        if let Some(out) = toggle_fs_output {
-            let now_fs_win = self.fullscreen_window_on_output(out);
-            let just_entered = !was_stage_fullscreen && now_fs_win.is_some();
-            self.reconcile_output_os_fullscreen(out, just_entered);
-            if just_entered {
-                if let Some(win) = now_fs_win {
-                    if self.live_config.desk.auto_capture_on_fullscreen
-                        && self.is_open_desk_window(win)
-                    {
-                        self.input_capture = Some(win);
-                        self.sync_capture_state();
-                    }
-                }
-            }
         }
         // When `keyboard_focus` changes, `focus_changed` raises the target output; handle the
         // unchanged-focus cases (empty-to-empty output switch or moving the already-focused
@@ -232,6 +205,33 @@ impl StageApp {
             "dispatch host command"
         );
         match cmd {
+            HostKeyCommand::Wm(WmAction::ToggleFullscreen) => {
+                let toggle_fs_output = self
+                    .wm
+                    .seat
+                    .keyboard_focus
+                    .and_then(|w| self.output_of_window(w))
+                    .or(self.wm.seat.active_output);
+                let was_fs_win = toggle_fs_output.and_then(|o| self.fullscreen_window_on_output(o));
+                self.dispatch_wm_action(WmAction::ToggleFullscreen);
+                if let Some(out) = toggle_fs_output {
+                    let now_fs_win = self.fullscreen_window_on_output(out);
+                    // Only a real person takes OS fullscreen or enables input capture;
+                    // `stagectl` control requests stay Stage-fullscreen only.
+                    let entered = (!self.in_control_input && was_fs_win != now_fs_win)
+                        .then_some(now_fs_win)
+                        .flatten();
+                    self.reconcile_output_os_fullscreen(out, entered);
+                    if let Some(win) = entered {
+                        if self.live_config.desk.auto_capture_on_fullscreen
+                            && self.is_open_desk_window(win)
+                        {
+                            self.input_capture = Some(win);
+                            self.sync_capture_state();
+                        }
+                    }
+                }
+            }
             HostKeyCommand::Wm(action) => self.dispatch_wm_action(action),
             HostKeyCommand::KillFocused => self.trigger_kill_focused_window(),
             HostKeyCommand::SpawnTerminal => {

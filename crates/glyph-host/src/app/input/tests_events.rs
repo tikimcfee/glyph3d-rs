@@ -781,20 +781,20 @@ fn cmd_enter_takes_stage_and_owned_os_fullscreen_for_every_window_and_auto_captu
     assert_eq!(app.fullscreen_window_on_output(out_a), Some(term));
     assert!(app.screens.is_os_fullscreen(out_a));
     assert!(!app.screens.is_os_fullscreen(out_b));
-    assert!(app.outputs[&out_a].os_fullscreen_owned_by_cmd_enter);
+    assert_eq!(app.outputs[&out_a].os_fullscreen_owner, Some(term));
     assert_eq!(app.input_capture, None);
 
     press_super_chord(&mut app, out_a, KeyCode::Enter);
     assert_eq!(app.fullscreen_window_on_output(out_a), None);
     assert!(!app.screens.is_os_fullscreen(out_a));
-    assert!(!app.outputs[&out_a].os_fullscreen_owned_by_cmd_enter);
+    assert_eq!(app.outputs[&out_a].os_fullscreen_owner, None);
 
     // 2. Manual OS fullscreen (e.g. macOS green button) is NOT exited when leaving Cmd+Enter.
     app.screens.set_os_fullscreen(out_a, true);
-    assert!(!app.outputs[&out_a].os_fullscreen_owned_by_cmd_enter);
+    assert_eq!(app.outputs[&out_a].os_fullscreen_owner, None);
     press_super_chord(&mut app, out_a, KeyCode::Enter);
     assert_eq!(app.fullscreen_window_on_output(out_a), Some(term));
-    assert!(!app.outputs[&out_a].os_fullscreen_owned_by_cmd_enter);
+    assert_eq!(app.outputs[&out_a].os_fullscreen_owner, None);
     press_super_chord(&mut app, out_a, KeyCode::Enter);
     assert_eq!(app.fullscreen_window_on_output(out_a), None);
     assert!(
@@ -1129,4 +1129,336 @@ fn capture_visuals_hide_fullscreen_chrome_emit_clickthrough_overlay_and_report_i
         inspect_paused["input_capture_active"].as_bool(),
         Some(false)
     );
+}
+
+#[test]
+fn unbound_capture_chord_falls_back_to_default_for_release_and_banner() {
+    use crate::keybinds::{KeybindAction, KeybindConfig};
+    use crate::media::PairedControlMsg;
+    use crate::StageModKey;
+
+    let dir = private_dir("capture-unbound-fallback");
+    let (mut app, out, desk, _sid, mut host, _data) = focused_streamed_desktop(&dir.0);
+
+    // Explicitly unbind toggle_input_capture (`overrides.toggle_input_capture = null`).
+    let mut cfg = KeybindConfig::default();
+    cfg.overrides
+        .insert(KeybindAction::ToggleInputCapture, None);
+    app.keybinds.set_wm_mod_and_config(StageModKey::Super, cfg);
+    assert_eq!(
+        app.keybinds
+            .primary_chord(KeybindAction::ToggleInputCapture),
+        None
+    );
+
+    // Uncaptured: unbinding is respected (pressing the default chord does not enter capture).
+    press_capture_toggle_chord(&mut app, out);
+    assert_eq!(app.input_capture, None);
+
+    // Enter fullscreen capture via Cmd+Enter.
+    press_super_chord(&mut app, out, KeyCode::Enter);
+    assert_eq!(app.active_capture_on(out), Some(desk));
+
+    // Banner must show the fallback default chord, never "Unbound".
+    let built = app.build_hud_for_output(out);
+    let (_, _, overlay) = built
+        .iter()
+        .find(|(id, _, _)| *id == app.capture_overlay_layer)
+        .expect("capture overlay");
+    let banner_text = &overlay.texts[0].text;
+    assert!(
+        !banner_text.contains("Unbound") && banner_text.contains("Backspace"),
+        "banner must display fallback release chord, got {banner_text:?}"
+    );
+
+    // Built-in default chord must still release capture even while unbound.
+    press_capture_toggle_chord(&mut app, out);
+    assert_eq!(app.input_capture, None);
+    assert_eq!(app.active_capture_on(out), None);
+    let _ = read_ctrl_until(&mut host, |m| matches!(m, PairedControlMsg::ReleaseKeys));
+}
+
+#[test]
+fn failed_pointer_lock_does_not_retry_until_desired_target_changes() {
+    use crate::media::RemoteCursorShape;
+
+    let dir = private_dir("capture-lock-refused-once");
+    let (mut app, out, desk, sid, _host, _data) = focused_streamed_desktop(&dir.0);
+
+    press_capture_toggle_chord(&mut app, out);
+    assert_eq!(app.active_capture_on(out), Some(desk));
+
+    // Remote hides cursor while OS refuses CursorGrabMode::Locked.
+    app.screens.test_lock_should_fail = true;
+    if let Some(HostProvider::RemoteMedia(m)) = app.providers.get(&sid) {
+        m.inject_cursor_shape_for_test(RemoteCursorShape {
+            hash: 0,
+            width: 0,
+            height: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: Vec::new(),
+        });
+    }
+    let _ = app.drain_remote_stream_events();
+    assert!(!app.is_relative_mouse_locked_on(out));
+    assert_eq!(
+        app.screens.test_pointer_lock_attempts, 1,
+        "initial refusal should attempt once"
+    );
+
+    // Repeated cursor moves & syncs while `now_rel` stays unchanged must NOT retry or spam logs.
+    let dummy_win = winit::window::WindowId::dummy();
+    for i in 0..5 {
+        app.on_cursor_moved(None, out, dummy_win, (100.0 + f64::from(i), 100.0));
+        app.sync_capture_state();
+    }
+    assert_eq!(
+        app.screens.test_pointer_lock_attempts, 1,
+        "refused lock must not retry at mouse rate while desired target is unchanged"
+    );
+
+    // Once `now_rel` clears (remote unhides cursor) and re-enters, a later transition retries.
+    if let Some(HostProvider::RemoteMedia(m)) = app.providers.get(&sid) {
+        m.inject_cursor_shape_for_test(RemoteCursorShape {
+            hash: 9,
+            width: 16,
+            height: 16,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: vec![255; 16 * 16 * 4],
+        });
+    }
+    let _ = app.drain_remote_stream_events();
+    app.screens.test_lock_should_fail = false;
+    if let Some(HostProvider::RemoteMedia(m)) = app.providers.get(&sid) {
+        m.inject_cursor_shape_for_test(RemoteCursorShape {
+            hash: 0,
+            width: 0,
+            height: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: Vec::new(),
+        });
+    }
+    let _ = app.drain_remote_stream_events();
+    assert_eq!(app.screens.test_pointer_lock_attempts, 2);
+    assert!(app.is_relative_mouse_locked_on(out));
+}
+
+#[test]
+fn macos_caps_lock_monitor_resets_stale_state_on_focus_gained() {
+    use crate::macos_capture::MACOS_VK_CAPS_LOCK;
+
+    let dir = private_dir("capture-caps-reset");
+    let (mut app, out, _desk, _sid, _host, _data) = focused_streamed_desktop(&dir.0);
+
+    // Toggle ON inside Stage, duplicate ON ignored while Stage keeps focus.
+    assert!(app
+        .macos_caps_monitor
+        .observe_flags_changed_for_test(MACOS_VK_CAPS_LOCK, true));
+    assert!(!app
+        .macos_caps_monitor
+        .observe_flags_changed_for_test(MACOS_VK_CAPS_LOCK, true));
+
+    // User switches away, toggles CapsLock OFF in another app (unseen by Stage's local monitor),
+    // returns to Stage, and presses CapsLock ON again: focus gain must have cleared stale state.
+    app.on_focus_lost(out);
+    app.on_focus_gained(out);
+    assert!(
+        app.macos_caps_monitor
+            .observe_flags_changed_for_test(MACOS_VK_CAPS_LOCK, true),
+        "focus gain must reset CapsLockTracker so out-of-app toggles never drop the next press"
+    );
+}
+
+#[test]
+fn workspace_switch_preserves_cmd_enter_os_fullscreen_until_owner_leaves_or_closes() {
+    use glyph_wm::WindowSpec;
+
+    let dir = private_dir("capture-ws-switch-os-fs");
+    let (mut app, out, _desk, _sid, _host, _data) = focused_streamed_desktop(&dir.0);
+    let ws1 = app.wm.outputs[&out].active_workspace;
+    let ws2 = app.wm.create_workspace(out, "ws2").expect("create ws2");
+
+    let term_sid = app.alloc_surface_id();
+    let term = app
+        .wm
+        .open_window_split(
+            WindowSpec::new(term_sid, "term", "term"),
+            SplitPlacement::Default,
+        )
+        .expect("open term");
+    app.wm.dispatch(WmAction::FocusWindow(term));
+    app.drain_wm_effects();
+
+    // Enter Stage + OS fullscreen on ws1.
+    press_super_chord(&mut app, out, KeyCode::Enter);
+    assert_eq!(app.fullscreen_window_on_output(out), Some(term));
+    assert!(app.screens.is_os_fullscreen(out));
+    assert_eq!(app.outputs[&out].os_fullscreen_owner, Some(term));
+
+    // Switch to ws2: term is still ws1's fullscreen_window, so OS fullscreen stays active.
+    app.wm.dispatch(WmAction::SwitchWorkspace(ws2));
+    app.drain_wm_effects();
+    assert_eq!(app.wm.outputs[&out].active_workspace, ws2);
+    assert!(
+        app.screens.is_os_fullscreen(out),
+        "switching workspaces must NOT drop OS fullscreen while owner stays fullscreen on ws1"
+    );
+    assert_eq!(app.outputs[&out].os_fullscreen_owner, Some(term));
+
+    // Switch back to ws1: still fullscreen and still owned by term.
+    app.wm.dispatch(WmAction::SwitchWorkspace(ws1));
+    app.drain_wm_effects();
+    assert_eq!(app.fullscreen_window_on_output(out), Some(term));
+    assert!(app.screens.is_os_fullscreen(out));
+
+    // Leaving Stage fullscreen on term exits OS fullscreen.
+    press_super_chord(&mut app, out, KeyCode::Enter);
+    assert_eq!(app.fullscreen_window_on_output(out), None);
+    assert!(!app.screens.is_os_fullscreen(out));
+    assert_eq!(app.outputs[&out].os_fullscreen_owner, None);
+
+    // Re-enter on ws1, switch to ws2, then close term -> OS fullscreen must exit cleanly.
+    press_super_chord(&mut app, out, KeyCode::Enter);
+    assert!(app.screens.is_os_fullscreen(out));
+    app.wm.dispatch(WmAction::SwitchWorkspace(ws2));
+    app.drain_wm_effects();
+    assert!(app.screens.is_os_fullscreen(out));
+    app.wm.dispatch(WmAction::CloseWindow(term));
+    app.drain_wm_effects();
+    assert!(
+        !app.screens.is_os_fullscreen(out),
+        "closing the fullscreen owner must exit owned OS fullscreen"
+    );
+    assert_eq!(app.outputs[&out].os_fullscreen_owner, None);
+}
+
+#[test]
+fn stagectl_control_requests_never_take_os_fullscreen_or_input_capture() {
+    use glyph_port::{ControlCommand, ControlRequest, InputEvent, KeyAction};
+
+    let dir = private_dir("capture-stagectl-no-takeover");
+    let (mut app, out, desk, _sid, _host, _data) = focused_streamed_desktop(&dir.0);
+    app.opts.allow_input_injection = true;
+    app.live_config.desk.auto_capture_on_fullscreen = true;
+
+    // 1. `stagectl wm fullscreen` (ControlCommand::Dispatch): Stage fullscreen ONLY.
+    let (resp, _) = app.handle_control_request(&ControlRequest {
+        id: 1,
+        command: ControlCommand::Dispatch {
+            action: WmAction::ToggleFullscreen,
+        },
+    });
+    assert!(resp.ok);
+    app.drain_wm_effects();
+    assert_eq!(app.fullscreen_window_on_output(out), Some(desk));
+    assert!(
+        !app.screens.is_os_fullscreen(out),
+        "stagectl wm fullscreen must never take OS fullscreen"
+    );
+    assert_eq!(app.outputs[&out].os_fullscreen_owner, None);
+    assert_eq!(
+        app.input_capture, None,
+        "stagectl wm fullscreen must never turn input capture on"
+    );
+    let _ = app.handle_control_request(&ControlRequest {
+        id: 2,
+        command: ControlCommand::Dispatch {
+            action: WmAction::ToggleFullscreen,
+        },
+    });
+    app.drain_wm_effects();
+    assert_eq!(app.fullscreen_window_on_output(out), None);
+
+    // 2. `stagectl input key Mod+Enter`: Stage fullscreen ONLY, no OS fullscreen or capture.
+    let (resp, _) = app.handle_control_request(&ControlRequest {
+        id: 3,
+        command: ControlCommand::Input {
+            event: InputEvent::Key {
+                key: "Mod+Enter".to_owned(),
+                mods: 0,
+                action: KeyAction::Tap,
+            },
+            output_id: Some(out),
+        },
+    });
+    assert!(resp.ok);
+    app.drain_wm_effects();
+    assert_eq!(app.fullscreen_window_on_output(out), Some(desk));
+    assert!(
+        !app.screens.is_os_fullscreen(out),
+        "stagectl input Mod+Enter must never take OS fullscreen"
+    );
+    assert_eq!(
+        app.input_capture, None,
+        "stagectl input Mod+Enter must never turn capture on"
+    );
+    let _ = app.handle_control_request(&ControlRequest {
+        id: 4,
+        command: ControlCommand::Dispatch {
+            action: WmAction::ToggleFullscreen,
+        },
+    });
+    app.drain_wm_effects();
+
+    // 3. `stagectl input key Ctrl+Alt+Super+Backspace` cannot turn capture on.
+    let (resp, _) = app.handle_control_request(&ControlRequest {
+        id: 5,
+        command: ControlCommand::Input {
+            event: InputEvent::Key {
+                key: "Ctrl+Alt+Super+Backspace".to_owned(),
+                mods: 0,
+                action: KeyAction::Tap,
+            },
+            output_id: Some(out),
+        },
+    });
+    assert!(resp.ok);
+    assert_eq!(
+        app.input_capture, None,
+        "stagectl input capture chord must never turn capture on"
+    );
+
+    // 4. `stagectl palette` + `stagectl input` running "Toggle Relative Mouse" cannot capture/lock.
+    let (resp, _) = app.handle_control_request(&ControlRequest {
+        id: 6,
+        command: ControlCommand::TogglePalette {
+            prefix: Some("Toggle Relative Mouse".to_owned()),
+        },
+    });
+    assert!(resp.ok);
+    let (resp, _) = app.handle_control_request(&ControlRequest {
+        id: 7,
+        command: ControlCommand::Input {
+            event: InputEvent::Key {
+                key: "Enter".to_owned(),
+                mods: 0,
+                action: KeyAction::Tap,
+            },
+            output_id: Some(out),
+        },
+    });
+    assert!(resp.ok);
+    assert_eq!(app.input_capture, None);
+    assert!(!app.is_relative_mouse_locked_on(out));
+
+    // 5. Conversely, if a person ALREADY captured, `stagectl input` release chord can still release.
+    press_capture_toggle_chord(&mut app, out);
+    assert_eq!(app.active_capture_on(out), Some(desk));
+    let (resp, _) = app.handle_control_request(&ControlRequest {
+        id: 8,
+        command: ControlCommand::Input {
+            event: InputEvent::Key {
+                key: "Ctrl+Alt+Super+Backspace".to_owned(),
+                mods: 0,
+                action: KeyAction::Tap,
+            },
+            output_id: Some(out),
+        },
+    });
+    assert!(resp.ok);
+    assert_eq!(app.input_capture, None);
+    assert!(!app.in_control_input);
 }

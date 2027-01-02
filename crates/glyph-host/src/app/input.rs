@@ -460,6 +460,7 @@ impl StageApp {
 
     pub(super) fn on_focus_gained(&mut self, output_id: OutputId) {
         self.app_os_focused_output = Some(output_id);
+        self.macos_caps_monitor.reset();
         let prev_focus = self.wm.seat.keyboard_focus;
         self.wm.dispatch(WmAction::FocusOutput(output_id));
         self.drain_wm_effects();

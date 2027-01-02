@@ -53,6 +53,12 @@ impl CapsLockTracker {
         self.last_active = Some(caps_active);
         changed
     }
+
+    /// Forget the last observed `CapsLock` state (called when Stage regains OS focus so a toggle
+    /// made while another app was active cannot cause the next real press in Stage to be dropped).
+    pub(crate) fn reset(&mut self) {
+        self.last_active = None;
+    }
 }
 
 /// Owned handle to the macOS local `NSEvent` `FlagsChanged` monitor for `CapsLock`.
@@ -61,6 +67,8 @@ impl CapsLockTracker {
 pub(crate) struct MacosCapsLockMonitor {
     #[cfg(target_os = "macos")]
     monitor: Option<objc2::rc::Retained<objc2::runtime::AnyObject>>,
+    #[cfg(any(target_os = "macos", test))]
+    tracker: std::rc::Rc<std::cell::Cell<CapsLockTracker>>,
 }
 
 impl MacosCapsLockMonitor {
@@ -72,20 +80,22 @@ impl MacosCapsLockMonitor {
         {
             use std::cell::Cell;
             use std::ptr::NonNull;
+            use std::rc::Rc;
 
             use block2::RcBlock;
             use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags};
 
-            let tracker = Cell::new(CapsLockTracker::default());
+            let tracker = Rc::new(Cell::new(CapsLockTracker::default()));
+            let tracker_for_block = Rc::clone(&tracker);
             let block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
                 // SAFETY: AppKit passes a valid non-null `NSEvent` pointer to the monitor block.
                 let ev = unsafe { event.as_ref() };
-                let mut state = tracker.get();
+                let mut state = tracker_for_block.get();
                 let caps_active = ev.modifierFlags().contains(NSEventModifierFlags::CapsLock);
                 if state.on_flags_changed(ev.keyCode(), caps_active) {
                     let _ = proxy.send_event(HostUserEvent::MacosCapsLock);
                 }
-                tracker.set(state);
+                tracker_for_block.set(state);
                 event.as_ptr()
             });
             // SAFETY: Installed on the main thread during `on_resumed`; the block returns the
@@ -96,13 +106,34 @@ impl MacosCapsLockMonitor {
                     &block,
                 )
             };
-            Self { monitor }
+            Self { monitor, tracker }
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = proxy;
-            Self {}
+            Self::default()
         }
+    }
+
+    /// Forget cached `CapsLock` state when Stage regains OS focus so a toggle performed while
+    /// another application was focused never suppresses the next real toggle inside Stage.
+    pub(crate) fn reset(&self) {
+        #[cfg(any(target_os = "macos", test))]
+        {
+            let mut state = self.tracker.get();
+            state.reset();
+            self.tracker.set(state);
+        }
+    }
+
+    /// Drive the monitor's shared [`CapsLockTracker`] directly in headless tests.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn observe_flags_changed_for_test(&self, key_code: u16, caps_active: bool) -> bool {
+        let mut state = self.tracker.get();
+        let fired = state.on_flags_changed(key_code, caps_active);
+        self.tracker.set(state);
+        fired
     }
 
     /// Remove the installed monitor explicitly (also invoked on [`Drop`]).
@@ -216,6 +247,10 @@ mod tests {
         assert!(tracker.on_flags_changed(MACOS_VK_CAPS_LOCK, false));
         assert!(!tracker.on_flags_changed(MACOS_VK_CAPS_LOCK, false));
         // Toggle ON again fires.
+        assert!(tracker.on_flags_changed(MACOS_VK_CAPS_LOCK, true));
+        // Reset (e.g. on Stage focus gain after an out-of-app toggle) forgets cached state so the
+        // next toggle with the same bit still fires.
+        tracker.reset();
         assert!(tracker.on_flags_changed(MACOS_VK_CAPS_LOCK, true));
     }
 }

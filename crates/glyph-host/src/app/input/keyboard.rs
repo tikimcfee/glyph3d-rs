@@ -212,11 +212,12 @@ impl StageApp {
         let guide_blocked_by_settings_search = !guide_search && settings_search;
         let ui_text_focused = self.active_ui_text_target_on(output_id).is_some();
         let input_captured = self.active_capture_on(output_id).is_some();
-        let is_capture_toggle = code.is_some_and(|c| {
-            self.keybinds
-                .primary_chord(crate::keybinds::KeybindAction::ToggleInputCapture)
-                .is_some_and(|ch| ch.matches(c, mods))
-        });
+        let is_capture_toggle = input_captured
+            && code.is_some_and(|c| {
+                self.keybinds
+                    .effective_capture_release_chord()
+                    .matches(c, mods)
+            });
         let looked_up = code.and_then(|c| self.keybinds.lookup_command(c, mods));
         let keybind = looked_up
             .filter(|cmd| self.should_intercept_keybind_on(output_id, cmd, ui_text_focused));

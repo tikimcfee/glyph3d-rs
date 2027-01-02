@@ -196,6 +196,8 @@ pub struct ScreenSet {
     #[cfg(test)]
     pub(crate) test_pointer_lock_log: Vec<(OutputId, bool)>,
     #[cfg(test)]
+    pub(crate) test_pointer_lock_attempts: usize,
+    #[cfg(test)]
     pub(crate) test_lock_should_fail: bool,
     #[cfg(target_os = "macos")]
     macos_option_as_alt: MacosOptionAsAlt,
@@ -244,6 +246,8 @@ impl ScreenSet {
             test_pointer_locked: HashMap::new(),
             #[cfg(test)]
             test_pointer_lock_log: Vec::new(),
+            #[cfg(test)]
+            test_pointer_lock_attempts: 0,
             #[cfg(test)]
             test_lock_should_fail: false,
             #[cfg(target_os = "macos")]
@@ -917,23 +921,17 @@ impl ScreenSet {
         locked: bool,
     ) -> Result<(), String> {
         #[cfg(test)]
-        if locked && self.test_lock_should_fail {
-            return Err("test pointer lock failure".to_owned());
+        if locked {
+            self.test_pointer_lock_attempts += 1;
+            if self.test_lock_should_fail {
+                return Err("test pointer lock failure".to_owned());
+            }
         }
         if let Some(screen) = self.screens.get(&output_id) {
             if locked {
-                // On macOS, `set_cursor_position` re-associates mouse and cursor position, so
-                // warp once to the window centre BEFORE calling `set_cursor_grab(Locked)`.
-                #[cfg(target_os = "macos")]
-                {
-                    let (w, h) = screen.logical_size;
-                    let _ = screen
-                        .window
-                        .set_cursor_position(winit::dpi::LogicalPosition::new(
-                            f64::from(w) * 0.5,
-                            f64::from(h) * 0.5,
-                        ));
-                }
+                // Do NOT warp the cursor before or during locking: on macOS `CursorGrabMode::Locked`
+                // freezes the pointer in place (and warping would jump the remote pointer to the
+                // center when an app hides the cursor while typing).
                 if let Err(err) = screen
                     .window
                     .set_cursor_grab(winit::window::CursorGrabMode::Locked)
