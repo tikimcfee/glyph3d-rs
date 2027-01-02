@@ -144,11 +144,11 @@ fn run_isolated_null_sink(
             }
         })
         .error(move |id, _seq, res, msg| {
-            if id == pw::core::PW_ID_CORE {
-                let _ = ready_tx_err.send(Err(format!(
-                    "pw null-sink {sink_label:?} core error {res}: {msg}"
-                )));
-            }
+            // Report errors on ANY PipeWire object (core or adapter proxy) so a failed null-sink
+            // creation never falls through to `core.sync` and leaks app audio to host speakers.
+            let _ = ready_tx_err.send(Err(format!(
+                "pw null-sink {sink_label:?} object {id} error {res}: {msg}"
+            )));
         })
         .register();
 

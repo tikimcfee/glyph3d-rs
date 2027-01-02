@@ -188,11 +188,12 @@ pub fn run_rt_audio_worker(
     caller: &str,
     test_tone: bool,
 ) -> Result<(), String> {
-    run_rt_audio_worker_for_sink(ctrl_stream, data_stream, caller, None, test_tone)
+    run_rt_audio_worker_for_sink(ctrl_stream, data_stream, caller, None, test_tone, None)
 }
 
 /// Like [`run_rt_audio_worker`], optionally capturing exclusively from a named isolated audio sink
-/// (e.g. a per-app PipeWire `support.null-audio-sink` for `stage.app.<id>.rt/v1`).
+/// (e.g. a per-app PipeWire `support.null-audio-sink` for `stage.app.<id>.rt/v1`) and observing
+/// an external `external_stop` signal so teardown never blocks on a silent/partitioned viewer.
 ///
 /// # Errors
 /// Returns an error if Opus or the OS audio capture source fails to initialize.
@@ -202,6 +203,7 @@ pub fn run_rt_audio_worker_for_sink(
     caller: &str,
     target_sink: Option<&str>,
     test_tone: bool,
+    external_stop: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
     let mut ctrl_writer = ctrl_stream
         .try_clone()
@@ -229,9 +231,11 @@ pub fn run_rt_audio_worker_for_sink(
         },
     );
 
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = external_stop.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     let audio_enabled = Arc::new(AtomicBool::new(true));
     let red_reset = Arc::new(AtomicBool::new(false));
+    let ctrl_shutdown_ctl = ctrl_reader.try_clone().ok();
+    let data_shutdown_ctl = data_reader.try_clone().ok();
 
     // `ctrl_fd` reader: handles mute/unmute (`AudioConfig`) and clean disconnect (`Close`/EOF).
     let cr_stop = Arc::clone(&stop);
@@ -367,6 +371,12 @@ pub fn run_rt_audio_worker_for_sink(
 
     stop.store(true, Ordering::Release);
     capture_handle.stop();
+    if let Some(ref c) = ctrl_shutdown_ctl {
+        let _ = c.shutdown(Shutdown::Both);
+    }
+    if let Some(ref d) = data_shutdown_ctl {
+        let _ = d.shutdown(Shutdown::Both);
+    }
     let _ = ctrl_writer.shutdown(Shutdown::Both);
     if let Ok(w) = data_writer.lock() {
         let _ = w.shutdown(Shutdown::Both);
@@ -1131,6 +1141,40 @@ mod tests {
         let _ = client_data.shutdown(Shutdown::Both);
         worker
             .join()
+            .expect("worker thread panicked")
+            .expect("worker returned error");
+    }
+
+    #[test]
+    fn rt_audio_worker_exits_promptly_on_external_stop_even_when_viewer_stays_open() {
+        let (srv_ctrl, _client_ctrl) = UnixStream::pair().expect("ctrl pair");
+        let (srv_data, _client_data) = UnixStream::pair().expect("data pair");
+        let ext_stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&ext_stop);
+
+        let worker = thread::spawn(move || {
+            run_rt_audio_worker_for_sink(
+                srv_ctrl,
+                srv_data,
+                "silent-viewer",
+                None,
+                true,
+                Some(worker_stop),
+            )
+        });
+
+        // Signal external stop WITHOUT closing `_client_ctrl` or `_client_data` (models a hung
+        // or partitioned viewer during app-worker teardown, D2).
+        ext_stop.store(true, Ordering::Release);
+
+        let (done_tx, done_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = done_tx.send(worker.join());
+        });
+        let join_res = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("rt audio worker hung waiting on viewer despite external_stop");
+        join_res
             .expect("worker thread panicked")
             .expect("worker returned error");
     }

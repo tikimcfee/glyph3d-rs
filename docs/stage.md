@@ -86,7 +86,9 @@ An arrow means "is used by". Each line ends with what the crate must not depend 
 - `glyph-desk`: zero-idle-VRAM host desktop KVM & single-app GPU streamer (`g3d-desk`), serving
   `stage.desk.screen/v1`, `stage.desk.virtual/v1`, `stage.desk.rt/v1`, `stage.desk.snapshot/v1`,
   and Linux `stage.app.ctl/v1` (ephemeral `glyph-wayland` + zero-copy NVENC `stage.app.<id>/v1`
-  and isolated PipeWire null-sink `stage.app.<id>.rt/v1`, with optional `gamescope` wrapping)
+  and isolated PipeWire null-sink `stage.app.<id>.rt/v1`, with optional `--gamescope` wrapping;
+  native mode streams the active toplevel while `--gamescope` composites X11/Steam/subwindows,
+  and sessions are ephemeral — closing the pane stops the app worker and reclaims 100% of VRAM)
   over `<bus_dir>/data.sock`, plus `app run|list|stop`, `shot`, and `audio-test` CLIs.
   Built and packaged by `cargo glyph dist`/`install`/`bundle`/`release` alongside Stage (with a
   persistent Linux user unit `g3d-desk.service` under `graphical-session.target` and macOS

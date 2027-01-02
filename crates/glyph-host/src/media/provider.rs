@@ -157,11 +157,11 @@ fn is_valid_desk_monitor_capability(cap: &str) -> bool {
 }
 
 /// Validate that a per-session RT audio capability advertised via `AudioEndpoint` is strictly
-/// scoped to `stage.app.*` or `stage.desk.*` with printable ASCII characters only.
+/// scoped to `stage.app.<id>.rt/v1` or `stage.desk.rt/v1` with printable ASCII characters only.
 fn is_valid_audio_endpoint_capability(cap: &str) -> bool {
-    (cap.starts_with("stage.app.") || cap.starts_with("stage.desk."))
-        && cap.len() <= 128
-        && cap.bytes().all(|b| b.is_ascii_graphic())
+    let valid_scope = cap == crate::media::CAP_DESK_RT
+        || (cap.starts_with(crate::media::CAP_APP_PREFIX) && cap.ends_with(".rt/v1"));
+    valid_scope && cap.len() <= 128 && cap.bytes().all(|b| b.is_ascii_graphic())
 }
 
 struct SharedMailbox {
@@ -3209,7 +3209,19 @@ mod tests {
         )
         .expect("provider");
 
-        // Invalid prefix is rejected cleanly; valid `stage.app.*` is accepted.
+        // Invalid prefix and non-`.rt/v1` app capabilities (like `stage.app.ctl/v1`) are rejected;
+        // valid `stage.app.<id>.rt/v1` is accepted.
+        assert!(!is_valid_audio_endpoint_capability("evil.cap/v1"));
+        assert!(!is_valid_audio_endpoint_capability("stage.app.ctl/v1"));
+        assert!(is_valid_audio_endpoint_capability("stage.desk.rt/v1"));
+        assert!(is_valid_audio_endpoint_capability("stage.app.p1-1.rt/v1"));
+        write_ctrl_msg(
+            &mut peer_ctrl,
+            &PairedControlMsg::AudioEndpoint {
+                capability: "stage.app.ctl/v1".to_owned(),
+            },
+        )
+        .expect("write rejected ctl endpoint");
         write_ctrl_msg(
             &mut peer_ctrl,
             &PairedControlMsg::AudioEndpoint {

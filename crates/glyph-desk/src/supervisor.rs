@@ -26,7 +26,7 @@ use local_sock::{recv_with_fds, send_with_fds, SelfPipe, SocketWatcher, WatchEve
 #[cfg(target_os = "linux")]
 use crate::app_ctl::{
     read_json_line, write_json_line, AppCtlReply, AppCtlRequest, AppRegistry, AppSessionInfo,
-    AppWorkerInit, AppWorkerReady, APP_CTL_IO_TIMEOUT,
+    AppWorkerInit, AppWorkerReady, APP_CTL_IO_TIMEOUT, APP_WORKER_READY_TIMEOUT,
 };
 use crate::data_sock::{AcceptError, DataSockListener, RegisterError};
 use crate::idle_policy::IdleInhibitGrace;
@@ -919,36 +919,11 @@ fn handle_app_ctl_stream(
     };
     let reply = match req {
         AppCtlRequest::List => AppCtlReply::Sessions {
-            sessions: registry.list(),
+            sessions: registry.list_for_caller(caller),
         },
-        AppCtlRequest::Stop { id } => match registry.get_pid(&id) {
-            Some(pid) => {
-                let signaled = match libc::pid_t::try_from(pid) {
-                    Ok(raw) if raw > 0 => {
-                        // SAFETY: `pid` is our own tracked app worker child process.
-                        if unsafe { libc::kill(raw, libc::SIGTERM) } == 0 {
-                            Ok(())
-                        } else {
-                            let err = std::io::Error::last_os_error();
-                            if err.raw_os_error() == Some(libc::ESRCH) {
-                                Ok(())
-                            } else {
-                                Err(format!(
-                                    "failed to signal app worker {id} (pid {pid}): {err}"
-                                ))
-                            }
-                        }
-                    }
-                    _ => Err(format!("invalid tracked pid {pid} for app worker {id}")),
-                };
-                match signaled {
-                    Ok(()) => AppCtlReply::Stopped { id },
-                    Err(message) => AppCtlReply::Error { message },
-                }
-            }
-            None => AppCtlReply::Error {
-                message: format!("unknown remote app session {id:?}"),
-            },
+        AppCtlRequest::Stop { id } => match registry.stop_for_caller(&id, caller) {
+            Ok(()) => AppCtlReply::Stopped { id },
+            Err(message) => AppCtlReply::Error { message },
         },
         AppCtlRequest::Launch(mut spec) => match spec.validate_and_normalize() {
             Err(err) => AppCtlReply::Error { message: err },
@@ -969,11 +944,12 @@ fn spawn_ephemeral_app_worker(
     stop: &Arc<StopSignal>,
     registry: &Arc<AppRegistry>,
 ) -> Result<AppSessionInfo, String> {
+    registry.check_capacity()?;
     let exe = resolve_self_exe()?;
     let (mut parent_ipc, child_ipc) =
         UnixStream::pair().map_err(|e| format!("create app worker socketpair: {e}"))?;
-    let _ = parent_ipc.set_read_timeout(Some(APP_CTL_IO_TIMEOUT));
-    let _ = parent_ipc.set_write_timeout(Some(APP_CTL_IO_TIMEOUT));
+    let _ = parent_ipc.set_read_timeout(Some(APP_WORKER_READY_TIMEOUT));
+    let _ = parent_ipc.set_write_timeout(Some(APP_WORKER_READY_TIMEOUT));
     let child_raw_fd = child_ipc.as_raw_fd();
 
     let (id, video_cap, audio_cap) = registry.allocate_caps(spec.audio);
@@ -1043,7 +1019,7 @@ fn spawn_ephemeral_app_worker(
         argv: argv_copy,
         pid: worker_pid,
     };
-    registry.insert(info.clone());
+    registry.insert(caller.to_owned(), info.clone());
 
     let reg_reap = Arc::clone(registry);
     let id_reap = id;
@@ -1053,8 +1029,25 @@ fn spawn_ephemeral_app_worker(
         .name("g3d-desk-reap-app".to_owned())
         .spawn(move || {
             let _slot = slot;
-            let status = child.wait_clean();
+            // Observe worker exit WITHOUT reaping (`WNOWAIT`) first, remove from `AppRegistry`
+            // under its lock BEFORE reaping the zombie so `Stop` can never signal a recycled PID.
+            let raw = libc::id_t::from(worker_pid);
+            loop {
+                // SAFETY: `siginfo_t` is plain C POD valid when zeroed.
+                let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                // SAFETY: `worker_pid` is our own unreaped child process.
+                let rc = unsafe {
+                    libc::waitid(libc::P_PID, raw, &raw mut si, libc::WEXITED | libc::WNOWAIT)
+                };
+                if rc == 0 {
+                    break;
+                }
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    break;
+                }
+            }
             reg_reap.remove(&id_reap);
+            let status = child.wait_clean();
             log::info!(
                 "g3d-desk: app worker {id_reap} (caller={caller_owned}) exited: {status:?} (VRAM reclaimed)"
             );
@@ -1660,5 +1653,80 @@ mod tests {
         );
         server2.join().expect("server 2");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn app_ctl_stream_scopes_list_and_stop_to_caller() {
+        let stop = StopSignal::new().expect("stop");
+        let registry = Arc::new(AppRegistry::new());
+        let opts = ServeOpts {
+            data_sock: PathBuf::from("/tmp/nonexistent-data.sock"),
+            codec: CodecArg::Hevc,
+            fps: 60,
+            bitrate_kbps: 20_000,
+            min_bitrate_kbps: 2_000,
+            max_bitrate_kbps: 50_000,
+            test_pattern: false,
+            audio_test_tone: false,
+            inhibit_grace: IdleInhibitGrace::default(),
+        };
+        registry.insert(
+            "peer-a".to_owned(),
+            AppSessionInfo {
+                id: "s1".to_owned(),
+                video_cap: "stage.app.s1/v1".to_owned(),
+                audio_cap: Some("stage.app.s1.rt/v1".to_owned()),
+                title: "Spire".to_owned(),
+                argv: vec!["./SlayTheSpire".to_owned()],
+                pid: u32::MAX,
+            },
+        );
+
+        let rpc = |caller: &str, req: &AppCtlRequest| -> AppCtlReply {
+            let (mut client, server) = UnixStream::pair().expect("pair");
+            write_json_line(&mut client, req).expect("write req");
+            handle_app_ctl_stream(server, caller, &opts, &stop, &registry);
+            read_json_line(&mut client).expect("read reply")
+        };
+
+        // Owner sees its session; another peer sees an empty list.
+        match rpc("peer-a", &AppCtlRequest::List) {
+            AppCtlReply::Sessions { sessions } => {
+                assert_eq!(sessions.len(), 1);
+                assert_eq!(sessions[0].id, "s1");
+            }
+            other => panic!("expected Sessions for peer-a, got {other:?}"),
+        }
+        match rpc("peer-b", &AppCtlRequest::List) {
+            AppCtlReply::Sessions { sessions } => assert!(sessions.is_empty()),
+            other => panic!("expected empty Sessions for peer-b, got {other:?}"),
+        }
+
+        // Another peer cannot stop peer-a's session and must not remove it.
+        match rpc(
+            "peer-b",
+            &AppCtlRequest::Stop {
+                id: "s1".to_owned(),
+            },
+        ) {
+            AppCtlReply::Error { message } => {
+                assert!(
+                    message.contains("another peer"),
+                    "expected caller-ownership denial, got {message:?}"
+                );
+            }
+            other => panic!("expected Error for cross-caller Stop, got {other:?}"),
+        }
+        assert_eq!(registry.list_for_caller("peer-a").len(), 1);
+
+        // Malformed JSON returns a structured Error reply instead of dropping silently.
+        let (mut bad_client, bad_server) = UnixStream::pair().expect("bad pair");
+        bad_client.write_all(b"{not-json}\n").expect("write bad");
+        handle_app_ctl_stream(bad_server, "peer-a", &opts, &stop, &registry);
+        match read_json_line::<AppCtlReply, _>(&mut bad_client).expect("read err") {
+            AppCtlReply::Error { .. } => {}
+            other => panic!("expected Error for malformed request, got {other:?}"),
+        }
     }
 }

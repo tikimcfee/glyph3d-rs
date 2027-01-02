@@ -103,7 +103,7 @@ impl InputState {
     pub fn has_constraint(&self, k: SurfKey) -> bool {
         self.constraints
             .iter()
-            .any(|pc| pc.client == k.0 && pc.surface == k.1)
+            .any(|pc| pc.client == k.0 && pc.surface == k.1 && !pc.spent)
     }
     pub fn constraint_gone(&mut self, c: ClientId, id: u32) -> Option<SurfKey> {
         let idx = self

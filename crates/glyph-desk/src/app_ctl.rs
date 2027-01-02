@@ -28,8 +28,16 @@ use crate::data_sock::open_reliable_stream;
 
 /// Hard cap on one control request or reply JSON line (`64 KiB`).
 pub const MAX_APP_CTL_LINE_BYTES: usize = 64 * 1024;
-/// Bounded read/write timeout for control RPC handshakes.
+/// Bounded read/write timeout for client control RPC handshakes.
 pub const APP_CTL_IO_TIMEOUT: Duration = Duration::from_secs(15);
+/// Shorter supervisor-to-worker readiness timeout (`< APP_CTL_IO_TIMEOUT`) so a slow worker fails
+/// server-side before the client gives up.
+#[cfg(target_os = "linux")]
+pub const APP_WORKER_READY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Hard cap on simultaneous remote GPU app workers per `g3d-desk serve` instance (guards NVENC
+/// sessions and VRAM).
+#[cfg(any(target_os = "linux", test))]
+pub const MAX_CONCURRENT_APP_SESSIONS: usize = 8;
 
 const fn default_app_width() -> u16 {
     1280
@@ -191,12 +199,19 @@ pub enum AppCtlReply {
     Error { message: String },
 }
 
-/// Thread-safe registry of live remote app workers owned by `g3d-desk serve`.
+#[cfg(any(target_os = "linux", test))]
+struct TrackedAppSession {
+    caller: String,
+    info: AppSessionInfo,
+}
+
+/// Thread-safe registry of live remote app workers owned by `g3d-desk serve`, strictly scoped by
+/// authenticated fleet caller so one peer cannot list or stop another peer's sessions.
 #[cfg(any(target_os = "linux", test))]
 #[derive(Default)]
 pub struct AppRegistry {
     next_seq: AtomicU64,
-    sessions: Mutex<HashMap<String, AppSessionInfo>>,
+    sessions: Mutex<HashMap<String, TrackedAppSession>>,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -204,6 +219,24 @@ impl AppRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Check whether a new remote app worker can be admitted under [`MAX_CONCURRENT_APP_SESSIONS`].
+    ///
+    /// # Errors
+    /// Returns an error if the session cap has been reached.
+    pub fn check_capacity(&self) -> Result<(), String> {
+        let len = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        if len >= MAX_CONCURRENT_APP_SESSIONS {
+            return Err(format!(
+                "remote app session limit ({MAX_CONCURRENT_APP_SESSIONS}) reached"
+            ));
+        }
+        Ok(())
     }
 
     /// Allocate a short, collision-free ASCII session ID and matching `stage.app.*` capabilities.
@@ -216,11 +249,11 @@ impl AppRegistry {
         (id, video_cap, audio_cap)
     }
 
-    pub fn insert(&self, info: AppSessionInfo) {
+    pub fn insert(&self, caller: String, info: AppSessionInfo) {
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(info.id.clone(), info);
+            .insert(info.id.clone(), TrackedAppSession { caller, info });
     }
 
     pub fn remove(&self, id: &str) -> Option<AppSessionInfo> {
@@ -228,25 +261,54 @@ impl AppRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id)
+            .map(|t| t.info)
     }
 
-    #[must_use]
-    pub fn get_pid(&self, id: &str) -> Option<u32> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(id)
-            .map(|s| s.pid)
+    /// Send `SIGTERM` to `id` ONLY if owned by `caller`, holding the registry lock across
+    /// `kill(2)` so the reaper (which removes `id` under the same lock before reaping the zombie)
+    /// can never expose a stale/recycled PID.
+    ///
+    /// # Errors
+    /// Returns an error if `id` does not exist for `caller` or signaling fails.
+    pub fn stop_for_caller(&self, id: &str, caller: &str) -> Result<(), String> {
+        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get(id) else {
+            return Err(format!("unknown remote app session {id:?}"));
+        };
+        if entry.caller != caller {
+            return Err(format!(
+                "remote app session {id:?} is owned by another peer"
+            ));
+        }
+        let pid = entry.info.pid;
+        let raw = libc::pid_t::try_from(pid)
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| format!("invalid tracked pid {pid} for app worker {id}"))?;
+        // SAFETY: `pid` is our own tracked child worker, still unreaped because the reaper removes
+        // `id` under this same mutex BEFORE calling `wait()` to reap the zombie.
+        if unsafe { libc::kill(raw, libc::SIGTERM) } == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(());
+        }
+        Err(format!(
+            "failed to signal app worker {id} (pid {pid}): {err}"
+        ))
     }
 
+    /// List only sessions owned by `caller`.
     #[must_use]
-    pub fn list(&self) -> Vec<AppSessionInfo> {
+    pub fn list_for_caller(&self, caller: &str) -> Vec<AppSessionInfo> {
         let mut out: Vec<AppSessionInfo> = self
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .cloned()
+            .filter(|t| t.caller == caller)
+            .map(|t| t.info.clone())
             .collect();
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
@@ -556,10 +618,30 @@ mod tests {
             argv: vec!["SlayTheSpire".to_owned()],
             pid: 4242,
         };
-        reg.insert(info.clone());
-        assert_eq!(reg.get_pid(&id1), Some(4242));
-        assert_eq!(reg.list(), vec![info.clone()]);
+        reg.insert("peer-a".to_owned(), info.clone());
+        assert_eq!(reg.list_for_caller("peer-a"), vec![info.clone()]);
+        assert!(reg.list_for_caller("peer-b").is_empty());
+        assert!(reg
+            .stop_for_caller(&id1, "peer-b")
+            .unwrap_err()
+            .contains("another peer"));
         assert_eq!(reg.remove(&id1), Some(info));
-        assert!(reg.list().is_empty());
+        assert!(reg.list_for_caller("peer-a").is_empty());
+
+        for i in 0..MAX_CONCURRENT_APP_SESSIONS {
+            let (id, v, a) = reg.allocate_caps(false);
+            reg.insert(
+                "peer-a".to_owned(),
+                AppSessionInfo {
+                    id,
+                    video_cap: v,
+                    audio_cap: a,
+                    title: format!("app-{i}"),
+                    argv: vec!["true".to_owned()],
+                    pid: 1000 + i as u32,
+                },
+            );
+        }
+        assert!(reg.check_capacity().is_err());
     }
 }
