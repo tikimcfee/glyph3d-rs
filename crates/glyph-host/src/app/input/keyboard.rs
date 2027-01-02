@@ -37,24 +37,31 @@ impl StageApp {
         &mut self,
         events: Vec<(SurfaceId, SurfaceInput)>,
     ) -> bool {
-        let mut dirty_chat_surfaces = Vec::new();
+        let mut dirty_ui_surfaces = Vec::new();
         for (surface, event) in events {
             if let Some(provider) = self.providers.get_mut(&surface) {
                 provider
                     .as_provider_mut()
                     .handle_message(CompositorMessage::Input { surface, event });
-                if let HostProvider::AgentChat(chat) = provider {
-                    if chat.is_dirty() {
-                        dirty_chat_surfaces.push(surface);
+                match provider {
+                    HostProvider::AgentChat(chat) if chat.is_dirty() => {
+                        dirty_ui_surfaces.push(surface);
                     }
+                    HostProvider::RemoteMedia(media) if media.is_ui_dirty() => {
+                        dirty_ui_surfaces.push(surface);
+                    }
+                    _ => {}
                 }
             }
         }
         let mut changed = self.drain_terminal_side_effects();
-        for surface in dirty_chat_surfaces {
+        for surface in dirty_ui_surfaces {
             changed |= self.mark_surface_output_if_shown(surface);
         }
         if self.drain_agent_chat_commands() {
+            changed = true;
+        }
+        if self.drain_remote_media_actions() {
             changed = true;
         }
         changed

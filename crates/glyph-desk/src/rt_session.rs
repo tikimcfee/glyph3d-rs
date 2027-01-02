@@ -232,7 +232,7 @@ pub fn run_rt_audio_worker(
                     }
                     log::info!("g3d-desk rt: AudioConfig enabled={enabled}");
                 }
-                Ok(PairedControlMsg::Close) | Err(_) => {
+                Ok(PairedControlMsg::Close { .. }) | Err(_) => {
                     cr_stop.store(true, Ordering::Release);
                     if let Some(ref d) = cr_data_ctl {
                         let _ = d.shutdown(Shutdown::Both);
@@ -667,7 +667,7 @@ pub fn run_audio_test_client(
 
     stop.store(true, Ordering::Release);
     let peak_abs = silent_drain.map_or(0.0, SilentDrainHandle::stop_and_join);
-    let _ = write_ctrl_msg(&mut ctrl_stream, &PairedControlMsg::Close);
+    let _ = write_ctrl_msg(&mut ctrl_stream, &PairedControlMsg::close());
     let _ = ctrl_stream.shutdown(Shutdown::Both);
     let _ = data_reader.shutdown(Shutdown::Both);
     let _ = ping_thread.join();
@@ -1104,7 +1104,7 @@ mod tests {
         }
 
         // Clean shutdown.
-        let _ = write_ctrl_msg(&mut client_ctrl, &PairedControlMsg::Close);
+        let _ = write_ctrl_msg(&mut client_ctrl, &PairedControlMsg::close());
         let _ = client_ctrl.shutdown(Shutdown::Both);
         let _ = client_data.shutdown(Shutdown::Both);
         worker

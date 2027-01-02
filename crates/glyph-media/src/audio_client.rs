@@ -232,7 +232,7 @@ impl DeskAudioClient {
                     .name(format!("stage-desk-acw-{bg_host}"))
                     .spawn(move || {
                         while let Ok(msg) = ctrl_rx.recv() {
-                            let is_close = matches!(msg, PairedControlMsg::Close);
+                            let is_close = matches!(msg, PairedControlMsg::Close { .. });
                             if write_ctrl_msg(&mut ctrl_writer, &msg).is_err()
                                 || is_close
                                 || cw_ctl.is_shutdown()
@@ -393,7 +393,7 @@ impl DeskAudioClient {
 
 impl Drop for DeskAudioClient {
     fn drop(&mut self) {
-        let _ = self.ctrl_tx.try_send(PairedControlMsg::Close);
+        let _ = self.ctrl_tx.try_send(PairedControlMsg::close());
         self.ctl.request_shutdown();
     }
 }

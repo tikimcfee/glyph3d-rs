@@ -176,6 +176,8 @@ impl StageApp {
         let mut sibling_spawns: Vec<(String, crate::media::DeskMonitorSpec)> = Vec::new();
         let mut ended: Vec<(&'static str, String)> = Vec::new();
         let mut cursor_changed: Vec<SurfaceId> = Vec::new();
+        let mut gpu_unregister: Vec<SurfaceId> = Vec::new();
+        let mut dirty_media_ui: Vec<SurfaceId> = Vec::new();
         for (&sid, provider) in &mut self.providers {
             match provider {
                 HostProvider::RemoteStream(remote) => any |= remote.drain_client_events(),
@@ -183,6 +185,12 @@ impl StageApp {
                     any |= media.drain_mailbox();
                     if media.take_cursor_shape_dirty() {
                         cursor_changed.push(sid);
+                    }
+                    if media.take_needs_gpu_unregister() {
+                        gpu_unregister.push(sid);
+                    }
+                    if media.is_ui_dirty() {
+                        dirty_media_ui.push(sid);
                     }
                     // Only honor `DeskMonitors` sibling-pane announcements from `desk://` streams
                     // (`D15`), never arbitrary non-desk `media://` streams.
@@ -213,16 +221,43 @@ impl StageApp {
         if any || !cursor_changed.is_empty() || !ended.is_empty() {
             self.sync_capture_state();
         }
+        if !gpu_unregister.is_empty() {
+            for sid in gpu_unregister {
+                if let Some(provider) = self.providers.get_mut(&sid) {
+                    self.gpu_retirer.extend(provider.take_retired_gpu_tokens());
+                    if let Some(comp) = self.compositor.as_mut() {
+                        provider.unregister_gpu(comp);
+                    }
+                }
+                if let Some(oid) = self.shown_output_of_surface(sid) {
+                    if self
+                        .outputs
+                        .get(&oid)
+                        .is_some_and(|o| o.custom_cursor_hash.is_some() || o.cursor_hidden)
+                    {
+                        self.set_output_cursor(oid, winit::window::CursorIcon::Default);
+                    }
+                }
+                self.mark_surface_output_if_shown(sid);
+            }
+            self.schedule_pending_gpu_releases();
+        }
+        for sid in dirty_media_ui {
+            self.mark_surface_output_if_shown(sid);
+        }
         let mut hovered_cursors_refreshed = 0;
         for sid in cursor_changed {
             if self.refresh_hovered_remote_cursor(event_loop, sid) {
                 hovered_cursors_refreshed += 1;
             }
         }
-        // The pane goes away with its stream, so the notice and the log are all that say why.
+        // Record the failure in diagnostics and logs as well as the in-place disconnected card.
         for (tag, message) in ended {
             log::warn!("glyph-host: {message}");
             self.record_diagnostic_error("desk", tag, message);
+        }
+        if self.drain_remote_media_actions() {
+            any = true;
         }
         for (host, spec) in sibling_spawns {
             let expected_label = format!("media:{host}/{}", spec.capability);

@@ -421,7 +421,25 @@ impl StageApp {
                     }
                 }
                 Some(HostProvider::RemoteMedia(m)) => {
-                    if let Some(shape) = m.cursor_shape() {
+                    if m.is_disconnected() {
+                        let over_btn = res
+                            .window_ray_hit
+                            .filter(|(w, _)| *w == win_id)
+                            .is_some_and(|(_, local)| {
+                                let th = self
+                                    .wm
+                                    .windows
+                                    .get(&win_id)
+                                    .filter(|w| !w.flags.fullscreen)
+                                    .map_or(0.0, |_| titlebar_height);
+                                m.cursor_hint_at(local.x, (local.y - th).max(0.0))
+                            });
+                        if over_btn {
+                            CursorIcon::Pointer
+                        } else {
+                            CursorIcon::Default
+                        }
+                    } else if let Some(shape) = m.cursor_shape() {
                         let host = m.remote_host().unwrap_or("");
                         let eff_hash = if shape.width == 0 || shape.height == 0 {
                             0
@@ -438,8 +456,10 @@ impl StageApp {
                         } else {
                             remote_cursor = Some((host.to_owned(), shape.clone()));
                         }
+                        CursorIcon::Default
+                    } else {
+                        CursorIcon::Default
                     }
-                    CursorIcon::Default
                 }
                 _ => CursorIcon::Default,
             }

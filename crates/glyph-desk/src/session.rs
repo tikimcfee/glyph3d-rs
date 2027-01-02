@@ -821,7 +821,7 @@ pub fn run_desk_session(
                             reason,
                         });
                     }
-                    Ok(PairedControlMsg::Close) => {
+                    Ok(PairedControlMsg::Close { .. }) => {
                         log::info!("g3d-desk: peer sent Close on ctrl_fd");
                         cr_stop.store(true, Ordering::Release);
                         cr_mailbox.close();
@@ -1182,10 +1182,16 @@ pub fn run_desk_session(
         .unwrap_or_else(|e| e.into_inner())
         .release_all();
     if let Ok(mut cw) = ctrl_writer_shared.lock() {
-        let _ = write_ctrl_msg(&mut *cw, &PairedControlMsg::Close);
-        let _ = cw.shutdown(Shutdown::Both);
+        let _ = write_ctrl_msg(
+            &mut *cw,
+            &PairedControlMsg::close_with_reason(fatal_err.clone()),
+        );
+        let _ = cw.shutdown(Shutdown::Write);
     }
     let _ = data_writer.shutdown(Shutdown::Both);
+    if let Ok(cw) = ctrl_writer_shared.lock() {
+        let _ = cw.shutdown(Shutdown::Both);
+    }
     let _ = ctrl_thread.join();
     let _ = data_rx_thread.join();
     if let Some(err) = fatal_err {
@@ -1728,7 +1734,7 @@ mod tests {
             &PairedControlMsg::Visibility { visible: false },
         )
         .unwrap();
-        write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::Close).unwrap();
+        write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::close()).unwrap();
 
         worker.join().expect("worker joined cleanly");
         assert!(
@@ -1910,7 +1916,7 @@ mod tests {
         assert!(gop3_unit.flags.is_idr());
         assert!(gop3_unit.pts_us > gop2_unit.pts_us);
 
-        write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::Close).unwrap();
+        write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::close()).unwrap();
         worker.join().expect("worker joined cleanly");
     }
 
@@ -1952,9 +1958,17 @@ mod tests {
         // Simulate EisHub's on_fatal callback firing while session is idle.
         mb_fatal.close_with_error("EIS disconnected (Error): portal gone".to_owned());
 
-        // Stage peer MUST receive Close promptly on ctrl_fd instead of silently dropping input.
+        // Stage peer MUST receive Close carrying the fatal error reason on ctrl_fd instead of
+        // silently dropping input or sending a generic close.
         let close_msg = read_ctrl_msg(&mut peer_ctrl).expect("Close on fatal EIS error");
-        assert!(matches!(close_msg, PairedControlMsg::Close));
+        assert!(
+            matches!(
+                close_msg,
+                PairedControlMsg::Close { reason: Some(ref r) }
+                    if r.contains("EIS disconnected (Error): portal gone")
+            ),
+            "expected Close with EIS error reason, got {close_msg:?}"
+        );
 
         let res = worker.join().expect("worker joined");
         assert!(
@@ -2026,7 +2040,14 @@ mod tests {
         .expect("send input");
 
         let close_msg = read_ctrl_msg(&mut peer_ctrl).expect("Close after sink fatal");
-        assert!(matches!(close_msg, PairedControlMsg::Close));
+        assert!(
+            matches!(
+                close_msg,
+                PairedControlMsg::Close { reason: Some(ref r) }
+                    if r.contains("EIS sink died on input")
+            ),
+            "expected Close with sink error reason, got {close_msg:?}"
+        );
 
         let res = worker.join().expect("worker joined");
         assert!(
@@ -2134,7 +2155,7 @@ mod tests {
             probe_unit.pts_us
         );
 
-        write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::Close).unwrap();
+        write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::close()).unwrap();
         worker.join().expect("worker joined cleanly");
     }
 
@@ -2275,7 +2296,7 @@ mod tests {
         );
         assert_eq!(encode_calls.load(Ordering::Acquire), 4);
 
-        write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::Close).unwrap();
+        write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::close()).unwrap();
         worker.join().expect("worker joined cleanly");
     }
 
@@ -2583,7 +2604,7 @@ mod tests {
             },
         )
         .expect("send Configure 20_000");
-        write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::Close).unwrap();
+        write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::close()).unwrap();
         worker.join().expect("worker joined cleanly");
 
         let seen = bitrates.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -3088,7 +3109,7 @@ mod tests {
             resize_t0.elapsed()
         );
 
-        write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::Close).unwrap();
+        write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::close()).unwrap();
         worker.join().expect("worker joined cleanly");
     }
 
@@ -3372,7 +3393,7 @@ mod tests {
         );
         assert_eq!(weak_df4.strong_count(), 0);
 
-        write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::Close).unwrap();
+        write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::close()).unwrap();
         worker.join().expect("worker joined cleanly");
     }
 }

@@ -167,6 +167,15 @@ impl SplitStreamCtl {
         self.closed.store(true, Ordering::Release);
     }
 
+    /// Shut down only the data socket (`Shutdown::Both`), waking any blocked data reader/writer
+    /// without discarding unread control frames still buffered on `ctrl_fd`.
+    pub fn shutdown_data(&self) {
+        let guard = self.pair.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, data)) = guard.as_ref() {
+            let _ = data.shutdown(Shutdown::Both);
+        }
+    }
+
     /// Shut down both installed sockets (`Shutdown::Both`), waking any blocked readers/writers.
     pub fn shutdown_both(&self) {
         let guard = self.pair.lock().unwrap_or_else(|e| e.into_inner());
@@ -408,7 +417,8 @@ where
                         ctl.mark_closed();
                         queue.close();
                         on_error();
-                        ctl.shutdown_both();
+                        let _ = ctrl_writer.shutdown(Shutdown::Write);
+                        ctl.shutdown_data();
                         wake();
                     }
                     break;

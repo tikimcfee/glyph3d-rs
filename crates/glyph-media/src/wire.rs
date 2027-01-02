@@ -378,10 +378,31 @@ pub enum PairedControlMsg {
     DeskMonitors {
         monitors: Vec<DeskMonitorSpec>,
     },
-    Close,
+    Close {
+        /// Optional human-readable reason when the host ends the session due to an error
+        /// (e.g. PipeWire capture error or EIS disconnect). Omitted on clean/viewer close.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 impl PairedControlMsg {
+    /// Construct a clean `Close` message with no error reason.
+    #[must_use]
+    pub const fn close() -> Self {
+        Self::Close { reason: None }
+    }
+
+    /// Construct a `Close` message carrying an optional non-empty error reason.
+    #[must_use]
+    pub fn close_with_reason(reason: Option<String>) -> Self {
+        let reason = reason.and_then(|raw| {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        Self::Close { reason }
+    }
+
     /// Deserialize a [`PairedControlMsg`] from JSON bytes.
     ///
     /// Non-generic entry point compiled once inside `glyph-media` so downstream crates
@@ -1042,7 +1063,7 @@ impl MediaGopSender {
             | PairedControlMsg::Clipboard { .. }
             | PairedControlMsg::AudioConfig { .. }
             | PairedControlMsg::DeskMonitors { .. }
-            | PairedControlMsg::Close => {}
+            | PairedControlMsg::Close { .. } => {}
         }
         Ok(())
     }
@@ -2370,6 +2391,40 @@ mod tests {
                 .expect("resumed submit")
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn close_control_msg_preserves_legacy_wire_format_and_roundtrips_reason() {
+        let clean_bytes = PairedControlMsg::close()
+            .to_json_vec()
+            .expect("serialize clean close");
+        assert_eq!(
+            std::str::from_utf8(&clean_bytes).expect("utf8"),
+            r#"{"type":"close"}"#
+        );
+        let decoded_legacy =
+            PairedControlMsg::from_json_slice(br#"{"type":"close"}"#).expect("decode legacy close");
+        assert_eq!(decoded_legacy, PairedControlMsg::Close { reason: None });
+
+        let with_reason = PairedControlMsg::close_with_reason(Some(
+            "  PipeWire capture error (monitor 0): no more input formats  ".to_owned(),
+        ));
+        let reason_bytes = with_reason.to_json_vec().expect("serialize reason close");
+        let decoded_reason =
+            PairedControlMsg::from_json_slice(&reason_bytes).expect("decode reason close");
+        assert_eq!(
+            decoded_reason,
+            PairedControlMsg::Close {
+                reason: Some(
+                    "PipeWire capture error (monitor 0): no more input formats".to_owned()
+                ),
+            }
+        );
+
+        assert_eq!(
+            PairedControlMsg::close_with_reason(Some("   ".to_owned())),
+            PairedControlMsg::Close { reason: None }
         );
     }
 }

@@ -819,8 +819,9 @@ fn update_meta_app_id_updates_wm_window_and_marks_output_for_desk_stream() {
     );
 }
 
-/// A desk stream whose peer hangs up takes its pane with it; the HUD notice and the diagnostics
-/// ring must say why. A pane Stage closes itself must stay quiet.
+/// A desk stream whose peer hangs up keeps its pane open in-place showing a disconnected card;
+/// the HUD notice and the diagnostics ring must also say why. A pane Stage closes itself must
+/// disappear quietly without recording an error.
 #[test]
 fn desk_stream_that_ends_on_its_own_says_why_and_a_user_close_does_not() {
     use std::os::unix::net::UnixStream;
@@ -865,13 +866,26 @@ fn desk_stream_that_ends_on_its_own_says_why_and_a_user_close_does_not() {
     let _ = app.drain_remote_stream_events();
     assert_eq!(app.diagnostics.notice(), None);
 
-    // The peer goes away before a frame: the reader threads wake Stage, which reports it.
-    let (_win, _sid, ctrl_peer, data_peer, woke) = open(&mut app, "stage.desk.virtual/v1");
+    // The peer goes away before a frame: the reader threads wake Stage, which reports it and keeps
+    // the pane open in-place in disconnected state instead of silently closing it.
+    let (win2, sid2, ctrl_peer, data_peer, woke) = open(&mut app, "stage.desk.virtual/v1");
     drop(ctrl_peer);
     drop(data_peer);
     woke.recv_timeout(Duration::from_secs(5))
         .expect("a hangup must wake Stage");
     let _ = app.drain_remote_stream_events();
+    let _ = app.poll_providers(0.016);
+    assert!(
+        app.wm.windows.contains_key(&win2),
+        "unexpected disconnect must keep the pane open in-place"
+    );
+    match app.providers.get(&sid2) {
+        Some(HostProvider::RemoteMedia(m)) => {
+            assert!(m.is_disconnected());
+            assert!(!m.is_open());
+        }
+        _ => panic!("expected disconnected RemoteMediaProvider at {sid2:?}"),
+    }
     let (label, _) = app
         .diagnostics
         .notice()
@@ -884,4 +898,376 @@ fn desk_stream_that_ends_on_its_own_says_why_and_a_user_close_does_not() {
             && why.ends_with("(before the first frame)"),
         "unhelpful reason: {why}"
     );
+}
+
+#[test]
+fn desk_stream_host_close_reason_keeps_pane_in_place_and_supports_reconnect_and_close() {
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+
+    use agent_dp_wire::{write_data_frame, DataFrame};
+    use glyph_media::wire::{
+        encode_gop_stream_new, read_ctrl_msg, write_ctrl_msg, GopStreamHeader, PairedControlMsg,
+    };
+    use glyph_media::{
+        CodecId, EncodedUnit, MediaColorInfo, UnitFlags, MEDIA_STREAM_KIND_GOP, MEDIA_WIRE_VERSION,
+    };
+    use glyph_port::{Modifiers, MouseButton, SurfaceInput, SurfaceProvider as _};
+
+    use crate::media::disconnected_ui::{MEDIA_CLOSE_HIT_ID, MEDIA_RECONNECT_HIT_ID};
+
+    let dir = crate::app::control::tests::private_dir("desk-disconnected-reconnect");
+    let (mut app, out_a, ws_a1, _out_b, _ws_b1) = two_output_app(&dir.0);
+
+    let (ctrl, mut ctrl_peer) = UnixStream::pair().expect("ctrl pair");
+    let (data, mut data_peer) = UnixStream::pair().expect("data pair");
+    let (woke_tx, woke_rx) = mpsc::channel();
+    let (sid, tex) = (app.alloc_surface_id(), app.alloc_texture_id());
+    let mut media = crate::media::RemoteMediaProvider::from_split_streams(
+        sid,
+        tex,
+        ctrl,
+        data,
+        Box::new(glyph_media::RawBgraCodec::new()),
+        "media:peer/stage.desk.screen/v1".to_owned(),
+        Some("peer desktop".to_owned()),
+        Arc::new(move || {
+            let _ = woke_tx.send(());
+        }),
+    )
+    .expect("create RemoteMediaProvider");
+    media.set_remote_host("peer".to_owned());
+    media.set_reconnect_target("peer".to_owned(), "stage.desk.screen/v1".to_owned());
+    let (win_id, _) = app
+        .register_provider_window_split(
+            HostProvider::RemoteMedia(Box::new(media)),
+            Some(ws_a1),
+            SplitPlacement::Default,
+            true,
+        )
+        .expect("register window");
+
+    let clock = Instant::now();
+    let _ = app.tick_frame(clock);
+
+    // Deliver one valid raw frame so `last_good_gop > 0` and a presented texture exists.
+    let mut raw_payload = Vec::with_capacity(4 + 4 * 4 * 4);
+    raw_payload.extend_from_slice(&4u16.to_le_bytes());
+    raw_payload.extend_from_slice(&4u16.to_le_bytes());
+    raw_payload.extend_from_slice(&[0x80u8; 4 * 4 * 4]);
+    let gop_frame = encode_gop_stream_new(
+        GopStreamHeader {
+            version: MEDIA_WIRE_VERSION,
+            kind: MEDIA_STREAM_KIND_GOP,
+            session_id: 1,
+            gop_id: 1,
+            codec_id: CodecId::Raw,
+            color_info: MediaColorInfo::Srgb,
+            width: 4,
+            height: 4,
+        },
+        &EncodedUnit {
+            codec_id: CodecId::Raw,
+            gop_id: 1,
+            frame_seq: 1,
+            pts_us: 1,
+            flags: UnitFlags::IDR,
+            payload: raw_payload,
+        },
+    )
+    .expect("encode gop");
+    write_data_frame(&mut data_peer, &DataFrame::StreamNew(gop_frame)).expect("write frame");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let _ = app.drain_remote_stream_events();
+        if let Some(HostProvider::RemoteMedia(m)) = app.providers.get_mut(&sid) {
+            if let Some(frame) = m.take_pixel_frame() {
+                m.mark_cpu_presented(&frame);
+                break;
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if woke_rx.recv_timeout(remaining).is_err() {
+            break;
+        }
+    }
+    assert!(
+        app.providers[&sid]
+            .as_provider()
+            .external_texture()
+            .is_some(),
+        "live stream must present a video texture before disconnect"
+    );
+
+    // Host sends structured Close reason (PipeWire output drop) and closes sockets.
+    let host_err = "PipeWire capture error (monitor 0): no more input formats";
+    write_ctrl_msg(
+        &mut ctrl_peer,
+        &PairedControlMsg::close_with_reason(Some(host_err.to_owned())),
+    )
+    .expect("write Close");
+    drop(ctrl_peer);
+    drop(data_peer);
+
+    let deadline2 = Instant::now() + Duration::from_secs(2);
+    let mut disconnected = false;
+    while Instant::now() < deadline2 {
+        let _ = app.tick_frame(clock + Duration::from_millis(16));
+        if matches!(
+            app.providers.get(&sid),
+            Some(HostProvider::RemoteMedia(m))
+                if m.is_disconnected()
+                    && m.disconnected_reason().is_some_and(|r| r.contains(host_err))
+        ) {
+            disconnected = true;
+            break;
+        }
+        let remaining = deadline2.saturating_duration_since(Instant::now());
+        if woke_rx.recv_timeout(remaining).is_err() {
+            break;
+        }
+    }
+    assert!(
+        disconnected,
+        "pane must enter disconnected state with host error"
+    );
+    assert_eq!(app.wm.window_workspace.get(&win_id), Some(&ws_a1));
+    assert!(
+        app.providers[&sid]
+            .as_provider()
+            .external_texture()
+            .is_none(),
+        "disconnected pane must clear stale video texture"
+    );
+    let (notice_tag, _) = app.diagnostics.notice().expect("DESK ERR notice");
+    assert_eq!(notice_tag, "DESK ERR");
+    assert!(
+        app.diagnostics
+            .last_error()
+            .is_some_and(|e| e.contains(host_err)),
+        "diagnostics must retain the host's structured close reason"
+    );
+
+    // Preparing base windows renders the native glyph-ui disconnected card in-place.
+    let prepared = app.prepare_base_windows(out_a);
+    let pw = prepared
+        .iter()
+        .find(|p| p.id == win_id)
+        .expect("disconnected window stays prepared on out_a");
+    assert!(pw.texture.is_none());
+    let dl = pw
+        .ui_draw_list
+        .as_ref()
+        .expect("disconnected window must render UiDrawList card");
+    let card_text: String = dl
+        .texts
+        .iter()
+        .map(|t| t.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(card_text.contains("DISCONNECTED"));
+    assert!(card_text.contains(host_err));
+    assert!(dl.hit_boxes.iter().any(|h| h.id == MEDIA_RECONNECT_HIT_ID));
+    let close_hb = dl
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == MEDIA_CLOSE_HIT_ID)
+        .expect("Close hitbox")
+        .clone();
+
+    // In-place reconnect replaces the provider on the EXACT same WindowId + SurfaceId + workspace
+    // and immediately sends Configure with the pane's preserved geometry to the new peer.
+    let (new_ctrl, mut new_ctrl_peer) = UnixStream::pair().expect("new ctrl pair");
+    let (new_data, _new_data_peer) = UnixStream::pair().expect("new data pair");
+    new_ctrl_peer
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("timeout");
+    assert!(app.reconnect_remote_media_surface_with_opener(sid, move || Ok((new_ctrl, new_data))));
+    assert_eq!(app.wm.window_workspace.get(&win_id), Some(&ws_a1));
+    assert_eq!(app.wm.surface_window.get(&sid), Some(&win_id));
+    match app.providers.get(&sid) {
+        Some(HostProvider::RemoteMedia(m)) => {
+            assert!(m.is_open());
+            assert!(!m.is_disconnected());
+            assert!(m.disconnected_ui_draw_list().is_none());
+        }
+        _ => panic!("expected live RemoteMediaProvider after reconnect"),
+    }
+    let first_ctrl = read_ctrl_msg(&mut new_ctrl_peer).expect("reconnected Configure");
+    assert!(
+        matches!(first_ctrl, PairedControlMsg::Configure { width, height, .. } if width > 0 && height > 0),
+        "reconnected peer must receive preserved Configure, got {first_ctrl:?}"
+    );
+    // Replacement provider must not emit a duplicate Register.
+    let poll_msgs = app
+        .providers
+        .get_mut(&sid)
+        .expect("provider")
+        .as_provider_mut()
+        .poll(0.016);
+    assert!(
+        poll_msgs
+            .iter()
+            .all(|m| !matches!(m, glyph_port::SurfaceMessage::Register { .. })),
+        "in-place reconnect must not emit duplicate SurfaceMessage::Register"
+    );
+
+    // Disconnect again, render the card, and click the Close pill to destroy the pane cleanly.
+    write_ctrl_msg(&mut new_ctrl_peer, &PairedControlMsg::close()).expect("close 2");
+    drop(new_ctrl_peer);
+    let deadline3 = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline3 {
+        let _ = app.tick_frame(clock + Duration::from_millis(32));
+        if matches!(
+            app.providers.get(&sid),
+            Some(HostProvider::RemoteMedia(m)) if m.is_disconnected()
+        ) {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    let _ = app.prepare_base_windows(out_a);
+    let close_x = close_hb.rect[0] + close_hb.rect[2] * 0.5;
+    let close_y = close_hb.rect[1] + close_hb.rect[3] * 0.5;
+    assert!(app.route_surface_events(vec![(
+        sid,
+        SurfaceInput::PointerButton {
+            button: MouseButton::Left,
+            pressed: true,
+            x: close_x,
+            y: close_y,
+            mods: Modifiers::default(),
+        },
+    )]));
+    assert!(!app.wm.windows.contains_key(&win_id));
+    assert!(!app.providers.contains_key(&sid));
+}
+
+#[test]
+fn disconnected_desk_pane_enter_reconnect_error_and_ephemeral_sibling_behavior() {
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+
+    use glyph_media::wire::{write_ctrl_msg, PairedControlMsg};
+    use glyph_port::{Modifiers, SurfaceInput};
+
+    use crate::media::disconnected_ui::{MEDIA_CLOSE_HIT_ID, MEDIA_RECONNECT_HIT_ID};
+
+    let dir = crate::app::control::tests::private_dir("desk-enter-and-sibling");
+    let (mut app, out_a, ws_a1, _out_b, _ws_b1) = two_output_app(&dir.0);
+
+    // 1. Primary reconnectable pane: pressing Enter with no data.sock updates card error in-place.
+    let (ctrl, mut ctrl_peer) = UnixStream::pair().expect("ctrl pair");
+    let (data, data_peer) = UnixStream::pair().expect("data pair");
+    let (woke_tx, woke_rx) = mpsc::channel();
+    let (sid, tex) = (app.alloc_surface_id(), app.alloc_texture_id());
+    let mut primary = crate::media::RemoteMediaProvider::from_split_streams(
+        sid,
+        tex,
+        ctrl,
+        data,
+        Box::new(glyph_media::RawBgraCodec::new()),
+        "media:peer/stage.desk.screen/v1".to_owned(),
+        Some("peer desktop".to_owned()),
+        Arc::new(move || {
+            let _ = woke_tx.send(());
+        }),
+    )
+    .expect("primary");
+    primary.set_remote_host("peer".to_owned());
+    primary.set_reconnect_target("peer".to_owned(), "stage.desk.screen/v1".to_owned());
+    let (win_id, _) = app
+        .register_provider_window_split(
+            HostProvider::RemoteMedia(Box::new(primary)),
+            Some(ws_a1),
+            SplitPlacement::Default,
+            true,
+        )
+        .expect("register primary");
+
+    let clock = Instant::now();
+    let _ = app.tick_frame(clock);
+    write_ctrl_msg(&mut ctrl_peer, &PairedControlMsg::close()).expect("close primary");
+    drop(ctrl_peer);
+    drop(data_peer);
+    woke_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("disconnect wake");
+    let _ = app.tick_frame(clock + Duration::from_millis(16));
+    let _ = app.prepare_base_windows(out_a);
+
+    assert_eq!(app.wm.seat.keyboard_focus, Some(win_id));
+    assert!(app.route_focused_key_input(
+        out_a,
+        SurfaceInput::Key {
+            key: "Enter".to_owned(),
+            code: Some("Enter".to_owned()),
+            text: None,
+            pressed: true,
+            repeat: false,
+            mods: Modifiers::default(),
+        },
+    ));
+    assert!(
+        app.wm.windows.contains_key(&win_id),
+        "failed reconnect setup must keep pane open in-place"
+    );
+    match app.providers.get(&sid) {
+        Some(HostProvider::RemoteMedia(m)) => {
+            assert!(
+                m.disconnected_reason()
+                    .is_some_and(|r| r.contains("data_socket")),
+                "card must surface reconnect failure reason, got {:?}",
+                m.disconnected_reason()
+            );
+        }
+        _ => panic!("expected primary provider"),
+    }
+
+    // 2. Ephemeral sibling monitor pane (no reconnect_target): omits Reconnect, keeps Close.
+    let (s_ctrl, mut s_ctrl_peer) = UnixStream::pair().expect("sibling ctrl");
+    let (s_data, s_data_peer) = UnixStream::pair().expect("sibling data");
+    let (s_tx, s_rx) = mpsc::channel();
+    let (s_sid, s_tex) = (app.alloc_surface_id(), app.alloc_texture_id());
+    let mut sibling = crate::media::RemoteMediaProvider::from_split_streams(
+        s_sid,
+        s_tex,
+        s_ctrl,
+        s_data,
+        Box::new(glyph_media::RawBgraCodec::new()),
+        "media:peer/stage.desk.mon.42.1/v1".to_owned(),
+        Some("peer monitor 2".to_owned()),
+        Arc::new(move || {
+            let _ = s_tx.send(());
+        }),
+    )
+    .expect("sibling");
+    sibling.set_remote_host("peer".to_owned());
+    let (s_win, _) = app
+        .register_provider_window_split(
+            HostProvider::RemoteMedia(Box::new(sibling)),
+            Some(ws_a1),
+            SplitPlacement::Default,
+            true,
+        )
+        .expect("register sibling");
+    let _ = app.tick_frame(clock + Duration::from_millis(32));
+    write_ctrl_msg(&mut s_ctrl_peer, &PairedControlMsg::close()).expect("close sibling");
+    drop(s_ctrl_peer);
+    drop(s_data_peer);
+    s_rx.recv_timeout(Duration::from_secs(2))
+        .expect("sibling disconnect wake");
+    let _ = app.tick_frame(clock + Duration::from_millis(48));
+
+    let prepared = app.prepare_base_windows(out_a);
+    let spw = prepared
+        .iter()
+        .find(|p| p.id == s_win)
+        .expect("sibling prepared");
+    let sdl = spw.ui_draw_list.as_ref().expect("sibling card");
+    assert!(
+        !sdl.hit_boxes.iter().any(|h| h.id == MEDIA_RECONNECT_HIT_ID),
+        "ephemeral sibling monitor must omit Reconnect button"
+    );
+    assert!(sdl.hit_boxes.iter().any(|h| h.id == MEDIA_CLOSE_HIT_ID));
 }

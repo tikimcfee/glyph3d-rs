@@ -243,6 +243,12 @@ impl SurfaceLifecycle {
         self.constraints_dirty = true;
     }
 
+    /// Mark the surface as already registered with the window manager (used when replacing a
+    /// provider in-place on an existing [`SurfaceId`] without emitting a duplicate `Register`).
+    pub fn mark_already_registered(&mut self) {
+        self.registered_emitted = true;
+    }
+
     /// Mark the surface closed by its external/remote producer so the next
     /// [`Self::poll_lifecycle`] emits [`SurfaceMessage::Unregister`] once.
     pub fn mark_closed(&mut self) {

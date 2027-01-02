@@ -559,6 +559,7 @@ impl HostProvider {
     pub fn ui_draw_list(&self) -> Option<std::sync::Arc<glyph_ui::UiDrawList>> {
         match self {
             Self::AgentChat(c) => c.ui_draw_list(),
+            Self::RemoteMedia(m) => m.disconnected_ui_draw_list(),
             _ => None,
         }
     }

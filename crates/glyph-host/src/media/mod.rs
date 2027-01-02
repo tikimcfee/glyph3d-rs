@@ -2,13 +2,14 @@
 //! adds `wgpu`-backed GPU fence retirement ([`fence`]) and [`RemoteMediaProvider`] ([`provider`]).
 
 pub mod audio_client;
+pub mod disconnected_ui;
 pub mod fence;
 pub mod provider;
 
 pub use audio_client::DeskAudioClient;
 pub use fence::{GpuFenceRetirer, GpuFenceToken, RetiredGpuReleases};
 pub use glyph_media::*;
-pub use provider::{RemoteCursorShape, RemoteMediaProvider};
+pub use provider::{RemoteCursorShape, RemoteMediaAction, RemoteMediaProvider};
 
 /// Map a [`MediaColorInfo`] wire tag to Stage's 2-plane NV12 shader color range.
 #[must_use]

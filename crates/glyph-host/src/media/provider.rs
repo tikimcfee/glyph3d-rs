@@ -36,15 +36,20 @@ use glyph_media::transport::{
     PriorityCtrlQueue, SplitStreamCtl,
 };
 use glyph_port::{
-    CompositorMessage, ContentKind, ExternalTextureDesc, GpuSurfaceHandle, PixelFormat, PixelFrame,
-    SurfaceInput, SurfaceMessage, SurfaceMeta, SurfaceProvider,
+    CompositorMessage, ContentKind, ExternalTextureDesc, GpuSurfaceHandle, MouseButton,
+    PixelFormat, PixelFrame, SurfaceInput, SurfaceMessage, SurfaceMeta, SurfaceProvider,
 };
+use glyph_ui::{truncate_with_ellipsis, ThemeTokens, UiDrawList};
 use glyph_wm::SurfaceId;
 use local_sock::pipe::SelfPipe;
 
 use crate::input::RemoteModifiers;
 use crate::providers::pixels::{AckMode, PixelSurface, SurfaceLifecycle};
 
+use super::disconnected_ui::{
+    build_disconnected_media_card, DisconnectedMediaModel, MEDIA_CLOSE_HIT_ID,
+    MEDIA_RECONNECT_HIT_ID,
+};
 use super::fence::SurfaceLease;
 use super::wire::{
     read_ctrl_msg, DeskMonitorSpec, GopStreamHeader, MediaGopReceiver, PairedControlMsg,
@@ -88,6 +93,43 @@ pub struct RemoteCursorShape {
 const MAX_CURSOR_RGBA_BYTES: usize = 64 * 1024;
 /// Maximum sibling monitor entries accepted from a single remote desktop host (`D15`).
 const MAX_DESK_MONITORS: usize = 8;
+/// Maximum displayed character length for a sanitized remote-host close reason.
+const MAX_HOST_CLOSE_REASON_CHARS: usize = 240;
+
+/// Host-side action requested by interacting with a disconnected [`RemoteMediaProvider`] card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteMediaAction {
+    Reconnect,
+    Close,
+}
+
+/// Layout and session parameters carried across an in-place reconnect on the same `SurfaceId`.
+#[derive(Clone, Debug)]
+pub(crate) struct RemoteMediaCarryover {
+    pub(crate) title: String,
+    pub(crate) configure_serial: u64,
+    pub(crate) logical_size: (f32, f32),
+    pub(crate) scale_factor: f32,
+    pub(crate) pace_hz: Option<u16>,
+    pub(crate) visible: Option<bool>,
+    pub(crate) max_kbps: u32,
+}
+
+fn sanitize_host_close_reason(reason: Option<String>) -> String {
+    let Some(raw) = reason else {
+        return "the remote host ended the session".to_owned();
+    };
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return "the remote host ended the session".to_owned();
+    }
+    let truncated = truncate_with_ellipsis(&collapsed, MAX_HOST_CLOSE_REASON_CHARS);
+    format!("remote host: {truncated}")
+}
 
 /// Validate that a sibling monitor capability advertised via `DeskMonitors` is strictly scoped
 /// to `stage.desk.*` with printable ASCII characters only (`D15`).
@@ -107,6 +149,9 @@ struct SharedMailbox {
     reveal_pending: AtomicBool,
     /// Why the stream ended, recorded once by whichever thread saw it end first.
     close_reason: Mutex<Option<String>>,
+    /// Flipped to `true` when the remote host's structured `Close` reason supersedes an earlier
+    /// socket-EOF aftermath reason.
+    host_reason_updated: AtomicBool,
     closed: AtomicBool,
 }
 
@@ -120,11 +165,13 @@ impl SharedMailbox {
         self.closed.store(true, Ordering::Release);
     }
 
-    /// The host said goodbye. This beats a reason already there: it shuts both sockets as it
-    /// goes, and the data reader can notice that first.
-    fn close_by_host(&self) {
+    /// The host said goodbye (with an optional structured error reason). This beats a reason
+    /// already there: the host shuts both sockets as it goes, and the data reader can notice that
+    /// first.
+    fn close_by_host(&self, reason: Option<String>) {
         *self.close_reason.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some("the remote host ended the session".to_owned());
+            Some(sanitize_host_close_reason(reason));
+        self.host_reason_updated.store(true, Ordering::Release);
         self.closed.store(true, Ordering::Release);
     }
 }
@@ -146,11 +193,11 @@ fn must_arrive(msg: &PairedControlMsg) -> bool {
 
 impl CtrlQueuePolicy<PairedControlMsg> for MediaCtrlPolicy {
     fn is_close(msg: &PairedControlMsg) -> bool {
-        matches!(msg, PairedControlMsg::Close)
+        matches!(msg, PairedControlMsg::Close { .. })
     }
 
     fn close_msg() -> PairedControlMsg {
-        PairedControlMsg::Close
+        PairedControlMsg::close()
     }
 
     fn encode_json(msg: &PairedControlMsg) -> serde_json::Result<Vec<u8>> {
@@ -297,12 +344,14 @@ pub struct RemoteMediaProvider {
     surface_id: SurfaceId,
     label: String,
     remote_host: Option<String>,
+    reconnect_target: Option<(String, String)>,
     meta: SurfaceMeta,
     pixels: PixelSurface,
     ctrl_outbound: Arc<MediaCtrlChannel>,
     data_outbound: Arc<MediaDataChannel>,
     ctl: Arc<SplitStreamCtl>,
     wake_pipe: Arc<SelfPipe>,
+    ctrl_wake_pipe: Arc<SelfPipe>,
     mailbox: Arc<SharedMailbox>,
     pending_nv12: Option<PendingNv12Frame>,
     pending_gpu: Option<(GpuSurfaceHandle, SurfaceLease)>,
@@ -322,6 +371,16 @@ pub struct RemoteMediaProvider {
     lifecycle: SurfaceLifecycle,
     /// Set when the stream ended on its own, until [`Self::take_close_reason`] reports it.
     close_reason: Option<String>,
+    /// Persistent failure reason displayed in-place on the disconnected pane card until the user
+    /// reconnects or explicitly closes the pane.
+    disconnected_reason: Option<String>,
+    needs_gpu_unregister: bool,
+    disconnected_ui: Option<Arc<UiDrawList>>,
+    disconnected_ui_dirty: bool,
+    disconnected_ui_size: (u32, u32),
+    disconnected_ui_theme: Option<ThemeTokens>,
+    hovered_hit: Option<&'static str>,
+    pending_action: Option<RemoteMediaAction>,
     _session_thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -419,6 +478,8 @@ impl RemoteMediaProvider {
         let ctl = SplitStreamCtl::new();
         let wake_pipe =
             Arc::new(SelfPipe::new().map_err(|e| format!("create media reveal wake pipe: {e}"))?);
+        let ctrl_wake_pipe =
+            Arc::new(SelfPipe::new().map_err(|e| format!("create media ctrl wake pipe: {e}"))?);
         let mailbox = Arc::new(SharedMailbox {
             latest_surface: Mutex::new(None),
             latest_meta_title: Mutex::new(None),
@@ -430,6 +491,7 @@ impl RemoteMediaProvider {
             last_good_gop: AtomicU32::new(0),
             reveal_pending: AtomicBool::new(false),
             close_reason: Mutex::new(None),
+            host_reason_updated: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         });
 
@@ -437,6 +499,7 @@ impl RemoteMediaProvider {
         let bg_data_out = Arc::clone(&data_outbound);
         let bg_ctl = Arc::clone(&ctl);
         let bg_wake_pipe = Arc::clone(&wake_pipe);
+        let bg_ctrl_wake_pipe = Arc::clone(&ctrl_wake_pipe);
         let bg_mailbox = Arc::clone(&mailbox);
         let bg_wake = Arc::clone(&wake);
         let bg_label = label.clone();
@@ -494,7 +557,7 @@ impl RemoteMediaProvider {
                         return;
                     }
                 };
-                let _ = ctrl_reader.set_read_timeout(None);
+                let _ = ctrl_reader.set_read_timeout(Some(MEDIA_SOCK_WRITE_TIMEOUT));
                 let _ = data_reader.set_read_timeout(None);
                 let _ = ctrl_writer.set_write_timeout(Some(MEDIA_SOCK_WRITE_TIMEOUT));
                 let _ = data_writer.set_write_timeout(Some(MEDIA_SOCK_WRITE_TIMEOUT));
@@ -508,6 +571,7 @@ impl RemoteMediaProvider {
                 let cw_data_out = Arc::clone(&bg_data_out);
                 let cw_mailbox = Arc::clone(&bg_mailbox);
                 let cw_wake_pipe = Arc::clone(&bg_wake_pipe);
+                let cw_ctrl_wake_pipe = Arc::clone(&bg_ctrl_wake_pipe);
                 let ctrl_w_join = spawn_ctrl_writer(
                     CtrlWriterConfig {
                         thread_name: format!("stage-media-cw-{sid_num}"),
@@ -521,6 +585,7 @@ impl RemoteMediaProvider {
                         cw_mailbox.close("control channel write failed");
                         cw_data_out.close();
                         cw_wake_pipe.signal();
+                        cw_ctrl_wake_pipe.signal();
                     },
                     Arc::clone(&bg_wake),
                 );
@@ -543,17 +608,51 @@ impl RemoteMediaProvider {
                     .ok();
 
                 // Dedicated ctrl_fd reader thread (`Hello` title + codec validation, `Close`).
+                // Polls `[ctrl_reader, ctrl_wake_pipe]` so when `data_fd` closes first, any
+                // already-buffered `PairedControlMsg::Close { reason }` on `ctrl_fd` is drained
+                // before teardown shuts down the control socket.
                 let auto_select = fixed_decoder.is_none();
                 let cr_mailbox = Arc::clone(&bg_mailbox);
                 let cr_ctrl_out = Arc::clone(&bg_ctrl_out);
                 let cr_data_out = Arc::clone(&bg_data_out);
                 let cr_ctl = Arc::clone(&bg_ctl);
                 let cr_wake_pipe = Arc::clone(&bg_wake_pipe);
+                let cr_ctrl_wake_pipe = Arc::clone(&bg_ctrl_wake_pipe);
                 let cr_wake = Arc::clone(&bg_wake);
                 let cr_label = bg_label.clone();
                 let ctrl_r_join = thread::Builder::new()
                     .name(format!("stage-media-ctrl-{sid_num}"))
                     .spawn(move || loop {
+                        if cr_ctl.is_shutdown() {
+                            break;
+                        }
+                        let ready = match poll_fd_or_wake(
+                            ctrl_reader.as_raw_fd(),
+                            cr_ctrl_wake_pipe.read_fd(),
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                cr_mailbox.close(format!("poll media control channel: {e}"));
+                                cr_ctrl_out.close();
+                                cr_data_out.close();
+                                cr_ctl.mark_closed_and_shutdown();
+                                cr_wake_pipe.signal();
+                                cr_wake();
+                                break;
+                            }
+                        };
+                        if ready.wake_ready {
+                            cr_ctrl_wake_pipe.drain();
+                            if cr_ctl.is_shutdown() {
+                                break;
+                            }
+                        }
+                        if !ready.data_ready {
+                            if cr_ctl.is_closed() {
+                                break;
+                            }
+                            continue;
+                        }
                         match read_ctrl_msg(&mut ctrl_reader) {
                             Ok(PairedControlMsg::Hello {
                                 meta,
@@ -592,7 +691,9 @@ impl RemoteMediaProvider {
                                         log::warn!(
                                             "glyph-host: remote media {cr_label} unsupported Hello codec {cid:?}: {err}"
                                         );
-                                        let _ = cr_ctrl_out.push(PairedControlMsg::Close);
+                                        let _ = cr_ctrl_out.push(PairedControlMsg::close_with_reason(
+                                            Some(format!("unsupported codec {cid:?}: {err}")),
+                                        ));
                                         cr_mailbox.close(format!("unsupported codec {cid:?}: {err}"));
                                         cr_ctrl_out.close();
                                         cr_data_out.close();
@@ -702,11 +803,17 @@ impl RemoteMediaProvider {
                                     }
                                 }
                             }
-                            end @ (Ok(PairedControlMsg::Close) | Err(_)) => {
-                                match end {
-                                    Err(e) => cr_mailbox.close(format!("control channel lost: {e}")),
-                                    Ok(_) => cr_mailbox.close_by_host(),
-                                }
+                            Ok(PairedControlMsg::Close { reason }) => {
+                                cr_mailbox.close_by_host(reason);
+                                cr_ctrl_out.close();
+                                cr_data_out.close();
+                                cr_ctl.mark_closed_and_shutdown();
+                                cr_wake_pipe.signal();
+                                cr_wake();
+                                break;
+                            }
+                            Err(e) => {
+                                cr_mailbox.close(format!("control channel lost: {e}"));
                                 cr_ctrl_out.close();
                                 cr_data_out.close();
                                 cr_ctl.mark_closed_and_shutdown();
@@ -715,6 +822,11 @@ impl RemoteMediaProvider {
                                 break;
                             }
                             Ok(_) => {}
+                        }
+                        if cr_ctl.is_closed() {
+                            // Keep draining only already-ready control frames without blocking on
+                            // an idle socket after the data stream has closed.
+                            cr_ctrl_wake_pipe.signal();
                         }
                     })
                     .ok();
@@ -854,16 +966,18 @@ impl RemoteMediaProvider {
                     }
                 }
 
+                bg_ctl.mark_closed();
                 bg_ctrl_out.close();
                 bg_data_out.close();
+                bg_ctrl_wake_pipe.signal();
+                if let Some(j) = ctrl_r_join {
+                    let _ = j.join();
+                }
                 bg_ctl.shutdown_both();
                 if let Some(j) = ctrl_w_join {
                     let _ = j.join();
                 }
                 if let Some(j) = data_w_join {
-                    let _ = j.join();
-                }
-                if let Some(j) = ctrl_r_join {
                     let _ = j.join();
                 }
             })
@@ -877,6 +991,7 @@ impl RemoteMediaProvider {
             surface_id,
             label,
             remote_host: None,
+            reconnect_target: None,
             meta: SurfaceMeta {
                 title,
                 app_id: "glyph.remote-media".to_owned(),
@@ -888,6 +1003,7 @@ impl RemoteMediaProvider {
             data_outbound,
             ctl,
             wake_pipe,
+            ctrl_wake_pipe,
             mailbox,
             pending_nv12: None,
             pending_gpu: None,
@@ -906,6 +1022,14 @@ impl RemoteMediaProvider {
             max_kbps: DEFAULT_MEDIA_MAX_KBPS,
             lifecycle: SurfaceLifecycle::new(),
             close_reason: None,
+            disconnected_reason: None,
+            needs_gpu_unregister: false,
+            disconnected_ui: None,
+            disconnected_ui_dirty: false,
+            disconnected_ui_size: (0, 0),
+            disconnected_ui_theme: None,
+            hovered_hit: None,
+            pending_action: None,
             _session_thread: Some(session_thread),
         })
     }
@@ -915,10 +1039,210 @@ impl RemoteMediaProvider {
         &mut self.pixels
     }
 
-    /// Whether this media stream is still open.
+    /// Whether this media stream is still actively connected and open.
     #[must_use]
     pub const fn is_open(&self) -> bool {
-        !self.lifecycle.is_closed()
+        !self.lifecycle.is_closed() && self.disconnected_reason.is_none()
+    }
+
+    /// Whether this pane has entered the in-place disconnected state (retaining its window slot
+    /// and showing the failure reason + Reconnect/Close controls).
+    #[must_use]
+    pub const fn is_disconnected(&self) -> bool {
+        !self.lifecycle.is_closed() && self.disconnected_reason.is_some()
+    }
+
+    /// Persistent disconnect reason currently shown on the in-place disconnected card, if any.
+    #[must_use]
+    pub fn disconnected_reason(&self) -> Option<&str> {
+        self.disconnected_reason.as_deref()
+    }
+
+    /// Record the `(host, capability)` pair used for in-place reconnection when this stream ends
+    /// unexpectedly. Omit for ephemeral capabilities (such as sibling monitors `stage.desk.mon.*`).
+    pub fn set_reconnect_target(&mut self, host: String, capability: String) {
+        self.reconnect_target = Some((host, capability));
+        if self.disconnected_reason.is_some() {
+            self.disconnected_ui_dirty = true;
+        }
+    }
+
+    /// Reconnection `(host, capability)` target, if this stream supports in-place reconnect.
+    #[must_use]
+    pub fn reconnect_target(&self) -> Option<(&str, &str)> {
+        self.reconnect_target
+            .as_ref()
+            .map(|(host, cap)| (host.as_str(), cap.as_str()))
+    }
+
+    /// Whether the disconnected card should offer a `Reconnect` action.
+    #[must_use]
+    pub const fn can_reconnect(&self) -> bool {
+        self.reconnect_target.is_some()
+    }
+
+    /// Mark this replacement provider as already registered on its existing `SurfaceId`.
+    pub fn mark_already_registered(&mut self) {
+        self.lifecycle.mark_already_registered();
+    }
+
+    /// Snapshot layout/session state to carry across an in-place reconnect on the same `SurfaceId`.
+    #[must_use]
+    pub(crate) fn carryover(&self) -> RemoteMediaCarryover {
+        RemoteMediaCarryover {
+            title: self.meta.title.clone(),
+            configure_serial: self.last_configure_serial,
+            logical_size: self.last_configure_logical,
+            scale_factor: self.scale_factor,
+            pace_hz: self.last_pace_hz_sent,
+            visible: self.last_visible_sent,
+            max_kbps: self.max_kbps,
+        }
+    }
+
+    /// Consume the one-shot flag requesting GPU texture unregistration and remote-cursor reset
+    /// after entering the disconnected state.
+    pub fn take_needs_gpu_unregister(&mut self) -> bool {
+        std::mem::replace(&mut self.needs_gpu_unregister, false)
+    }
+
+    /// Consume any pending host-side action triggered from the disconnected card.
+    pub fn take_pending_action(&mut self) -> Option<RemoteMediaAction> {
+        self.pending_action.take()
+    }
+
+    /// Whether the disconnected UI card needs rebuilding/redrawing on the next frame.
+    #[must_use]
+    pub const fn is_ui_dirty(&self) -> bool {
+        self.disconnected_ui_dirty
+    }
+
+    /// Update the disconnected card's displayed reason in-place (for example when a reconnect
+    /// attempt cannot start before dialing).
+    pub fn set_disconnected_error(&mut self, reason: String) {
+        self.disconnected_reason = Some(reason);
+        self.disconnected_ui_dirty = true;
+    }
+
+    fn disconnected_logical_size(&self) -> (f32, f32) {
+        if self.last_configure_logical.0 > 0.0 && self.last_configure_logical.1 > 0.0 {
+            self.last_configure_logical
+        } else {
+            let (ew, eh) = self.pixels.expect_px();
+            (ew as f32, eh as f32)
+        }
+    }
+
+    /// Rebuild the cached disconnected-stream card [`UiDrawList`] whenever the pane is
+    /// disconnected and its size, hover state, reason, or Stage theme changed.
+    pub fn sync_disconnected_ui(&mut self, theme: &ThemeTokens) {
+        let Some(reason) = self.disconnected_reason.as_deref() else {
+            self.disconnected_ui = None;
+            self.disconnected_ui_dirty = false;
+            return;
+        };
+        let (lw, lh) = self.disconnected_logical_size();
+        let size_key = (lw.round().max(0.0) as u32, lh.round().max(0.0) as u32);
+        let needs_rebuild = self.disconnected_ui.is_none()
+            || self.disconnected_ui_dirty
+            || self.disconnected_ui_size != size_key
+            || self.disconnected_ui_theme.as_ref() != Some(theme);
+        if !needs_rebuild {
+            return;
+        }
+        let dl = build_disconnected_media_card(
+            &DisconnectedMediaModel {
+                title: &self.meta.title,
+                label: &self.label,
+                reason,
+                can_reconnect: self.can_reconnect(),
+                hovered_hit: self.hovered_hit,
+            },
+            (lw, lh),
+            theme,
+        );
+        self.disconnected_ui = Some(Arc::new(dl));
+        self.disconnected_ui_size = size_key;
+        self.disconnected_ui_theme = Some(theme.clone());
+        self.disconnected_ui_dirty = false;
+    }
+
+    /// Native `glyph-ui` draw list rendered in-place while disconnected (`None` while streaming).
+    #[must_use]
+    pub fn disconnected_ui_draw_list(&self) -> Option<Arc<UiDrawList>> {
+        if !self.is_disconnected() {
+            return None;
+        }
+        self.disconnected_ui.as_ref().map(Arc::clone)
+    }
+
+    fn hit_test_disconnected(&self, x: f32, y: f32) -> Option<&'static str> {
+        match self
+            .disconnected_ui
+            .as_deref()
+            .and_then(|dl| dl.hit_test(x, y))
+        {
+            Some(MEDIA_RECONNECT_HIT_ID) => Some(MEDIA_RECONNECT_HIT_ID),
+            Some(MEDIA_CLOSE_HIT_ID) => Some(MEDIA_CLOSE_HIT_ID),
+            _ => None,
+        }
+    }
+
+    /// Whether surface-local `(x, y)` hovers a clickable control on the disconnected card.
+    #[must_use]
+    pub fn cursor_hint_at(&self, x: f32, y: f32) -> bool {
+        self.is_disconnected() && self.hit_test_disconnected(x, y).is_some()
+    }
+
+    fn handle_disconnected_input(&mut self, event: SurfaceInput) {
+        match event {
+            SurfaceInput::PointerMotion { x, y, .. } => {
+                let hit = self.hit_test_disconnected(x, y);
+                if hit != self.hovered_hit {
+                    self.hovered_hit = hit;
+                    self.disconnected_ui_dirty = true;
+                }
+            }
+            SurfaceInput::PointerLeave => {
+                if self.hovered_hit.take().is_some() {
+                    self.disconnected_ui_dirty = true;
+                }
+            }
+            SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: true,
+                x,
+                y,
+                ..
+            } => match self.hit_test_disconnected(x, y) {
+                Some(MEDIA_RECONNECT_HIT_ID) if self.can_reconnect() => {
+                    self.pending_action = Some(RemoteMediaAction::Reconnect);
+                }
+                Some(MEDIA_CLOSE_HIT_ID) => {
+                    self.pending_action = Some(RemoteMediaAction::Close);
+                }
+                _ => {}
+            },
+            SurfaceInput::Key {
+                key,
+                code,
+                pressed: true,
+                repeat: false,
+                mods,
+                ..
+            } => {
+                let no_mods = !mods.ctrl && !mods.alt && !mods.super_key && !mods.shift;
+                if no_mods && self.can_reconnect() {
+                    let is_enter =
+                        key == "Enter" || matches!(code.as_deref(), Some("Enter" | "NumpadEnter"));
+                    let is_r = key.eq_ignore_ascii_case("r") || code.as_deref() == Some("KeyR");
+                    if is_enter || is_r {
+                        self.pending_action = Some(RemoteMediaAction::Reconnect);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Last visibility state forwarded over `ctrl_fd`.
@@ -998,7 +1322,7 @@ impl RemoteMediaProvider {
         }
         self.scale_factor = clamped;
         let (pw, ph) = self.physical_configure_dims();
-        if !self.lifecycle.is_closed() && pw > 0 && ph > 0 {
+        if self.is_open() && pw > 0 && ph > 0 {
             self.send_ctrl(PairedControlMsg::Configure {
                 serial: self.last_configure_serial,
                 width: pw,
@@ -1029,7 +1353,7 @@ impl RemoteMediaProvider {
         }
         self.max_kbps = clamped;
         let (pw, ph) = self.physical_configure_dims();
-        if !self.lifecycle.is_closed() && pw > 0 && ph > 0 {
+        if self.is_open() && pw > 0 && ph > 0 {
             self.send_ctrl(PairedControlMsg::Configure {
                 serial: self.last_configure_serial,
                 width: pw,
@@ -1143,7 +1467,7 @@ impl RemoteMediaProvider {
     }
 
     fn send_ctrl(&self, msg: PairedControlMsg) {
-        if self.lifecycle.is_closed() {
+        if !self.is_open() {
             return;
         }
         let _ = self.ctrl_outbound.push(msg);
@@ -1298,8 +1622,10 @@ impl RemoteMediaProvider {
                 }
             }
         }
-        if self.mailbox.closed.load(Ordering::Acquire) && !self.lifecycle.is_closed() {
-            self.lifecycle.mark_closed();
+        if self.mailbox.closed.load(Ordering::Acquire) && self.is_open() {
+            self.mailbox
+                .host_reason_updated
+                .store(false, Ordering::Release);
             let reason = self
                 .mailbox
                 .close_reason
@@ -1308,21 +1634,62 @@ impl RemoteMediaProvider {
                 .take()
                 .unwrap_or_else(|| "no reason recorded".to_owned());
             let shown = self.mailbox.last_good_gop.load(Ordering::Acquire) > 0;
-            self.close_reason = Some(if shown {
+            let formatted = if shown {
                 reason
             } else {
                 format!("{reason} (before the first frame)")
-            });
+            };
+            self.close_reason = Some(formatted.clone());
+            self.disconnected_reason = Some(formatted);
+            self.pending_nv12 = None;
+            self.pending_gpu = None;
+            let _ = self.pixels.take_frame();
+            self.pixels.cancel_pending_commit();
+            if self.cursor_shape.take().is_some() {
+                self.cursor_shape_dirty = true;
+            }
             if let Some(active) = self.active_gpu_lease.take() {
                 self.retired_gpu_leases.push(active);
             }
+            self.needs_gpu_unregister = true;
+            self.disconnected_ui_dirty = true;
             changed = true;
+        } else if self.is_disconnected()
+            && self
+                .mailbox
+                .host_reason_updated
+                .swap(false, Ordering::AcqRel)
+        {
+            if let Some(reason) = self
+                .mailbox
+                .close_reason
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let shown = self.mailbox.last_good_gop.load(Ordering::Acquire) > 0;
+                let formatted = if shown {
+                    reason
+                } else {
+                    format!("{reason} (before the first frame)")
+                };
+                if self.disconnected_reason.as_deref() != Some(formatted.as_str()) {
+                    self.close_reason = Some(formatted.clone());
+                    self.disconnected_reason = Some(formatted);
+                    self.disconnected_ui_dirty = true;
+                    changed = true;
+                }
+            }
         }
         changed
     }
 
     /// Take any pending 2-plane NV12 CPU frame for `StageCompositor::upload_nv12_frame`.
     pub fn take_nv12_frame(&mut self) -> Option<PendingNv12Frame> {
+        if !self.is_open() {
+            self.pending_nv12 = None;
+            return None;
+        }
         self.pending_nv12.take()
     }
 
@@ -1412,6 +1779,7 @@ impl Drop for RemoteMediaProvider {
         // even when a remote peer stopped reading `ctrl_fd`.
         self.ctl.request_shutdown();
         self.wake_pipe.signal();
+        self.ctrl_wake_pipe.signal();
     }
 }
 
@@ -1431,6 +1799,32 @@ impl SurfaceProvider for RemoteMediaProvider {
 
     fn handle_message(&mut self, msg: CompositorMessage) {
         if self.lifecycle.is_closed() {
+            return;
+        }
+        if self.disconnected_reason.is_some() {
+            match msg {
+                CompositorMessage::Configure { configure, .. } => {
+                    self.pixels.configure(&configure);
+                    self.last_configure_serial = configure.serial.0;
+                    self.last_configure_logical = (configure.width, configure.height);
+                    self.disconnected_ui_dirty = true;
+                }
+                CompositorMessage::Visibility { visible, .. } => {
+                    self.last_visible_sent = Some(visible);
+                }
+                CompositorMessage::CloseRequested { .. } => {
+                    self.lifecycle.mark_closed_by_compositor();
+                    self.disconnected_ui = None;
+                    self.disconnected_ui_dirty = false;
+                    if let Some(active) = self.active_gpu_lease.take() {
+                        self.retired_gpu_leases.push(active);
+                    }
+                }
+                CompositorMessage::Input { event, .. } => {
+                    self.handle_disconnected_input(event);
+                }
+                CompositorMessage::Focus { .. } => {}
+            }
             return;
         }
         match msg {
@@ -1477,7 +1871,7 @@ impl SurfaceProvider for RemoteMediaProvider {
             }
             CompositorMessage::CloseRequested { .. } => {
                 self.release_keys();
-                self.send_ctrl(PairedControlMsg::Close);
+                self.send_ctrl(PairedControlMsg::close());
                 self.lifecycle.mark_closed_by_compositor();
                 if let Some(active) = self.active_gpu_lease.take() {
                     self.retired_gpu_leases.push(active);
@@ -1493,6 +1887,9 @@ impl SurfaceProvider for RemoteMediaProvider {
     }
 
     fn external_texture(&self) -> Option<ExternalTextureDesc> {
+        if !self.is_open() {
+            return None;
+        }
         let mut desc = self.pixels.external_texture()?;
         if let Some((_, _, exp_w, exp_h)) = self.fitted_video_rect(desc.width, desc.height) {
             desc.expect_px = (exp_w, exp_h);
@@ -1501,10 +1898,18 @@ impl SurfaceProvider for RemoteMediaProvider {
     }
 
     fn take_pixel_frame(&mut self) -> Option<PixelFrame> {
+        if !self.is_open() {
+            let _ = self.pixels.take_frame();
+            return None;
+        }
         self.pixels.take_frame()
     }
 
     fn take_gpu_surface(&mut self) -> Option<GpuSurfaceHandle> {
+        if !self.is_open() {
+            self.pending_gpu = None;
+            return None;
+        }
         let (handle, lease) = self.pending_gpu.take()?;
         self.in_flight_gpu_lease = Some(lease);
         Some(handle)
@@ -1516,7 +1921,7 @@ impl SurfaceProvider for RemoteMediaProvider {
         }
         self.last_pace_hz_sent = Some(hz);
         let (pw, ph) = self.physical_configure_dims();
-        if pw > 0 && ph > 0 {
+        if self.is_open() && pw > 0 && ph > 0 {
             self.send_ctrl(PairedControlMsg::Configure {
                 serial: self.last_configure_serial,
                 width: pw,
@@ -2331,6 +2736,254 @@ mod tests {
                 max_kbps: 12_800,
                 scale_pct: 100,
             }
+        );
+    }
+
+    #[test]
+    fn remote_host_close_reason_sanitizes_bounds_and_drives_disconnected_card_interactions() {
+        use std::sync::mpsc;
+
+        let (mut peer_ctrl, host_ctrl) = UnixStream::pair().expect("ctrl pair");
+        let (_peer_data, host_data) = UnixStream::pair().expect("data pair");
+        let (woke_tx, woke_rx) = mpsc::channel();
+
+        let mut provider = RemoteMediaProvider::from_split_streams(
+            SurfaceId(91),
+            910,
+            host_ctrl,
+            host_data,
+            Box::new(RawBgraCodec::new()),
+            "media:workstation/stage.desk.screen/v1".to_owned(),
+            Some("workstation desktop".to_owned()),
+            Arc::new(move || {
+                let _ = woke_tx.send(());
+            }),
+        )
+        .expect("provider");
+        provider.set_remote_host("workstation".to_owned());
+        provider.set_reconnect_target("workstation".to_owned(), "stage.desk.screen/v1".to_owned());
+        // Initial Register + Configure gives the disconnected card a real logical size.
+        let _ = provider.poll(0.016);
+        provider.handle_message(CompositorMessage::Configure {
+            surface: SurfaceId(91),
+            configure: WindowConfigure {
+                serial: ConfigureSerial(1),
+                width: 800.0,
+                height: 500.0,
+                depth: 0.0,
+                flags: WindowStateFlags::default(),
+            },
+        });
+
+        let long_dirty = format!("PipeWire\n\r\tcapture error: {}", "x".repeat(300));
+        write_ctrl_msg(
+            &mut peer_ctrl,
+            &PairedControlMsg::close_with_reason(Some(long_dirty)),
+        )
+        .expect("write Close");
+        drop(peer_ctrl);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let _ = provider.drain_mailbox();
+            if provider
+                .disconnected_reason()
+                .is_some_and(|r| r.starts_with("remote host: PipeWire capture error: "))
+            {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if woke_rx.recv_timeout(remaining).is_err() {
+                break;
+            }
+        }
+        assert!(!provider.is_open());
+        assert!(provider.is_disconnected());
+        assert!(provider.take_needs_gpu_unregister());
+        assert!(provider.external_texture().is_none());
+
+        let reason = provider.disconnected_reason().expect("disconnected reason");
+        assert!(
+            reason.starts_with("remote host: PipeWire capture error: "),
+            "unexpected reason: {reason:?}"
+        );
+        assert!(
+            !reason.chars().any(char::is_control),
+            "control characters must be stripped: {reason:?}"
+        );
+        assert!(reason.contains('…'), "overlong reason must be truncated");
+
+        // Disconnected pane stays open in-place: poll must NOT emit Unregister.
+        assert!(
+            provider
+                .poll(0.016)
+                .into_iter()
+                .all(|m| !matches!(m, SurfaceMessage::Unregister { .. })),
+            "unexpected disconnect must keep the pane open in-place"
+        );
+
+        let theme = ThemeTokens::default();
+        provider.sync_disconnected_ui(&theme);
+        assert!(!provider.is_ui_dirty());
+        let dl = provider
+            .disconnected_ui_draw_list()
+            .expect("disconnected card draw list");
+        let rec_hb = dl
+            .hit_boxes
+            .iter()
+            .find(|hb| hb.id == MEDIA_RECONNECT_HIT_ID)
+            .expect("Reconnect hitbox");
+        let close_hb = dl
+            .hit_boxes
+            .iter()
+            .find(|hb| hb.id == MEDIA_CLOSE_HIT_ID)
+            .expect("Close hitbox");
+        let rec_center = (
+            rec_hb.rect[0] + rec_hb.rect[2] * 0.5,
+            rec_hb.rect[1] + rec_hb.rect[3] * 0.5,
+        );
+        let close_center = (
+            close_hb.rect[0] + close_hb.rect[2] * 0.5,
+            close_hb.rect[1] + close_hb.rect[3] * 0.5,
+        );
+
+        assert!(provider.cursor_hint_at(rec_center.0, rec_center.1));
+        provider.handle_message(CompositorMessage::Input {
+            surface: SurfaceId(91),
+            event: SurfaceInput::PointerMotion {
+                x: rec_center.0,
+                y: rec_center.1,
+                mods: Modifiers::default(),
+            },
+        });
+        assert!(provider.is_ui_dirty());
+
+        // Clicking Reconnect queues Reconnect.
+        provider.handle_message(CompositorMessage::Input {
+            surface: SurfaceId(91),
+            event: SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: true,
+                x: rec_center.0,
+                y: rec_center.1,
+                mods: Modifiers::default(),
+            },
+        });
+        assert_eq!(
+            provider.take_pending_action(),
+            Some(RemoteMediaAction::Reconnect)
+        );
+
+        // Clicking Close queues Close.
+        provider.handle_message(CompositorMessage::Input {
+            surface: SurfaceId(91),
+            event: SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: true,
+                x: close_center.0,
+                y: close_center.1,
+                mods: Modifiers::default(),
+            },
+        });
+        assert_eq!(
+            provider.take_pending_action(),
+            Some(RemoteMediaAction::Close)
+        );
+
+        // Ctrl+Enter must NOT trigger Reconnect; bare Enter must.
+        provider.handle_message(CompositorMessage::Input {
+            surface: SurfaceId(91),
+            event: SurfaceInput::Key {
+                key: "Enter".to_owned(),
+                code: Some("Enter".to_owned()),
+                text: None,
+                pressed: true,
+                repeat: false,
+                mods: Modifiers {
+                    ctrl: true,
+                    ..Modifiers::default()
+                },
+            },
+        });
+        assert_eq!(provider.take_pending_action(), None);
+        provider.handle_message(CompositorMessage::Input {
+            surface: SurfaceId(91),
+            event: SurfaceInput::Key {
+                key: "Enter".to_owned(),
+                code: Some("Enter".to_owned()),
+                text: None,
+                pressed: true,
+                repeat: false,
+                mods: Modifiers::default(),
+            },
+        });
+        assert_eq!(
+            provider.take_pending_action(),
+            Some(RemoteMediaAction::Reconnect)
+        );
+
+        // Compositor CloseRequested shuts down the disconnected pane quietly without Unregister.
+        provider.handle_message(CompositorMessage::CloseRequested {
+            surface: SurfaceId(91),
+        });
+        assert!(!provider.is_disconnected());
+        assert!(!provider.is_open());
+        assert!(provider.poll(0.016).is_empty());
+    }
+
+    #[test]
+    fn data_eof_still_drains_buffered_host_close_reason() {
+        use std::sync::mpsc;
+
+        let (mut peer_ctrl, host_ctrl) = UnixStream::pair().expect("ctrl pair");
+        let (peer_data, host_data) = UnixStream::pair().expect("data pair");
+        let (woke_tx, woke_rx) = mpsc::channel();
+
+        let mut provider = RemoteMediaProvider::from_split_streams(
+            SurfaceId(92),
+            920,
+            host_ctrl,
+            host_data,
+            Box::new(RawBgraCodec::new()),
+            "media:workstation/stage.desk.screen/v1".to_owned(),
+            None,
+            Arc::new(move || {
+                let _ = woke_tx.send(());
+            }),
+        )
+        .expect("provider");
+
+        // Write structured Close reason and tear down data_fd immediately to exercise the race
+        // where data_reader observes EOF before ctrl_reader drains the buffered Close frame.
+        write_ctrl_msg(
+            &mut peer_ctrl,
+            &PairedControlMsg::close_with_reason(Some(
+                "PipeWire capture error (monitor 0): no more input formats".to_owned(),
+            )),
+        )
+        .expect("write Close");
+        drop(peer_data);
+        drop(peer_ctrl);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_host_reason = false;
+        while Instant::now() < deadline {
+            let _ = provider.drain_mailbox();
+            if provider.disconnected_reason().is_some_and(|r| {
+                r.contains("PipeWire capture error (monitor 0): no more input formats")
+            }) {
+                saw_host_reason = true;
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if woke_rx.recv_timeout(remaining).is_err() {
+                break;
+            }
+        }
+        assert!(
+            saw_host_reason,
+            "expected structured host close reason, got {:?}",
+            provider.disconnected_reason()
         );
     }
 }

@@ -447,8 +447,14 @@ impl StageApp {
         win_id: WindowId,
         win_surface: SurfaceId,
     ) -> WindowProviderContent {
-        if let Some(HostProvider::AgentChat(chat)) = self.providers.get_mut(&win_surface) {
-            chat.sync_theme(&self.live_config.theme);
+        match self.providers.get_mut(&win_surface) {
+            Some(HostProvider::AgentChat(chat)) => {
+                chat.sync_theme(&self.live_config.theme);
+            }
+            Some(HostProvider::RemoteMedia(media)) => {
+                media.sync_disconnected_ui(&self.live_config.theme);
+            }
+            _ => {}
         }
         let (raw_screen, selection, ui_draw_list, texture, src_rect, overlays) =
             match self.providers.get(&win_surface) {

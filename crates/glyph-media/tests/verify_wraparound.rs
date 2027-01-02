@@ -2230,7 +2230,9 @@ fn pick_paired_ctrl_msg(tape: &mut Tape) -> PairedControlMsg {
             dx: pick_finite_f32(tape),
             dy: pick_finite_f32(tape),
         },
-        _ => PairedControlMsg::Close,
+        _ => PairedControlMsg::Close {
+            reason: tape.bool().then(|| tape.ascii(24)),
+        },
     }
 }
 

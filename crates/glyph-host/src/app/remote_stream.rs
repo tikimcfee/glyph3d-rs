@@ -6,11 +6,12 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use agent_dp_wire::{DataChannelFraming, DataChannelMode, DataSockClient};
-use glyph_wm::{SurfaceId, WindowId};
+use glyph_port::{CompositorMessage, SurfaceProvider as _};
+use glyph_wm::{ConfigureSerial, SurfaceId, WindowConfigure, WindowId, WindowStateFlags, WmAction};
 
 use super::StageApp;
 use crate::media::provider::DEFAULT_MEDIA_MAX_KBPS;
-use crate::media::RemoteMediaProvider;
+use crate::media::{RemoteMediaAction, RemoteMediaProvider};
 use crate::providers::{HostProvider, RemoteStreamProvider};
 
 /// Total wall-clock deadline for one `data.sock` open handshake (never per-byte!).
@@ -454,6 +455,7 @@ impl StageApp {
         let host_for_provider = host_owned.clone();
         let host_for_retry = host_owned.clone();
         let cap_owned = capability.trim().to_owned();
+        let cap_for_reconnect = cap_owned.clone();
         let label = format!("media:{host_owned}/{cap_owned}");
         let mut provider = RemoteMediaProvider::connect_split_background(
             sid,
@@ -463,7 +465,12 @@ impl StageApp {
             self.make_wake_fn(),
             move || dial_data_socket_split(&sock, &host_owned, &cap_owned, "latest_wins"),
         )?;
-        provider.set_remote_host(host_for_provider);
+        provider.set_remote_host(host_for_provider.clone());
+        // Ephemeral per-session sibling monitor endpoints (`stage.desk.mon.<pid>.<idx>/v1`) live
+        // only for the primary stream's session; offer in-place Reconnect on durable targets.
+        if !cap_for_reconnect.starts_with("stage.desk.mon.") {
+            provider.set_reconnect_target(host_for_provider, cap_for_reconnect);
+        }
         provider.set_scale_factor(self.active_output_scale_factor());
         let res = self
             .register_provider_window(HostProvider::RemoteMedia(Box::new(provider)), None)
@@ -481,6 +488,178 @@ impl StageApp {
             self.sync_desk_audio_sessions();
         }
         res
+    }
+
+    /// Reconnect a disconnected [`RemoteMediaProvider`] in-place on its existing `SurfaceId` and
+    /// `WindowId` (preserving workspace, grid slot, size, scale, and visibility).
+    pub(in crate::app) fn reconnect_remote_media_surface(&mut self, sid: SurfaceId) -> bool {
+        let Some((host, capability, tag)) = self.providers.get(&sid).and_then(|p| match p {
+            HostProvider::RemoteMedia(m) if m.is_disconnected() => {
+                let (h, c) = m.reconnect_target()?;
+                let tag = if c.starts_with("stage.desk.virtual") {
+                    "VIRT ERR"
+                } else if c.starts_with("stage.desk.") || m.app_id() == "glyph.desk" {
+                    "DESK ERR"
+                } else {
+                    "MEDIA ERR"
+                };
+                Some((h.to_owned(), c.to_owned(), tag))
+            }
+            _ => None,
+        }) else {
+            return false;
+        };
+        let Some(sock) = self.fleet.data_socket() else {
+            let err = "reconnect failed: fleet bus did not advertise data_socket".to_owned();
+            if let Some(HostProvider::RemoteMedia(m)) = self.providers.get_mut(&sid) {
+                m.set_disconnected_error(err.clone());
+            }
+            log::warn!("glyph-host: {err}");
+            self.record_diagnostic_error("desk", tag, err);
+            self.mark_surface_output_if_shown(sid);
+            return true;
+        };
+        let host_dial = host.clone();
+        let cap_dial = capability.clone();
+        self.reconnect_remote_media_surface_with_opener(sid, move || {
+            dial_data_socket_split(&sock, &host_dial, &cap_dial, "latest_wins")
+        })
+    }
+
+    /// Reconnect a disconnected [`RemoteMediaProvider`] in-place using an explicit split-stream
+    /// `opener` (called on a background thread), keeping the existing `WindowId` and `SurfaceId`.
+    pub(in crate::app) fn reconnect_remote_media_surface_with_opener<F>(
+        &mut self,
+        sid: SurfaceId,
+        opener: F,
+    ) -> bool
+    where
+        F: FnOnce() -> Result<(UnixStream, UnixStream), String> + Send + 'static,
+    {
+        let Some((host, capability, carryover, tag)) =
+            self.providers.get(&sid).and_then(|p| match p {
+                HostProvider::RemoteMedia(m) if m.is_disconnected() => {
+                    let (h, c) = m.reconnect_target()?;
+                    let tag = if c.starts_with("stage.desk.virtual") {
+                        "VIRT ERR"
+                    } else if c.starts_with("stage.desk.") || m.app_id() == "glyph.desk" {
+                        "DESK ERR"
+                    } else {
+                        "MEDIA ERR"
+                    };
+                    Some((h.to_owned(), c.to_owned(), m.carryover(), tag))
+                }
+                _ => None,
+            })
+        else {
+            return false;
+        };
+
+        let tex_id = self.alloc_texture_id();
+        let label = format!("media:{host}/{capability}");
+        let mut new_provider = match RemoteMediaProvider::connect_split_background(
+            sid,
+            tex_id,
+            label,
+            Some(carryover.title.clone()),
+            self.make_wake_fn(),
+            opener,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                let msg = format!("reconnect failed: {err}");
+                if let Some(HostProvider::RemoteMedia(m)) = self.providers.get_mut(&sid) {
+                    m.set_disconnected_error(msg.clone());
+                }
+                log::warn!("glyph-host: {msg}");
+                self.record_diagnostic_error("desk", tag, msg);
+                self.mark_surface_output_if_shown(sid);
+                return true;
+            }
+        };
+
+        new_provider.mark_already_registered();
+        new_provider.set_remote_host(host.clone());
+        if !capability.starts_with("stage.desk.mon.") {
+            new_provider.set_reconnect_target(host.clone(), capability);
+        }
+        new_provider.set_scale_factor(carryover.scale_factor);
+        let _ = new_provider.set_max_kbps(carryover.max_kbps);
+        if let Some(hz) = carryover.pace_hz {
+            new_provider.set_target_pace_hz(hz);
+        }
+        if carryover.logical_size.0 > 0.0 && carryover.logical_size.1 > 0.0 {
+            new_provider.handle_message(CompositorMessage::Configure {
+                surface: sid,
+                configure: WindowConfigure {
+                    serial: ConfigureSerial(carryover.configure_serial),
+                    width: carryover.logical_size.0,
+                    height: carryover.logical_size.1,
+                    depth: 0.0,
+                    flags: WindowStateFlags::default(),
+                },
+            });
+        }
+        if let Some(visible) = carryover.visible {
+            new_provider.handle_message(CompositorMessage::Visibility {
+                surface: sid,
+                visible,
+            });
+        }
+
+        if let Some(mut old_provider) = self
+            .providers
+            .insert(sid, HostProvider::RemoteMedia(Box::new(new_provider)))
+        {
+            self.gpu_retirer
+                .extend(old_provider.take_retired_gpu_tokens());
+            if let Some(comp) = self.compositor.as_mut() {
+                old_provider.unregister_gpu(comp);
+            }
+            self.schedule_pending_gpu_releases();
+        }
+        if self
+            .desk_audio
+            .get(&host)
+            .is_some_and(crate::media::DeskAudioClient::is_closed)
+        {
+            self.desk_audio.remove(&host);
+        }
+        self.sync_desk_audio_sessions();
+        self.mark_surface_output_if_shown(sid);
+        true
+    }
+
+    /// Drain pending host-side `Reconnect` / `Close` actions from disconnected
+    /// [`RemoteMediaProvider`] cards.
+    pub(in crate::app) fn drain_remote_media_actions(&mut self) -> bool {
+        let mut actions: Vec<(SurfaceId, RemoteMediaAction)> = Vec::new();
+        for (&sid, provider) in &mut self.providers {
+            if let HostProvider::RemoteMedia(media) = provider {
+                if let Some(act) = media.take_pending_action() {
+                    actions.push((sid, act));
+                }
+            }
+        }
+        if actions.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for (sid, act) in actions {
+            match act {
+                RemoteMediaAction::Reconnect => {
+                    changed |= self.reconnect_remote_media_surface(sid);
+                }
+                RemoteMediaAction::Close => {
+                    if let Some(&win_id) = self.wm.surface_window.get(&sid) {
+                        self.dispatch_wm_action(WmAction::CloseWindow(win_id));
+                        self.drain_wm_effects();
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
     }
 
     /// Reconcile per-host `stage.desk.rt/v1` audio receivers with open `desk://` panes:
@@ -714,7 +893,7 @@ mod rf_canary_abr_tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use glyph_port::{CompositorMessage, SurfaceProvider as _};
+    use glyph_port::CompositorMessage;
     use glyph_wm::{ConfigureSerial, SurfaceId, WindowConfigure, WindowStateFlags};
 
     use super::*;
