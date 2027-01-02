@@ -1336,15 +1336,15 @@ fn workspace_switch_preserves_cmd_enter_os_fullscreen_until_owner_leaves_or_clos
 }
 
 #[test]
-fn stagectl_control_requests_never_take_os_fullscreen_or_input_capture() {
-    use glyph_port::{ControlCommand, ControlRequest, InputEvent, KeyAction};
+fn stagectl_wm_fullscreen_matches_cmd_enter() {
+    use glyph_port::{ControlCommand, ControlRequest};
 
-    let dir = private_dir("capture-stagectl-no-takeover");
+    let dir = private_dir("capture-stagectl-matches-cmd-enter");
     let (mut app, out, desk, _sid, _host, _data) = focused_streamed_desktop(&dir.0);
-    app.opts.allow_input_injection = true;
     app.live_config.desk.auto_capture_on_fullscreen = true;
 
-    // 1. `stagectl wm fullscreen` (ControlCommand::Dispatch): Stage fullscreen ONLY.
+    // `stagectl wm fullscreen` enters Stage + owned OS fullscreen + auto-captures desk://,
+    // matching Cmd+Enter.
     let (resp, _) = app.handle_control_request(&ControlRequest {
         id: 1,
         command: ControlCommand::Dispatch {
@@ -1354,111 +1354,20 @@ fn stagectl_control_requests_never_take_os_fullscreen_or_input_capture() {
     assert!(resp.ok);
     app.drain_wm_effects();
     assert_eq!(app.fullscreen_window_on_output(out), Some(desk));
-    assert!(
-        !app.screens.is_os_fullscreen(out),
-        "stagectl wm fullscreen must never take OS fullscreen"
-    );
-    assert_eq!(app.outputs[&out].os_fullscreen_owner, None);
-    assert_eq!(
-        app.input_capture, None,
-        "stagectl wm fullscreen must never turn input capture on"
-    );
-    let _ = app.handle_control_request(&ControlRequest {
+    assert!(app.screens.is_os_fullscreen(out));
+    assert_eq!(app.outputs[&out].os_fullscreen_owner, Some(desk));
+    assert_eq!(app.active_capture_on(out), Some(desk));
+
+    // Toggling back off exits Stage fullscreen + owned OS fullscreen cleanly.
+    let (resp, _) = app.handle_control_request(&ControlRequest {
         id: 2,
         command: ControlCommand::Dispatch {
             action: WmAction::ToggleFullscreen,
         },
     });
+    assert!(resp.ok);
     app.drain_wm_effects();
     assert_eq!(app.fullscreen_window_on_output(out), None);
-
-    // 2. `stagectl input key Mod+Enter`: Stage fullscreen ONLY, no OS fullscreen or capture.
-    let (resp, _) = app.handle_control_request(&ControlRequest {
-        id: 3,
-        command: ControlCommand::Input {
-            event: InputEvent::Key {
-                key: "Mod+Enter".to_owned(),
-                mods: 0,
-                action: KeyAction::Tap,
-            },
-            output_id: Some(out),
-        },
-    });
-    assert!(resp.ok);
-    app.drain_wm_effects();
-    assert_eq!(app.fullscreen_window_on_output(out), Some(desk));
-    assert!(
-        !app.screens.is_os_fullscreen(out),
-        "stagectl input Mod+Enter must never take OS fullscreen"
-    );
-    assert_eq!(
-        app.input_capture, None,
-        "stagectl input Mod+Enter must never turn capture on"
-    );
-    let _ = app.handle_control_request(&ControlRequest {
-        id: 4,
-        command: ControlCommand::Dispatch {
-            action: WmAction::ToggleFullscreen,
-        },
-    });
-    app.drain_wm_effects();
-
-    // 3. `stagectl input key Ctrl+Alt+Super+Backspace` cannot turn capture on.
-    let (resp, _) = app.handle_control_request(&ControlRequest {
-        id: 5,
-        command: ControlCommand::Input {
-            event: InputEvent::Key {
-                key: "Ctrl+Alt+Super+Backspace".to_owned(),
-                mods: 0,
-                action: KeyAction::Tap,
-            },
-            output_id: Some(out),
-        },
-    });
-    assert!(resp.ok);
-    assert_eq!(
-        app.input_capture, None,
-        "stagectl input capture chord must never turn capture on"
-    );
-
-    // 4. `stagectl palette` + `stagectl input` running "Toggle Relative Mouse" cannot capture/lock.
-    let (resp, _) = app.handle_control_request(&ControlRequest {
-        id: 6,
-        command: ControlCommand::TogglePalette {
-            prefix: Some("Toggle Relative Mouse".to_owned()),
-        },
-    });
-    assert!(resp.ok);
-    let (resp, _) = app.handle_control_request(&ControlRequest {
-        id: 7,
-        command: ControlCommand::Input {
-            event: InputEvent::Key {
-                key: "Enter".to_owned(),
-                mods: 0,
-                action: KeyAction::Tap,
-            },
-            output_id: Some(out),
-        },
-    });
-    assert!(resp.ok);
-    assert_eq!(app.input_capture, None);
-    assert!(!app.is_relative_mouse_locked_on(out));
-
-    // 5. Conversely, if a person ALREADY captured, `stagectl input` release chord can still release.
-    press_capture_toggle_chord(&mut app, out);
-    assert_eq!(app.active_capture_on(out), Some(desk));
-    let (resp, _) = app.handle_control_request(&ControlRequest {
-        id: 8,
-        command: ControlCommand::Input {
-            event: InputEvent::Key {
-                key: "Ctrl+Alt+Super+Backspace".to_owned(),
-                mods: 0,
-                action: KeyAction::Tap,
-            },
-            output_id: Some(out),
-        },
-    });
-    assert!(resp.ok);
-    assert_eq!(app.input_capture, None);
-    assert!(!app.in_control_input);
+    assert!(!app.screens.is_os_fullscreen(out));
+    assert_eq!(app.outputs[&out].os_fullscreen_owner, None);
 }

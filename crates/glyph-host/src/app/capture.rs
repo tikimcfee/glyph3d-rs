@@ -231,16 +231,12 @@ impl StageApp {
     }
 
     /// Toggle input capture on the focused `desk://` window (no-op on other surfaces when
-    /// uncaptured; always releases when capture is already set). Control-socket input injection
-    /// may release capture, never turn it on.
+    /// uncaptured; always releases when capture is already set).
     pub(in crate::app) fn toggle_input_capture(&mut self) {
         if self.input_capture.is_some() {
             self.input_capture = None;
             self.manual_relative_mouse = false;
             self.sync_capture_state();
-            return;
-        }
-        if self.in_control_input {
             return;
         }
         if let Some(win) = self.wm.seat.keyboard_focus {
@@ -252,15 +248,7 @@ impl StageApp {
     }
 
     /// Toggle explicit relative mouse lock for the captured (or focused `desk://`) stream.
-    /// Control-socket input injection may disable manual lock, never enable capture or lock.
     pub(in crate::app) fn toggle_relative_mouse(&mut self) {
-        if self.in_control_input {
-            if self.manual_relative_mouse {
-                self.manual_relative_mouse = false;
-                self.sync_capture_state();
-            }
-            return;
-        }
         self.relative_lock_refused = None;
         if self.input_capture.is_some() {
             self.manual_relative_mouse = !self.manual_relative_mouse;
@@ -271,6 +259,39 @@ impl StageApp {
             if self.is_open_desk_window(win) {
                 self.input_capture = Some(win);
                 self.manual_relative_mouse = true;
+                self.sync_capture_state();
+            }
+        }
+    }
+
+    /// Snapshot `(output_id, previous_fullscreen_window)` before executing
+    /// `WmAction::ToggleFullscreen` so [`Self::after_toggle_fullscreen`] can reconcile OS
+    /// fullscreen ownership and `desk://` auto-capture identically for `Cmd+Enter` and
+    /// `stagectl wm fullscreen`.
+    #[must_use]
+    pub(in crate::app) fn toggle_fullscreen_target(&self) -> Option<(OutputId, Option<WindowId>)> {
+        let out = self
+            .wm
+            .seat
+            .keyboard_focus
+            .and_then(|w| self.output_of_window(w))
+            .or(self.wm.seat.active_output)?;
+        Some((out, self.fullscreen_window_on_output(out)))
+    }
+
+    /// Apply post-`WmAction::ToggleFullscreen` OS-fullscreen ownership and `desk://`
+    /// auto-capture (`desk.auto_capture_on_fullscreen`) on `output_id`.
+    pub(in crate::app) fn after_toggle_fullscreen(
+        &mut self,
+        output_id: OutputId,
+        was_fs_win: Option<WindowId>,
+    ) {
+        let now_fs_win = self.fullscreen_window_on_output(output_id);
+        let entered = (was_fs_win != now_fs_win).then_some(now_fs_win).flatten();
+        self.reconcile_output_os_fullscreen(output_id, entered);
+        if let Some(win) = entered {
+            if self.live_config.desk.auto_capture_on_fullscreen && self.is_open_desk_window(win) {
+                self.input_capture = Some(win);
                 self.sync_capture_state();
             }
         }

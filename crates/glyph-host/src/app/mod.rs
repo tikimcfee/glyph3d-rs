@@ -333,9 +333,6 @@ pub struct StageApp {
     /// derived desired relative target (`active_relative_mouse`) changes so we never retry/log at
     /// mouse rate.
     relative_lock_refused: Option<(OutputId, WindowId)>,
-    /// True strictly while executing a `ControlCommand::Input` synthetic event from `stagectl`;
-    /// ensures control requests never take OS fullscreen or enable input capture / relative mouse.
-    in_control_input: bool,
     /// Mouse buttons currently pressed on the captured desktop surface (supports simultaneous
     /// multi-button chords such as Right+Left).
     captured_buttons: Vec<glyph_port::MouseButton>,
@@ -545,7 +542,6 @@ impl StageApp {
             capture_was_active: None,
             relative_lock_active: None,
             relative_lock_refused: None,
-            in_control_input: false,
             captured_buttons: Vec::new(),
             last_captured_local_pos: Vec2::ZERO,
             event_loop_proxy: None,

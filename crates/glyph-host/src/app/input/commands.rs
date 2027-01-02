@@ -206,30 +206,10 @@ impl StageApp {
         );
         match cmd {
             HostKeyCommand::Wm(WmAction::ToggleFullscreen) => {
-                let toggle_fs_output = self
-                    .wm
-                    .seat
-                    .keyboard_focus
-                    .and_then(|w| self.output_of_window(w))
-                    .or(self.wm.seat.active_output);
-                let was_fs_win = toggle_fs_output.and_then(|o| self.fullscreen_window_on_output(o));
+                let target = self.toggle_fullscreen_target();
                 self.dispatch_wm_action(WmAction::ToggleFullscreen);
-                if let Some(out) = toggle_fs_output {
-                    let now_fs_win = self.fullscreen_window_on_output(out);
-                    // Only a real person takes OS fullscreen or enables input capture;
-                    // `stagectl` control requests stay Stage-fullscreen only.
-                    let entered = (!self.in_control_input && was_fs_win != now_fs_win)
-                        .then_some(now_fs_win)
-                        .flatten();
-                    self.reconcile_output_os_fullscreen(out, entered);
-                    if let Some(win) = entered {
-                        if self.live_config.desk.auto_capture_on_fullscreen
-                            && self.is_open_desk_window(win)
-                        {
-                            self.input_capture = Some(win);
-                            self.sync_capture_state();
-                        }
-                    }
+                if let Some((out, was_fs_win)) = target {
+                    self.after_toggle_fullscreen(out, was_fs_win);
                 }
             }
             HostKeyCommand::Wm(action) => self.dispatch_wm_action(action),

@@ -458,19 +458,6 @@ impl StageApp {
         event: &InputEvent,
         output_id: Option<OutputId>,
     ) -> Result<serde_json::Value, String> {
-        let prev = self.in_control_input;
-        self.in_control_input = true;
-        let res = self.inject_input_inner(event_loop, event, output_id);
-        self.in_control_input = prev;
-        res
-    }
-
-    fn inject_input_inner(
-        &mut self,
-        event_loop: Option<&ActiveEventLoop>,
-        event: &InputEvent,
-        output_id: Option<OutputId>,
-    ) -> Result<serde_json::Value, String> {
         if !self.opts.allow_input_injection {
             return Err(format!(
                 "input injection is off: start Stage with {INPUT_INJECTION_FLAG} to let the \

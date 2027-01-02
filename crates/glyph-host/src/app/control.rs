@@ -119,7 +119,18 @@ impl StageApp {
                 return (ControlResponse::ok(id, asked), true);
             }
         }
+        let toggle_fs_before = matches!(
+            &request.command,
+            ControlCommand::Dispatch {
+                action: glyph_wm::WmAction::ToggleFullscreen,
+            }
+        )
+        .then(|| self.toggle_fullscreen_target())
+        .flatten();
         if let Some(resp) = handle_wm_control(&mut self.wm, request) {
+            if let Some((out, was_fs_win)) = toggle_fs_before {
+                self.after_toggle_fullscreen(out, was_fs_win);
+            }
             let dispatched = matches!(request.command, ControlCommand::Dispatch { .. });
             if dispatched {
                 self.mark_state_dirty();
