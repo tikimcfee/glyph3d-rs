@@ -30,4 +30,6 @@ pub use types::{
     MarkdownBlockEvent, MarkdownListMarker, StyledLine, StyledRunKind, TableAlign, WrappedLinkSpan,
     WrappedStyleSpan,
 };
-pub use wrap::{wrap_chars, wrap_rich_text, wrap_text_with_links};
+pub use wrap::{
+    expand_tabs, wrap_chars, wrap_literal_line_cols, wrap_rich_text, wrap_text_with_links,
+};

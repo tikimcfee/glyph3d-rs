@@ -1,13 +1,15 @@
-//! Calm Stage-native GPU draw-list painter for the Agent Chat view.
+//! Calm Stage-native GPU draw-list painter for the Agent Chat view, built on [`crate::kit`].
 
 use std::collections::HashSet;
 
 use super::layout::{
-    composer_cursor_visual_pos, copy_chip_width, is_mid_reveal, measure_timeline, sanitize_reveal,
-    tool_status_label, ChatChromeGeom, ChatComposerLayout, ChatTypo, MarkdownItem,
-    MeasuredBlockContent, MeasuredTimeline, MeasuredToolRow, CARD_PAD_X, CARD_PAD_Y, CODE_PAD_X,
-    CODE_PAD_Y, LIST_PAD_TOP, META_GAP, META_ROW_H, REVEAL_MIN_VISIBLE, TOOL_HEADER_H,
-    TOOL_ROW_GAP,
+    copy_chip_width, filter_chip_label, filter_chip_width, is_mid_reveal, measure_timeline,
+    sanitize_reveal, tool_status_label, ChatChromeGeom, ChatComposerLayout, ChatMarkdownCache,
+    ChatTypo, MarkdownItem, MeasuredBlockContent, MeasuredGridRow, MeasuredTableCol,
+    MeasuredTableLayout, MeasuredTimeline, MeasuredToolRow, CARD_PAD_X, CARD_PAD_Y, CODE_PAD_X,
+    CODE_PAD_Y, FILTER_CHIP_GAP_X, FILTER_CHIP_GAP_Y, FILTER_CHIP_H, FILTER_MAX_ROWS, FILTER_PAD_Y,
+    LIST_PAD_TOP, META_GAP, META_ROW_H, REVEAL_MIN_VISIBLE, TABLE_CELL_PAD_Y, TABLE_PAD_X,
+    TABLE_STACK_ROW_GAP, TOOL_HEADER_H, TOOL_ROW_GAP,
 };
 use super::{
     AgentChatModel, AgentChatOutput, ChatBlockKind, ChatComposerGeom, ChatCopySnippet,
@@ -15,48 +17,93 @@ use super::{
     ChatToolStatus, CHAT_COMPOSER_HIT_ID, CHAT_COMPOSER_RESIZE_HIT_ID, CHAT_COPY_BLOCK_HIT_PREFIX,
     CHAT_COPY_CALL_HIT_PREFIX, CHAT_COPY_CODE_HIT_PREFIX, CHAT_FILTER_HIT_PREFIX,
     CHAT_JUMP_LATEST_HIT_ID, CHAT_JUMP_TERMINAL_HIT_ID, CHAT_LINK_HIT_PREFIX,
-    CHAT_LOAD_OLDER_HIT_ID, CHAT_SCROLLBAR_HIT_ID, CHAT_SEARCH_CLEAR_HIT_ID, CHAT_SEARCH_HIT_ID,
-    CHAT_SEND_HIT_ID, CHAT_TOGGLE_BLOCK_HIT_PREFIX, CHAT_TOGGLE_CALL_HIT_PREFIX,
+    CHAT_LOAD_OLDER_HIT_ID, CHAT_RETRY_HIT_ID, CHAT_SCROLLBAR_HIT_ID, CHAT_SEARCH_CLEAR_HIT_ID,
+    CHAT_SEARCH_HIT_ID, CHAT_SEND_HIT_ID, CHAT_TOGGLE_BLOCK_HIT_PREFIX,
+    CHAT_TOGGLE_CALL_HIT_PREFIX,
 };
-use crate::display_width::{display_width, grapheme_clusters};
+use crate::display_width::display_width;
 use crate::draw::{
     clean_color, clip_to_bounds, intersect_rects, join_prefix_str, join_prefix_u64,
-    text_y_centered, UiCanvas, UiDrawList, UiHitBox,
+    text_y_centered, UiDrawList, UiHitBox,
 };
+use crate::kit::style::{
+    badge_style, button_style, chip_style_tinted, composite_over, ensure_contrast, pill_width,
+    ButtonTone, SemanticColors, WCAG_AA_TEXT_RATIO,
+};
+use crate::kit::{z, Canvas, RowCursor, WrapRow};
 use crate::layout::clean_non_neg;
-use crate::markdown::{StyledLine, StyledRunKind, WrappedLinkSpan};
+use crate::markdown::{StyledLine, StyledRunKind, TableAlign, WrappedLinkSpan};
+use crate::multiline_input::caret_visual_pos_for_lines;
 use crate::scroll::{ScrollbarGeom, ScrollbarMetrics, SCROLLBAR_GUTTER_PX};
-use crate::text_input::char_to_byte_idx;
+use crate::text_input::{char_to_byte_idx, TextInputState};
+use crate::text_measure::{FontWeight, TextStyle};
 use crate::theme::{Color, ThemeTokens};
 
-const WAITING_AMBER: Color = Color::rgba(0.95, 0.68, 0.22, 1.0);
-const STATUS_OK_GREEN: Color = Color::rgba(0.32, 0.82, 0.54, 1.0);
-const STATUS_ERR_RED: Color = Color::rgba(0.94, 0.38, 0.36, 1.0);
-const PEER_TEAL: Color = Color::rgba(0.24, 0.78, 0.76, 1.0);
-const SYSTEM_SLATE: Color = Color::rgba(0.54, 0.66, 0.84, 1.0);
+const PEER_TEAL_RAW: Color = Color::rgba(0.14, 0.72, 0.70, 1.0);
+const SYSTEM_SLATE_RAW: Color = Color::rgba(0.46, 0.58, 0.78, 1.0);
 
-fn category_accent(cat: ChatToolCategory, theme: &ThemeTokens) -> Color {
-    match cat {
-        ChatToolCategory::Read => Color::rgba(0.42, 0.72, 0.96, 1.0),
-        ChatToolCategory::Edit => Color::rgba(0.68, 0.56, 0.96, 1.0),
-        ChatToolCategory::Write => Color::rgba(0.82, 0.52, 0.90, 1.0),
-        ChatToolCategory::Command => Color::rgba(0.92, 0.72, 0.34, 1.0),
-        ChatToolCategory::Search => Color::rgba(0.34, 0.80, 0.78, 1.0),
-        ChatToolCategory::Agent => theme.accent,
-        ChatToolCategory::Web => Color::rgba(0.38, 0.78, 0.62, 1.0),
-        ChatToolCategory::Other => theme.text_muted,
-    }
+/// Semantic Z depth for timeline text selection highlights (directly behind text at `z::CONTENT`).
+pub(super) const Z_SELECTION_HIGHLIGHT: f32 = z::CONTENT - 0.01;
+/// Semantic Z depth for the multiline composer text caret.
+pub(super) const Z_COMPOSER_CARET: f32 = z::CONTENT + 0.04;
+/// Semantic Z depth for floating timeline overlays (`↓ Jump to latest` pill).
+const Z_FLOATING_PILL: f32 = z::FLOATING + 0.20;
+
+/// Contrast-calibrated palette derived once per frame from [`ThemeTokens`] via [`SemanticColors`].
+#[derive(Clone, Copy)]
+struct ChatPalette {
+    sem: SemanticColors,
+    peer: Color,
+    code_ink: Color,
+    dark_theme: bool,
 }
 
-fn tool_status_style(status: ChatToolStatus, theme: &ThemeTokens) -> (&'static str, Color) {
-    let label = tool_status_label(status);
-    let color = match status {
-        ChatToolStatus::Running => WAITING_AMBER,
-        ChatToolStatus::Ok => STATUS_OK_GREEN,
-        ChatToolStatus::Error => STATUS_ERR_RED,
-        ChatToolStatus::Abandoned => theme.text_muted,
-    };
-    (label, color)
+impl ChatPalette {
+    fn from_theme(theme: &ThemeTokens) -> Self {
+        let sem = SemanticColors::from_theme(theme);
+        let dark_theme = theme.bg_panel.relative_luminance() < 0.25;
+        let peer = badge_style(PEER_TEAL_RAW, theme).text;
+        let code_bg = composite_over(theme.bg_bar.with_alpha(0.85), theme.bg_raised);
+        let code_ink = ensure_contrast(
+            theme.accent.mix_oklab(theme.text_primary, 0.45),
+            code_bg,
+            WCAG_AA_TEXT_RATIO,
+        );
+        Self {
+            sem,
+            peer,
+            code_ink,
+            dark_theme,
+        }
+    }
+
+    fn category_accent(self, cat: ChatToolCategory, theme: &ThemeTokens) -> Color {
+        match cat {
+            ChatToolCategory::Read => Color::rgba(0.32, 0.64, 0.94, 1.0),
+            ChatToolCategory::Edit => Color::rgba(0.62, 0.48, 0.94, 1.0),
+            ChatToolCategory::Write => Color::rgba(0.78, 0.44, 0.86, 1.0),
+            ChatToolCategory::Command => self.sem.warning,
+            ChatToolCategory::Search => self.peer,
+            ChatToolCategory::Agent => theme.accent,
+            ChatToolCategory::Web => self.sem.success,
+            ChatToolCategory::Other => theme.text_muted,
+        }
+    }
+
+    fn tool_status_style(
+        self,
+        status: ChatToolStatus,
+        theme: &ThemeTokens,
+    ) -> (&'static str, Color) {
+        let label = tool_status_label(status);
+        let color = match status {
+            ChatToolStatus::Running => self.sem.warning,
+            ChatToolStatus::Ok => self.sem.success,
+            ChatToolStatus::Error => self.sem.danger,
+            ChatToolStatus::Abandoned => theme.text_muted,
+        };
+        (label, color)
+    }
 }
 
 fn group_aggregate_status(calls: &[ChatToolItem]) -> ChatToolStatus {
@@ -187,8 +234,14 @@ fn compute_jump_latest_pill(
         return None;
     }
     let pill_h = 26.0;
-    let pill_w =
-        (theme.text_width(&label, typo.tiny_px) + 22.0).clamp(72.0_f32.min(max_pill_w), max_pill_w);
+    let pill_w = pill_width(
+        theme,
+        &label,
+        typo.tiny_px,
+        22.0,
+        72.0_f32.min(max_pill_w),
+        max_pill_w,
+    );
     let pill_x = vp[0] + vp[2] - right_gutter - 12.0 - pill_w;
     let pill_y = vp[1] + vp[3] - 12.0 - pill_h;
     if pill_x < vp[0] + 2.0 || pill_y < vp[1] + 2.0 {
@@ -197,14 +250,14 @@ fn compute_jump_latest_pill(
     Some(([pill_x, pill_y, pill_w, pill_h], label))
 }
 
+/// Per-frame chat painter context kept separate from [`Canvas`] so nested `Canvas::with_clip` /
+/// `Canvas::with_alpha_scale` closures compose cleanly with zero `unsafe`.
 struct ChatPainter<'a> {
-    canvas: UiCanvas,
     theme: &'a ThemeTokens,
     model: &'a AgentChatModel<'a>,
     geom: ChatChromeGeom,
     typo: ChatTypo,
-    active_clip_rect: Option<[f32; 4]>,
-    alpha_scale: f32,
+    palette: ChatPalette,
     jump_pill_rect: Option<[f32; 4]>,
     selection_range: Option<((usize, usize), (usize, usize))>,
     copy_snippets: Vec<ChatCopySnippet>,
@@ -222,24 +275,12 @@ impl<'a> ChatPainter<'a> {
         jump_pill_rect: Option<[f32; 4]>,
         selection_range: Option<((usize, usize), (usize, usize))>,
     ) -> Self {
-        let est_rects = 24 + model.filters.len() * 2;
-        let est_texts = 20 + model.filters.len();
-        let est_hits = 10 + model.filters.len() + model.blocks.len().min(32);
         Self {
-            canvas: UiCanvas::with_capacity(
-                geom.width,
-                geom.height,
-                est_rects,
-                est_texts,
-                est_hits,
-            )
-            .measuring(theme),
             theme,
             model,
             geom,
             typo,
-            active_clip_rect: None,
-            alpha_scale: 1.0,
+            palette: ChatPalette::from_theme(theme),
             jump_pill_rect,
             selection_range,
             copy_snippets: Vec::new(),
@@ -253,37 +294,20 @@ impl<'a> ChatPainter<'a> {
         (self.geom.width, self.geom.height)
     }
 
-    fn is_hovered(&self, hit_id: &str) -> bool {
-        self.model.hovered_hit == Some(hit_id)
-    }
-
-    #[inline]
-    fn scale_color(&self, c: Color) -> Color {
-        if (self.alpha_scale - 1.0).abs() <= 1e-4 {
-            c
-        } else {
-            Color([c.0[0], c.0[1], c.0[2], c.0[3] * self.alpha_scale])
+    /// Clip and alpha-fade an animated collapsible drawer while leaving clip headroom below
+    /// `MAX_PLUGIN_CLIPS` for outer timeline + composer clips.
+    fn with_reveal_drawer(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        sub_rect: [f32; 4],
+        alpha_scale: f32,
+        f: impl FnOnce(&mut Self, &mut Canvas<'_>),
+    ) {
+        if canvas.dl.clips.len() >= 56 {
+            canvas.with_alpha_scale(alpha_scale, |c| f(self, c));
+            return;
         }
-    }
-
-    fn begin_clip_rect(&mut self, rect: [f32; 4], est_rects: usize, est_texts: usize) {
-        debug_assert!(self.active_clip_rect.is_none());
-        if let Some(bounded) = clip_to_bounds(rect, self.bounds()) {
-            self.canvas.begin_clip(bounded, est_rects, est_texts);
-            self.active_clip_rect = Some(bounded);
-        }
-    }
-
-    fn end_clip_rect(&mut self) {
-        if self.active_clip_rect.take().is_some() {
-            self.canvas.end_clip();
-        }
-    }
-
-    /// Temporarily switch the active clip region to `sub_rect` intersected with the current clip
-    /// (and surface bounds) while modulating alpha by `alpha_scale`, then restore the outer clip.
-    fn with_sub_clip(&mut self, sub_rect: [f32; 4], alpha_scale: f32, f: impl FnOnce(&mut Self)) {
-        let Some(parent_clip) = self.active_clip_rect else {
+        let Some(parent_clip) = canvas.active_clip_rect() else {
             return;
         };
         let Some(inter) =
@@ -291,134 +315,20 @@ impl<'a> ChatPainter<'a> {
         else {
             return;
         };
-        let next_alpha = self.alpha_scale * alpha_scale.clamp(0.0, 1.0);
-        // Leave clip headroom below `MAX_PLUGIN_CLIPS` for restoring parent + composer clip.
-        if self.canvas.dl.clips.len() >= 56 {
-            let prev = self.alpha_scale;
-            self.alpha_scale = next_alpha;
-            f(self);
-            self.alpha_scale = prev;
-            return;
-        }
-        self.end_clip_rect();
-        self.begin_clip_rect(inter, 12, 16);
-        let prev = self.alpha_scale;
-        self.alpha_scale = next_alpha;
-        f(self);
-        self.alpha_scale = prev;
-        self.end_clip_rect();
-        self.begin_clip_rect(parent_clip, 24, 32);
-    }
-
-    fn boxed(
-        &mut self,
-        rect: [f32; 4],
-        fill: Color,
-        border: (Color, f32),
-        radius: f32,
-        z: f32,
-    ) -> Option<[f32; 4]> {
-        if let Some(clip) = self.active_clip_rect {
-            intersect_rects(rect, clip)?;
-        }
-        let fill = self.scale_color(fill);
-        let border = (self.scale_color(border.0), border.1);
-        self.canvas.boxed(rect, fill, border, radius, z)
-    }
-
-    fn flat(&mut self, rect: [f32; 4], fill: Color, radius: f32, z: f32) -> Option<[f32; 4]> {
-        self.boxed(rect, fill, (Color([0.0; 4]), 0.0), radius, z)
-    }
-
-    fn text(
-        &mut self,
-        pos: [f32; 2],
-        text: impl Into<String>,
-        color: Color,
-        font_px: f32,
-        max_width: f32,
-        z: f32,
-    ) {
-        let text: String = text.into();
-        let font_px = font_px.clamp(8.0, 26.0);
-        if text.is_empty()
-            || !max_width.is_finite()
-            || max_width + 0.01 < self.typo.advance(font_px)
-        {
-            return;
-        }
-        if !pos[0].is_finite() || !pos[1].is_finite() {
-            return;
-        }
-        let color = self.scale_color(color);
-        if color.0[3] <= 0.004 {
-            return;
-        }
-        if let Some(clip) = self.active_clip_rect {
-            let adv = self.theme.text_width(&text, font_px);
-            let box_w = adv.min(max_width).max(1e-3);
-            let probe = [pos[0], pos[1], box_w, font_px];
-            if intersect_rects(probe, clip).is_none() {
-                return;
-            }
-            self.canvas.text(pos, text, color, font_px, max_width, z);
-            return;
-        }
-        if pos[0] < 0.0 || pos[1] < 0.0 || pos[0] >= self.geom.width || pos[1] >= self.geom.height {
-            return;
-        }
-        let max_w = max_width.min((self.geom.width - pos[0]).max(0.0));
-        if max_w + 0.01 < self.typo.advance(font_px) {
-            return;
-        }
-        self.canvas.text(pos, text, color, font_px, max_w, z);
-    }
-
-    fn text_centered(
-        &mut self,
-        rect: [f32; 4],
-        label: &str,
-        color: Color,
-        font_px: f32,
-        pad_x: f32,
-        z: f32,
-    ) {
-        let avail = (rect[2] - pad_x * 2.0).max(0.0);
-        if avail <= 1.0 || label.is_empty() {
-            return;
-        }
-        let fitted = self.theme.fit(label, avail, font_px);
-        if fitted.is_empty() {
-            return;
-        }
-        let tw = self.theme.text_width(&fitted, font_px).min(avail);
-        let tx = rect[0] + pad_x + ((avail - tw) * 0.5).max(0.0);
-        self.text(
-            [tx, text_y_centered(rect, font_px)],
-            fitted.into_owned(),
-            color,
-            font_px,
-            avail,
-            z,
-        );
-    }
-
-    /// Emit a top-level chrome hit box clipped to surface bounds.
-    fn hit(&mut self, id: impl Into<String>, rect: [f32; 4]) {
-        if let Some(clip) = self.active_clip_rect {
-            self.canvas.dl.push_clipped_hit_box(id, rect, clip);
-        } else if let Some(clipped) = clip_to_bounds(rect, self.bounds()) {
-            self.canvas.dl.hit_boxes.push(UiHitBox {
-                id: id.into(),
-                rect: clipped,
-            });
-        }
+        let _ = canvas.with_clip(inter, 12, 16, |c| {
+            c.with_alpha_scale(alpha_scale, |c| f(self, c));
+        });
     }
 
     /// Emit a timeline hit box clipped to the active clip region, bounded to surface bounds, and
-    /// trimmed away from any floating `jump_pill_rect` occluder. Returns the emitted rect.
-    fn emit_timeline_hit(&mut self, id: impl Into<String>, rect: [f32; 4]) -> Option<[f32; 4]> {
-        let clipped = if let Some(clip) = self.active_clip_rect {
+    /// trimmed away from any floating `jump_pill_rect` occluder.
+    fn emit_timeline_hit(
+        &self,
+        canvas: &mut Canvas<'_>,
+        id: impl Into<String>,
+        rect: [f32; 4],
+    ) -> Option<[f32; 4]> {
+        let clipped = if let Some(clip) = canvas.active_clip_rect() {
             intersect_rects(rect, clip)?
         } else {
             rect
@@ -429,7 +339,7 @@ impl<'a> ChatPainter<'a> {
         } else {
             bounded
         };
-        self.canvas.dl.hit_boxes.push(UiHitBox {
+        canvas.dl.hit_boxes.push(UiHitBox {
             id: id.into(),
             rect: final_rect,
         });
@@ -439,7 +349,8 @@ impl<'a> ChatPainter<'a> {
     /// Paint a translucent selection highlight rect behind text when `sel_idx` lies inside
     /// `self.selection_range`.
     fn paint_selection_highlight(
-        &mut self,
+        &self,
+        canvas: &mut Canvas<'_>,
         sel_idx: usize,
         lines: &[ChatSelectableLine],
         screen_y: f32,
@@ -481,13 +392,14 @@ impl<'a> ChatPainter<'a> {
         if w > 0.5 && line.height > 0.5 {
             let ac = self.theme.accent.0;
             let sel_fill = Color::rgba(ac[0], ac[1], ac[2], 0.30);
-            self.flat([x0, screen_y, w, line.height], sel_fill, 2.0, z);
+            let _ = canvas.flat([x0, screen_y, w, line.height], sel_fill, 2.0, z);
         }
     }
 
     /// Paint a subtle `Copy` / `Copied ✓` chip and emit its hit box + copy snippet when unoccluded.
     fn paint_copy_chip(
         &mut self,
+        canvas: &mut Canvas<'_>,
         chip_rect: [f32; 4],
         hit_id: String,
         copy_text: &str,
@@ -499,33 +411,26 @@ impl<'a> ChatPainter<'a> {
         }
         let t = self.theme;
         let is_copied = self.model.copied_hit == Some(hit_id.as_str());
-        let hovered = self.is_hovered(&hit_id);
+        let hovered = canvas.is_hovered(&hit_id);
         let label = if is_copied { "Copied ✓" } else { "Copy" };
-        let (fill, border, tc) = if is_copied {
-            (
-                STATUS_OK_GREEN.with_alpha(0.18),
-                STATUS_OK_GREEN.with_alpha(0.56),
-                STATUS_OK_GREEN.with_alpha(0.98),
-            )
-        } else if hovered {
-            (
-                t.bg_selected.with_alpha(0.76),
-                t.border_focused.with_alpha(0.65),
-                t.text_primary,
-            )
+        let style = if is_copied {
+            badge_style(self.palette.sem.success, t)
         } else {
-            (
-                t.bg_panel.with_alpha(0.45),
-                t.border_subtle.with_alpha(0.28),
-                t.text_muted.with_alpha(0.80),
-            )
+            button_style(ButtonTone::Subtle, hovered, false, t)
         };
-        let Some(r) = self.boxed(chip_rect, fill, (border, 1.0), t.radius_sm, z) else {
+        let Some(r) = canvas.boxed(
+            chip_rect,
+            style.fill,
+            style.border,
+            style.border_width,
+            t.radius_sm,
+            z,
+        ) else {
             return;
         };
-        self.text_centered(r, label, tc, self.typo.tiny_px, 4.0, z + 0.04);
+        canvas.text_centered(r, label, style.text, self.typo.tiny_px, 4.0, z + 0.02);
 
-        let clipped = if let Some(clip) = self.active_clip_rect {
+        let clipped = if let Some(clip) = canvas.active_clip_rect() {
             let Some(c) = intersect_rects(r, clip) else {
                 return;
             };
@@ -536,7 +441,6 @@ impl<'a> ChatPainter<'a> {
         let Some(bounded) = clip_to_bounds(clipped, self.bounds()) else {
             return;
         };
-        // Never emit a copy hit box that collides with the floating jump pill.
         if let Some(occ) = self.jump_pill_rect {
             if let Some(inter) = intersect_rects(bounded, occ) {
                 if inter[2] * inter[3] > 0.5 {
@@ -544,7 +448,6 @@ impl<'a> ChatPainter<'a> {
                 }
             }
         }
-        // When nested inside a toggle header/row, guarantee strict containment so audit stays clean.
         if let Some(parent) = parent_emitted_rect {
             if !rect_contains(parent, bounded, 0.5) {
                 return;
@@ -553,7 +456,7 @@ impl<'a> ChatPainter<'a> {
         if !self.seen_copy_hits.insert(hit_id.clone()) {
             return;
         }
-        self.canvas.dl.hit_boxes.push(UiHitBox {
+        canvas.dl.hit_boxes.push(UiHitBox {
             id: hit_id.clone(),
             rect: bounded,
         });
@@ -563,133 +466,119 @@ impl<'a> ChatPainter<'a> {
         });
     }
 
-    fn paint_header(&mut self, rect: [f32; 4]) {
+    fn paint_header(&self, canvas: &mut Canvas<'_>, rect: [f32; 4]) {
         let t = self.theme;
-        self.flat(rect, t.bg_raised.with_alpha(0.82), 0.0, 0.20);
-        self.flat(
+        let _ = canvas.flat(rect, t.bg_raised.with_alpha(0.84), 0.0, z::CARD_HEADER);
+        let _ = canvas.flat(
             [rect[0], rect[1] + rect[3] - 1.0, rect[2], 1.0],
             t.border_subtle.with_alpha(0.35),
             0.0,
-            0.25,
+            z::CARD_HEADER + 0.01,
         );
 
         let pad_x = 10.0_f32.min(rect[2] * 0.06);
         let gap = 6.0;
         let pill_h = (rect[3] - 12.0).clamp(14.0, 22.0);
-        let pill_y = rect[1] + (rect[3] - pill_h) * 0.5;
-        let mut right_x = rect[0] + rect[2] - pad_x;
-        let left_limit = rect[0] + pad_x + 48.0;
+        let mut row = RowCursor::new(rect, pad_x);
+        let min_title_room = 48.0;
 
-        // Right-aligned search chip (interactive when search bar is closed; active visual badge when open
-        // so `CHAT_SEARCH_HIT_ID` is never duplicated across header + search bar).
-        if right_x - left_limit >= 34.0 {
+        // Right-aligned search chip (`CHAT_SEARCH_HIT_ID` emitted only while search bar is closed
+        // so the ID is never duplicated across header + search bar).
+        if row.remaining_width() >= min_title_room + 34.0 {
             let search_label = if rect[2] >= 420.0 { "Find" } else { "/" };
-            let sw = (t.text_width(search_label, self.typo.tiny_px) + 14.0).clamp(24.0, 56.0);
-            if right_x - sw >= left_limit {
-                let srect = [right_x - sw, pill_y, sw, pill_h];
-                let hovered = !self.model.search_open && self.is_hovered(CHAT_SEARCH_HIT_ID);
-                let (fill, border, tc) = if self.model.search_open {
-                    (
-                        t.accent.with_alpha(0.20),
-                        t.accent.with_alpha(0.60),
-                        t.accent,
-                    )
-                } else if hovered {
-                    (
-                        t.bg_selected.with_alpha(0.70),
-                        t.border_focused.with_alpha(0.65),
-                        t.text_primary,
-                    )
-                } else {
-                    (
-                        t.bg_panel.with_alpha(0.55),
-                        t.border_subtle.with_alpha(0.42),
-                        t.text_muted,
-                    )
-                };
-                if let Some(r) = self.boxed(srect, fill, (border, 1.0), t.radius_sm, 0.30) {
-                    self.text_centered(r, search_label, tc, self.typo.tiny_px, 4.0, 0.36);
-                    if !self.model.search_open {
-                        self.hit(CHAT_SEARCH_HIT_ID, r);
-                    }
+            let sw = pill_width(t, search_label, self.typo.tiny_px, 14.0, 24.0, 56.0);
+            if row.remaining_width() >= min_title_room + sw {
+                if let Some(srect) = row.take_right(sw, pill_h, gap) {
+                    let hovered = !self.model.search_open && canvas.is_hovered(CHAT_SEARCH_HIT_ID);
+                    let style = chip_style_tinted(t, t.accent, self.model.search_open, hovered);
+                    let hit = (!self.model.search_open).then_some(CHAT_SEARCH_HIT_ID);
+                    let _ = canvas.pill(
+                        srect,
+                        hit,
+                        search_label,
+                        self.typo.tiny_px,
+                        style,
+                        z::CONTROL,
+                    );
                 }
-                right_x -= sw + gap;
             }
         }
 
-        // Connection badge (`LIVE` / `SYNC` / `OFFLINE`).
-        let conn = self.model.connection_label.trim();
-        if !conn.is_empty() && right_x - left_limit >= 44.0 {
-            let cw = (t.text_width(conn, self.typo.tiny_px) + 12.0).clamp(32.0, 74.0);
-            if right_x - cw >= left_limit {
-                let crect = [right_x - cw, pill_y, cw, pill_h];
-                let upper = conn.to_ascii_uppercase();
-                let accent = if upper.contains("LIVE") {
-                    STATUS_OK_GREEN
-                } else if upper.contains("SYNC") {
-                    t.accent
-                } else {
-                    t.text_muted
-                };
-                if let Some(r) = self.boxed(
-                    crect,
-                    accent.with_alpha(0.14),
-                    (accent.with_alpha(0.38), 1.0),
-                    t.radius_sm,
-                    0.30,
-                ) {
-                    self.text_centered(
-                        r,
-                        conn,
-                        accent.with_alpha(0.95),
+        // Manual stream `Retry` chip (`CHAT_RETRY_HIT_ID`) when stream is in terminal error state.
+        if self.model.retry_available && row.remaining_width() >= min_title_room + 44.0 {
+            let rw = pill_width(t, "Retry", self.typo.tiny_px, 14.0, 40.0, 68.0);
+            if row.remaining_width() >= min_title_room + rw {
+                if let Some(rrect) = row.take_right(rw, pill_h, gap) {
+                    let hovered = canvas.is_hovered(CHAT_RETRY_HIT_ID);
+                    let style = button_style(
+                        ButtonTone::Tinted(self.palette.sem.warning),
+                        hovered,
+                        false,
+                        t,
+                    );
+                    let _ = canvas.pill(
+                        rrect,
+                        Some(CHAT_RETRY_HIT_ID),
+                        "Retry",
                         self.typo.tiny_px,
-                        4.0,
-                        0.36,
+                        style,
+                        z::CONTROL,
                     );
                 }
-                right_x -= cw + gap;
+            }
+        }
+
+        // Connection badge (`LIVE` / `SYNC` / `OFFLINE` / `ERR`).
+        let conn = self.model.connection_label.trim();
+        if !conn.is_empty() && row.remaining_width() >= min_title_room + 44.0 {
+            let cw = pill_width(t, conn, self.typo.tiny_px, 12.0, 32.0, 74.0);
+            if row.remaining_width() >= min_title_room + cw {
+                if let Some(crect) = row.take_right(cw, pill_h, gap) {
+                    let upper = conn.to_ascii_uppercase();
+                    let tone = if upper.contains("LIVE") {
+                        self.palette.sem.success
+                    } else if upper.contains("SYNC") {
+                        self.palette.sem.info
+                    } else if upper.contains("ERR") || upper.contains("FAIL") {
+                        self.palette.sem.danger
+                    } else {
+                        t.text_muted
+                    };
+                    let style = badge_style(tone, t);
+                    let _ = canvas.pill(crect, None, conn, self.typo.tiny_px, style, z::CONTROL);
+                }
             }
         }
 
         // Live status pill (`status_label` + `status_color`).
         let status = self.model.status_label.trim();
-        if !status.is_empty() && right_x - left_limit >= 44.0 {
-            let sw = (t.text_width(status, self.typo.tiny_px) + 12.0).clamp(32.0, 90.0);
-            if right_x - sw >= left_limit {
-                let srect = [right_x - sw, pill_y, sw, pill_h];
-                let sc = Color(clean_color(self.model.status_color));
-                if let Some(r) = self.flat(srect, sc.with_alpha(0.18), t.radius_sm, 0.30) {
-                    self.text_centered(
-                        r,
-                        status,
-                        sc.with_alpha(0.96),
-                        self.typo.tiny_px,
-                        4.0,
-                        0.36,
-                    );
+        if !status.is_empty() && row.remaining_width() >= min_title_room + 44.0 {
+            let sw = pill_width(t, status, self.typo.tiny_px, 12.0, 32.0, 90.0);
+            if row.remaining_width() >= min_title_room + sw {
+                if let Some(srect) = row.take_right(sw, pill_h, gap) {
+                    let sc = Color(clean_color(self.model.status_color));
+                    let style = badge_style(sc, t);
+                    let _ = canvas.pill(srect, None, status, self.typo.tiny_px, style, z::CONTROL);
                 }
-                right_x -= sw + gap;
             }
         }
 
         // Left side: status dot + agent name (+ @host) + subtle harness tag.
-        let mut lx = rect[0] + pad_x;
         let dot_sz = 6.0_f32.min(rect[3] - 8.0);
-        if dot_sz >= 3.0 && lx + dot_sz < right_x {
-            let sc = Color(clean_color(self.model.status_color));
-            let dot_rect = [lx, rect[1] + (rect[3] - dot_sz) * 0.5, dot_sz, dot_sz];
-            self.flat(dot_rect, sc.with_alpha(0.95), dot_sz * 0.5, 0.34);
-            lx += dot_sz + 7.0;
+        if dot_sz >= 3.0 {
+            if let Some(dot_rect) = row.take_left(dot_sz, dot_sz, 7.0) {
+                let sc = Color(clean_color(self.model.status_color));
+                let _ = canvas.flat(dot_rect, sc.with_alpha(0.95), dot_sz * 0.5, z::CONTENT);
+            }
         }
 
         let harness = self.model.harness.trim();
-        let harness_w = if !harness.is_empty() && right_x - lx >= 130.0 {
-            (t.text_width(harness, self.typo.tiny_px) + 10.0).clamp(28.0, 66.0)
+        let harness_w = if !harness.is_empty() && row.remaining_width() >= 130.0 {
+            pill_width(t, harness, self.typo.tiny_px, 10.0, 28.0, 66.0)
         } else {
             0.0
         };
-        let title_avail = (right_x
-            - lx
+        let title_avail = (row.remaining_width()
             - if harness_w > 0.0 {
                 harness_w + gap
             } else {
@@ -716,47 +605,53 @@ impl<'a> ChatPainter<'a> {
         if title_avail > 4.0 {
             let fitted = t.fit(&display_title, title_avail, self.typo.body_px);
             let used_title_w = t.text_width(&fitted, self.typo.body_px).min(title_avail);
-            self.text(
-                [lx, text_y_centered(rect, self.typo.body_px)],
-                fitted.into_owned(),
+            let tx = row.left_x();
+            let title_style = TextStyle::monospace(self.typo.body_px).with_weight(FontWeight::Bold);
+            canvas.text_styled(
+                [tx, text_y_centered(rect, self.typo.body_px)],
+                &fitted,
                 t.text_primary,
-                self.typo.body_px,
+                Some(title_style),
                 title_avail,
-                0.35,
+                false,
+                None,
+                z::CONTENT,
             );
-            lx += used_title_w + gap;
+            let _ = row.take_left(used_title_w, pill_h, gap);
         }
 
-        if harness_w > 0.0 && lx + harness_w <= right_x + 0.5 {
-            let hrect = [lx, pill_y, harness_w, pill_h];
-            if let Some(r) = self.boxed(
-                hrect,
-                t.bg_panel.with_alpha(0.60),
-                (t.border_subtle.with_alpha(0.35), 1.0),
-                t.radius_sm,
-                0.30,
-            ) {
-                self.text_centered(r, harness, t.text_muted, self.typo.tiny_px, 4.0, 0.36);
+        if harness_w > 0.0 {
+            if let Some(hrect) = row.take_left(harness_w, pill_h, 0.0) {
+                let style = button_style(ButtonTone::Subtle, false, false, t);
+                let _ = canvas.pill(hrect, None, harness, self.typo.tiny_px, style, z::CONTROL);
             }
         }
     }
 
-    fn paint_filters(&mut self, rect: [f32; 4]) {
+    fn paint_filters(&self, canvas: &mut Canvas<'_>, rect: [f32; 4]) {
         let t = self.theme;
-        self.flat(rect, t.bg_panel.with_alpha(0.95), 0.0, 0.20);
-        self.flat(
+        let _ = canvas.flat(rect, t.bg_panel.with_alpha(0.95), 0.0, z::CARD_HEADER);
+        let _ = canvas.flat(
             [rect[0], rect[1] + rect[3] - 1.0, rect[2], 1.0],
             t.border_subtle.with_alpha(0.24),
             0.0,
-            0.25,
+            z::CARD_HEADER + 0.01,
         );
 
         let pad_x = 10.0_f32.min(rect[2] * 0.06);
-        let gap = 5.0;
-        let chip_h = (rect[3] - 8.0).clamp(14.0, 20.0);
-        let chip_y = rect[1] + (rect[3] - chip_h) * 0.5;
-        let max_x = rect[0] + rect[2] - pad_x;
-        let mut cx = rect[0] + pad_x;
+        let pad_y = FILTER_PAD_Y.min((rect[3] - 14.0).max(0.0) * 0.5);
+        let inner = [
+            rect[0] + pad_x,
+            rect[1] + pad_y,
+            (rect[2] - pad_x * 2.0).max(0.0),
+            (rect[3] - pad_y * 2.0).max(0.0),
+        ];
+        if inner[2] <= 4.0 || inner[3] <= 4.0 {
+            return;
+        }
+        let chip_h = FILTER_CHIP_H.min(inner[3]).max(14.0);
+        let mut flow = WrapRow::new(inner, chip_h, FILTER_CHIP_GAP_X, FILTER_CHIP_GAP_Y)
+            .with_max_rows(Some(FILTER_MAX_ROWS));
 
         let mut seen_ids: HashSet<&str> = HashSet::with_capacity(self.model.filters.len());
         for chip in self.model.filters {
@@ -764,119 +659,107 @@ impl<'a> ChatPainter<'a> {
             if id_trim.is_empty() || !seen_ids.insert(id_trim) {
                 continue;
             }
-            let label = if chip.count > 0 {
-                format!("{} ({})", chip.label.trim(), chip.count)
-            } else {
-                chip.label.trim().to_owned()
-            };
+            let label = filter_chip_label(chip);
             if label.is_empty() {
                 continue;
             }
-            let chip_w = (t.text_width(&label, self.typo.tiny_px) + 14.0).clamp(28.0, 128.0);
-            if cx + chip_w > max_x + 0.5 {
+            let chip_w = filter_chip_width(&label, self.typo, t);
+            let Some(slot) = flow.next(chip_w) else {
                 break;
-            }
-            let hit_id = join_prefix_str(CHAT_FILTER_HIT_PREFIX, id_trim);
-            let hovered = self.is_hovered(&hit_id);
-            let (fill, border, tc) = if chip.active {
-                (
-                    t.accent.with_alpha(0.22),
-                    t.accent.with_alpha(0.68),
-                    t.text_primary,
-                )
-            } else if hovered {
-                (
-                    t.bg_raised.with_alpha(0.90),
-                    t.border_focused.with_alpha(0.55),
-                    t.text_primary,
-                )
-            } else {
-                (
-                    t.bg_raised.with_alpha(0.52),
-                    t.border_subtle.with_alpha(0.36),
-                    t.text_muted,
-                )
             };
-            if let Some(r) = self.boxed(
-                [cx, chip_y, chip_w, chip_h],
-                fill,
-                (border, 1.0),
-                t.radius_sm,
-                0.30,
-            ) {
-                self.text_centered(r, &label, tc, self.typo.tiny_px, 5.0, 0.36);
-                self.hit(hit_id, r);
-            }
-            cx += chip_w + gap;
+            let hit_id = join_prefix_str(CHAT_FILTER_HIT_PREFIX, id_trim);
+            let hovered = canvas.is_hovered(&hit_id);
+            let tone = match id_trim {
+                "fleet" => PEER_TEAL_RAW,
+                "sys" => SYSTEM_SLATE_RAW,
+                "think" => t.text_muted,
+                "command" => self.palette.sem.warning,
+                "read" => self.palette.category_accent(ChatToolCategory::Read, t),
+                "edit" => self.palette.category_accent(ChatToolCategory::Edit, t),
+                "write" => self.palette.category_accent(ChatToolCategory::Write, t),
+                "search" => self.palette.category_accent(ChatToolCategory::Search, t),
+                "web" => self.palette.category_accent(ChatToolCategory::Web, t),
+                _ => t.accent,
+            };
+            let style = chip_style_tinted(t, tone, chip.active, hovered);
+            let _ = canvas.pill(
+                slot,
+                Some(&hit_id),
+                &label,
+                self.typo.tiny_px,
+                style,
+                z::CONTROL,
+            );
         }
     }
 
-    fn paint_search_bar(&mut self, rect: [f32; 4]) {
+    fn paint_search_bar(&self, canvas: &mut Canvas<'_>, rect: [f32; 4]) {
         let t = self.theme;
-        self.flat(rect, t.bg_raised.with_alpha(0.55), 0.0, 0.20);
-        self.flat(
+        let _ = canvas.flat(rect, t.bg_raised.with_alpha(0.55), 0.0, z::CARD_HEADER);
+        let _ = canvas.flat(
             [rect[0], rect[1] + rect[3] - 1.0, rect[2], 1.0],
             t.border_subtle.with_alpha(0.28),
             0.0,
-            0.25,
+            z::CARD_HEADER + 0.01,
         );
 
         let pad_x = 10.0_f32.min(rect[2] * 0.06);
         let pad_y = 4.0_f32.min(rect[3] * 0.15);
         let inner_h = (rect[3] - pad_y * 2.0).max(12.0);
-        let clear_w = inner_h.clamp(18.0, 24.0);
         let gap = 6.0;
-        let input_w = (rect[2] - pad_x * 2.0 - clear_w - gap).max(0.0);
+        let mut row = RowCursor::new(rect, pad_x);
 
-        if input_w >= 24.0 {
-            let input_rect = [rect[0] + pad_x, rect[1] + pad_y, input_w, inner_h];
-            let match_badge = if !self.model.search_query.is_empty() {
-                if self.model.search_matches == 1 {
-                    Some("1 match".to_owned())
-                } else {
-                    Some(format!("{} matches", self.model.search_matches))
-                }
-            } else {
-                None
-            };
-            self.paint_single_line_input(
-                input_rect,
-                CHAT_SEARCH_HIT_ID,
-                self.model.search_query,
-                self.model.search_cursor,
-                true,
-                "Search transcript…",
-                match_badge.as_deref(),
-                false,
-                0.34,
+        let clear_w = inner_h.clamp(18.0, 24.0);
+        if let Some(clear_rect) = row.take_right(clear_w, inner_h, gap) {
+            let hovered = canvas.is_hovered(CHAT_SEARCH_CLEAR_HIT_ID);
+            let style = button_style(ButtonTone::Subtle, hovered, false, t);
+            let _ = canvas.pill(
+                clear_rect,
+                Some(CHAT_SEARCH_CLEAR_HIT_ID),
+                "×",
+                self.typo.small_px,
+                style,
+                z::CONTROL,
             );
         }
 
-        let clear_x = rect[0] + rect[2] - pad_x - clear_w;
-        if clear_x >= rect[0] + pad_x {
-            let clear_rect = [clear_x, rect[1] + pad_y, clear_w, inner_h];
-            let hovered = self.is_hovered(CHAT_SEARCH_CLEAR_HIT_ID);
-            let (fill, border, tc) = if hovered {
-                (
-                    t.bg_selected.with_alpha(0.78),
-                    t.border_focused.with_alpha(0.65),
-                    t.text_primary,
-                )
+        if !self.model.search_query.is_empty() && row.remaining_width() >= 120.0 {
+            let badge = if self.model.search_matches == 1 {
+                "1 match".to_owned()
             } else {
-                (
-                    t.bg_panel.with_alpha(0.55),
-                    t.border_subtle.with_alpha(0.40),
-                    t.text_muted,
-                )
+                format!("{} matches", self.model.search_matches)
             };
-            if let Some(r) = self.boxed(clear_rect, fill, (border, 1.0), t.radius_sm, 0.34) {
-                self.text_centered(r, "×", tc, self.typo.small_px, 2.0, 0.40);
-                self.hit(CHAT_SEARCH_CLEAR_HIT_ID, r);
+            let bw = (t.text_width(&badge, self.typo.tiny_px) + 10.0).min(92.0);
+            if row.remaining_width() >= bw + 40.0 {
+                if let Some(brect) = row.take_right(bw, inner_h, gap) {
+                    canvas.text_centered(
+                        brect,
+                        &badge,
+                        t.text_muted,
+                        self.typo.tiny_px,
+                        2.0,
+                        z::CONTENT,
+                    );
+                }
+            }
+        }
+
+        if row.remaining_width() >= 24.0 {
+            if let Some(input_rect) = row.take_remaining(inner_h) {
+                let mut state = TextInputState::with_text(self.model.search_query);
+                state.set_cursor_chars(self.model.search_cursor);
+                let _ = canvas.text_input(
+                    input_rect,
+                    CHAT_SEARCH_HIT_ID,
+                    &state,
+                    "Search transcript…",
+                    true,
+                );
             }
         }
     }
 
-    fn paint_waiting_banner(&mut self, rect: [f32; 4]) {
+    fn paint_waiting_banner(&self, canvas: &mut Canvas<'_>, rect: [f32; 4]) {
         let Some(hint) = self
             .model
             .waiting_hint
@@ -894,164 +777,73 @@ impl<'a> ChatPainter<'a> {
             (rect[2] - pad_x * 2.0).max(0.0),
             (rect[3] - pad_y * 2.0).max(10.0),
         ];
-        let hovered = self.is_hovered(CHAT_JUMP_TERMINAL_HIT_ID);
-        let fill = WAITING_AMBER.with_alpha(if hovered { 0.22 } else { 0.14 });
-        let border = WAITING_AMBER.with_alpha(if hovered { 0.72 } else { 0.45 });
-        let Some(r) = self.boxed(bar_rect, fill, (border, 1.0), t.radius_sm, 0.30) else {
+        let hovered = canvas.is_hovered(CHAT_JUMP_TERMINAL_HIT_ID);
+        let style = button_style(
+            ButtonTone::Tinted(self.palette.sem.warning),
+            hovered,
+            false,
+            t,
+        );
+        let Some(r) = canvas.boxed(
+            bar_rect,
+            style.fill,
+            style.border,
+            style.border_width,
+            t.radius_sm,
+            z::CONTROL,
+        ) else {
             return;
         };
-        self.hit(CHAT_JUMP_TERMINAL_HIT_ID, r);
+        canvas.hit(CHAT_JUMP_TERMINAL_HIT_ID, r);
 
-        // Left amber accent bar.
-        self.flat(
+        let _ = canvas.flat(
             [r[0] + 1.0, r[1] + 2.0, 2.5, (r[3] - 4.0).max(2.0)],
-            WAITING_AMBER,
+            self.palette.sem.warning,
             1.0,
-            0.34,
+            z::CONTROL + 0.02,
         );
 
-        let arrow_w = 18.0;
-        let text_x = r[0] + 10.0;
-        let text_w = (r[2] - 14.0 - arrow_w).max(0.0);
-        let label = join_prefix_str("● ", hint);
-        if text_w > 6.0 {
-            self.text(
-                [text_x, text_y_centered(r, self.typo.small_px)],
-                label,
-                WAITING_AMBER.with_alpha(0.98),
-                self.typo.small_px,
-                text_w,
-                0.38,
-            );
-        }
+        let mut row = RowCursor::new(r, 8.0);
         if r[2] >= 36.0 {
-            let ar = [r[0] + r[2] - arrow_w - 2.0, r[1], arrow_w, r[3]];
-            self.text_centered(
-                ar,
-                "→",
-                WAITING_AMBER.with_alpha(0.90),
+            if let Some(ar) = row.take_right(16.0, r[3], 4.0) {
+                canvas.text_centered(ar, "→", style.text, self.typo.small_px, 2.0, z::CONTENT);
+            }
+        }
+        let text_w = row.remaining_width();
+        if text_w > 6.0 {
+            let label = join_prefix_str("● ", hint);
+            canvas.text(
+                [row.left_x() + 2.0, text_y_centered(r, self.typo.small_px)],
+                &label,
+                style.text,
                 self.typo.small_px,
-                2.0,
-                0.38,
+                (text_w - 2.0).max(0.0),
+                z::CONTENT,
             );
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "single-line search bar input renderer with horizontal cursor windowing"
-    )]
-    fn paint_single_line_input(
-        &mut self,
+    fn paint_composer(
+        &self,
+        canvas: &mut Canvas<'_>,
         rect: [f32; 4],
-        hit_id: &str,
-        value: &str,
-        cursor_chars: usize,
-        focused: bool,
-        placeholder: &str,
-        right_badge: Option<&str>,
-        has_error: bool,
-        z: f32,
+        composer: &ChatComposerLayout,
     ) {
-        let t = self.theme;
-        let (fill, border, bw) = if has_error {
-            (t.bg_bar.with_alpha(0.95), t.border_urgent, 1.5)
-        } else if focused {
-            (t.bg_bar.with_alpha(0.95), t.border_focused, 1.5)
-        } else {
-            (
-                t.bg_bar.with_alpha(0.72),
-                t.border_subtle.with_alpha(0.48),
-                1.0,
-            )
-        };
-        let Some(r) = self.boxed(rect, fill, (border, bw), t.radius_sm, z) else {
-            return;
-        };
-        self.hit(hit_id, r);
-
-        let pad_x = 9.0;
-        let font_px = self.typo.small_px;
-        let badge_w = right_badge
-            .filter(|b| !b.is_empty() && r[2] >= 120.0)
-            .map_or(0.0, |b| t.text_width(b, self.typo.tiny_px) + 10.0);
-        let text_x = r[0] + pad_x;
-        let text_avail = (r[2] - pad_x * 2.0 - badge_w).max(0.0);
-        let text_y = text_y_centered(r, font_px);
-
-        if text_avail > 4.0 {
-            if value.is_empty() {
-                if !placeholder.is_empty() {
-                    let ph_x = if focused { text_x + 4.0 } else { text_x };
-                    let ph_w = (text_x + text_avail - ph_x).max(0.0);
-                    self.text(
-                        [ph_x, text_y],
-                        placeholder,
-                        t.text_muted.with_alpha(0.62),
-                        font_px,
-                        ph_w,
-                        z + 0.06,
-                    );
-                }
-                if focused {
-                    self.paint_caret(text_x, r, font_px, z + 0.10);
-                }
-            } else {
-                let (visible, caret_offset_px) =
-                    window_single_line_text(value, cursor_chars, text_avail, font_px, t);
-                self.text(
-                    [text_x, text_y],
-                    visible,
-                    t.text_primary,
-                    font_px,
-                    text_avail,
-                    z + 0.06,
-                );
-                if focused {
-                    let caret_x =
-                        (text_x + caret_offset_px).min((text_x + text_avail - 1.5).max(text_x));
-                    self.paint_caret(caret_x, r, font_px, z + 0.10);
-                }
-            }
-        }
-
-        if let Some(badge) = right_badge {
-            if badge_w > 0.0 {
-                let bx = r[0] + r[2] - pad_x - (badge_w - 6.0);
-                self.text(
-                    [bx, text_y_centered(r, self.typo.tiny_px)],
-                    badge,
-                    t.text_muted.with_alpha(0.82),
-                    self.typo.tiny_px,
-                    badge_w - 4.0,
-                    z + 0.06,
-                );
-            }
-        }
-    }
-
-    fn paint_caret(&mut self, caret_x: f32, field_rect: [f32; 4], font_px: f32, z: f32) {
-        let caret_h = (font_px + 3.0).min((field_rect[3] - 6.0).max(6.0));
-        let caret_y = field_rect[1] + (field_rect[3] - caret_h) * 0.5;
-        self.flat([caret_x, caret_y, 1.5, caret_h], self.theme.accent, 0.5, z);
-    }
-
-    fn paint_composer(&mut self, rect: [f32; 4], composer: &ChatComposerLayout) {
         if rect[3] <= 0.0 || rect[2] <= 0.0 {
             return;
         }
         let t = self.theme;
-        self.flat(rect, t.bg_raised.with_alpha(0.72), 0.0, 0.25);
-        self.flat(
+        let _ = canvas.flat(rect, t.bg_raised.with_alpha(0.76), 0.0, z::CARD_HEADER);
+        let _ = canvas.flat(
             [rect[0], rect[1], rect[2], 1.0],
             t.border_subtle.with_alpha(0.35),
             0.0,
-            0.30,
+            z::CARD_HEADER + 0.01,
         );
 
         // Top 6px resize grip hit box + centered pill handle.
         if let Some(rr) = composer.resize_rect {
-            let grip_hovered = self.is_hovered(CHAT_COMPOSER_RESIZE_HIT_ID);
+            let grip_hovered = canvas.is_hovered(CHAT_COMPOSER_RESIZE_HIT_ID);
             let pill_w = 32.0_f32.min((rr[2] - 8.0).max(0.0));
             if pill_w >= 8.0 {
                 let pill_x = rr[0] + (rr[2] - pill_w) * 0.5;
@@ -1061,9 +853,9 @@ impl<'a> ChatPainter<'a> {
                 } else {
                     t.border_subtle.with_alpha(0.55)
                 };
-                self.flat([pill_x, pill_y, pill_w, 2.5], pill_color, 1.25, 0.34);
+                let _ = canvas.flat([pill_x, pill_y, pill_w, 2.5], pill_color, 1.25, z::CONTROL);
             }
-            self.hit(CHAT_COMPOSER_RESIZE_HIT_ID, rr);
+            canvas.hit(CHAT_COMPOSER_RESIZE_HIT_ID, rr);
         }
 
         let err = self
@@ -1081,135 +873,146 @@ impl<'a> ChatPainter<'a> {
                 (t.bg_bar.with_alpha(0.95), t.border_focused, 1.5)
             } else {
                 (
-                    t.bg_bar.with_alpha(0.72),
+                    t.bg_bar.with_alpha(0.76),
                     t.border_subtle.with_alpha(0.48),
                     1.0,
                 )
             };
-            if let Some(ir) = self.boxed(g.input_rect, fill, (border, bw), t.radius_sm, 0.40) {
-                self.hit(CHAT_COMPOSER_HIT_ID, ir);
+            if let Some(ir) = canvas.boxed(g.input_rect, fill, border, bw, t.radius_sm, z::CONTROL)
+            {
+                canvas.hit(CHAT_COMPOSER_HIT_ID, ir);
             }
 
             let max_cscroll = (g.content_height - g.viewport_height).max(0.0);
             let cscroll = clean_non_neg(self.model.composer_scroll_px).min(max_cscroll);
 
-            // Clipped multiline text viewport (`g.text_rect`).
             if g.text_rect[2] >= g.char_advance && g.text_rect[3] >= 4.0 {
-                self.begin_clip_rect(g.text_rect, 8, composer.wrapped.len().min(16) + 2);
-                if self.active_clip_rect.is_some() {
-                    if self.model.composer_text.is_empty() {
-                        let placeholder = if self.model.composer_placeholder.trim().is_empty() {
+                let model = self.model;
+                let wrapped = &composer.wrapped;
+                let _ = canvas.with_clip(g.text_rect, 8, wrapped.len().min(16) + 2, |c| {
+                    if model.composer_text.is_empty() {
+                        let placeholder = if model.composer_placeholder.trim().is_empty() {
                             "Message agent…"
                         } else {
-                            self.model.composer_placeholder
+                            model.composer_placeholder
                         };
-                        let ph_x = if self.model.composer_focused {
+                        let ph_x = if model.composer_focused {
                             g.text_rect[0] + 4.0
                         } else {
                             g.text_rect[0]
                         };
                         let ph_w = (g.text_rect[0] + g.text_rect[2] - ph_x).max(0.0);
                         let line_box = [g.text_rect[0], g.text_rect[1], g.text_rect[2], g.line_h];
-                        self.text(
+                        c.text(
                             [ph_x, text_y_centered(line_box, g.font_px)],
                             placeholder,
-                            t.text_muted.with_alpha(0.62),
+                            t.text_muted.with_alpha(0.50),
                             g.font_px,
                             ph_w,
-                            0.46,
+                            z::CONTENT,
                         );
-                        if self.model.composer_focused {
+                        if model.composer_focused {
                             let caret_h = (g.font_px + 2.0).min(g.line_h.max(6.0));
                             let caret_y = g.text_rect[1] + (g.line_h - caret_h).max(0.0) * 0.5;
-                            self.flat([g.text_rect[0], caret_y, 1.5, caret_h], t.accent, 0.5, 0.50);
+                            let _ = c.flat(
+                                [g.text_rect[0], caret_y, 1.5, caret_h],
+                                t.accent,
+                                0.5,
+                                Z_COMPOSER_CARET,
+                            );
                         }
-                    } else {
-                        let total_chars = self.model.composer_text.chars().count();
-                        let sel = self.model.composer_selection.and_then(|(lo, hi)| {
-                            let lo = lo.min(total_chars);
-                            let hi = hi.min(total_chars);
-                            (lo < hi).then_some((lo, hi))
-                        });
-                        let ac = t.accent.0;
-                        let sel_fill = Color::rgba(ac[0], ac[1], ac[2], 0.30);
+                        return;
+                    }
 
-                        for (li, wline) in composer.wrapped.iter().enumerate() {
-                            let ly = g.text_rect[1] + li as f32 * g.line_h - cscroll;
-                            if ly + g.line_h <= g.text_rect[1] - 1.0
-                                || ly >= g.text_rect[1] + g.text_rect[3] + 1.0
+                    let total_chars = model.composer_text.chars().count();
+                    let sel = model.composer_selection.and_then(|(lo, hi)| {
+                        let lo = lo.min(total_chars);
+                        let hi = hi.min(total_chars);
+                        (lo < hi).then_some((lo, hi))
+                    });
+                    let ac = t.accent.0;
+                    let sel_fill = Color::rgba(ac[0], ac[1], ac[2], 0.30);
+
+                    for (li, wline) in wrapped.iter().enumerate() {
+                        let ly = g.text_rect[1] + li as f32 * g.line_h - cscroll;
+                        if ly + g.line_h <= g.text_rect[1] - 1.0
+                            || ly >= g.text_rect[1] + g.text_rect[3] + 1.0
+                        {
+                            continue;
+                        }
+                        let line_text = wline.slice(model.composer_text);
+
+                        if let Some((lo, hi)) = sel {
+                            if lo < wline.end_char && hi > wline.start_char {
+                                let ov_s = lo.max(wline.start_char) - wline.start_char;
+                                let ov_e = hi.min(wline.end_char) - wline.start_char;
+                                let col_s =
+                                    display_width(&line_text[..char_to_byte_idx(line_text, ov_s)]);
+                                let col_e =
+                                    display_width(&line_text[..char_to_byte_idx(line_text, ov_e)]);
+                                let sx = g.text_rect[0] + col_s as f32 * g.char_advance;
+                                let sw = ((col_e.saturating_sub(col_s)) as f32 * g.char_advance)
+                                    .min((g.text_rect[0] + g.text_rect[2] - sx).max(0.0));
+                                if sw > 0.5 {
+                                    let _ = c.flat(
+                                        [sx, ly, sw, g.line_h],
+                                        sel_fill,
+                                        2.0,
+                                        Z_SELECTION_HIGHLIGHT,
+                                    );
+                                }
+                            } else if wline.start_char == wline.end_char
+                                && lo <= wline.start_char
+                                && hi > wline.end_char
                             {
-                                continue;
-                            }
-
-                            // Selection highlight behind text.
-                            if let Some((lo, hi)) = sel {
-                                if lo < wline.char_end && hi > wline.char_start {
-                                    let ov_s = lo.max(wline.char_start) - wline.char_start;
-                                    let ov_e = hi.min(wline.char_end) - wline.char_start;
-                                    let col_s = display_width(
-                                        &wline.text[..char_to_byte_idx(&wline.text, ov_s)],
+                                let sw = g.char_advance.min(g.text_rect[2]);
+                                if sw > 0.5 {
+                                    let _ = c.flat(
+                                        [g.text_rect[0], ly, sw, g.line_h],
+                                        sel_fill,
+                                        2.0,
+                                        Z_SELECTION_HIGHLIGHT,
                                     );
-                                    let col_e = display_width(
-                                        &wline.text[..char_to_byte_idx(&wline.text, ov_e)],
-                                    );
-                                    let sx = g.text_rect[0] + col_s as f32 * g.char_advance;
-                                    let sw = ((col_e.saturating_sub(col_s)) as f32
-                                        * g.char_advance)
-                                        .min((g.text_rect[0] + g.text_rect[2] - sx).max(0.0));
-                                    if sw > 0.5 {
-                                        self.flat([sx, ly, sw, g.line_h], sel_fill, 2.0, 0.44);
-                                    }
-                                } else if wline.char_start == wline.char_end
-                                    && lo <= wline.char_start
-                                    && hi > wline.char_end
-                                {
-                                    // Empty line spanned by multi-line selection.
-                                    let sw = g.char_advance.min(g.text_rect[2]);
-                                    if sw > 0.5 {
-                                        self.flat(
-                                            [g.text_rect[0], ly, sw, g.line_h],
-                                            sel_fill,
-                                            2.0,
-                                            0.44,
-                                        );
-                                    }
                                 }
                             }
-
-                            if !wline.text.is_empty() {
-                                let line_box = [g.text_rect[0], ly, g.text_rect[2], g.line_h];
-                                self.text(
-                                    [g.text_rect[0], text_y_centered(line_box, g.font_px)],
-                                    wline.text.as_str(),
-                                    t.text_primary,
-                                    g.font_px,
-                                    g.text_rect[2],
-                                    0.46,
-                                );
-                            }
                         }
 
-                        if self.model.composer_focused {
-                            let caret_chars = self.model.composer_cursor.min(total_chars);
-                            let (caret_line, caret_col) = composer_cursor_visual_pos(
-                                &composer.wrapped,
-                                caret_chars,
-                                self.model.composer_wrap_end_affinity,
+                        if !line_text.is_empty() {
+                            let line_box = [g.text_rect[0], ly, g.text_rect[2], g.line_h];
+                            c.text(
+                                [g.text_rect[0], text_y_centered(line_box, g.font_px)],
+                                line_text,
+                                t.text_primary,
+                                g.font_px,
+                                g.text_rect[2],
+                                z::CONTENT,
                             );
-                            let caret_line_y =
-                                g.text_rect[1] + caret_line as f32 * g.line_h - cscroll;
-                            let caret_h = (g.font_px + 2.0).min(g.line_h.max(6.0));
-                            let caret_y = caret_line_y + (g.line_h - caret_h).max(0.0) * 0.5;
-                            let caret_x = (g.text_rect[0] + caret_col as f32 * g.char_advance)
-                                .min((g.text_rect[0] + g.text_rect[2] - 1.5).max(g.text_rect[0]));
-                            self.flat([caret_x, caret_y, 1.5, caret_h], t.accent, 0.5, 0.50);
                         }
                     }
-                    self.end_clip_rect();
-                }
+
+                    if model.composer_focused {
+                        let caret_chars = model.composer_cursor.min(total_chars);
+                        let (caret_line, caret_col) = caret_visual_pos_for_lines(
+                            model.composer_text,
+                            wrapped,
+                            caret_chars,
+                            model.composer_wrap_end_affinity,
+                        );
+                        let caret_line_y = g.text_rect[1] + caret_line as f32 * g.line_h - cscroll;
+                        let caret_h = (g.font_px + 2.0).min(g.line_h.max(6.0));
+                        let caret_y = caret_line_y + (g.line_h - caret_h).max(0.0) * 0.5;
+                        let caret_x = (g.text_rect[0] + caret_col as f32 * g.char_advance)
+                            .min((g.text_rect[0] + g.text_rect[2] - 1.5).max(g.text_rect[0]));
+                        let _ = c.flat(
+                            [caret_x, caret_y, 1.5, caret_h],
+                            t.accent,
+                            0.5,
+                            Z_COMPOSER_CARET,
+                        );
+                    }
+                });
             }
 
-            // Slim internal scrollbar thumb along right inner edge of input box when overflowing.
             if g.content_height > g.viewport_height + 0.5
                 && g.input_rect[2] >= 40.0
                 && g.text_rect[3] >= 12.0
@@ -1228,59 +1031,49 @@ impl<'a> ChatPainter<'a> {
                 ) {
                     let thumb_w = 3.0;
                     let thumb_x = g.input_rect[0] + g.input_rect[2] - thumb_w - 2.5;
-                    self.flat(
+                    let _ = canvas.flat(
                         [thumb_x, sg.thumb_y, thumb_w, sg.thumb_h],
                         t.text_muted.with_alpha(0.45),
                         thumb_w * 0.5,
-                        0.48,
+                        z::CONTENT + 0.02,
                     );
                 }
             }
         }
 
-        // Send button pinned bottom-right of composer input row.
         let sr = composer.send_rect;
         if sr[2] >= 14.0 && sr[3] >= 12.0 {
             let can_send = !self.model.composer_text.trim().is_empty();
-            let hovered = self.is_hovered(CHAT_SEND_HIT_ID);
-            let (fill, border, tc) = if can_send {
-                (
-                    t.accent.with_alpha(if hovered { 0.34 } else { 0.24 }),
-                    t.accent.with_alpha(0.78),
-                    t.text_primary,
-                )
-            } else if hovered {
-                (
-                    t.bg_selected.with_alpha(0.60),
-                    t.border_subtle.with_alpha(0.55),
-                    t.text_primary,
-                )
+            let hovered = canvas.is_hovered(CHAT_SEND_HIT_ID);
+            let tone = if can_send {
+                ButtonTone::Tinted(t.accent)
             } else {
-                (
-                    t.bg_panel.with_alpha(0.55),
-                    t.border_subtle.with_alpha(0.36),
-                    t.text_muted,
-                )
+                ButtonTone::Subtle
             };
-            if let Some(r) = self.boxed(sr, fill, (border, 1.0), t.radius_sm, 0.40) {
-                self.text_centered(r, composer.send_label, tc, self.typo.small_px, 4.0, 0.46);
-                self.hit(CHAT_SEND_HIT_ID, r);
-            }
+            let style = button_style(tone, hovered, false, t);
+            let _ = canvas.pill(
+                sr,
+                Some(CHAT_SEND_HIT_ID),
+                composer.send_label,
+                self.typo.small_px,
+                style,
+                z::CONTROL,
+            );
         }
 
         if let (Some(err_text), Some(er)) = (err, composer.err_rect) {
-            self.text(
+            canvas.text(
                 [er[0], er[1]],
                 err_text,
-                t.border_urgent.with_alpha(0.95),
+                self.palette.sem.danger,
                 self.typo.tiny_px,
                 er[2],
-                0.46,
+                z::CONTENT,
             );
         }
     }
 
-    fn paint_timeline(&mut self, tl: &MeasuredTimeline, scroll: f32) {
+    fn paint_timeline(&mut self, canvas: &mut Canvas<'_>, tl: &MeasuredTimeline, scroll: f32) {
         let vp = self.geom.list_rect;
         if vp[2] <= 0.0 || vp[3] <= 0.0 {
             return;
@@ -1290,12 +1083,30 @@ impl<'a> ChatPainter<'a> {
             .iter()
             .filter(|b| b.y1 > scroll - 2.0 && b.y0 < scroll + vp[3] + 2.0)
             .count();
-        self.begin_clip_rect(vp, est_visible * 8 + 8, est_visible * 10 + 8);
-        if self.active_clip_rect.is_none() {
-            return;
-        }
 
-        // 1. Optional "Load older history" pill at top of timeline.
+        let _ = canvas.with_clip(vp, est_visible * 8 + 8, est_visible * 10 + 8, |c| {
+            self.paint_timeline_clipped(c, tl, vp, scroll);
+        });
+
+        if self.geom.has_scrollbar_gutter && tl.content_height > vp[3] + 0.5 {
+            canvas.paint_scrollbar(vp, tl.content_height, scroll, z::SCROLLBAR);
+            let sb_rect = [
+                vp[0] + vp[2] - SCROLLBAR_GUTTER_PX,
+                vp[1],
+                SCROLLBAR_GUTTER_PX,
+                vp[3],
+            ];
+            canvas.hit(CHAT_SCROLLBAR_HIT_ID, sb_rect);
+        }
+    }
+
+    fn paint_timeline_clipped(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        tl: &MeasuredTimeline,
+        vp: [f32; 4],
+        scroll: f32,
+    ) {
         if let Some((ly0, ly1)) = tl.load_older_span {
             if ly1 > scroll - 2.0 && ly0 < scroll + vp[3] + 2.0 {
                 let sy = vp[1] + ly0 - scroll;
@@ -1305,38 +1116,31 @@ impl<'a> ChatPainter<'a> {
                 } else {
                     "Load older history"
                 };
-                let pill_w = (self.theme.text_width(label, self.typo.tiny_px) + 22.0)
-                    .clamp(80.0, self.geom.card_w.max(80.0))
-                    .min(self.geom.card_w);
+                let pill_w = pill_width(
+                    self.theme,
+                    label,
+                    self.typo.tiny_px,
+                    22.0,
+                    80.0_f32.min(self.geom.card_w),
+                    self.geom.card_w.max(1.0),
+                );
                 let pill_x = self.geom.card_x + ((self.geom.card_w - pill_w) * 0.5).max(0.0);
-                let hovered = self.is_hovered(CHAT_LOAD_OLDER_HIT_ID);
-                let (fill, border, tc) = if hovered {
-                    (
-                        self.theme.bg_selected.with_alpha(0.75),
-                        self.theme.accent.with_alpha(0.62),
-                        self.theme.text_primary,
-                    )
-                } else {
-                    (
-                        self.theme.bg_raised.with_alpha(0.65),
-                        self.theme.border_subtle.with_alpha(0.40),
-                        self.theme.text_muted,
-                    )
-                };
-                if let Some(r) = self.boxed(
+                let hovered = canvas.is_hovered(CHAT_LOAD_OLDER_HIT_ID);
+                let style = button_style(ButtonTone::Subtle, hovered, false, self.theme);
+                if let Some(r) = canvas.boxed(
                     [pill_x, sy, pill_w, sh],
-                    fill,
-                    (border, 1.0),
+                    style.fill,
+                    style.border,
+                    style.border_width,
                     self.theme.radius_sm,
-                    0.22,
+                    z::CONTROL,
                 ) {
-                    self.text_centered(r, label, tc, self.typo.tiny_px, 8.0, 0.30);
-                    self.emit_timeline_hit(CHAT_LOAD_OLDER_HIT_ID, r);
+                    canvas.text_centered(r, label, style.text, self.typo.tiny_px, 8.0, z::CONTENT);
+                    self.emit_timeline_hit(canvas, CHAT_LOAD_OLDER_HIT_ID, r);
                 }
             }
         }
 
-        // 2. Empty state when no blocks exist.
         if tl.blocks.is_empty() && tl.load_older_span.is_none() {
             let empty_msg = if !self.model.search_query.trim().is_empty() {
                 "No matching messages"
@@ -1349,17 +1153,16 @@ impl<'a> ChatPainter<'a> {
                 self.geom.card_w,
                 self.typo.line_h,
             ];
-            self.text_centered(
+            canvas.text_centered(
                 er,
                 empty_msg,
-                self.theme.text_muted.with_alpha(0.75),
+                self.theme.text_muted,
                 self.typo.small_px,
                 8.0,
-                0.30,
+                z::CONTENT,
             );
         }
 
-        // 3. Visible blocks culled strictly to viewport `[scroll .. scroll + vp_h]`.
         let first = tl.blocks.partition_point(|b| b.y1 <= scroll - 2.0);
         let max_y = scroll + vp[3] + 2.0;
         let end = first + tl.blocks[first..].partition_point(|b| b.y0 < max_y);
@@ -1369,6 +1172,7 @@ impl<'a> ChatPainter<'a> {
             let card_h = mb.y1 - mb.y0;
             let card_rect = [self.geom.card_x, card_y, self.geom.card_w, card_h];
             self.paint_block(
+                canvas,
                 card_rect,
                 block,
                 &mb.content,
@@ -1376,71 +1180,42 @@ impl<'a> ChatPainter<'a> {
                 &tl.selectable_lines,
             );
         }
-
-        self.end_clip_rect();
-
-        // 4. Slim rounded scrollbar + right-gutter hit box when timeline overflows.
-        if self.geom.has_scrollbar_gutter && tl.content_height > vp[3] + 0.5 {
-            let _ = self
-                .canvas
-                .paint_scrollbar(vp, tl.content_height, scroll, self.theme, 0.80);
-            let sb_rect = [
-                vp[0] + vp[2] - SCROLLBAR_GUTTER_PX,
-                vp[1],
-                SCROLLBAR_GUTTER_PX,
-                vp[3],
-            ];
-            self.hit(CHAT_SCROLLBAR_HIT_ID, sb_rect);
-        }
     }
 
-    fn paint_jump_latest_pill(&mut self, pill_rect: [f32; 4], label: &str) {
+    fn paint_jump_latest_pill(&self, canvas: &mut Canvas<'_>, pill_rect: [f32; 4], label: &str) {
         let t = self.theme;
-        let hovered = self.is_hovered(CHAT_JUMP_LATEST_HIT_ID);
+        let hovered = canvas.is_hovered(CHAT_JUMP_LATEST_HIT_ID);
         let has_unread = self.model.unread_below > 0;
-        let (fill, border, bw, tc) = if has_unread {
-            (
-                t.bg_raised
-                    .mix_oklab(t.accent, if hovered { 0.28 } else { 0.20 })
-                    .with_alpha(0.98),
-                t.accent.with_alpha(if hovered { 0.92 } else { 0.75 }),
-                if hovered { 1.25 } else { 1.0 },
-                t.text_primary,
-            )
-        } else if hovered {
-            (
-                t.bg_selected.with_alpha(0.98),
-                t.border_focused.with_alpha(0.82),
-                1.0,
-                t.text_primary,
-            )
+        let style = if has_unread {
+            button_style(ButtonTone::Solid(t.accent), hovered, false, t)
         } else {
-            (
-                t.bg_raised.with_alpha(0.96),
-                t.border_subtle.with_alpha(0.68),
-                1.0,
-                t.text_primary,
-            )
+            button_style(ButtonTone::Subtle, hovered, false, t)
         };
         let radius = pill_rect[3] * 0.5;
         let Some(r) = clip_to_bounds(pill_rect, self.bounds()) else {
             return;
         };
-        self.canvas.dl.push_shadow(
+        canvas.shadow(
             [r[0], r[1] + 3.0, r[2], r[3]],
-            [0.0, 0.0, 0.0, 0.42],
+            Color::rgba(0.0, 0.0, 0.0, 0.42),
             radius,
             12.0,
-            1.15,
+            Z_FLOATING_PILL - 0.04,
         );
-        if let Some(drawn) = self.boxed(r, fill, (border, bw), radius, 1.20) {
-            self.text_centered(drawn, label, tc, self.typo.tiny_px, 8.0, 1.26);
-            self.hit(CHAT_JUMP_LATEST_HIT_ID, drawn);
-        }
+        let _ = canvas.pill_radius(
+            r,
+            Some(CHAT_JUMP_LATEST_HIT_ID),
+            label,
+            self.typo.tiny_px,
+            style,
+            radius,
+            Z_FLOATING_PILL,
+        );
     }
 
     fn paint_block(
         &mut self,
+        canvas: &mut Canvas<'_>,
         card_rect: [f32; 4],
         block: &super::ChatBlock,
         content: &MeasuredBlockContent,
@@ -1458,6 +1233,7 @@ impl<'a> ChatPainter<'a> {
                 MeasuredBlockContent::User { items },
             ) => {
                 self.paint_user_card(
+                    canvas,
                     card_rect,
                     block.id,
                     &block.timestamp,
@@ -1485,13 +1261,19 @@ impl<'a> ChatPainter<'a> {
                     reveal,
                 },
             ) => {
-                let is_task = matches!(role, ChatPromptRole::TaskNotification { .. });
+                let (is_task, badge_override) = match role {
+                    ChatPromptRole::TaskNotification { .. } => (true, None),
+                    ChatPromptRole::System { badge, .. } => (false, badge.as_deref()),
+                    _ => (false, None),
+                };
                 self.paint_collapsible_user_card(
+                    canvas,
                     card_rect,
                     block.id,
                     &block.timestamp,
                     block.abandoned,
                     is_task,
+                    badge_override,
                     summary,
                     text,
                     *expanded,
@@ -1505,6 +1287,7 @@ impl<'a> ChatPainter<'a> {
             }
             (ChatBlockKind::Assistant { text }, MeasuredBlockContent::Assistant { items }) => {
                 self.paint_assistant_card(
+                    canvas,
                     card_rect,
                     block.id,
                     &block.timestamp,
@@ -1527,6 +1310,7 @@ impl<'a> ChatPainter<'a> {
                 },
             ) => {
                 self.paint_thinking_card(
+                    canvas,
                     card_rect,
                     block.id,
                     &block.timestamp,
@@ -1541,6 +1325,9 @@ impl<'a> ChatPainter<'a> {
                     first_sel_idx,
                     selectable_lines,
                 );
+            }
+            (ChatBlockKind::Thinking { .. }, MeasuredBlockContent::RedactedThinking { label }) => {
+                self.paint_notice(canvas, card_rect, label, first_sel_idx, selectable_lines);
             }
             (
                 ChatBlockKind::ToolGroup {
@@ -1557,6 +1344,7 @@ impl<'a> ChatPainter<'a> {
                 },
             ) => {
                 self.paint_tool_group_card(
+                    canvas,
                     card_rect,
                     block.id,
                     &block.timestamp,
@@ -1571,7 +1359,7 @@ impl<'a> ChatPainter<'a> {
                 );
             }
             (ChatBlockKind::Notice { .. }, MeasuredBlockContent::Notice { label }) => {
-                self.paint_notice(card_rect, label, first_sel_idx, selectable_lines);
+                self.paint_notice(canvas, card_rect, label, first_sel_idx, selectable_lines);
             }
             _ => {}
         }
@@ -1583,6 +1371,7 @@ impl<'a> ChatPainter<'a> {
     )]
     fn paint_card_meta(
         &mut self,
+        canvas: &mut Canvas<'_>,
         x: f32,
         y: f32,
         w: f32,
@@ -1593,43 +1382,42 @@ impl<'a> ChatPainter<'a> {
         copy_block: Option<(u64, &str)>,
     ) {
         let t = self.theme;
-        let mut right_x = x + w;
+        let meta_rect = [x, y, w, META_ROW_H];
+        let mut row = RowCursor::new(meta_rect, 0.0);
 
-        // Rightmost: Copy chip when room permits.
         if let Some((block_id, raw_text)) = copy_block {
             if !raw_text.is_empty() {
                 let hit_id = join_prefix_u64(CHAT_COPY_BLOCK_HIT_PREFIX, block_id);
                 let is_copied = self.model.copied_hit == Some(hit_id.as_str());
                 let chip_w = copy_chip_width(is_copied, self.typo, t);
-                if right_x - x >= chip_w + 52.0 {
-                    let chip_rect = [right_x - chip_w, y, chip_w, META_ROW_H];
-                    self.paint_copy_chip(chip_rect, hit_id, raw_text, None, 0.30);
-                    right_x -= chip_w + 6.0;
+                if row.remaining_width() >= chip_w + 52.0 {
+                    if let Some(chip_rect) = row.take_right(chip_w, META_ROW_H, 6.0) {
+                        self.paint_copy_chip(canvas, chip_rect, hit_id, raw_text, None, z::CONTROL);
+                    }
                 }
             }
         }
 
-        // Next from right: optional timestamp.
         let ts = timestamp.trim();
-        let ts_w = if !ts.is_empty() && right_x - x >= 72.0 {
-            t.text_width(ts, self.typo.tiny_px)
-                .min((right_x - x) * 0.45)
-        } else {
-            0.0
-        };
-        if ts_w > 4.0 {
-            self.text(
-                [right_x - ts_w, y],
-                ts,
-                t.text_muted.with_alpha(0.72),
-                self.typo.tiny_px,
-                ts_w + 1.0,
-                0.32,
-            );
-            right_x -= ts_w + 6.0;
+        if !ts.is_empty() && row.remaining_width() >= 72.0 {
+            let ts_w = t
+                .text_width(ts, self.typo.tiny_px)
+                .min(row.remaining_width() * 0.45);
+            if ts_w > 4.0 {
+                if let Some(ts_rect) = row.take_right(ts_w + 1.0, META_ROW_H, 6.0) {
+                    canvas.text(
+                        [ts_rect[0], y],
+                        ts,
+                        t.text_muted,
+                        self.typo.tiny_px,
+                        ts_rect[2],
+                        z::CONTENT,
+                    );
+                }
+            }
         }
 
-        let left_w = (right_x - x).max(0.0);
+        let left_w = row.remaining_width();
         if left_w <= 4.0 {
             return;
         }
@@ -1637,49 +1425,41 @@ impl<'a> ChatPainter<'a> {
         if let Some((badge_text, abandoned)) = peer_badge {
             if left_w >= 28.0 {
                 let badge_w = (t.text_width(badge_text, self.typo.tiny_px) + 12.0).min(left_w);
-                let badge_rect = [x, y, badge_w, META_ROW_H];
-                let accent = if abandoned {
-                    t.text_muted.with_alpha(0.72)
-                } else {
-                    PEER_TEAL
-                };
-                if let Some(br) = self.boxed(
-                    badge_rect,
-                    accent.with_alpha(0.18),
-                    (accent.with_alpha(0.45), 1.0),
-                    t.radius_sm,
-                    0.28,
-                ) {
-                    self.text_centered(
-                        br,
+                if let Some(badge_rect) = row.take_left(badge_w, META_ROW_H, 6.0) {
+                    let tone = if abandoned {
+                        t.text_muted
+                    } else {
+                        PEER_TEAL_RAW
+                    };
+                    let style = badge_style(tone, t);
+                    let _ = canvas.pill(
+                        badge_rect,
+                        None,
                         badge_text,
-                        accent.with_alpha(0.98),
                         self.typo.tiny_px,
-                        5.0,
-                        0.34,
+                        style,
+                        z::CONTROL,
                     );
                 }
-                let rem_x = x + badge_w + 6.0;
-                let rem_w = (right_x - rem_x).max(0.0);
-                if abandoned && rem_w >= 48.0 {
-                    self.text(
-                        [rem_x, y],
+                if abandoned && row.remaining_width() >= 48.0 {
+                    canvas.text(
+                        [row.left_x(), y],
                         "· abandoned",
-                        t.text_muted.with_alpha(0.72),
+                        t.text_muted,
                         self.typo.tiny_px,
-                        rem_w,
-                        0.32,
+                        row.remaining_width(),
+                        z::CONTENT,
                     );
                 }
             }
         } else if !left_label.is_empty() {
-            self.text(
-                [x, y],
+            canvas.text(
+                [row.left_x(), y],
                 left_label,
                 left_color,
                 self.typo.tiny_px,
                 left_w,
-                0.32,
+                z::CONTENT,
             );
         }
     }
@@ -1690,6 +1470,7 @@ impl<'a> ChatPainter<'a> {
     )]
     fn paint_user_card(
         &mut self,
+        canvas: &mut Canvas<'_>,
         rect: [f32; 4],
         block_id: u64,
         timestamp: &str,
@@ -1703,7 +1484,7 @@ impl<'a> ChatPainter<'a> {
     ) {
         let t = self.theme;
         let is_peer = matches!(role, ChatPromptRole::Peer { .. });
-        let accent = if is_peer { PEER_TEAL } else { t.accent };
+        let accent = if is_peer { PEER_TEAL_RAW } else { t.accent };
         let fill = if abandoned {
             t.bg_raised.with_alpha(0.45)
         } else {
@@ -1716,17 +1497,17 @@ impl<'a> ChatPainter<'a> {
         } else {
             accent.with_alpha(if is_peer { 0.34 } else { 0.28 })
         };
-        self.boxed(rect, fill, (border, 1.0), t.radius_md, 0.16);
+        let _ = canvas.boxed(rect, fill, border, 1.0, t.radius_md, z::CARD);
         let rail_h = (rect[3] - 8.0).max(4.0);
-        self.flat(
+        let _ = canvas.flat(
             [rect[0] + 2.0, rect[1] + 4.0, 2.5, rail_h],
             if abandoned {
                 t.text_muted.with_alpha(0.42)
             } else {
-                accent.with_alpha(if is_peer { 0.88 } else { 0.85 })
+                accent.with_alpha(0.86)
             },
             1.25,
-            0.22,
+            z::CARD_HEADER,
         );
 
         let tx = rect[0] + CARD_PAD_X + 5.0;
@@ -1739,11 +1520,12 @@ impl<'a> ChatPainter<'a> {
                 None => "Peer".to_owned(),
             };
             self.paint_card_meta(
+                canvas,
                 tx,
                 cy,
                 tw,
                 "",
-                accent,
+                self.palette.peer,
                 Some((&badge, abandoned)),
                 timestamp,
                 Some((block_id, raw_text)),
@@ -1757,11 +1539,12 @@ impl<'a> ChatPainter<'a> {
                 sender.push_str(" · abandoned");
             }
             let sender_color = if abandoned {
-                t.text_muted.with_alpha(0.72)
+                t.text_muted
             } else {
-                t.accent.with_alpha(0.92)
+                self.palette.sem.info
             };
             self.paint_card_meta(
+                canvas,
                 tx,
                 cy,
                 tw,
@@ -1775,12 +1558,13 @@ impl<'a> ChatPainter<'a> {
         cy += META_ROW_H + META_GAP;
 
         let body_color = if abandoned {
-            t.text_muted.with_alpha(0.62)
+            t.text_muted
         } else {
             t.text_primary
         };
         let mut sel_cursor = first_sel_idx;
         self.paint_markdown_items(
+            canvas,
             block_id,
             tx,
             cy,
@@ -1799,11 +1583,13 @@ impl<'a> ChatPainter<'a> {
     )]
     fn paint_collapsible_user_card(
         &mut self,
+        canvas: &mut Canvas<'_>,
         rect: [f32; 4],
         block_id: u64,
         timestamp: &str,
         abandoned: bool,
         is_task: bool,
+        badge_override: Option<&str>,
         summary: &str,
         raw_text: &str,
         expanded: bool,
@@ -1815,122 +1601,135 @@ impl<'a> ChatPainter<'a> {
         selectable_lines: &[ChatSelectableLine],
     ) {
         let t = self.theme;
-        let accent = if is_task { WAITING_AMBER } else { SYSTEM_SLATE };
-        let pill_label = if is_task { "TASK" } else { "SYS" };
+        let accent = if is_task {
+            self.palette.sem.warning
+        } else {
+            SYSTEM_SLATE_RAW
+        };
+        let pill_label = badge_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if is_task { "TASK" } else { "SYS" });
         let toggle_hit = join_prefix_u64(CHAT_TOGGLE_BLOCK_HIT_PREFIX, block_id);
-        let hovered = self.is_hovered(&toggle_hit);
+        let hovered = canvas.is_hovered(&toggle_hit);
         let fill = t
             .bg_bar
             .mix_oklab(accent, if hovered { 0.10 } else { 0.05 })
             .with_alpha(if abandoned { 0.45 } else { 0.80 });
         let border = accent.with_alpha(if hovered { 0.56 } else { 0.30 });
-        self.boxed(rect, fill, (border, 1.0), t.radius_sm, 0.16);
+        let _ = canvas.boxed(rect, fill, border, 1.0, t.radius_sm, z::CARD);
 
         let header_rect = [rect[0], rect[1], rect[2], TOOL_HEADER_H.min(rect[3])];
         let parent_hit = if self.seen_block_hits.insert(block_id) {
-            self.emit_timeline_hit(toggle_hit, header_rect)
+            self.emit_timeline_hit(canvas, toggle_hit, header_rect)
         } else {
             None
         };
 
-        let mut hx = rect[0] + CARD_PAD_X;
-        let mut rx = rect[0] + rect[2] - CARD_PAD_X;
+        let mut row = RowCursor::new(header_rect, CARD_PAD_X);
+        let badge_st = badge_style(accent, t);
         let chevron = if expanded { "▾" } else { "▸" };
-        self.text(
-            [hx, text_y_centered(header_rect, self.typo.small_px)],
-            chevron,
-            accent.with_alpha(0.92),
-            self.typo.small_px,
-            12.0,
-            0.34,
-        );
-        hx += 13.0;
-
-        let badge_w = (t.text_width(pill_label, self.typo.tiny_px) + 10.0).clamp(28.0, 52.0);
-        let badge_h = (header_rect[3] - 10.0).clamp(14.0, 18.0);
-        let badge_y = header_rect[1] + (header_rect[3] - badge_h) * 0.5;
-        if hx + badge_w <= rx - 14.0 {
-            if let Some(br) = self.flat(
-                [hx, badge_y, badge_w, badge_h],
-                accent.with_alpha(0.18),
-                t.radius_sm,
-                0.26,
-            ) {
-                self.text_centered(
-                    br,
-                    pill_label,
-                    accent.with_alpha(0.98),
-                    self.typo.tiny_px,
-                    4.0,
-                    0.34,
-                );
-            }
-            hx += badge_w + 7.0;
+        if let Some(cr) = row.take_left(11.0, header_rect[3], 2.0) {
+            canvas.text(
+                [cr[0], text_y_centered(header_rect, self.typo.small_px)],
+                chevron,
+                badge_st.text,
+                self.typo.small_px,
+                12.0,
+                z::CONTENT,
+            );
         }
 
-        // Right-aligned Copy chip when expanded (nested inside header_rect so it wins over toggle).
+        let badge_w = pill_width(t, pill_label, self.typo.tiny_px, 12.0, 28.0, 140.0);
+        let badge_h = (header_rect[3] - 10.0).clamp(14.0, 18.0);
+        if row.remaining_width() >= badge_w + 14.0 {
+            if let Some(br) = row.take_left(badge_w, badge_h, 7.0) {
+                let _ = canvas.pill(
+                    br,
+                    None,
+                    pill_label,
+                    self.typo.tiny_px,
+                    badge_st,
+                    z::CONTROL,
+                );
+            }
+        }
+
         if expanded && !raw_text.is_empty() {
             let copy_id = join_prefix_u64(CHAT_COPY_BLOCK_HIT_PREFIX, block_id);
             let is_copied = self.model.copied_hit == Some(copy_id.as_str());
             let chip_w = copy_chip_width(is_copied, self.typo, t);
             let chip_h = (header_rect[3] - 10.0).clamp(14.0, 18.0);
-            let chip_y = header_rect[1] + (header_rect[3] - chip_h) * 0.5;
-            if rx - chip_w >= hx + 28.0 {
-                let chip_rect = [rx - chip_w, chip_y, chip_w, chip_h];
-                self.paint_copy_chip(chip_rect, copy_id, raw_text, parent_hit, 0.30);
-                rx -= chip_w + 6.0;
+            if row.remaining_width() >= chip_w + 28.0 {
+                if let Some(chip_rect) = row.take_right(chip_w, chip_h, 6.0) {
+                    self.paint_copy_chip(
+                        canvas,
+                        chip_rect,
+                        copy_id,
+                        raw_text,
+                        parent_hit,
+                        z::CONTROL,
+                    );
+                }
             }
         }
 
         let ts = timestamp.trim();
-        if !ts.is_empty() && rx - hx >= 90.0 {
+        if !ts.is_empty() && row.remaining_width() >= 90.0 {
             let ts_w = t.text_width(ts, self.typo.tiny_px).min(64.0);
-            self.text(
-                [rx - ts_w, text_y_centered(header_rect, self.typo.tiny_px)],
-                ts,
-                t.text_muted.with_alpha(0.68),
-                self.typo.tiny_px,
-                ts_w + 1.0,
-                0.34,
-            );
-            rx -= ts_w + 8.0;
+            if let Some(tr) = row.take_right(ts_w + 1.0, header_rect[3], 8.0) {
+                canvas.text(
+                    [tr[0], text_y_centered(header_rect, self.typo.tiny_px)],
+                    ts,
+                    t.text_muted,
+                    self.typo.tiny_px,
+                    tr[2],
+                    z::CONTENT,
+                );
+            }
         }
 
-        let sum_w = (rx - hx).max(0.0);
+        let sum_w = row.remaining_width();
         if sum_w > 6.0 && !summary.is_empty() {
-            self.text(
-                [hx, text_y_centered(header_rect, self.typo.small_px)],
+            canvas.text(
+                [
+                    row.left_x(),
+                    text_y_centered(header_rect, self.typo.small_px),
+                ],
                 summary,
-                t.text_primary
-                    .with_alpha(if abandoned { 0.62 } else { 0.88 }),
+                if abandoned {
+                    t.text_muted
+                } else {
+                    t.text_primary
+                },
                 self.typo.small_px,
                 sum_w,
-                0.34,
+                z::CONTENT,
             );
         }
 
-        // Animated collapsible body (`reveal <= 0.001` skips painting completely!).
         if anim_body_h <= 0.0 || sanitize_reveal(reveal) <= REVEAL_MIN_VISIBLE || items.is_empty() {
             return;
         }
         let body_y = rect[1] + TOOL_HEADER_H;
-        let paint_body = |p: &mut Self| {
+        let paint_body = |p: &mut Self, c: &mut Canvas<'_>| {
             let rail_h = (full_body_h - 8.0).max(2.0);
-            p.flat(
+            let _ = c.flat(
                 [rect[0] + CARD_PAD_X + 2.0, body_y + 2.0, 2.0, rail_h],
                 accent.with_alpha(0.55),
                 1.0,
-                0.26,
+                z::CARD_HEADER,
             );
             let tx = rect[0] + CARD_PAD_X + 10.0;
             let tw = (rect[2] - CARD_PAD_X * 2.0 - 10.0).max(0.0);
             let body_color = if abandoned {
-                p.theme.text_muted.with_alpha(0.62)
+                p.theme.text_muted
             } else {
-                p.theme.text_muted.mix_oklab(p.theme.text_primary, 0.65)
+                p.theme.text_muted.mix_oklab(p.theme.text_primary, 0.72)
             };
             let mut sel_cursor = first_sel_idx;
             p.paint_markdown_items(
+                c,
                 block_id,
                 tx,
                 body_y + 4.0,
@@ -1946,9 +1745,9 @@ impl<'a> ChatPainter<'a> {
         if is_mid_reveal(reveal) {
             let body_clip = [rect[0], body_y, rect[2], anim_body_h];
             let alpha = (sanitize_reveal(reveal) * 1.15).clamp(0.0, 1.0);
-            self.with_sub_clip(body_clip, alpha, paint_body);
+            self.with_reveal_drawer(canvas, body_clip, alpha, paint_body);
         } else {
-            paint_body(self);
+            paint_body(self, canvas);
         }
     }
 
@@ -1958,6 +1757,7 @@ impl<'a> ChatPainter<'a> {
     )]
     fn paint_assistant_card(
         &mut self,
+        canvas: &mut Canvas<'_>,
         rect: [f32; 4],
         block_id: u64,
         timestamp: &str,
@@ -1968,12 +1768,13 @@ impl<'a> ChatPainter<'a> {
         selectable_lines: &[ChatSelectableLine],
     ) {
         let t = self.theme;
-        self.boxed(
+        let _ = canvas.boxed(
             rect,
             t.bg_raised.with_alpha(if abandoned { 0.28 } else { 0.46 }),
-            (t.border_subtle.with_alpha(0.26), 1.0),
+            t.border_subtle.with_alpha(0.26),
+            1.0,
             t.radius_md,
-            0.16,
+            z::CARD,
         );
 
         let tx = rect[0] + CARD_PAD_X;
@@ -1993,11 +1794,12 @@ impl<'a> ChatPainter<'a> {
             base_speaker
         };
         self.paint_card_meta(
+            canvas,
             tx,
             cy,
             tw,
             speaker,
-            t.text_muted.with_alpha(if abandoned { 0.64 } else { 0.88 }),
+            t.text_muted,
             None,
             timestamp,
             Some((block_id, raw_text)),
@@ -2005,12 +1807,13 @@ impl<'a> ChatPainter<'a> {
         cy += META_ROW_H + META_GAP;
 
         let body_color = if abandoned {
-            t.text_muted.with_alpha(0.62)
+            t.text_muted
         } else {
             t.text_primary
         };
         let mut sel_cursor = first_sel_idx;
         self.paint_markdown_items(
+            canvas,
             block_id,
             tx,
             cy,
@@ -2029,6 +1832,7 @@ impl<'a> ChatPainter<'a> {
     )]
     fn paint_markdown_items(
         &mut self,
+        canvas: &mut Canvas<'_>,
         block_id: u64,
         tx: f32,
         mut cy: f32,
@@ -2040,7 +1844,7 @@ impl<'a> ChatPainter<'a> {
         selectable_lines: &[ChatSelectableLine],
     ) {
         let t = self.theme;
-        let clip_bounds = self.active_clip_rect.unwrap_or(self.geom.list_rect);
+        let clip_bounds = canvas.active_clip_rect().unwrap_or(self.geom.list_rect);
 
         for item in items {
             let ih = item.height();
@@ -2053,11 +1857,11 @@ impl<'a> ChatPainter<'a> {
             match item {
                 MarkdownItem::Blank { .. } => {}
                 MarkdownItem::Rule { .. } => {
-                    self.flat(
+                    let _ = canvas.flat(
                         [tx, cy + ih * 0.5, tw, 1.0],
                         t.border_subtle.with_alpha(0.40),
                         0.0,
-                        0.26,
+                        z::CARD_HEADER,
                     );
                 }
                 MarkdownItem::Heading {
@@ -2070,23 +1874,39 @@ impl<'a> ChatPainter<'a> {
                     let hcolor = if abandoned {
                         body_color
                     } else if *level <= 2 {
-                        t.accent
+                        self.palette.sem.info
                     } else {
                         t.text_primary
                     };
                     let mut ly = cy;
                     for line in lines {
-                        self.paint_selection_highlight(*sel_cursor, selectable_lines, ly, 0.32);
+                        self.paint_selection_highlight(
+                            canvas,
+                            *sel_cursor,
+                            selectable_lines,
+                            ly,
+                            Z_SELECTION_HIGHLIGHT,
+                        );
                         *sel_cursor += 1;
-                        self.paint_styled_line([tx, ly], line, *font_px, *line_h, tw, hcolor, 0.34);
+                        self.paint_styled_line(
+                            canvas,
+                            [tx, ly],
+                            line,
+                            *font_px,
+                            *line_h,
+                            tw,
+                            hcolor,
+                            true,
+                            z::CONTENT,
+                        );
                         ly += *line_h;
                     }
                     if *level <= 2 {
-                        self.flat(
+                        let _ = canvas.flat(
                             [tx, cy + ih - 3.0, (tw * 0.36).min(180.0), 1.0],
                             t.accent.with_alpha(0.32),
                             0.0,
-                            0.26,
+                            z::CARD_HEADER,
                         );
                     }
                 }
@@ -2098,16 +1918,24 @@ impl<'a> ChatPainter<'a> {
                 } => {
                     let mut ly = cy;
                     for line in lines {
-                        self.paint_selection_highlight(*sel_cursor, selectable_lines, ly, 0.32);
+                        self.paint_selection_highlight(
+                            canvas,
+                            *sel_cursor,
+                            selectable_lines,
+                            ly,
+                            Z_SELECTION_HIGHLIGHT,
+                        );
                         *sel_cursor += 1;
                         self.paint_styled_line(
+                            canvas,
                             [tx, ly],
                             line,
                             *font_px,
                             *line_h,
                             tw,
                             body_color,
-                            0.34,
+                            false,
+                            z::CONTENT,
                         );
                         ly += *line_h;
                     }
@@ -2121,14 +1949,15 @@ impl<'a> ChatPainter<'a> {
                     ..
                 } => {
                     let box_rect = [tx, cy + 2.0, tw, (ih - 4.0).max(4.0)];
-                    self.boxed(
+                    let _ = canvas.boxed(
                         box_rect,
                         t.bg_bar.with_alpha(0.94),
-                        (t.border_subtle.with_alpha(0.36), 1.0),
+                        t.border_subtle.with_alpha(0.36),
+                        1.0,
                         t.radius_sm,
-                        0.22,
+                        z::CARD + 0.01,
                     );
-                    self.flat(
+                    let _ = canvas.flat(
                         [
                             box_rect[0] + 1.0,
                             box_rect[1] + 2.0,
@@ -2137,12 +1966,11 @@ impl<'a> ChatPainter<'a> {
                         ],
                         t.accent.with_alpha(0.55),
                         1.0,
-                        0.26,
+                        z::CARD_HEADER,
                     );
                     let code_x = box_rect[0] + CODE_PAD_X + 2.0;
                     let code_w = (box_rect[2] - CODE_PAD_X * 2.0 - 2.0).max(0.0);
 
-                    // Top code fence header bar: optional lang on left + Copy chip top-right.
                     let hdr_rect = [box_rect[0], box_rect[1], box_rect[2], *header_h];
                     let mut lang_max_w = code_w;
                     let copy_id = format!("{CHAT_COPY_CODE_HIT_PREFIX}{block_id}:{fence_idx}");
@@ -2153,25 +1981,26 @@ impl<'a> ChatPainter<'a> {
                         let chip_x = box_rect[0] + box_rect[2] - CODE_PAD_X - chip_w;
                         let chip_y = hdr_rect[1] + (hdr_rect[3] - chip_h) * 0.5;
                         self.paint_copy_chip(
+                            canvas,
                             [chip_x, chip_y, chip_w, chip_h],
                             copy_id,
                             raw_code,
                             None,
-                            0.28,
+                            z::CONTROL,
                         );
                         lang_max_w = (chip_x - code_x - 6.0).max(0.0);
                     }
                     if !lang.is_empty() && lang_max_w > 4.0 {
-                        self.text(
+                        canvas.text(
                             [code_x, text_y_centered(hdr_rect, self.typo.tiny_px)],
                             lang.as_str(),
-                            t.text_muted.with_alpha(0.75),
+                            t.text_muted,
                             self.typo.tiny_px,
                             lang_max_w,
-                            0.34,
+                            z::CONTENT,
                         );
                     }
-                    self.flat(
+                    let _ = canvas.flat(
                         [
                             box_rect[0] + 4.0,
                             box_rect[1] + *header_h,
@@ -2180,14 +2009,20 @@ impl<'a> ChatPainter<'a> {
                         ],
                         t.border_subtle.with_alpha(0.20),
                         0.0,
-                        0.25,
+                        z::CARD_HEADER,
                     );
 
                     let mut ly = box_rect[1] + *header_h + CODE_PAD_Y;
                     for code_line in lines {
-                        self.paint_selection_highlight(*sel_cursor, selectable_lines, ly, 0.32);
+                        self.paint_selection_highlight(
+                            canvas,
+                            *sel_cursor,
+                            selectable_lines,
+                            ly,
+                            Z_SELECTION_HIGHLIGHT,
+                        );
                         *sel_cursor += 1;
-                        self.text(
+                        canvas.text(
                             [
                                 code_x,
                                 text_y_centered(
@@ -2196,10 +2031,10 @@ impl<'a> ChatPainter<'a> {
                                 ),
                             ],
                             code_line.as_str(),
-                            t.text_primary.with_alpha(0.95),
+                            t.text_primary,
                             self.typo.code_px,
                             code_w,
-                            0.34,
+                            z::CONTENT,
                         );
                         ly += self.typo.code_line_h;
                     }
@@ -2219,29 +2054,37 @@ impl<'a> ChatPainter<'a> {
                     let mx = tx + indent_px;
                     let body_x = mx + marker_w;
                     let body_w = (tx + tw - body_x).max(0.0);
-                    self.text(
+                    canvas.text(
                         [
                             mx + 2.0,
                             text_y_centered([mx, cy, marker_w, *line_h], *font_px),
                         ],
                         marker.as_str(),
-                        t.accent.with_alpha(0.88),
+                        self.palette.sem.info,
                         *font_px,
                         (marker_w - 2.0).max(4.0),
-                        0.34,
+                        z::CONTENT,
                     );
                     let mut ly = cy;
                     for line in lines {
-                        self.paint_selection_highlight(*sel_cursor, selectable_lines, ly, 0.32);
+                        self.paint_selection_highlight(
+                            canvas,
+                            *sel_cursor,
+                            selectable_lines,
+                            ly,
+                            Z_SELECTION_HIGHLIGHT,
+                        );
                         *sel_cursor += 1;
                         self.paint_styled_line(
+                            canvas,
                             [body_x, ly],
                             line,
                             *font_px,
                             *line_h,
                             body_w,
                             body_color,
-                            0.34,
+                            false,
+                            z::CONTENT,
                         );
                         ly += *line_h;
                     }
@@ -2253,70 +2096,289 @@ impl<'a> ChatPainter<'a> {
                     ..
                 } => {
                     let qrect = [tx, cy + 2.0, tw, (ih - 4.0).max(4.0)];
-                    self.flat(qrect, t.bg_bar.with_alpha(0.42), t.radius_sm, 0.22);
-                    self.flat(
+                    let _ = canvas.flat(
+                        qrect,
+                        t.bg_bar.with_alpha(0.42),
+                        t.radius_sm,
+                        z::CARD + 0.01,
+                    );
+                    let _ = canvas.flat(
                         [qrect[0], qrect[1] + 2.0, 2.5, (qrect[3] - 4.0).max(2.0)],
                         t.border_subtle.with_alpha(0.80),
                         1.0,
-                        0.26,
+                        z::CARD_HEADER,
                     );
                     let qx = tx + 10.0;
                     let qw = (tw - 14.0).max(0.0);
                     let mut ly = qrect[1] + 1.0;
                     for line in lines {
-                        self.paint_selection_highlight(*sel_cursor, selectable_lines, ly, 0.32);
+                        self.paint_selection_highlight(
+                            canvas,
+                            *sel_cursor,
+                            selectable_lines,
+                            ly,
+                            Z_SELECTION_HIGHLIGHT,
+                        );
                         *sel_cursor += 1;
                         self.paint_styled_line(
+                            canvas,
                             [qx, ly],
                             line,
                             *font_px,
                             *line_h,
                             qw,
-                            t.text_muted.mix_oklab(t.text_primary, 0.45),
-                            0.34,
+                            t.text_muted.mix_oklab(t.text_primary, 0.55),
+                            false,
+                            z::CONTENT,
                         );
                         ly += *line_h;
                     }
                 }
-                MarkdownItem::Table { header, rows, .. } => {
-                    let row_h = self.typo.code_line_h + 2.0;
-                    let mut ly = cy + 3.0;
-                    self.flat([tx, ly, tw, row_h], t.bg_bar.with_alpha(0.75), 3.0, 0.22);
-                    self.paint_selection_highlight(*sel_cursor, selectable_lines, ly, 0.32);
-                    *sel_cursor += 1;
-                    self.text(
-                        [
-                            tx + 6.0,
-                            text_y_centered([tx, ly, tw, row_h], self.typo.code_px),
-                        ],
-                        header.as_str(),
-                        t.accent,
-                        self.typo.code_px,
-                        (tw - 12.0).max(0.0),
-                        0.34,
+                MarkdownItem::Table { layout, height } => {
+                    self.paint_table_item(
+                        canvas,
+                        tx,
+                        cy,
+                        tw,
+                        *height,
+                        layout,
+                        body_color,
+                        sel_cursor,
+                        selectable_lines,
                     );
-                    ly += row_h;
-                    for (ri, row) in rows.iter().enumerate() {
-                        let alpha = if ri % 2 == 1 { 0.40 } else { 0.18 };
-                        self.flat([tx, ly, tw, row_h], t.bg_bar.with_alpha(alpha), 0.0, 0.22);
-                        self.paint_selection_highlight(*sel_cursor, selectable_lines, ly, 0.32);
-                        *sel_cursor += 1;
-                        self.text(
-                            [
-                                tx + 6.0,
-                                text_y_centered([tx, ly, tw, row_h], self.typo.code_px),
-                            ],
-                            row.as_str(),
-                            t.text_primary.with_alpha(0.92),
-                            self.typo.code_px,
-                            (tw - 12.0).max(0.0),
-                            0.34,
-                        );
-                        ly += row_h;
-                    }
                 }
             }
             cy += ih;
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "paints either multi-column wrapped GFM grid or narrow stacked card-rows"
+    )]
+    fn paint_table_item(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        tx: f32,
+        cy: f32,
+        tw: f32,
+        height: f32,
+        layout: &MeasuredTableLayout,
+        body_color: Color,
+        sel_cursor: &mut usize,
+        selectable_lines: &[ChatSelectableLine],
+    ) {
+        let t = self.theme;
+        let box_rect = [tx, cy + 3.0, tw, (height - 6.0).max(4.0)];
+        let _ = canvas.boxed(
+            box_rect,
+            t.bg_bar.with_alpha(0.32),
+            t.border_subtle.with_alpha(0.32),
+            1.0,
+            t.radius_sm,
+            z::CARD + 0.01,
+        );
+
+        let inner_x = tx + TABLE_PAD_X;
+        let inner_w = (tw - TABLE_PAD_X * 2.0).max(0.0);
+        let cell_font_px = self.typo.code_px;
+        let cell_line_h = self.typo.code_line_h;
+
+        match layout {
+            MeasuredTableLayout::Grid {
+                columns,
+                header,
+                rows,
+            } => {
+                let mut ly = cy + 3.0;
+                let _ = canvas.flat(
+                    [
+                        tx + 1.0,
+                        ly + 1.0,
+                        (tw - 2.0).max(0.0),
+                        (header.height - 1.0).max(1.0),
+                    ],
+                    t.bg_bar.with_alpha(0.80),
+                    t.radius_sm,
+                    z::CARD + 0.02,
+                );
+                let _ = canvas.flat(
+                    [tx + 1.0, ly + header.height - 1.0, (tw - 2.0).max(0.0), 1.0],
+                    t.border_subtle.with_alpha(0.45),
+                    0.0,
+                    z::CARD_HEADER,
+                );
+                self.paint_selection_highlight(
+                    canvas,
+                    *sel_cursor,
+                    selectable_lines,
+                    ly,
+                    Z_SELECTION_HIGHLIGHT,
+                );
+                *sel_cursor += 1;
+                self.paint_grid_row(
+                    canvas,
+                    inner_x,
+                    ly,
+                    columns,
+                    header,
+                    cell_font_px,
+                    cell_line_h,
+                    self.palette.sem.info,
+                    true,
+                );
+                ly += header.height;
+
+                for (ri, row) in rows.iter().enumerate() {
+                    if ri % 2 == 1 {
+                        let _ = canvas.flat(
+                            [tx + 1.0, ly, (tw - 2.0).max(0.0), row.height],
+                            t.bg_bar.with_alpha(0.38),
+                            0.0,
+                            z::CARD + 0.02,
+                        );
+                    }
+                    if ri + 1 < rows.len() {
+                        let _ = canvas.flat(
+                            [tx + 1.0, ly + row.height - 1.0, (tw - 2.0).max(0.0), 1.0],
+                            t.border_subtle.with_alpha(0.18),
+                            0.0,
+                            z::CARD_HEADER,
+                        );
+                    }
+                    self.paint_selection_highlight(
+                        canvas,
+                        *sel_cursor,
+                        selectable_lines,
+                        ly,
+                        Z_SELECTION_HIGHLIGHT,
+                    );
+                    *sel_cursor += 1;
+                    self.paint_grid_row(
+                        canvas,
+                        inner_x,
+                        ly,
+                        columns,
+                        row,
+                        cell_font_px,
+                        cell_line_h,
+                        body_color,
+                        false,
+                    );
+                    ly += row.height;
+                }
+
+                for win in columns.windows(2) {
+                    let sep_x = inner_x
+                        + win[0].x_offset
+                        + win[0].width
+                        + (win[1].x_offset - (win[0].x_offset + win[0].width)) * 0.5;
+                    let _ = canvas.flat(
+                        [sep_x, box_rect[1] + 2.0, 1.0, (box_rect[3] - 4.0).max(0.0)],
+                        t.border_subtle.with_alpha(0.20),
+                        0.0,
+                        z::CARD_HEADER,
+                    );
+                }
+            }
+            MeasuredTableLayout::Stacked { rows } => {
+                let mut ly = cy + 3.0;
+                for (ri, row) in rows.iter().enumerate() {
+                    let row_fill = if ri % 2 == 1 {
+                        t.bg_bar.with_alpha(0.45)
+                    } else {
+                        t.bg_bar.with_alpha(0.22)
+                    };
+                    let _ = canvas.flat(
+                        [tx + 1.0, ly, (tw - 2.0).max(0.0), row.height],
+                        row_fill,
+                        t.radius_sm,
+                        z::CARD + 0.02,
+                    );
+                    let mut sub_y = ly + TABLE_CELL_PAD_Y;
+                    for line in &row.lines {
+                        self.paint_selection_highlight(
+                            canvas,
+                            *sel_cursor,
+                            selectable_lines,
+                            sub_y,
+                            Z_SELECTION_HIGHLIGHT,
+                        );
+                        *sel_cursor += 1;
+                        self.paint_styled_line(
+                            canvas,
+                            [inner_x, sub_y],
+                            line,
+                            cell_font_px,
+                            cell_line_h,
+                            inner_w,
+                            body_color,
+                            false,
+                            z::CONTENT,
+                        );
+                        sub_y += cell_line_h;
+                    }
+                    ly += row.height;
+                    if ri + 1 < rows.len() {
+                        let _ = canvas.flat(
+                            [tx + 2.0, ly + 1.0, (tw - 4.0).max(0.0), 1.0],
+                            t.border_subtle.with_alpha(0.24),
+                            0.0,
+                            z::CARD_HEADER,
+                        );
+                        ly += TABLE_STACK_ROW_GAP;
+                    }
+                }
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "paints one multi-column wrapped GFM grid row with per-column alignment"
+    )]
+    fn paint_grid_row(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        inner_x: f32,
+        row_y: f32,
+        columns: &[MeasuredTableCol],
+        row: &MeasuredGridRow,
+        font_px: f32,
+        line_h: f32,
+        base_color: Color,
+        force_bold: bool,
+    ) {
+        let adv = self.typo.advance(font_px);
+        for (c, col) in columns.iter().enumerate() {
+            let Some(cell_lines) = row.cells.get(c) else {
+                continue;
+            };
+            let col_x = inner_x + col.x_offset;
+            let mut sub_y = row_y + TABLE_CELL_PAD_Y;
+            for line in cell_lines {
+                if !line.text.is_empty() && col.width > 1.0 {
+                    let line_px = (display_width(&line.text) as f32 * adv).min(col.width);
+                    let aligned_x = match col.align {
+                        TableAlign::Left => col_x,
+                        TableAlign::Center => col_x + ((col.width - line_px) * 0.5).max(0.0),
+                        TableAlign::Right => col_x + (col.width - line_px).max(0.0),
+                    };
+                    let aligned_avail = (col_x + col.width - aligned_x).max(0.0);
+                    self.paint_styled_line(
+                        canvas,
+                        [aligned_x, sub_y],
+                        line,
+                        font_px,
+                        line_h,
+                        aligned_avail,
+                        base_color,
+                        force_bold,
+                        z::CONTENT,
+                    );
+                }
+                sub_y += line_h;
+            }
         }
     }
 
@@ -2326,6 +2388,7 @@ impl<'a> ChatPainter<'a> {
     )]
     fn paint_thinking_card(
         &mut self,
+        canvas: &mut Canvas<'_>,
         rect: [f32; 4],
         block_id: u64,
         timestamp: &str,
@@ -2342,7 +2405,7 @@ impl<'a> ChatPainter<'a> {
     ) {
         let t = self.theme;
         let hit_id = join_prefix_u64(CHAT_TOGGLE_BLOCK_HIT_PREFIX, block_id);
-        let hovered = self.is_hovered(&hit_id);
+        let hovered = canvas.is_hovered(&hit_id);
         let fill = if hovered {
             t.bg_raised.with_alpha(0.62)
         } else {
@@ -2353,11 +2416,11 @@ impl<'a> ChatPainter<'a> {
         } else {
             t.border_subtle.with_alpha(0.30)
         };
-        self.boxed(rect, fill, (border, 1.0), t.radius_sm, 0.16);
+        let _ = canvas.boxed(rect, fill, border, 1.0, t.radius_sm, z::CARD);
 
         let header_rect = [rect[0], rect[1], rect[2], TOOL_HEADER_H.min(rect[3])];
         let parent_hit = if self.seen_block_hits.insert(block_id) {
-            self.emit_timeline_hit(hit_id, header_rect)
+            self.emit_timeline_hit(canvas, hit_id, header_rect)
         } else {
             None
         };
@@ -2375,82 +2438,91 @@ impl<'a> ChatPainter<'a> {
             label.push_str(" · abandoned");
         }
 
-        let mut rx = rect[0] + rect[2] - CARD_PAD_X;
-        let lx = rect[0] + CARD_PAD_X;
+        let mut row = RowCursor::new(header_rect, CARD_PAD_X);
 
         if expanded && !raw_text.is_empty() {
             let copy_id = join_prefix_u64(CHAT_COPY_BLOCK_HIT_PREFIX, block_id);
             let is_copied = self.model.copied_hit == Some(copy_id.as_str());
             let chip_w = copy_chip_width(is_copied, self.typo, t);
             let chip_h = (header_rect[3] - 10.0).clamp(14.0, 18.0);
-            let chip_y = header_rect[1] + (header_rect[3] - chip_h) * 0.5;
-            if rx - chip_w >= lx + 64.0 {
-                self.paint_copy_chip(
-                    [rx - chip_w, chip_y, chip_w, chip_h],
-                    copy_id,
-                    raw_text,
-                    parent_hit,
-                    0.30,
-                );
-                rx -= chip_w + 6.0;
+            if row.remaining_width() >= chip_w + 64.0 {
+                if let Some(chip_rect) = row.take_right(chip_w, chip_h, 6.0) {
+                    self.paint_copy_chip(
+                        canvas,
+                        chip_rect,
+                        copy_id,
+                        raw_text,
+                        parent_hit,
+                        z::CONTROL,
+                    );
+                }
             }
         }
 
         let ts = timestamp.trim();
-        let ts_w = if !ts.is_empty() && rx - lx >= 120.0 {
-            t.text_width(ts, self.typo.tiny_px).min((rx - lx) * 0.35)
-        } else {
-            0.0
-        };
-        if ts_w > 4.0 {
-            self.text(
-                [rx - ts_w, text_y_centered(header_rect, self.typo.tiny_px)],
-                ts,
-                t.text_muted.with_alpha(0.68),
-                self.typo.tiny_px,
-                ts_w + 1.0,
-                0.34,
-            );
-            rx -= ts_w + 8.0;
+        if !ts.is_empty() && row.remaining_width() >= 120.0 {
+            let ts_w = t
+                .text_width(ts, self.typo.tiny_px)
+                .min(row.remaining_width() * 0.35);
+            if ts_w > 4.0 {
+                if let Some(tr) = row.take_right(ts_w + 1.0, header_rect[3], 8.0) {
+                    canvas.text(
+                        [tr[0], text_y_centered(header_rect, self.typo.tiny_px)],
+                        ts,
+                        t.text_muted,
+                        self.typo.tiny_px,
+                        tr[2],
+                        z::CONTENT,
+                    );
+                }
+            }
         }
 
-        let label_w = (rx - lx).max(0.0);
-        self.text(
-            [lx, text_y_centered(header_rect, self.typo.small_px)],
-            label,
+        canvas.text(
+            [
+                row.left_x(),
+                text_y_centered(header_rect, self.typo.small_px),
+            ],
+            &label,
             t.text_muted,
             self.typo.small_px,
-            label_w,
-            0.34,
+            row.remaining_width(),
+            z::CONTENT,
         );
 
         if anim_body_h <= 0.0 || sanitize_reveal(reveal) <= REVEAL_MIN_VISIBLE || lines.is_empty() {
             return;
         }
         let body_y = rect[1] + TOOL_HEADER_H;
-        let paint_body = |p: &mut Self| {
+        let paint_body = |p: &mut Self, c: &mut Canvas<'_>| {
             let rail_h = (full_body_h - 8.0).max(2.0);
-            p.flat(
+            let _ = c.flat(
                 [rect[0] + CARD_PAD_X + 2.0, body_y + 2.0, 2.0, rail_h],
                 p.theme.border_subtle.with_alpha(0.55),
                 1.0,
-                0.26,
+                z::CARD_HEADER,
             );
             let tx = rect[0] + CARD_PAD_X + 10.0;
             let tw = (rect[2] - CARD_PAD_X * 2.0 - 10.0).max(0.0);
             let mut ly = body_y + 4.0;
             for (li, line) in lines.iter().enumerate() {
-                p.paint_selection_highlight(first_sel_idx + li, selectable_lines, ly, 0.32);
-                p.text(
+                p.paint_selection_highlight(
+                    c,
+                    first_sel_idx + li,
+                    selectable_lines,
+                    ly,
+                    Z_SELECTION_HIGHLIGHT,
+                );
+                c.text(
                     [
                         tx,
                         text_y_centered([tx, ly, tw, p.typo.small_line_h], p.typo.small_px),
                     ],
                     line.as_str(),
-                    p.theme.text_muted.with_alpha(0.86),
+                    p.theme.text_muted,
                     p.typo.small_px,
                     tw,
-                    0.34,
+                    z::CONTENT,
                 );
                 ly += p.typo.small_line_h;
             }
@@ -2459,9 +2531,9 @@ impl<'a> ChatPainter<'a> {
         if is_mid_reveal(reveal) {
             let body_clip = [rect[0], body_y, rect[2], anim_body_h];
             let alpha = (sanitize_reveal(reveal) * 1.15).clamp(0.0, 1.0);
-            self.with_sub_clip(body_clip, alpha, paint_body);
+            self.with_reveal_drawer(canvas, body_clip, alpha, paint_body);
         } else {
-            paint_body(self);
+            paint_body(self, canvas);
         }
     }
 
@@ -2471,6 +2543,7 @@ impl<'a> ChatPainter<'a> {
     )]
     fn paint_tool_group_card(
         &mut self,
+        canvas: &mut Canvas<'_>,
         rect: [f32; 4],
         block_id: u64,
         timestamp: &str,
@@ -2484,88 +2557,73 @@ impl<'a> ChatPainter<'a> {
         selectable_lines: &[ChatSelectableLine],
     ) {
         let t = self.theme;
-        let cat_color = category_accent(category, t);
+        let cat_color = self.palette.category_accent(category, t);
+        let cat_badge = badge_style(cat_color, t);
         let agg_status = group_aggregate_status(calls);
-        let (_, status_color) = tool_status_style(agg_status, t);
+        let (_, status_color) = self.palette.tool_status_style(agg_status, t);
 
         let block_hit = join_prefix_u64(CHAT_TOGGLE_BLOCK_HIT_PREFIX, block_id);
-        let hovered = self.is_hovered(&block_hit);
+        let hovered = canvas.is_hovered(&block_hit);
         let fill = t
             .bg_bar
             .mix_oklab(cat_color, if hovered { 0.09 } else { 0.05 })
             .with_alpha(0.86);
         let border = cat_color.with_alpha(if hovered { 0.55 } else { 0.28 });
-        self.boxed(rect, fill, (border, 1.0), t.radius_sm, 0.16);
+        let _ = canvas.boxed(rect, fill, border, 1.0, t.radius_sm, z::CARD);
 
         let header_rect = [rect[0], rect[1], rect[2], TOOL_HEADER_H.min(rect[3])];
         if self.seen_block_hits.insert(block_id) {
-            self.emit_timeline_hit(block_hit, header_rect);
+            self.emit_timeline_hit(canvas, block_hit, header_rect);
         }
 
-        let mut hx = rect[0] + CARD_PAD_X;
-        let right_edge = rect[0] + rect[2] - CARD_PAD_X;
+        let mut row = RowCursor::new(header_rect, CARD_PAD_X);
         let chevron = if expanded { "▾" } else { "▸" };
-        self.text(
-            [hx, text_y_centered(header_rect, self.typo.small_px)],
-            chevron,
-            cat_color.with_alpha(0.92),
-            self.typo.small_px,
-            12.0,
-            0.34,
-        );
-        hx += 13.0;
+        if let Some(cr) = row.take_left(11.0, header_rect[3], 2.0) {
+            canvas.text(
+                [cr[0], text_y_centered(header_rect, self.typo.small_px)],
+                chevron,
+                cat_badge.text,
+                self.typo.small_px,
+                12.0,
+                z::CONTENT,
+            );
+        }
 
         let badge_label = category.short_label();
-        let badge_w = (t.text_width(badge_label, self.typo.tiny_px) + 10.0).clamp(28.0, 56.0);
+        let badge_w = pill_width(t, badge_label, self.typo.tiny_px, 10.0, 28.0, 56.0);
         let badge_h = (header_rect[3] - 10.0).clamp(14.0, 18.0);
-        let badge_y = header_rect[1] + (header_rect[3] - badge_h) * 0.5;
-        if hx + badge_w <= right_edge - 16.0 {
-            if let Some(br) = self.flat(
-                [hx, badge_y, badge_w, badge_h],
-                cat_color.with_alpha(0.18),
-                t.radius_sm,
-                0.26,
-            ) {
-                self.text_centered(
+        if row.remaining_width() >= badge_w + 16.0 {
+            if let Some(br) = row.take_left(badge_w, badge_h, 7.0) {
+                let _ = canvas.pill(
                     br,
+                    None,
                     badge_label,
-                    cat_color.with_alpha(0.98),
                     self.typo.tiny_px,
-                    4.0,
-                    0.34,
+                    cat_badge,
+                    z::CONTROL,
                 );
             }
-            hx += badge_w + 7.0;
         }
 
-        let mut rx = right_edge;
         let ts = timestamp.trim();
-        if !ts.is_empty() && rx - hx >= 110.0 {
+        if !ts.is_empty() && row.remaining_width() >= 110.0 {
             let ts_w = t.text_width(ts, self.typo.tiny_px).min(64.0);
-            self.text(
-                [rx - ts_w, text_y_centered(header_rect, self.typo.tiny_px)],
-                ts,
-                t.text_muted.with_alpha(0.70),
-                self.typo.tiny_px,
-                ts_w + 1.0,
-                0.34,
-            );
-            rx -= ts_w + 8.0;
+            if let Some(tr) = row.take_right(ts_w + 1.0, header_rect[3], 8.0) {
+                canvas.text(
+                    [tr[0], text_y_centered(header_rect, self.typo.tiny_px)],
+                    ts,
+                    t.text_muted,
+                    self.typo.tiny_px,
+                    tr[2],
+                    z::CONTENT,
+                );
+            }
         }
         let dot_sz = 6.0;
-        if rx - dot_sz >= hx + 8.0 {
-            self.flat(
-                [
-                    rx - dot_sz,
-                    header_rect[1] + (header_rect[3] - dot_sz) * 0.5,
-                    dot_sz,
-                    dot_sz,
-                ],
-                status_color,
-                dot_sz * 0.5,
-                0.34,
-            );
-            rx -= dot_sz + 8.0;
+        if row.remaining_width() >= dot_sz + 8.0 {
+            if let Some(dr) = row.take_right(dot_sz, dot_sz, 8.0) {
+                let _ = canvas.flat(dr, status_color, dot_sz * 0.5, z::CONTENT);
+            }
         }
 
         let summary = if calls.len() == 1 {
@@ -2583,15 +2641,18 @@ impl<'a> ChatPainter<'a> {
         } else {
             format!("· {} calls", calls.len())
         };
-        let sum_w = (rx - hx).max(0.0);
+        let sum_w = row.remaining_width();
         if sum_w > 6.0 {
-            self.text(
-                [hx, text_y_centered(header_rect, self.typo.small_px)],
-                summary,
-                t.text_primary.with_alpha(0.88),
+            canvas.text(
+                [
+                    row.left_x(),
+                    text_y_centered(header_rect, self.typo.small_px),
+                ],
+                &summary,
+                t.text_primary,
                 self.typo.small_px,
                 sum_w,
-                0.34,
+                z::CONTENT,
             );
         }
 
@@ -2600,21 +2661,34 @@ impl<'a> ChatPainter<'a> {
         }
 
         let body_y = rect[1] + TOOL_HEADER_H;
-        let paint_body = |p: &mut Self| {
-            p.paint_tool_group_body(rect, block_id, calls, rows, first_sel_idx, selectable_lines);
+        let paint_body = |p: &mut Self, c: &mut Canvas<'_>| {
+            p.paint_tool_group_body(
+                c,
+                rect,
+                block_id,
+                calls,
+                rows,
+                first_sel_idx,
+                selectable_lines,
+            );
         };
 
         if is_mid_reveal(reveal) {
             let body_clip = [rect[0], body_y, rect[2], anim_body_h];
             let alpha = (sanitize_reveal(reveal) * 1.15).clamp(0.0, 1.0);
-            self.with_sub_clip(body_clip, alpha, paint_body);
+            self.with_reveal_drawer(canvas, body_clip, alpha, paint_body);
         } else {
-            paint_body(self);
+            paint_body(self, canvas);
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "paints expanded tool rows and optional animated output drawers"
+    )]
     fn paint_tool_group_body(
         &mut self,
+        canvas: &mut Canvas<'_>,
         rect: [f32; 4],
         block_id: u64,
         calls: &[ChatToolItem],
@@ -2623,7 +2697,7 @@ impl<'a> ChatPainter<'a> {
         selectable_lines: &[ChatSelectableLine],
     ) {
         let t = self.theme;
-        self.flat(
+        let _ = canvas.flat(
             [
                 rect[0] + CARD_PAD_X,
                 rect[1] + TOOL_HEADER_H,
@@ -2632,7 +2706,7 @@ impl<'a> ChatPainter<'a> {
             ],
             t.border_subtle.with_alpha(0.24),
             0.0,
-            0.24,
+            z::CARD_HEADER,
         );
 
         let row_x = rect[0] + CARD_PAD_X;
@@ -2644,8 +2718,8 @@ impl<'a> ChatPainter<'a> {
             let item = &calls[mr.item_idx];
             let row_rect = [row_x, cy, row_w, mr.row_h];
             let call_hit = format!("{CHAT_TOGGLE_CALL_HIT_PREFIX}{block_id}:{}", mr.item_idx);
-            let row_hovered = self.is_hovered(&call_hit);
-            let active_clip = self.active_clip_rect.unwrap_or(self.geom.list_rect);
+            let row_hovered = canvas.is_hovered(&call_hit);
+            let active_clip = canvas.active_clip_rect().unwrap_or(self.geom.list_rect);
 
             let row_sel_idx = sel_cursor;
             sel_cursor += 1;
@@ -2656,15 +2730,14 @@ impl<'a> ChatPainter<'a> {
                 } else {
                     t.bg_raised.with_alpha(0.36)
                 };
-                let parent_row_hit = if let Some(r) = self.flat(row_rect, row_bg, t.radius_sm, 0.24)
-                {
-                    self.emit_timeline_hit(call_hit, r)
-                } else {
-                    None
-                };
+                let parent_row_hit =
+                    if let Some(r) = canvas.flat(row_rect, row_bg, t.radius_sm, z::CARD_HEADER) {
+                        self.emit_timeline_hit(canvas, call_hit, r)
+                    } else {
+                        None
+                    };
 
-                let mut ix = row_x + 6.0;
-                let iright = row_x + row_w - 6.0;
+                let mut rc = RowCursor::new(row_rect, 6.0);
                 let has_drawer = item.output.as_deref().is_some_and(|s| !s.is_empty())
                     || !item.detail.trim().is_empty();
                 let icon = if has_drawer {
@@ -2676,42 +2749,34 @@ impl<'a> ChatPainter<'a> {
                 } else {
                     "·"
                 };
-                self.text(
-                    [ix, text_y_centered(row_rect, self.typo.tiny_px)],
-                    icon,
-                    t.text_muted,
-                    self.typo.tiny_px,
-                    10.0,
-                    0.34,
-                );
-                ix += 11.0;
-
-                // Right-aligned status pill (`RUN`/`OK`/`ERR`/`SKIP`).
-                let (st_label, st_color) = tool_status_style(item.status, t);
-                let st_w = (t.text_width(st_label, self.typo.tiny_px) + 10.0).clamp(26.0, 44.0);
-                let st_h = (mr.row_h - 6.0).clamp(12.0, 18.0);
-                let st_y = row_rect[1] + (mr.row_h - st_h) * 0.5;
-                let mut text_right = iright;
-                if iright - st_w >= ix + 16.0 {
-                    if let Some(sr) = self.flat(
-                        [iright - st_w, st_y, st_w, st_h],
-                        st_color.with_alpha(0.16),
-                        t.radius_sm,
-                        0.28,
-                    ) {
-                        self.text_centered(
-                            sr,
-                            st_label,
-                            st_color.with_alpha(0.95),
-                            self.typo.tiny_px,
-                            3.0,
-                            0.34,
-                        );
-                    }
-                    text_right = iright - st_w - 6.0;
+                if let Some(ir) = rc.take_left(9.0, row_rect[3], 2.0) {
+                    canvas.text(
+                        [ir[0], text_y_centered(row_rect, self.typo.tiny_px)],
+                        icon,
+                        t.text_muted,
+                        self.typo.tiny_px,
+                        10.0,
+                        z::CONTENT,
+                    );
                 }
 
-                // Expanded tool call Copy chip (nested strictly inside `row_rect`!).
+                let (st_label, st_color) = self.palette.tool_status_style(item.status, t);
+                let st_w = pill_width(t, st_label, self.typo.tiny_px, 10.0, 26.0, 44.0);
+                let st_h = (mr.row_h - 6.0).clamp(12.0, 18.0);
+                if rc.remaining_width() >= st_w + 16.0 {
+                    if let Some(sr) = rc.take_right(st_w, st_h, 6.0) {
+                        let st_style = badge_style(st_color, t);
+                        let _ = canvas.pill(
+                            sr,
+                            None,
+                            st_label,
+                            self.typo.tiny_px,
+                            st_style,
+                            z::CONTROL,
+                        );
+                    }
+                }
+
                 if item.expanded {
                     let copy_text = format_tool_call_copy_text(item);
                     if !copy_text.is_empty() {
@@ -2719,46 +2784,55 @@ impl<'a> ChatPainter<'a> {
                             format!("{CHAT_COPY_CALL_HIT_PREFIX}{block_id}:{}", mr.item_idx);
                         let is_copied = self.model.copied_hit == Some(copy_id.as_str());
                         let chip_w = copy_chip_width(is_copied, self.typo, t);
-                        if text_right - ix >= chip_w + 48.0 {
-                            let chip_rect = [text_right - chip_w, st_y, chip_w, st_h];
-                            self.paint_copy_chip(
-                                chip_rect,
-                                copy_id,
-                                &copy_text,
-                                parent_row_hit,
-                                0.30,
-                            );
-                            text_right -= chip_w + 6.0;
+                        if rc.remaining_width() >= chip_w + 48.0 {
+                            if let Some(chip_rect) = rc.take_right(chip_w, st_h, 6.0) {
+                                self.paint_copy_chip(
+                                    canvas,
+                                    chip_rect,
+                                    copy_id,
+                                    &copy_text,
+                                    parent_row_hit,
+                                    z::CONTROL,
+                                );
+                            }
                         }
                     }
                 }
 
-                self.paint_selection_highlight(row_sel_idx, selectable_lines, cy, 0.32);
+                self.paint_selection_highlight(
+                    canvas,
+                    row_sel_idx,
+                    selectable_lines,
+                    cy,
+                    Z_SELECTION_HIGHLIGHT,
+                );
 
-                let avail = (text_right - ix).max(0.0);
+                let ix = rc.left_x();
+                let text_right = rc.right_x();
+                let avail = rc.remaining_width();
                 if avail > 6.0 && !mr.display_target.is_empty() {
                     let adv = self.typo.advance(self.typo.small_px);
                     let target_w =
                         (display_width(&mr.display_target) as f32 * adv + 1.0).min(avail);
-                    self.text(
+                    canvas.text(
                         [ix, text_y_centered(row_rect, self.typo.small_px)],
                         mr.display_target.as_str(),
                         t.text_primary,
                         self.typo.small_px,
-                        target_w.max(8.0),
-                        0.34,
+                        target_w,
+                        z::CONTENT,
                     );
                     if let Some(detail) = mr.display_detail.as_deref() {
                         let dx = ix + (display_width(&mr.display_target) + 2) as f32 * adv;
                         let dw = (text_right - dx).max(0.0);
                         if dw > 6.0 {
-                            self.text(
+                            canvas.text(
                                 [dx, text_y_centered(row_rect, self.typo.small_px)],
                                 detail,
-                                t.text_muted.with_alpha(0.82),
+                                t.text_muted,
                                 self.typo.small_px,
                                 dw,
-                                0.34,
+                                z::CONTENT,
                             );
                         }
                     }
@@ -2766,40 +2840,41 @@ impl<'a> ChatPainter<'a> {
             }
             cy += mr.row_h;
 
-            // Optional animated expanded tool output/detail preview box.
             if mr.anim_detail_h > 0.0 && !mr.output_lines.is_empty() {
                 let detail_sel_start = sel_cursor;
                 sel_cursor += mr.output_lines.len();
                 let detail_y = cy;
-                let paint_detail = |p: &mut Self| {
+                let paint_detail = |p: &mut Self, c: &mut Canvas<'_>| {
                     let out_rect = [
                         row_x + 4.0,
                         detail_y + 2.0,
                         (row_w - 8.0).max(4.0),
                         (mr.full_detail_h - 4.0).max(4.0),
                     ];
-                    let clip_now = p.active_clip_rect.unwrap_or(p.geom.list_rect);
+                    let clip_now = c.active_clip_rect().unwrap_or(p.geom.list_rect);
                     if intersect_rects(out_rect, clip_now).is_none() {
                         return;
                     }
-                    p.boxed(
+                    let _ = c.boxed(
                         out_rect,
                         p.theme.bg_bar.with_alpha(0.92),
-                        (p.theme.border_subtle.with_alpha(0.32), 1.0),
+                        p.theme.border_subtle.with_alpha(0.32),
+                        1.0,
                         p.theme.radius_sm,
-                        0.24,
+                        z::CARD_HEADER,
                     );
                     let ox = out_rect[0] + CODE_PAD_X;
                     let ow = (out_rect[2] - CODE_PAD_X * 2.0).max(0.0);
                     let mut ly = out_rect[1] + CODE_PAD_Y;
                     for (oi, line) in mr.output_lines.iter().enumerate() {
                         p.paint_selection_highlight(
+                            c,
                             detail_sel_start + oi,
                             selectable_lines,
                             ly,
-                            0.32,
+                            Z_SELECTION_HIGHLIGHT,
                         );
-                        p.text(
+                        c.text(
                             [
                                 ox,
                                 text_y_centered([ox, ly, ow, p.typo.code_line_h], p.typo.code_px),
@@ -2808,7 +2883,7 @@ impl<'a> ChatPainter<'a> {
                             p.theme.text_muted.mix_oklab(p.theme.text_primary, 0.55),
                             p.typo.code_px,
                             ow,
-                            0.34,
+                            z::CONTENT,
                         );
                         ly += p.typo.code_line_h;
                     }
@@ -2822,9 +2897,9 @@ impl<'a> ChatPainter<'a> {
                         mr.anim_detail_h,
                     ];
                     let alpha = (mr.item_reveal * 1.15).clamp(0.0, 1.0);
-                    self.with_sub_clip(detail_clip, alpha, paint_detail);
+                    self.with_reveal_drawer(canvas, detail_clip, alpha, paint_detail);
                 } else {
-                    paint_detail(self);
+                    paint_detail(self, canvas);
                 }
                 cy += mr.anim_detail_h;
             }
@@ -2836,7 +2911,8 @@ impl<'a> ChatPainter<'a> {
     }
 
     fn paint_notice(
-        &mut self,
+        &self,
+        canvas: &mut Canvas<'_>,
         rect: [f32; 4],
         label: &str,
         first_sel_idx: usize,
@@ -2855,100 +2931,121 @@ impl<'a> ChatPainter<'a> {
         let line_gap = 8.0;
         let left_w = (pill_x - rect[0] - line_gap).max(0.0);
         if left_w >= 12.0 {
-            self.flat(
+            let _ = canvas.flat(
                 [rect[0], mid_y, left_w, 1.0],
                 t.border_subtle.with_alpha(0.26),
                 0.0,
-                0.18,
+                z::CARD,
             );
-            self.flat(
+            let _ = canvas.flat(
                 [pill_x + pill_w + line_gap, mid_y, left_w, 1.0],
                 t.border_subtle.with_alpha(0.26),
                 0.0,
-                0.18,
+                z::CARD,
             );
         }
-        if let Some(r) = self.boxed(
+        if let Some(r) = canvas.boxed(
             [pill_x, rect[1], pill_w, rect[3]],
             t.bg_bar.with_alpha(0.50),
-            (t.border_subtle.with_alpha(0.28), 1.0),
+            t.border_subtle.with_alpha(0.28),
+            1.0,
             rect[3] * 0.5,
-            0.22,
+            z::CARD_HEADER,
         ) {
-            self.paint_selection_highlight(first_sel_idx, selectable_lines, rect[1], 0.30);
-            self.text_centered(
-                r,
-                label,
-                t.text_muted.with_alpha(0.84),
-                self.typo.tiny_px,
-                6.0,
-                0.32,
+            self.paint_selection_highlight(
+                canvas,
+                first_sel_idx,
+                selectable_lines,
+                rect[1],
+                Z_SELECTION_HIGHLIGHT,
             );
+            canvas.text_centered(r, label, t.text_muted, self.typo.tiny_px, 6.0, z::CONTENT);
         }
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "paints a single wrapped Markdown line with inline code pills, emphasis colors, and clickable links"
+        reason = "paints a single wrapped Markdown line with inline code pills, true Bold/Italic TextStyle, and clickable links"
     )]
     fn paint_styled_line(
         &mut self,
+        canvas: &mut Canvas<'_>,
         pos: [f32; 2],
         line: &StyledLine,
         font_px: f32,
         line_h: f32,
         avail_w: f32,
         base_color: Color,
+        force_bold: bool,
         z: f32,
     ) {
         if line.text.is_empty() || avail_w <= 2.0 {
             return;
         }
         let line_rect = [pos[0], pos[1], avail_w, line_h];
-        let clip_bounds = self.active_clip_rect.unwrap_or(self.geom.list_rect);
+        let clip_bounds = canvas.active_clip_rect().unwrap_or(self.geom.list_rect);
         if intersect_rects(line_rect, clip_bounds).is_none() {
             return;
         }
         let text_y = text_y_centered(line_rect, font_px);
         if line.styles.is_empty() && line.links.is_empty() {
-            self.text(
-                [pos[0], text_y],
-                line.text.as_str(),
-                base_color,
-                font_px,
-                avail_w,
-                z,
-            );
+            let line_w = display_width(&line.text) as f32 * self.typo.advance(font_px);
+            let eff_avail = if line_w <= avail_w + 0.05 {
+                avail_w.max(line_w)
+            } else {
+                avail_w
+            };
+            if force_bold {
+                let st = TextStyle::monospace(font_px).with_weight(FontWeight::Bold);
+                canvas.text_styled(
+                    [pos[0], text_y],
+                    line.text.as_str(),
+                    base_color,
+                    Some(st),
+                    eff_avail,
+                    false,
+                    None,
+                    z,
+                );
+            } else {
+                canvas.text(
+                    [pos[0], text_y],
+                    line.text.as_str(),
+                    base_color,
+                    font_px,
+                    eff_avail,
+                    z,
+                );
+            }
             return;
         }
 
         let t = self.theme;
         let adv = self.typo.advance(font_px);
+        let right_limit = pos[0] + avail_w;
 
-        // 1. Background pills behind inline `code` spans.
+        // 1. Background pills behind inline `code` spans (strictly clamped inside `[pos[0], right_limit]`).
         for sp in &line.styles {
             if sp.kind == StyledRunKind::Code {
                 let (col_start, col_len) =
                     char_span_columns(&line.text, sp.char_start, sp.char_end);
                 let x0 = pos[0] + col_start as f32 * adv;
-                let w = (col_len as f32 * adv).min((pos[0] + avail_w - x0).max(0.0));
-                if w > 1.0 {
-                    self.flat(
-                        [
-                            (x0 - 2.0).max(pos[0]),
-                            text_y - 1.0,
-                            (w + 4.0).min(avail_w),
-                            font_px + 2.0,
-                        ],
+                let w = (col_len as f32 * adv).min((right_limit - x0).max(0.0));
+                let rx0 = (x0 - 2.0).max(pos[0]);
+                let rx1 = (x0 + w + 2.0).min(right_limit);
+                let rw = (rx1 - rx0).max(0.0);
+                if rw > 1.0 {
+                    let _ = canvas.flat(
+                        [rx0, text_y - 1.0, rw, font_px + 2.0],
                         t.bg_bar.with_alpha(0.85),
                         3.0,
-                        z - 0.04,
+                        z - 0.02,
                     );
                 }
             }
         }
 
-        // 2. Partition `line.text` into colored style/link runs at exact character boundaries.
+        // 2. Partition `line.text` into styled runs at exact character boundaries.
         let total_chars = line.text.chars().count();
         let mut cuts = Vec::with_capacity(2 + line.styles.len() * 2 + line.links.len() * 2);
         cuts.push(0usize);
@@ -2975,11 +3072,17 @@ impl<'a> ChatPainter<'a> {
             };
             let seg_cols = display_width(seg);
             let seg_x = pos[0] + col_cursor as f32 * adv;
-            let seg_avail = (pos[0] + avail_w - seg_x).max(0.0);
+            let remaining = (right_limit - seg_x).max(0.0);
             col_cursor += seg_cols;
-            if seg_avail <= 1.0 {
+            if remaining <= 1.0 {
                 break;
             }
+            let seg_w = seg_cols as f32 * adv;
+            let seg_avail = if seg_w <= remaining + 0.05 {
+                remaining.max(seg_w)
+            } else {
+                remaining
+            };
 
             let is_link = line
                 .links
@@ -2989,50 +3092,78 @@ impl<'a> ChatPainter<'a> {
                 .styles
                 .iter()
                 .any(|s| s.kind == StyledRunKind::Code && s.char_start <= cs && ce <= s.char_end);
-            let is_bold = line
+            let is_bold = force_bold
+                || line.styles.iter().any(|s| {
+                    s.kind == StyledRunKind::Bold && s.char_start <= cs && ce <= s.char_end
+                });
+            let is_italic = line
                 .styles
                 .iter()
-                .any(|s| s.kind == StyledRunKind::Bold && s.char_start <= cs && ce <= s.char_end);
+                .any(|s| s.kind == StyledRunKind::Italic && s.char_start <= cs && ce <= s.char_end);
             let is_strike = line
                 .styles
                 .iter()
                 .any(|s| s.kind == StyledRunKind::Strike && s.char_start <= cs && ce <= s.char_end);
 
             let seg_color = if is_link {
-                t.accent
+                self.palette.sem.info
             } else if is_code {
-                t.accent.mix_oklab(t.text_primary, 0.45)
+                self.palette.code_ink
             } else if is_strike {
                 t.text_muted
             } else if is_bold {
-                base_color.adjust_oklab(0.07, 1.0, 0.0)
+                base_color.adjust_oklab(
+                    if self.palette.dark_theme { 0.06 } else { -0.06 },
+                    1.0,
+                    0.0,
+                )
             } else {
                 base_color
             };
 
-            self.text([seg_x, text_y], seg, seg_color, font_px, seg_avail, z);
+            if is_bold || is_italic {
+                let mut st = TextStyle::monospace(font_px);
+                if is_bold {
+                    st = st.with_weight(FontWeight::Bold);
+                }
+                if is_italic {
+                    st = st.with_italic(true);
+                }
+                canvas.text_styled(
+                    [seg_x, text_y],
+                    seg,
+                    seg_color,
+                    Some(st),
+                    seg_avail,
+                    false,
+                    None,
+                    z,
+                );
+            } else {
+                canvas.text([seg_x, text_y], seg, seg_color, font_px, seg_avail, z);
+            }
 
             if is_strike && seg_cols > 0 {
-                let sw = (seg_cols as f32 * adv).min(seg_avail);
+                let sw = seg_w.min(remaining);
                 if sw > 1.0 {
-                    self.flat(
+                    let _ = canvas.flat(
                         [seg_x, text_y + font_px * 0.52, sw, 1.0],
                         t.text_muted.with_alpha(0.75),
                         0.0,
-                        z + 0.02,
+                        z + 0.01,
                     );
                 }
             }
         }
 
-        // 3. Link underlines and clickable `chat:link:<seq>:<url>` hit boxes.
         for span in &line.links {
-            self.emit_link_span(line_rect, &line.text, span, font_px, z + 0.02);
+            self.emit_link_span(canvas, line_rect, &line.text, span, font_px, z + 0.01);
         }
     }
 
     fn emit_link_span(
         &mut self,
+        canvas: &mut Canvas<'_>,
         line_rect: [f32; 4],
         line_text: &str,
         span: &WrappedLinkSpan,
@@ -3048,9 +3179,9 @@ impl<'a> ChatPainter<'a> {
         if clamped_w <= 1.0 {
             return;
         }
-        self.flat(
+        let _ = canvas.flat(
             [x0, line_y + line_h - 2.0, clamped_w, 1.0],
-            self.theme.accent.with_alpha(0.75),
+            self.palette.sem.info.with_alpha(0.75),
             0.0,
             z,
         );
@@ -3059,12 +3190,8 @@ impl<'a> ChatPainter<'a> {
             let seq = self.next_link_hit;
             self.next_link_hit += 1;
             let hit_id = format!("{CHAT_LINK_HIT_PREFIX}{seq}:{target}");
-            self.emit_timeline_hit(hit_id, [x0, line_y, clamped_w, line_h]);
+            self.emit_timeline_hit(canvas, hit_id, [x0, line_y, clamped_w, line_h]);
         }
-    }
-
-    fn finish(self) -> (UiDrawList, Vec<ChatCopySnippet>) {
-        (self.canvas.finish(), self.copy_snippets)
     }
 }
 
@@ -3093,78 +3220,12 @@ fn char_span_columns(text: &str, char_start: usize, char_end: usize) -> (usize, 
     (col_start, col_len)
 }
 
-/// Horizontally window a single-line editable buffer so the caret at `cursor_chars` always stays
-/// inside `avail_w` without triggering text overflow.
-fn window_single_line_text(
-    text: &str,
-    cursor_chars: usize,
-    avail_w: f32,
-    font_px: f32,
-    theme: &ThemeTokens,
-) -> (String, f32) {
-    let total_chars = text.chars().count();
-    let caret = cursor_chars.min(total_chars);
-    let adv = (font_px * theme.effective_char_aspect()).max(1.0);
-    let max_cols = ((avail_w.max(0.0) + 0.01) / adv).floor() as usize;
-    if max_cols == 0 {
-        return (String::new(), 0.0);
-    }
-
-    let caret_byte = if caret == 0 {
-        0
-    } else {
-        text.char_indices()
-            .nth(caret)
-            .map_or(text.len(), |(i, _)| i)
-    };
-    let full_cols = display_width(text);
-    if full_cols <= max_cols {
-        let caret_px = theme.text_width(&text[..caret_byte], font_px);
-        return (text.to_owned(), caret_px);
-    }
-
-    let caret_cols = display_width(&text[..caret_byte]);
-    let target_start_col = caret_cols.saturating_sub(max_cols.saturating_sub(1));
-
-    let mut cur_col = 0usize;
-    let mut start_byte = 0usize;
-    let mut start_col = 0usize;
-    let mut found_start = target_start_col == 0;
-    let mut end_byte = text.len();
-    for (cluster, cw) in grapheme_clusters(text) {
-        let cluster_byte = cluster.as_ptr() as usize - text.as_ptr() as usize;
-        if !found_start && cur_col >= target_start_col {
-            start_byte = cluster_byte;
-            start_col = cur_col;
-            found_start = true;
-        }
-        if found_start {
-            let visible_cols = cur_col.saturating_sub(start_col);
-            if visible_cols + cw > max_cols {
-                end_byte = cluster_byte;
-                break;
-            }
-        }
-        cur_col += cw;
-    }
-    if !found_start {
-        start_byte = caret_byte;
-        end_byte = caret_byte;
-    }
-    if end_byte < start_byte {
-        end_byte = start_byte;
-    }
-    let slice = &text[start_byte..end_byte];
-    let caret_in_slice_byte = caret_byte.clamp(start_byte, end_byte);
-    let caret_px = theme.text_width(&text[start_byte..caret_in_slice_byte], font_px);
-    (slice.to_owned(), caret_px)
-}
-
 pub(super) fn paint_agent_chat_view(
     model: &AgentChatModel<'_>,
     width: f32,
     height: f32,
     theme: &ThemeTokens,
+    cache: Option<&mut ChatMarkdownCache>,
 ) -> AgentChatOutput {
     let w = clean_non_neg(width);
     let h = clean_non_neg(height);
@@ -3185,7 +3246,7 @@ pub(super) fn paint_agent_chat_view(
 
     let typo = ChatTypo::from_model(model, theme);
     let (geom, composer) = ChatChromeGeom::compute(model, w, h, typo, theme);
-    let timeline = measure_timeline(model, &geom, typo, theme);
+    let timeline = measure_timeline(model, &geom, typo, theme, cache);
     let viewport_height = geom.list_rect[3];
     let max_scroll = (timeline.content_height - viewport_height).max(0.0);
     let scroll = clean_non_neg(model.scroll_offset_px).min(max_scroll);
@@ -3196,29 +3257,34 @@ pub(super) fn paint_agent_chat_view(
         .selection
         .and_then(|sel| resolve_selection_range(sel, &timeline.selectable_lines));
 
+    let mut canvas = Canvas::new((w, h), theme).with_hover(model.hovered_hit);
+    canvas.font_px = typo.body_px;
+    canvas.small_px = typo.small_px;
+    canvas.tiny_px = typo.tiny_px;
+    canvas.title_px = typo.h1_px;
+
     let mut painter = ChatPainter::new(model, geom, typo, theme, jump_pill_rect, selection_range);
-    // Base panel surface (`z = 0.0`).
-    painter.flat([0.0, 0.0, w, h], theme.bg_panel, 0.0, 0.0);
+    let _ = canvas.flat([0.0, 0.0, w, h], theme.bg_panel, 0.0, z::BG);
 
     if let Some(r) = geom.header_rect {
-        painter.paint_header(r);
+        painter.paint_header(&mut canvas, r);
     }
     if let Some(r) = geom.filter_rect {
-        painter.paint_filters(r);
+        painter.paint_filters(&mut canvas, r);
     }
     if let Some(r) = geom.search_rect {
-        painter.paint_search_bar(r);
+        painter.paint_search_bar(&mut canvas, r);
     }
     if let Some(r) = geom.waiting_rect {
-        painter.paint_waiting_banner(r);
+        painter.paint_waiting_banner(&mut canvas, r);
     }
-    painter.paint_timeline(&timeline, scroll);
-    painter.paint_composer(geom.composer_rect, &composer);
+    painter.paint_timeline(&mut canvas, &timeline, scroll);
+    painter.paint_composer(&mut canvas, geom.composer_rect, &composer);
     if let Some((pill_rect, pill_label)) = jump_pill {
-        painter.paint_jump_latest_pill(pill_rect, &pill_label);
+        painter.paint_jump_latest_pill(&mut canvas, pill_rect, &pill_label);
     }
 
-    let (draw_list, copy_snippets) = painter.finish();
+    let draw_list = canvas.finish();
     AgentChatOutput {
         draw_list,
         content_height: timeline.content_height,
@@ -3228,7 +3294,7 @@ pub(super) fn paint_agent_chat_view(
         search_rect: geom.search_rect,
         block_tops: timeline.block_tops,
         selectable_lines: timeline.selectable_lines,
-        copy_snippets,
+        copy_snippets: painter.copy_snippets,
         composer_geom: composer.geom,
     }
 }

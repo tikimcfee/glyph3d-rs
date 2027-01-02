@@ -1,9 +1,66 @@
 //! Monospace display-column and extended-grapheme-cluster line wrappers with inline style and
 //! clickable link span projection.
 
+use std::borrow::Cow;
+
 use super::inline::autolinks_char_spans;
 use super::types::{StyledLine, WrappedLinkSpan, WrappedStyleSpan};
 use crate::display_width::{display_width, grapheme_clusters};
+
+/// Expand ASCII tabs (`\t`) to spaces aligned on `tab_width`-column stops (`tab_width.max(1)`),
+/// borrowing `line` with zero allocation when no tab is present.
+#[must_use]
+pub fn expand_tabs(line: &str, tab_width: usize) -> Cow<'_, str> {
+    if !line.contains('\t') {
+        return Cow::Borrowed(line);
+    }
+    let stop = tab_width.max(1);
+    let mut out = String::with_capacity(line.len() + 8);
+    let mut col = 0usize;
+    for (cluster, cw) in grapheme_clusters(line) {
+        if cluster == "\t" {
+            let spaces = stop - (col % stop);
+            for _ in 0..spaces {
+                out.push(' ');
+            }
+            col += spaces;
+        } else {
+            out.push_str(cluster);
+            col += cw;
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Wrap one literal code or tool-output line on extended grapheme cluster boundaries up to
+/// `max_cols` display columns, expanding tabs to 4-column stops first so tabbed code aligns cleanly.
+#[must_use]
+pub fn wrap_literal_line_cols(line: &str, max_cols: usize) -> Vec<String> {
+    let limit = max_cols.max(1);
+    let expanded = expand_tabs(line, 4);
+    let src = expanded.as_ref();
+    if src.is_empty() {
+        return vec![String::new()];
+    }
+    if display_width(src) <= limit {
+        return vec![src.to_owned()];
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut cols = 0usize;
+    for (cluster, cw) in grapheme_clusters(src) {
+        if !cur.is_empty() && cols + cw > limit {
+            out.push(std::mem::take(&mut cur));
+            cols = 0;
+        }
+        cur.push_str(cluster);
+        cols += cw;
+    }
+    if !cur.is_empty() || out.is_empty() {
+        out.push(cur);
+    }
+    out
+}
 
 /// Wrap `text` into lines of at most `max_chars` monospace display columns, preferring word
 /// boundaries and breaking oversized words strictly on extended grapheme cluster boundaries
@@ -345,6 +402,8 @@ pub(super) fn wrap_literal_line_with_links(
     cont_prefix: &str,
 ) -> Vec<(String, Vec<WrappedLinkSpan>)> {
     let limit = max_chars.max(8);
+    let expanded = expand_tabs(line, 4);
+    let line = expanded.as_ref();
     if line.is_empty() {
         return vec![(String::new(), Vec::new())];
     }

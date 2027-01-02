@@ -99,9 +99,56 @@ fn parse_list_item(raw: &str, allow_plus: bool) -> Option<(MarkdownListMarker, u
 fn is_table_body_line(trimmed: &str) -> bool {
     !trimmed.is_empty()
         && !trimmed.starts_with("```")
+        && !trimmed.starts_with("~~~")
         && !trimmed.starts_with(['#', '>'])
         && !is_horizontal_rule(trimmed)
         && has_unescaped_pipe(trimmed)
+}
+
+/// Parse an opening fenced code block delimiter (3+ `` ` `` or 3+ `~`), returning
+/// `(fence_char, fence_len, open_indent_spaces, lang)`.
+///
+/// Backtick fences reject info strings containing `` ` `` (per CommonMark) so inline multi-backtick
+/// code spans like ```` ```foo``` ```` at line start are never misclassified as code fences.
+fn parse_opening_fence(raw_line: &str) -> Option<(u8, usize, usize, String)> {
+    let open_indent = raw_line.bytes().take_while(|&b| b == b' ').count();
+    let trimmed = raw_line.trim();
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let fence_len = trimmed.bytes().take_while(|&b| b == first).count();
+    if fence_len < 3 {
+        return None;
+    }
+    let rest = &trimmed[fence_len..];
+    if first == b'`' && rest.contains('`') {
+        return None;
+    }
+    let lang = rest
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(['`', '~'])
+        .to_owned();
+    Some((first, fence_len, open_indent, lang))
+}
+
+fn is_closing_fence(raw_line: &str, fence_char: u8, fence_len: usize) -> bool {
+    let trimmed = raw_line.trim();
+    trimmed.len() >= fence_len && trimmed.bytes().all(|b| b == fence_char)
+}
+
+fn strip_leading_spaces(line: &str, max_spaces: usize) -> &str {
+    if max_spaces == 0 {
+        return line;
+    }
+    let strip = line
+        .bytes()
+        .take(max_spaces)
+        .take_while(|&b| b == b' ')
+        .count();
+    &line[strip..]
 }
 
 #[derive(Clone, Debug)]
@@ -109,7 +156,14 @@ enum BlockScannerState {
     Normal,
     PendingTableHeader(usize, String),
     InTable(usize, Vec<String>, Vec<TableAlign>, Vec<Vec<String>>),
-    InCode(usize, String, Vec<String>),
+    InCode {
+        start: usize,
+        lang: String,
+        fence_char: u8,
+        fence_len: usize,
+        open_indent: usize,
+        lines: Vec<String>,
+    },
     InQuote(usize, Vec<String>),
 }
 
@@ -223,7 +277,9 @@ impl MarkdownBlockScanner {
                     },
                 );
             }
-            BlockScannerState::InCode(start, lang, lines) => {
+            BlockScannerState::InCode {
+                start, lang, lines, ..
+            } => {
                 self.emit(start, end_line, MarkdownBlock::CodeBlock { lang, lines });
             }
             BlockScannerState::InQuote(start, lines) => {
@@ -236,11 +292,17 @@ impl MarkdownBlockScanner {
         let cur = self.line_num;
         self.line_num += 1;
 
-        if matches!(self.state, BlockScannerState::InCode(..)) {
-            if raw_line.trim().starts_with("```") {
+        if let BlockScannerState::InCode {
+            fence_char,
+            fence_len,
+            open_indent,
+            ..
+        } = self.state
+        {
+            if is_closing_fence(raw_line, fence_char, fence_len) {
                 self.flush_open_state(cur + 1);
-            } else if let BlockScannerState::InCode(_, _, lines) = &mut self.state {
-                lines.push(raw_line.to_owned());
+            } else if let BlockScannerState::InCode { lines, .. } = &mut self.state {
+                lines.push(strip_leading_spaces(raw_line, open_indent).to_owned());
             }
             return;
         }
@@ -306,19 +368,20 @@ impl MarkdownBlockScanner {
                 }
                 self.flush_open_state(cur);
             }
-            BlockScannerState::Normal | BlockScannerState::InCode(..) => {}
+            BlockScannerState::Normal | BlockScannerState::InCode { .. } => {}
         }
 
         if trimmed.is_empty() {
             self.emit(cur, cur + 1, MarkdownBlock::Blank);
-        } else if let Some(fence_rest) = trimmed.strip_prefix("```") {
-            let lang = fence_rest
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim_matches('`')
-                .to_owned();
-            self.state = BlockScannerState::InCode(cur, lang, Vec::new());
+        } else if let Some((fence_char, fence_len, open_indent, lang)) = parse_opening_fence(line) {
+            self.state = BlockScannerState::InCode {
+                start: cur,
+                lang,
+                fence_char,
+                fence_len,
+                open_indent,
+                lines: Vec::new(),
+            };
         } else if is_horizontal_rule(trimmed) {
             self.emit(cur, cur + 1, MarkdownBlock::Rule);
         } else if let Some((level, text)) = parse_heading(trimmed) {

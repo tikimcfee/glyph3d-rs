@@ -711,3 +711,115 @@ fn block_scanner_exact_events_and_line_spans_cover_all_dialect_rules() {
         }]
     );
 }
+
+#[test]
+fn rich_inline_supports_italics_double_underscores_multi_backticks_nesting_and_escapes() {
+    // 1. `*italic*` and `_italic_` emit Italic spans while `snake_case_ident` stays untouched.
+    let (text, styles, _) =
+        parse_rich_inline("Use *star* and _under_ with snake_case_ident and __strong__.");
+    assert_eq!(text, "Use star and under with snake_case_ident and strong.");
+    assert!(styles.iter().any(|s| {
+        s.kind == StyledRunKind::Italic
+            && slice_chars(&text, s.char_start, s.char_end) == Some("star")
+    }));
+    assert!(styles.iter().any(|s| {
+        s.kind == StyledRunKind::Italic
+            && slice_chars(&text, s.char_start, s.char_end) == Some("under")
+    }));
+    assert!(styles.iter().any(|s| {
+        s.kind == StyledRunKind::Bold
+            && slice_chars(&text, s.char_start, s.char_end) == Some("strong")
+    }));
+
+    // 2. `***bold italic***` applies both Bold and Italic spans.
+    let (bi_text, bi_styles, _) = parse_rich_inline("***urgent***");
+    assert_eq!(bi_text, "urgent");
+    assert!(bi_styles.iter().any(|s| s.kind == StyledRunKind::Bold));
+    assert!(bi_styles.iter().any(|s| s.kind == StyledRunKind::Italic));
+
+    // 3. Multi-backtick code spans strip one balanced outer space and preserve inner backticks.
+    let (code_text, code_styles, _) = parse_rich_inline("Run `` `a | b` `` inside prose.");
+    assert_eq!(code_text, "Run `a | b` inside prose.");
+    assert!(code_styles.iter().any(|s| {
+        s.kind == StyledRunKind::Code
+            && slice_chars(&code_text, s.char_start, s.char_end) == Some("`a | b`")
+    }));
+
+    // 4. Bold containing code with `**` closes on the outer `**`, not inside the code span.
+    let (nest_text, nest_styles, _) = parse_rich_inline("**bold `a ** b` end**");
+    assert_eq!(nest_text, "bold a ** b end");
+    assert!(nest_styles.iter().any(|s| {
+        s.kind == StyledRunKind::Code
+            && slice_chars(&nest_text, s.char_start, s.char_end) == Some("a ** b")
+    }));
+    assert!(nest_styles.iter().any(|s| {
+        s.kind == StyledRunKind::Bold
+            && slice_chars(&nest_text, s.char_start, s.char_end) == Some("bold a ** b end")
+    }));
+
+    // 5. Link labels preserve nested Code and Bold styles alongside clickable link spans.
+    let (lk_text, lk_styles, lk_links) = parse_rich_inline(
+        "See [`my_fn`](https://example.org/a) and [**Docs**](https://example.org/b).",
+    );
+    assert_eq!(lk_text, "See my_fn and Docs.");
+    assert_eq!(lk_links.len(), 2);
+    assert!(lk_styles.iter().any(|s| {
+        s.kind == StyledRunKind::Code
+            && slice_chars(&lk_text, s.char_start, s.char_end) == Some("my_fn")
+    }));
+    assert!(lk_styles.iter().any(|s| {
+        s.kind == StyledRunKind::Bold
+            && slice_chars(&lk_text, s.char_start, s.char_end) == Some("Docs")
+    }));
+
+    // 6. CommonMark punctuation backslash escapes suppress emphasis without eating non-punct.
+    let (esc_text, esc_styles, _) = parse_rich_inline(r"Keep \_not italic\_ and \#1 and C:\Users");
+    assert_eq!(esc_text, r"Keep _not italic_ and #1 and C:\Users");
+    assert!(esc_styles.is_empty());
+}
+
+#[test]
+fn fenced_code_blocks_support_four_backticks_tildes_indented_fences_and_tab_expansion() {
+    let md = "\
+````markdown
+```rust
+let x = 1;
+```
+````
+~~~sh
+echo hi
+~~~
+    ```rs
+    fn indented() {
+        \tlet v = 1;
+    }
+    ```
+```inline``` in prose
+";
+    let events = scan_markdown_blocks(md);
+    let codes: Vec<(&str, &[String])> = events
+        .iter()
+        .filter_map(|e| match &e.block {
+            MarkdownBlock::CodeBlock { lang, lines } => Some((lang.as_str(), lines.as_slice())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(codes.len(), 3);
+    assert_eq!(codes[0].0, "markdown");
+    assert_eq!(codes[0].1, &["```rust", "let x = 1;", "```"]);
+    assert_eq!(codes[1].0, "sh");
+    assert_eq!(codes[1].1, &["echo hi"]);
+    assert_eq!(codes[2].0, "rs");
+    assert_eq!(codes[2].1, &["fn indented() {", "    \tlet v = 1;", "}"]);
+
+    // Inline multi-backtick code span at line start stays a paragraph, not a code fence.
+    assert!(events.iter().any(|e| matches!(
+        &e.block,
+        MarkdownBlock::ParagraphLine(s) if s == "```inline``` in prose"
+    )));
+
+    // Tab expansion aligns to 4-column stops and wraps accurately.
+    assert_eq!(expand_tabs("\tab\tc", 4), "    ab  c");
+    let wrapped = wrap_literal_line_cols("\t12345678", 8);
+    assert_eq!(wrapped, vec!["    1234", "5678"]);
+}

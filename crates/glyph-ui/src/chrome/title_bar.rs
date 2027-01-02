@@ -177,10 +177,30 @@ impl ZPopoutChip<'_> {
     }
 }
 
-/// Complete laid-out Z-stack pill cluster (either `>= 2` layer pills OR lazy chat chip, plus
-/// optional pop-out / linked-companion badge).
+/// Compact narrow-width fallback badge shown when a Z-stack has `>= 2` layers that cannot each
+/// fit their own 26px pill, preserving stack visibility and one-click cycling (`Z·N`).
+#[derive(Clone, Copy)]
+struct ZCompactStackChip {
+    target_window_id: u64,
+    layer_count: usize,
+    urgent: bool,
+    width: f32,
+}
+
+/// Format `"Z·<count>"` into a stack buffer with zero heap allocation.
+fn format_compact_stack_label(count: usize, buf: &mut [u8; 20]) -> &str {
+    use std::io::Write;
+    let mut cursor = std::io::Cursor::new(&mut buf[..]);
+    let _ = write!(cursor, "Z\u{00B7}{count}");
+    let len = cursor.position() as usize;
+    std::str::from_utf8(&buf[..len]).unwrap_or("Z")
+}
+
+/// Complete laid-out Z-stack pill cluster (either `>= 2` layer pills, compact narrow `Z·N` badge,
+/// or lazy chat chip, plus optional pop-out / linked-companion badge).
 struct ZChipPlan<'a> {
     layers: SmallZLayers<'a>,
+    compact_stack: Option<ZCompactStackChip>,
     chat_action: Option<(&'a str, f32)>,
     popout: ZPopoutChip<'a>,
     pill_gap: f32,
@@ -191,6 +211,7 @@ impl<'a> ZChipPlan<'a> {
     fn empty() -> Self {
         Self {
             layers: SmallZLayers::new(),
+            compact_stack: None,
             chat_action: None,
             popout: ZPopoutChip::None,
             pill_gap: 3.0,
@@ -199,11 +220,15 @@ impl<'a> ZChipPlan<'a> {
     }
 
     fn is_empty(&self) -> bool {
-        self.layers.is_empty() && self.chat_action.is_none() && !self.popout.is_some()
+        self.layers.is_empty()
+            && self.compact_stack.is_none()
+            && self.chat_action.is_none()
+            && !self.popout.is_some()
     }
 
     fn chip_count(&self) -> usize {
         self.layers.len()
+            + usize::from(self.compact_stack.is_some())
             + usize::from(self.chat_action.is_some())
             + usize::from(self.popout.is_some())
     }
@@ -269,6 +294,7 @@ impl<'a> ZChipPlan<'a> {
         }
 
         let mut layers: SmallZLayers<'a> = SmallZLayers::new();
+        let mut compact_stack: Option<ZCompactStackChip> = None;
         let mut chat_action: Option<(&'a str, f32)> = None;
 
         if raw_layers.len() >= 2 {
@@ -292,7 +318,7 @@ impl<'a> ZChipPlan<'a> {
                     }
                     layers = raw_layers;
                 } else {
-                    // Drop `CanPopOut` before dropping Z-layer pills on tight widths.
+                    // Drop `CanPopOut` before compacting or collapsing Z-layer pills on tight widths.
                     if matches!(popout, ZPopoutChip::CanPopOut { .. }) {
                         popout = ZPopoutChip::None;
                     }
@@ -316,6 +342,30 @@ impl<'a> ZChipPlan<'a> {
                         }
                     } else {
                         popout = ZPopoutChip::None;
+                        // Narrow-pane fallback: keep one compact `Z·N` cycle pill whenever budget
+                        // fits at least 26px so stacked back layers never disappear silently.
+                        if budget >= 26.0 {
+                            let slice = raw_layers.as_slice();
+                            let urgent_target = slice
+                                .iter()
+                                .find(|l| !l.active && l.urgent)
+                                .map(|l| l.window_id);
+                            let active_pos = slice.iter().position(|l| l.active).unwrap_or(0);
+                            let next_target = slice[(active_pos + 1) % slice.len()].window_id;
+                            let target_window_id = urgent_target.unwrap_or(next_target);
+                            let any_urgent = urgent_target.is_some();
+                            let mut buf = [0u8; 20];
+                            let label = format_compact_stack_label(n, &mut buf);
+                            let dot_w = if any_urgent { 8.0 } else { 0.0 };
+                            let est = theme.text_width(label, badge_font_px);
+                            let width = (est + 10.0 + dot_w).clamp(26.0, budget);
+                            compact_stack = Some(ZCompactStackChip {
+                                target_window_id,
+                                layer_count: n,
+                                urgent: any_urgent,
+                                width,
+                            });
+                        }
                     }
                 }
             }
@@ -382,6 +432,10 @@ impl<'a> ZChipPlan<'a> {
             total_w += l.width;
             count += 1;
         }
+        if let Some(cs) = compact_stack {
+            total_w += cs.width;
+            count += 1;
+        }
         if let Some((_, cw)) = chat_action {
             total_w += cw;
             count += 1;
@@ -395,6 +449,7 @@ impl<'a> ZChipPlan<'a> {
         }
         Self {
             layers,
+            compact_stack,
             chat_action,
             popout,
             pill_gap,
@@ -883,6 +938,88 @@ impl TitleBarPainter<'_, '_> {
             }
             self.writer
                 .push_hit_prefix_u64(TITLEBAR_ZLAYER_HIT_PREFIX, window_id, rect);
+        }
+
+        if let Some(cs) = self.m.z_chips.compact_stack {
+            let raw_rect = [x, self.m.inner_y, cs.width, self.m.inner_h];
+            x += cs.width + pill_gap;
+            if let Some(rect) = clip_to_bounds(raw_rect, self.bounds()) {
+                let (fill, border, text_color) = if cs.urgent {
+                    (
+                        theme.border_urgent.with_alpha(0.20).0,
+                        theme.border_urgent.with_alpha(0.75).0,
+                        theme.border_urgent.with_alpha(0.98).0,
+                    )
+                } else if model.focused {
+                    (
+                        theme.accent.with_alpha(0.20).0,
+                        theme.accent.with_alpha(0.62).0,
+                        theme.text_primary.0,
+                    )
+                } else {
+                    (
+                        theme.bg_panel.with_alpha(0.48).0,
+                        theme.border_subtle.with_alpha(0.42).0,
+                        theme.text_muted.with_alpha(0.88).0,
+                    )
+                };
+                self.writer.push_rect(UiRect {
+                    rect,
+                    fill,
+                    border,
+                    border_width: safe_border(1.0, rect),
+                    radius: safe_radius(theme.radius_sm, rect),
+                    corners: 0,
+                    z: 0.13,
+                });
+                let mut left_pad = 5.0;
+                if cs.urgent && rect[2] >= 16.0 && rect[3] >= 6.0 {
+                    let dot_sz = 4.0_f32.min(rect[3] - 2.0);
+                    let dot_rect = [
+                        rect[0] + 4.0,
+                        rect[1] + (rect[3] - dot_sz) * 0.5,
+                        dot_sz,
+                        dot_sz,
+                    ];
+                    if let Some(dr) = clip_to_bounds(dot_rect, self.bounds()) {
+                        self.writer.push_rect(UiRect {
+                            rect: dr,
+                            fill: theme.border_urgent.0,
+                            border: [0.0; 4],
+                            border_width: 0.0,
+                            radius: safe_radius(dot_sz * 0.5, dr),
+                            corners: 0,
+                            z: 0.21,
+                        });
+                        left_pad = 10.0;
+                    }
+                }
+                let avail = (rect[2] - left_pad - 5.0).max(0.0);
+                if avail > 2.0 {
+                    let mut buf = [0u8; 20];
+                    let label = format_compact_stack_label(cs.layer_count, &mut buf);
+                    let ty = text_y_centered(rect, badge_px);
+                    self.writer.push_fitted_text_aligned(
+                        label,
+                        avail,
+                        badge_px,
+                        char_aspect,
+                        text_color,
+                        0.23,
+                        true,
+                        |fitted| {
+                            let fitted_w = theme.text_width(fitted, badge_px).min(avail);
+                            let tx = rect[0] + left_pad + ((avail - fitted_w) * 0.5).max(0.0);
+                            [tx, ty]
+                        },
+                    );
+                }
+                self.writer.push_hit_prefix_u64(
+                    TITLEBAR_ZLAYER_HIT_PREFIX,
+                    cs.target_window_id,
+                    rect,
+                );
+            }
         }
 
         if let Some((label, cw)) = self.m.z_chips.chat_action {

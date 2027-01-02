@@ -59,6 +59,24 @@ fn assert_strict_clean(label: &str, dl: &UiDrawList, theme: &ThemeTokens) {
     }
 }
 
+fn paper_light_theme() -> ThemeTokens {
+    use crate::theme::Color;
+    ThemeTokens {
+        bg_bar: Color::rgb_hex(0xe8ebf0, 0.98),
+        bg_panel: Color::rgb_hex(0xf6f7fa, 0.98),
+        bg_raised: Color::rgb_hex(0xffffff, 0.98),
+        bg_selected: Color::rgb_hex(0xdbe7f8, 0.96),
+        bg_scrim: Color::rgb_hex(0x0f172a, 0.35),
+        border_subtle: Color::rgb_hex(0xcbd5e1, 0.85),
+        border_focused: Color::rgb_hex(0x2563eb, 0.92),
+        border_urgent: Color::rgb_hex(0xdc2626, 0.95),
+        text_primary: Color::rgb_hex(0x0f172a, 1.0),
+        text_muted: Color::rgb_hex(0x475569, 1.0),
+        accent: Color::rgb_hex(0x2563eb, 1.0),
+        ..ThemeTokens::dark()
+    }
+}
+
 fn sample_filters() -> Vec<ChatFilterChip> {
     vec![
         ChatFilterChip {
@@ -122,6 +140,7 @@ fn sample_blocks() -> Vec<ChatBlock> {
             abandoned: false,
             kind: ChatBlockKind::Thinking {
                 text: "Line one of reasoning.\nLine two checking ClipBox math.\nLine three verifying z budget.".into(),
+                redacted: false,
                 expanded: false,
                 reveal: 0.0,
             },
@@ -205,6 +224,7 @@ fn sample_model<'a>(filters: &'a [ChatFilterChip], blocks: &'a [ChatBlock]) -> A
         composer_enter_to_send: false,
         unread_below: 0,
         show_jump_latest: false,
+        retry_available: false,
     }
 }
 
@@ -379,7 +399,11 @@ fn chat_view_zero_audit_warnings_across_width_sweep_and_degenerate_sizes() {
         "a very long reply typed into the inline composer 漢字🔥 that wraps cleanly across lines";
     model.composer_cursor = 52;
 
-    for theme in [ThemeTokens::dark(), ThemeTokens::high_contrast()] {
+    for theme in [
+        ThemeTokens::dark(),
+        paper_light_theme(),
+        ThemeTokens::high_contrast(),
+    ] {
         for width in [320.0_f32, 380.0, 480.0, 640.0, 860.0, 1200.0] {
             for height in [240.0_f32, 520.0, 820.0] {
                 let out = build_agent_chat_view(&model, width, height, &theme);
@@ -543,6 +567,7 @@ fn prompt_roles_render_distinct_badges_and_collapsible_task_system_cards() {
                 text: "Expanded system notice details here.".into(),
                 origin: None,
                 role: ChatPromptRole::System {
+                    badge: None,
                     summary: "Context compacted".into(),
                 },
                 expanded: true,
@@ -616,6 +641,7 @@ fn smooth_reveal_scales_height_subclips_body_and_sanitizes_non_finite() {
                 abandoned: false,
                 kind: ChatBlockKind::Thinking {
                     text: "Step 1\nStep 2\nStep 3\nStep 4".into(),
+                    redacted: false,
                     expanded: rev > 0.001,
                     reveal: rev,
                 },
@@ -746,6 +772,7 @@ fn block_tops_selectable_lines_copy_snippets_and_bidirectional_selection() {
             abandoned: false,
             kind: ChatBlockKind::Thinking {
                 text: "Thinking detail alpha\nThinking detail beta".into(),
+                redacted: false,
                 expanded: true,
                 reveal: 1.0,
             },
@@ -893,7 +920,9 @@ fn block_tops_selectable_lines_copy_snippets_and_bidirectional_selection() {
         out.draw_list.clips[0]
             .rects
             .iter()
-            .filter(|r| (r.fill[3] - 0.30).abs() < 0.01 && (r.z - 0.32).abs() < 1e-3)
+            .filter(|r| {
+                (r.fill[3] - 0.30).abs() < 0.01 && (r.z - paint::Z_SELECTION_HIGHLIGHT).abs() < 1e-3
+            })
             .map(|r| r.rect)
             .collect()
     };
@@ -1167,7 +1196,9 @@ fn scrolled_selection_alignment_detail_only_tool_and_cjk_composer_wrapping() {
     let sel_rect = out_scrolled.draw_list.clips[0]
         .rects
         .iter()
-        .find(|r| (r.fill[3] - 0.30).abs() < 0.01 && (r.z - 0.32).abs() < 1e-3)
+        .find(|r| {
+            (r.fill[3] - 0.30).abs() < 0.01 && (r.z - paint::Z_SELECTION_HIGHLIGHT).abs() < 1e-3
+        })
         .expect("selection rect must be painted after earlier markdown items are culled");
     assert!(
         (sel_rect.rect[1] - expected_screen_y).abs() < 0.5,
@@ -1208,7 +1239,7 @@ fn composer_wrap_end_affinity_and_selectable_line_joins_preserve_soft_wraps() {
             .clips
             .iter()
             .flat_map(|c| c.rects.iter())
-            .find(|r| (r.rect[2] - 1.5).abs() < 0.1 && (r.z - 0.50).abs() < 1e-3)
+            .find(|r| (r.rect[2] - 1.5).abs() < 0.1 && (r.z - paint::Z_COMPOSER_CARET).abs() < 1e-3)
             .expect("painted composer caret rect")
             .rect
     };
@@ -1254,4 +1285,250 @@ fn composer_wrap_end_affinity_and_selectable_line_joins_preserve_soft_wraps() {
             .any(|l| l.join_prev == ChatLineJoin::None),
         "hard-wrapped code fence must emit ChatLineJoin::None"
     );
+}
+
+#[test]
+fn gfm_table_wraps_multi_column_and_stacks_on_narrow_panes_with_zero_overflow_across_themes() {
+    let filters = sample_filters();
+    let table_md = "\
+| Crate | Role | Status | Reference |
+| :--- | :---: | ---: | :--- |
+| `glyph-ui` | **Markdown** & *tables* | 100% | [chat.rs](https://example.org/chat) |
+| `fleet-client` | Transcript folding with longer description text that wraps | OK | `transcript_fold.rs` |
+";
+    let blocks = vec![ChatBlock {
+        id: 501,
+        timestamp: "19:00".into(),
+        abandoned: false,
+        kind: ChatBlockKind::Assistant {
+            text: table_md.into(),
+        },
+    }];
+    let model = sample_model(&filters, &blocks);
+
+    for (tname, theme) in [
+        ("dark", ThemeTokens::dark()),
+        ("light", paper_light_theme()),
+        ("high_contrast", ThemeTokens::high_contrast()),
+    ] {
+        for width in [200.0_f32, 300.0, 480.0, 760.0] {
+            let out = build_agent_chat_view(&model, width, 720.0, &theme);
+            assert_strict_clean(&format!("table-{tname}-{width}"), &out.draw_list, &theme);
+
+            let clip_text: String = out
+                .draw_list
+                .clips
+                .iter()
+                .flat_map(|c| c.texts.iter().map(|t| t.text.as_str()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            // Zero dropped columns at ANY width (grid on wide, stacked card-rows on narrow).
+            for must_contain in [
+                "glyph-ui",
+                "Markdown",
+                "100%",
+                "chat.rs",
+                "fleet-client",
+                "OK",
+            ] {
+                assert!(
+                    clip_text.contains(must_contain),
+                    "table-{tname}-{width} missing '{must_contain}' in: {clip_text}"
+                );
+            }
+            // Clickable link inside table cell emits a real hit box.
+            assert!(
+                out.draw_list
+                    .hit_boxes
+                    .iter()
+                    .any(|h| parse_chat_link_hit(&h.id) == Some("https://example.org/chat")),
+                "table-{tname}-{width} missing clickable cell link"
+            );
+            // Every inline code pill and rect stays strictly inside the card right edge.
+            for r in &out.draw_list.clips[0].rects {
+                assert!(
+                    r.rect[0] + r.rect[2] <= width + 0.5,
+                    "table-{tname}-{width} rect overflowed right edge: {:?}",
+                    r.rect
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn styled_runs_emit_bold_italic_text_style_and_clamp_inline_code_pills() {
+    let theme = ThemeTokens::dark();
+    let filters = sample_filters();
+    let blocks = vec![ChatBlock {
+        id: 601,
+        timestamp: "19:10".into(),
+        abandoned: false,
+        kind: ChatBlockKind::Assistant {
+            text: "Check **bold** and *italic* and ***both*** and `tail_code`".into(),
+        },
+    }];
+    let model = sample_model(&filters, &blocks);
+    let out = build_agent_chat_view(&model, 520.0, 420.0, &theme);
+    assert_strict_clean("styled-runs", &out.draw_list, &theme);
+
+    let texts = &out.draw_list.clips[0].texts;
+    assert!(texts.iter().any(|t| {
+        t.text == "bold"
+            && t.style
+                .is_some_and(|s| s.weight == crate::FontWeight::Bold && !s.italic)
+    }));
+    assert!(texts.iter().any(|t| {
+        t.text == "italic"
+            && t.style
+                .is_some_and(|s| s.weight == crate::FontWeight::Regular && s.italic)
+    }));
+    assert!(texts.iter().any(|t| {
+        t.text == "both"
+            && t.style
+                .is_some_and(|s| s.weight == crate::FontWeight::Bold && s.italic)
+    }));
+    assert!(texts.iter().any(|t| t.text == "tail_code"));
+}
+
+#[test]
+fn wrapped_filter_chips_retry_chip_redacted_thinking_and_reconciler_badge() {
+    let theme = ThemeTokens::dark();
+    let filters: Vec<ChatFilterChip> = [
+        ("all", "All", 0, true),
+        ("talk", "Talk", 4, true),
+        ("fleet", "Fleet", 2, true),
+        ("sys", "Sys", 3, true),
+        ("think", "Think", 1, true),
+        ("tools", "Tools", 9, true),
+        ("read", "Reads", 5, true),
+        ("edit", "Edits", 2, true),
+        ("command", "Commands", 2, true),
+    ]
+    .into_iter()
+    .map(|(id, label, count, active)| ChatFilterChip {
+        id: id.into(),
+        label: label.into(),
+        count,
+        active,
+    })
+    .collect();
+    let blocks = vec![
+        ChatBlock {
+            id: 701,
+            timestamp: "19:20".into(),
+            abandoned: false,
+            kind: ChatBlockKind::Thinking {
+                text: "[redacted thinking]".into(),
+                redacted: true,
+                expanded: false,
+                reveal: 0.0,
+            },
+        },
+        ChatBlock {
+            id: 702,
+            timestamp: "19:21".into(),
+            abandoned: false,
+            kind: ChatBlockKind::User {
+                text: "[from reconciler@hub-1] Check-in: task budget".into(),
+                origin: Some("system".into()),
+                role: ChatPromptRole::System {
+                    badge: Some("SYS · reconciler".into()),
+                    summary: "Check-in: task budget".into(),
+                },
+                expanded: false,
+                reveal: 0.0,
+            },
+        },
+    ];
+    let mut model = sample_model(&filters, &blocks);
+    model.connection_label = "ERR";
+    model.retry_available = true;
+
+    let out = build_agent_chat_view(&model, 420.0, 560.0, &theme);
+    assert_strict_clean("filters-retry-redacted-reconciler", &out.draw_list, &theme);
+
+    // Filter chips wrapped onto 2 rows instead of silently dropping off right edge!
+    let filter_ys: Vec<f32> = out
+        .draw_list
+        .hit_boxes
+        .iter()
+        .filter(|h| h.id.starts_with(CHAT_FILTER_HIT_PREFIX))
+        .map(|h| h.rect[1])
+        .collect();
+    assert!(
+        filter_ys.len() >= 8,
+        "expected wrapped chips, got {}",
+        filter_ys.len()
+    );
+    let min_y = filter_ys.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_y = filter_ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        max_y - min_y >= 18.0,
+        "expected 2 filter chip rows at width 420px, got y range {min_y}..{max_y}"
+    );
+
+    // Retry chip is clickable in header.
+    let retry_hb = out
+        .draw_list
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == CHAT_RETRY_HIT_ID)
+        .expect("CHAT_RETRY_HIT_ID missing");
+    let (rx, ry) = center_of(retry_hb.rect);
+    assert_eq!(out.draw_list.hit_test(rx, ry), Some(CHAT_RETRY_HIT_ID));
+
+    // Redacted thinking renders compact pill with NO toggle hit box.
+    assert!(!out
+        .draw_list
+        .hit_boxes
+        .iter()
+        .any(|h| h.id == "chat:toggle_block:701"));
+    let clip_texts: Vec<&str> = out.draw_list.clips[0]
+        .texts
+        .iter()
+        .map(|t| t.text.as_str())
+        .collect();
+    assert!(clip_texts.contains(&"Thinking (redacted)"));
+    assert!(clip_texts.contains(&"SYS · reconciler"));
+}
+
+#[test]
+fn markdown_cache_reuses_measured_blocks_across_scroll_and_invalidates_on_resize_or_edit() {
+    let theme = ThemeTokens::dark();
+    let filters = sample_filters();
+    let mut blocks = sample_blocks();
+    let mut model = sample_model(&filters, &blocks);
+    let mut cache = ChatMarkdownCache::new();
+
+    let out1 = build_agent_chat_view_cached(&model, 640.0, 500.0, &theme, &mut cache);
+    let (hits1, misses1) = cache.stats();
+    assert_eq!(hits1, 0);
+    assert!(
+        misses1 >= 2,
+        "expected initial misses for user + assistant blocks"
+    );
+
+    // Scrolling reuses 100% of cached Markdown blocks with zero new misses.
+    model.scroll_offset_px = 40.0;
+    let out2 = build_agent_chat_view_cached(&model, 640.0, 500.0, &theme, &mut cache);
+    let (hits2, misses2) = cache.stats();
+    assert_eq!(misses2, misses1);
+    assert_eq!(hits2, misses1);
+    assert!((out1.content_height - out2.content_height).abs() < 1e-3);
+
+    // Resizing width invalidates cached layout and re-measures.
+    let _out3 = build_agent_chat_view_cached(&model, 420.0, 500.0, &theme, &mut cache);
+    let (_, misses3) = cache.stats();
+    assert!(misses3 > misses2);
+
+    // Streaming token update on an existing block invalidates only that block.
+    if let ChatBlockKind::Assistant { text } = &mut blocks[4].kind {
+        text.push_str("\n\nStreamed paragraph.");
+    }
+    let model_edited = sample_model(&filters, &blocks);
+    let _out4 = build_agent_chat_view_cached(&model_edited, 420.0, 500.0, &theme, &mut cache);
+    let (hits4, misses4) = cache.stats();
+    assert_eq!(misses4, misses3 + 1);
+    assert!(hits4 > hits2);
 }

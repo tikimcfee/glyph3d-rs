@@ -38,6 +38,8 @@ pub const CHAT_SEND_HIT_ID: &str = "chat:send";
 pub const CHAT_JUMP_TERMINAL_HIT_ID: &str = "chat:jump_terminal";
 /// Hit-box ID for the floating `↓ Jump to latest` / unread capsule pill.
 pub const CHAT_JUMP_LATEST_HIT_ID: &str = "chat:jump_latest";
+/// Hit-box ID for retrying a failed transcript stream connection (`chat:retry`).
+pub const CHAT_RETRY_HIT_ID: &str = "chat:retry";
 /// Hit-box ID for dragging the chat list scrollbar.
 pub const CHAT_SCROLLBAR_HIT_ID: &str = "chat:scrollbar";
 /// Hit-box prefix for clickable links / file paths inside chat content (`"chat:link:<url>"`).
@@ -61,6 +63,8 @@ pub enum ChatPromptRole {
         summary: String,
     },
     System {
+        /// Optional pill badge override (defaults to `"SYS"` when `None`, e.g. `"SYS · reconciler"`).
+        badge: Option<String>,
         summary: String,
     },
 }
@@ -164,6 +168,7 @@ pub enum ChatBlockKind {
     },
     Thinking {
         text: String,
+        redacted: bool,
         expanded: bool,
         reveal: f32,
     },
@@ -311,6 +316,9 @@ pub struct AgentChatModel<'a> {
     pub composer_enter_to_send: bool,
     pub unread_below: usize,
     pub show_jump_latest: bool,
+    /// When `true`, renders an interactive `Retry` chip (`CHAT_RETRY_HIT_ID`) in the header strip
+    /// so the user can manually reconnect an errored transcript stream.
+    pub retry_available: bool,
 }
 
 /// Built draw list and scroll/input geometry produced by [`build_agent_chat_view`].
@@ -328,6 +336,8 @@ pub struct AgentChatOutput {
     pub composer_geom: ChatComposerGeom,
 }
 
+pub use layout::ChatMarkdownCache;
+
 /// Render [`AgentChatModel`] into a GPU-ready [`UiDrawList`] sized `(width, height)`.
 #[must_use]
 pub fn build_agent_chat_view(
@@ -336,5 +346,18 @@ pub fn build_agent_chat_view(
     height: f32,
     theme: &ThemeTokens,
 ) -> AgentChatOutput {
-    paint::paint_agent_chat_view(model, width, height, theme)
+    paint::paint_agent_chat_view(model, width, height, theme, None)
+}
+
+/// Render [`AgentChatModel`] into a GPU-ready [`UiDrawList`], reusing cached Markdown block
+/// measurement across frames via `cache` for smooth scrolling on long transcripts.
+#[must_use]
+pub fn build_agent_chat_view_cached(
+    model: &AgentChatModel<'_>,
+    width: f32,
+    height: f32,
+    theme: &ThemeTokens,
+    cache: &mut ChatMarkdownCache,
+) -> AgentChatOutput {
+    paint::paint_agent_chat_view(model, width, height, theme, Some(cache))
 }

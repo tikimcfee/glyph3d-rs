@@ -182,6 +182,7 @@ pub enum TableAlign {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StyledRunKind {
     Bold,
+    Italic,
     Code,
     Strike,
 }

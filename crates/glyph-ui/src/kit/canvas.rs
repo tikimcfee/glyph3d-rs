@@ -28,6 +28,7 @@ pub struct Canvas<'a> {
     hovered: Option<&'a str>,
     caps: GrantedCapabilities,
     clip_stack: Vec<UiClipRegion>,
+    alpha_scale: f32,
     pub font_px: f32,
     pub small_px: f32,
     pub tiny_px: f32,
@@ -51,6 +52,7 @@ impl<'a> Canvas<'a> {
             hovered: None,
             caps: GrantedCapabilities::default(),
             clip_stack: Vec::new(),
+            alpha_scale: 1.0,
             font_px,
             small_px: (font_px - 1.0).clamp(9.5, 16.0),
             tiny_px: (font_px - 2.0).clamp(9.0, 14.5),
@@ -114,6 +116,29 @@ impl<'a> Canvas<'a> {
     #[must_use]
     pub fn active_clip_rect(&self) -> Option<[f32; 4]> {
         self.clip_stack.last().map(|c| c.rect)
+    }
+
+    /// Execute `body` with all emitted primitive alpha channels scaled multiplicatively by `scale`
+    /// (clamped to `0.0..=1.0`), restoring the previous scale on return.
+    pub fn with_alpha_scale<R>(&mut self, scale: f32, body: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.alpha_scale;
+        let factor = if scale.is_finite() {
+            scale.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.alpha_scale = prev * factor;
+        let out = body(self);
+        self.alpha_scale = prev;
+        out
+    }
+
+    #[inline]
+    fn scale_rgba(&self, mut rgba: [f32; 4]) -> [f32; 4] {
+        if (self.alpha_scale - 1.0).abs() > 1e-4 {
+            rgba[3] = (rgba[3] * self.alpha_scale).clamp(0.0, 1.0);
+        }
+        rgba
     }
 
     /// Execute `body` inside a hardware-clipped sub-region intersected safely with any enclosing
@@ -209,8 +234,8 @@ impl<'a> Canvas<'a> {
             clip_to_bounds(rect, self.dl.size)?
         };
 
-        let fill_clean = clean_color(fill.0);
-        let border_clean = clean_color(border.0);
+        let fill_clean = self.scale_rgba(clean_color(fill.0));
+        let border_clean = self.scale_rgba(clean_color(border.0));
         let bw = safe_border(border_width, final_rect);
         let rad = safe_radius(radius, final_rect);
         let visible =
@@ -272,7 +297,7 @@ impl<'a> Canvas<'a> {
         }
         self.dl.push_shadow(
             rect,
-            clean_color(color.0),
+            self.scale_rgba(clean_color(color.0)),
             clean_non_neg(radius),
             clean_non_neg(blur),
             clean_finite(z),
@@ -361,7 +386,7 @@ impl<'a> Canvas<'a> {
         {
             return;
         }
-        let color_clean = clean_color(color.0);
+        let color_clean = self.scale_rgba(clean_color(color.0));
         if color_clean[3] <= VISIBLE_ALPHA_EPS {
             return;
         }

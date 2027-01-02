@@ -1549,4 +1549,50 @@ fn title_bar_z_stack_pills_lazy_chat_and_popout_states_pass_strict_audit() {
             }
         }
     }
+
+    // Narrow 3-layer stack where individual 26px pills cannot fit falls back to a compact `Z·3`
+    // pill targeting the urgent back layer instead of dropping all Z-stack affordances.
+    let narrow_three = TitleBarModel {
+        window_id: 500,
+        title: "agent-alpha".into(),
+        app_id: "term".into(),
+        focused: true,
+        status_badge: Some(("RUN".into(), [0.25, 0.82, 0.52, 1.0])),
+        z_layers: vec![
+            TitleBarZLayer {
+                window_id: 500,
+                label: "TERM".into(),
+                active: true,
+                urgent: false,
+            },
+            TitleBarZLayer {
+                window_id: 501,
+                label: "CHAT".into(),
+                active: false,
+                urgent: false,
+            },
+            TitleBarZLayer {
+                window_id: 502,
+                label: "REPO".into(),
+                active: false,
+                urgent: true,
+            },
+        ],
+        z_popout: TitleBarZPopout::CanPopOut,
+        ..TitleBarModel::default()
+    };
+    let dl_narrow = build_title_bar(&narrow_three, 240.0, &theme);
+    assert_clean("narrow-3-layer-fallback", &dl_narrow);
+    assert!(
+        dl_narrow.texts.iter().any(|t| t.text == "Z\u{00B7}3"),
+        "expected compact Z·3 fallback pill on narrow 3-layer titlebar, got texts: {:?}",
+        dl_narrow.texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+    );
+    let compact_hb = dl_narrow
+        .hit_boxes
+        .iter()
+        .find(|h| h.id == "zlayer:502")
+        .expect("compact fallback pill should target urgent back layer 502");
+    let (cx, cy) = center_of(compact_hb.rect);
+    assert_eq!(dl_narrow.hit_test(cx, cy), Some("zlayer:502"));
 }

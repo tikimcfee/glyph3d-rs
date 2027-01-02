@@ -35,14 +35,15 @@ pub mod theme;
 
 pub use audit::{audit_draw_list, AuditConfig, AuditKind, AuditWarning};
 pub use chat::{
-    build_agent_chat_view, parse_chat_link_hit, AgentChatModel, AgentChatOutput, ChatBlock,
-    ChatBlockKind, ChatComposerGeom, ChatCopySnippet, ChatFilterChip, ChatLineJoin, ChatPromptRole,
-    ChatSelectableLine, ChatTextPos, ChatTextSelection, ChatToolCategory, ChatToolItem,
-    ChatToolStatus, CHAT_COMPOSER_HIT_ID, CHAT_COMPOSER_RESIZE_HIT_ID, CHAT_COPY_BLOCK_HIT_PREFIX,
-    CHAT_COPY_CALL_HIT_PREFIX, CHAT_COPY_CODE_HIT_PREFIX, CHAT_FILTER_HIT_PREFIX,
-    CHAT_JUMP_LATEST_HIT_ID, CHAT_JUMP_TERMINAL_HIT_ID, CHAT_LINK_HIT_PREFIX,
-    CHAT_LOAD_OLDER_HIT_ID, CHAT_SCROLLBAR_HIT_ID, CHAT_SEARCH_CLEAR_HIT_ID, CHAT_SEARCH_HIT_ID,
-    CHAT_SEND_HIT_ID, CHAT_TOGGLE_BLOCK_HIT_PREFIX, CHAT_TOGGLE_CALL_HIT_PREFIX,
+    build_agent_chat_view, build_agent_chat_view_cached, parse_chat_link_hit, AgentChatModel,
+    AgentChatOutput, ChatBlock, ChatBlockKind, ChatComposerGeom, ChatCopySnippet, ChatFilterChip,
+    ChatLineJoin, ChatMarkdownCache, ChatPromptRole, ChatSelectableLine, ChatTextPos,
+    ChatTextSelection, ChatToolCategory, ChatToolItem, ChatToolStatus, CHAT_COMPOSER_HIT_ID,
+    CHAT_COMPOSER_RESIZE_HIT_ID, CHAT_COPY_BLOCK_HIT_PREFIX, CHAT_COPY_CALL_HIT_PREFIX,
+    CHAT_COPY_CODE_HIT_PREFIX, CHAT_FILTER_HIT_PREFIX, CHAT_JUMP_LATEST_HIT_ID,
+    CHAT_JUMP_TERMINAL_HIT_ID, CHAT_LINK_HIT_PREFIX, CHAT_LOAD_OLDER_HIT_ID, CHAT_RETRY_HIT_ID,
+    CHAT_SCROLLBAR_HIT_ID, CHAT_SEARCH_CLEAR_HIT_ID, CHAT_SEARCH_HIT_ID, CHAT_SEND_HIT_ID,
+    CHAT_TOGGLE_BLOCK_HIT_PREFIX, CHAT_TOGGLE_CALL_HIT_PREFIX,
 };
 pub use chrome::{
     build_empty_viewport_cue, build_minimap, build_perf_hud, build_title_bar,
@@ -98,10 +99,11 @@ pub use links::{
     ResolvedFilePath, MAX_VIEWER_FILE_BYTES,
 };
 pub use markdown::{
-    autolinks_char_spans, has_unescaped_pipe, is_streaming_gfm_separator, parse_gfm_separator_row,
-    parse_rich_inline, scan_markdown_blocks, slice_chars, split_gfm_table_row, wrap_rich_text,
-    MarkdownBlock, MarkdownBlockEvent, MarkdownBlockScanner, MarkdownListMarker, StyledLine,
-    StyledRunKind, TableAlign, WrappedStyleSpan,
+    autolinks_char_spans, expand_tabs, has_unescaped_pipe, is_streaming_gfm_separator,
+    parse_gfm_separator_row, parse_rich_inline, scan_markdown_blocks, slice_chars,
+    split_gfm_table_row, wrap_literal_line_cols, wrap_rich_text, MarkdownBlock, MarkdownBlockEvent,
+    MarkdownBlockScanner, MarkdownListMarker, StyledLine, StyledRunKind, TableAlign,
+    WrappedStyleSpan,
 };
 pub use multiline_input::{MultilineTextInput, WrappedEditorLine};
 pub use palette::{

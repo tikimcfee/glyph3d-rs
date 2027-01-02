@@ -1,22 +1,34 @@
 //! Vertical chrome partitioning, multiline composer layout, and timeline block measurement for
 //! the native Agent Chat view.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
 use super::{
-    AgentChatModel, ChatBlock, ChatBlockKind, ChatComposerGeom, ChatLineJoin, ChatPromptRole,
-    ChatSelectableLine, ChatToolItem,
+    AgentChatModel, ChatBlock, ChatBlockKind, ChatComposerGeom, ChatFilterChip, ChatLineJoin,
+    ChatPromptRole, ChatSelectableLine, ChatToolItem,
 };
-use crate::display_width::{display_width, grapheme_clusters};
+use crate::display_width::display_width;
+use crate::kit::style::pill_width;
+use crate::kit::table::{ColAlign, ColWidth, ColumnSpec, SolvedColumns};
+use crate::kit::WrapRow;
 use crate::layout::clean_non_neg;
 use crate::markdown::{
-    clean_inline_markdown, parse_rich_inline, wrap_chars, wrap_rich_text, MarkdownBlock,
-    MarkdownBlockScanner, MarkdownListMarker, StyledLine,
+    parse_rich_inline, wrap_chars, wrap_literal_line_cols, wrap_rich_text, MarkdownBlock,
+    MarkdownBlockScanner, MarkdownListMarker, StyledLine, StyledRunKind, TableAlign,
+    WrappedStyleSpan,
 };
+use crate::multiline_input::{wrap_editor_text, WrappedEditorLine};
 use crate::scroll::SCROLLBAR_GUTTER_PX;
-use crate::text_input::char_to_byte_idx;
 use crate::theme::ThemeTokens;
 
 pub(super) const HEADER_H: f32 = 34.0;
 pub(super) const FILTER_H: f32 = 28.0;
+pub(super) const FILTER_CHIP_H: f32 = 20.0;
+pub(super) const FILTER_CHIP_GAP_X: f32 = 5.0;
+pub(super) const FILTER_CHIP_GAP_Y: f32 = 4.0;
+pub(super) const FILTER_PAD_Y: f32 = 4.0;
+pub(super) const FILTER_MAX_ROWS: usize = 2;
 pub(super) const SEARCH_H: f32 = 32.0;
 pub(super) const WAITING_H: f32 = 28.0;
 pub(super) const COMPOSER_BASE_H: f32 = 46.0;
@@ -39,6 +51,10 @@ pub(super) const META_ROW_H: f32 = 15.0;
 pub(super) const META_GAP: f32 = 4.0;
 pub(super) const CODE_PAD_X: f32 = 10.0;
 pub(super) const CODE_PAD_Y: f32 = 6.0;
+pub(super) const TABLE_PAD_X: f32 = 6.0;
+pub(super) const TABLE_COL_GAP: f32 = 10.0;
+pub(super) const TABLE_CELL_PAD_Y: f32 = 3.0;
+pub(super) const TABLE_STACK_ROW_GAP: f32 = 3.0;
 pub(super) const TOOL_HEADER_H: f32 = 28.0;
 pub(super) const TOOL_ROW_H: f32 = 24.0;
 pub(super) const TOOL_ROW_GAP: f32 = 3.0;
@@ -50,6 +66,146 @@ pub(super) const REVEAL_FULL_EPS: f32 = 0.999;
 const MAX_CODE_BLOCK_LINES: usize = 120;
 const MAX_TOOL_OUTPUT_LINES: usize = 24;
 const MAX_THINKING_LINES: usize = 80;
+const MAX_MARKDOWN_CACHE_ENTRIES: usize = 1024;
+
+#[derive(Clone, Debug)]
+struct CachedMarkdownEntry {
+    width_bits: u32,
+    font_px_bits: u32,
+    aspect_bits: u32,
+    source: String,
+    items: Arc<[MarkdownItem]>,
+    last_used_epoch: u64,
+}
+
+/// Reusable per-pane Markdown measurement cache passed to [`super::build_agent_chat_view_cached`]
+/// so scrolling long transcripts skips redundant block scanning, inline parsing, and wrapping.
+#[derive(Clone, Debug, Default)]
+pub struct ChatMarkdownCache {
+    entries: HashMap<(u64, bool), CachedMarkdownEntry>,
+    epoch: u64,
+    #[cfg(test)]
+    hits: usize,
+    #[cfg(test)]
+    misses: usize,
+}
+
+impl ChatMarkdownCache {
+    /// Create an empty Markdown measurement cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clear all cached block measurements.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Number of currently cached `(block_id, compact)` entries.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the cache holds no entries.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn stats(&self) -> (usize, usize) {
+        (self.hits, self.misses)
+    }
+
+    fn begin_frame(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    fn get_or_measure(
+        &mut self,
+        block_id: u64,
+        text: &str,
+        inner_w: f32,
+        typo: ChatTypo,
+        compact: bool,
+    ) -> Arc<[MarkdownItem]> {
+        let width_bits = (inner_w * 4.0).round().to_bits();
+        let font_px_bits = typo.body_px.to_bits();
+        let aspect_bits = typo.char_aspect.to_bits();
+        let key = (block_id, compact);
+
+        if let Some(entry) = self.entries.get_mut(&key) {
+            if entry.width_bits == width_bits
+                && entry.font_px_bits == font_px_bits
+                && entry.aspect_bits == aspect_bits
+                && entry.source == text
+            {
+                entry.last_used_epoch = self.epoch;
+                #[cfg(test)]
+                {
+                    self.hits += 1;
+                }
+                return Arc::clone(&entry.items);
+            }
+        }
+
+        #[cfg(test)]
+        {
+            self.misses += 1;
+        }
+        let items: Arc<[MarkdownItem]> =
+            measure_markdown_items(text, inner_w, typo, compact).into();
+        self.entries.insert(
+            key,
+            CachedMarkdownEntry {
+                width_bits,
+                font_px_bits,
+                aspect_bits,
+                source: text.to_owned(),
+                items: Arc::clone(&items),
+                last_used_epoch: self.epoch,
+            },
+        );
+        items
+    }
+
+    fn prune_if_oversized(&mut self) {
+        if self.entries.len() <= MAX_MARKDOWN_CACHE_ENTRIES {
+            return;
+        }
+        let current = self.epoch;
+        self.entries.retain(|_, v| v.last_used_epoch == current);
+        if self.entries.len() <= MAX_MARKDOWN_CACHE_ENTRIES {
+            return;
+        }
+        let drop_n = self.entries.len() - MAX_MARKDOWN_CACHE_ENTRIES;
+        let keys: Vec<(u64, bool)> = self.entries.keys().take(drop_n).copied().collect();
+        for k in keys {
+            self.entries.remove(&k);
+        }
+    }
+}
+
+/// Format a filter chip's display label (`"Edits (4)"` when `count > 0`, else `"All"`).
+pub(super) fn filter_chip_label(chip: &ChatFilterChip) -> String {
+    let trimmed = chip.label.trim();
+    if chip.count > 0 {
+        format!("{trimmed} ({})", chip.count)
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Measure one filter chip width identically between `ChatChromeGeom::compute` and `paint_filters`.
+#[inline]
+pub(super) fn filter_chip_width(label: &str, typo: ChatTypo, theme: &ThemeTokens) -> f32 {
+    pill_width(theme, label, typo.tiny_px, 14.0, 28.0, 140.0)
+}
 
 /// Sanitize a collapsible body `reveal` factor to `0.0..=1.0` (non-finite becomes `0.0`).
 #[inline]
@@ -171,72 +327,10 @@ impl ChatTypo {
     }
 }
 
-/// One visual line produced by soft-wrapping the editable multiline composer text while preserving
-/// exact Unicode scalar index ranges (`char_start..char_end`, excluding `\n`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ComposerWrappedLine {
-    pub text: String,
-    pub char_start: usize,
-    pub char_end: usize,
-    pub hard_break: bool,
-}
-
-/// Soft word-wrap editable multiline text into lines of at most `max_cols` display columns,
-/// delegating to [`crate::multiline_input::wrap_editor_text`] so painted lines, caret, selection,
-/// and click hit-testing always share one exact line-break layout.
-pub(super) fn wrap_composer_lines(text: &str, max_cols: usize) -> Vec<ComposerWrappedLine> {
-    crate::multiline_input::wrap_editor_text(text, max_cols)
-        .into_iter()
-        .map(|line| ComposerWrappedLine {
-            text: line.slice(text).to_owned(),
-            char_start: line.start_char,
-            char_end: line.end_char,
-            hard_break: line.hard_break,
-        })
-        .collect()
-}
-
-/// Map a scalar cursor index + soft-wrap end affinity into `(visual_line_idx, display_col)`
-/// inside `lines`, matching [`crate::multiline_input::MultilineTextInput::caret_visual_pos`].
-pub(super) fn composer_cursor_visual_pos(
-    lines: &[ComposerWrappedLine],
-    cursor_chars: usize,
-    wrap_end_affinity: bool,
-) -> (usize, usize) {
-    if lines.is_empty() {
-        return (0, 0);
-    }
-    let mut best_idx = lines.len() - 1;
-    for (i, line) in lines.iter().enumerate() {
-        if cursor_chars < line.char_start {
-            best_idx = i.saturating_sub(1);
-            break;
-        }
-        if cursor_chars < line.char_end {
-            best_idx = i;
-            break;
-        }
-        if cursor_chars == line.char_end {
-            let is_soft_seam =
-                !line.hard_break && i + 1 < lines.len() && lines[i + 1].char_start == cursor_chars;
-            if !is_soft_seam || wrap_end_affinity {
-                best_idx = i;
-                break;
-            }
-        }
-    }
-    let line = &lines[best_idx];
-    let rel_chars = cursor_chars
-        .saturating_sub(line.char_start)
-        .min(line.char_end.saturating_sub(line.char_start));
-    let byte_idx = char_to_byte_idx(&line.text, rel_chars);
-    (best_idx, display_width(&line.text[..byte_idx]))
-}
-
 /// Pre-computed multiline composer layout and wrapped visual lines.
 pub(super) struct ChatComposerLayout {
     pub geom: ChatComposerGeom,
-    pub wrapped: Vec<ComposerWrappedLine>,
+    pub wrapped: Vec<WrappedEditorLine>,
     pub send_rect: [f32; 4],
     pub send_label: &'static str,
     pub resize_rect: Option<[f32; 4]>,
@@ -310,7 +404,7 @@ impl ChatChromeGeom {
         let char_advance = typo.advance(composer_font_px);
         let max_cols = typo.cols_in(text_w, composer_font_px).max(1);
 
-        let wrapped = wrap_composer_lines(model.composer_text, max_cols);
+        let wrapped = wrap_editor_text(model.composer_text, max_cols);
         let wrapped_count = wrapped.len().max(1);
         let composer_content_h = wrapped_count as f32 * composer_line_h;
 
@@ -365,12 +459,43 @@ impl ChatChromeGeom {
             None
         };
 
+        let filter_h = if model.filters.is_empty() {
+            0.0
+        } else {
+            let fpad_x = 10.0_f32.min(w * 0.06);
+            let avail_w = (w - fpad_x * 2.0).max(0.0);
+            let mut seen = HashSet::with_capacity(model.filters.len());
+            let widths = model.filters.iter().filter_map(|chip| {
+                let id_trim = chip.id.trim();
+                if id_trim.is_empty() || !seen.insert(id_trim) {
+                    return None;
+                }
+                let label = filter_chip_label(chip);
+                if label.is_empty() {
+                    return None;
+                }
+                Some(filter_chip_width(&label, typo, theme))
+            });
+            let (rows, used_h) = WrapRow::measure_height(
+                avail_w,
+                FILTER_CHIP_H,
+                FILTER_CHIP_GAP_X,
+                FILTER_CHIP_GAP_Y,
+                Some(FILTER_MAX_ROWS),
+                widths,
+            );
+            if rows == 0 {
+                FILTER_H
+            } else {
+                (used_h + FILTER_PAD_Y * 2.0).max(FILTER_H)
+            }
+        };
         let (filter_rect, top_y) = push_chrome_strip(
             w,
             top_y,
             composer_y,
             min_list_h,
-            FILTER_H,
+            filter_h,
             !model.filters.is_empty(),
         );
 
@@ -490,8 +615,48 @@ impl ChatChromeGeom {
     }
 }
 
+/// One resolved column inside a multi-column GFM [`MeasuredTableLayout::Grid`].
+#[derive(Clone, Debug)]
+pub(super) struct MeasuredTableCol {
+    pub x_offset: f32,
+    pub width: f32,
+    pub align: TableAlign,
+}
+
+/// One wrapped multi-column row (header or body) in [`MeasuredTableLayout::Grid`].
+#[derive(Clone, Debug)]
+pub(super) struct MeasuredGridRow {
+    pub cells: Vec<Vec<StyledLine>>,
+    pub plain_row: String,
+    pub height: f32,
+}
+
+/// One stacked wrapped card-row used on narrow panes when [`SolvedColumns`] cannot display all
+/// columns side-by-side without dropping one.
+#[derive(Clone, Debug)]
+pub(super) struct MeasuredStackedRow {
+    pub lines: Vec<StyledLine>,
+    pub joins: Vec<ChatLineJoin>,
+    pub height: f32,
+}
+
+/// Responsive layout of a GFM pipe table: wrapped multi-column grid when every column fits, or
+/// lossless stacked card-rows on narrow panes so zero columns or cells ever drop.
+#[derive(Clone, Debug)]
+pub(super) enum MeasuredTableLayout {
+    Grid {
+        columns: Vec<MeasuredTableCol>,
+        header: MeasuredGridRow,
+        rows: Vec<MeasuredGridRow>,
+    },
+    Stacked {
+        rows: Vec<MeasuredStackedRow>,
+    },
+}
+
 /// One pre-measured visual element inside a Markdown message card (Assistant, Human, Peer, or
 /// expanded Task/System body).
+#[derive(Clone, Debug)]
 pub(super) enum MarkdownItem {
     Heading {
         level: u8,
@@ -534,8 +699,7 @@ pub(super) enum MarkdownItem {
         height: f32,
     },
     Table {
-        header: String,
-        rows: Vec<String>,
+        layout: MeasuredTableLayout,
         height: f32,
     },
     Rule {
@@ -567,7 +731,10 @@ impl MarkdownItem {
             | Self::ListItem { lines, .. }
             | Self::Quote { lines, .. } => lines.len(),
             Self::CodeBlock { lines, .. } => lines.len(),
-            Self::Table { rows, .. } => 1 + rows.len(),
+            Self::Table { layout, .. } => match layout {
+                MeasuredTableLayout::Grid { rows, .. } => 1 + rows.len(),
+                MeasuredTableLayout::Stacked { rows } => rows.iter().map(|r| r.lines.len()).sum(),
+            },
             Self::Rule { .. } | Self::Blank { .. } => 0,
         }
     }
@@ -591,17 +758,17 @@ pub(super) struct MeasuredToolRow {
 /// Pre-measured variant payload for one timeline card.
 pub(super) enum MeasuredBlockContent {
     User {
-        items: Vec<MarkdownItem>,
+        items: Arc<[MarkdownItem]>,
     },
     CollapsibleUser {
         summary: String,
-        items: Vec<MarkdownItem>,
+        items: Arc<[MarkdownItem]>,
         full_body_h: f32,
         anim_body_h: f32,
         reveal: f32,
     },
     Assistant {
-        items: Vec<MarkdownItem>,
+        items: Arc<[MarkdownItem]>,
     },
     Thinking {
         line_count: usize,
@@ -610,6 +777,9 @@ pub(super) enum MeasuredBlockContent {
         full_body_h: f32,
         anim_body_h: f32,
         reveal: f32,
+    },
+    RedactedThinking {
+        label: String,
     },
     ToolGroup {
         rows: Vec<MeasuredToolRow>,
@@ -637,32 +807,6 @@ pub(super) struct MeasuredTimeline {
     pub block_tops: Vec<(u64, f32)>,
     pub selectable_lines: Vec<ChatSelectableLine>,
     pub content_height: f32,
-}
-
-/// Wrap one literal code/output line on grapheme cluster boundaries up to `max_cols`.
-pub(super) fn wrap_literal_line(line: &str, max_cols: usize) -> Vec<String> {
-    let limit = max_cols.max(1);
-    if line.is_empty() {
-        return vec![String::new()];
-    }
-    if display_width(line) <= limit {
-        return vec![line.to_owned()];
-    }
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut cols = 0usize;
-    for (cluster, cw) in grapheme_clusters(line) {
-        if !cur.is_empty() && cols + cw > limit {
-            out.push(std::mem::take(&mut cur));
-            cols = 0;
-        }
-        cur.push_str(cluster);
-        cols += cw;
-    }
-    if !cur.is_empty() || out.is_empty() {
-        out.push(cur);
-    }
-    out
 }
 
 fn classify_wrapped_joins<T>(
@@ -720,7 +864,7 @@ fn wrap_capped_literal_lines(
     let mut joins = Vec::new();
     let mut omitted = 0usize;
     for raw in raw_lines {
-        let wrapped = wrap_literal_line(raw.as_ref(), max_cols);
+        let wrapped = wrap_literal_line_cols(raw.as_ref(), max_cols);
         for (seg_idx, seg) in wrapped.into_iter().enumerate() {
             if out.len() < cap {
                 out.push(seg);
@@ -894,23 +1038,12 @@ fn measure_markdown_items(
                     height,
                 });
             }
-            MarkdownBlock::Table { headers, rows, .. } => {
-                let fmt_row = |cells: &[String]| -> String {
-                    cells
-                        .iter()
-                        .map(|c| clean_inline_markdown(c))
-                        .collect::<Vec<_>>()
-                        .join(" | ")
-                };
-                let header = fmt_row(&headers);
-                let body_rows: Vec<String> = rows.iter().map(|r| fmt_row(r)).collect();
-                let row_h = typo.code_line_h + 2.0;
-                let height = (1 + body_rows.len()) as f32 * row_h + 6.0;
-                items.push(MarkdownItem::Table {
-                    header,
-                    rows: body_rows,
-                    height,
-                });
+            MarkdownBlock::Table {
+                headers,
+                aligns,
+                rows,
+            } => {
+                items.push(measure_table_item(&headers, &aligns, &rows, inner_w, typo));
             }
             MarkdownBlock::Rule => {
                 items.push(MarkdownItem::Rule { height: 10.0 });
@@ -1032,12 +1165,256 @@ fn measure_tool_row(
     }
 }
 
+fn measure_table_item(
+    headers: &[String],
+    aligns: &[TableAlign],
+    rows: &[Vec<String>],
+    inner_w: f32,
+    typo: ChatTypo,
+) -> MarkdownItem {
+    let col_count = headers
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0))
+        .max(1);
+    let parsed_headers: Vec<_> = (0..col_count)
+        .map(|c| parse_rich_inline(headers.get(c).map_or("", String::as_str)))
+        .collect();
+    let parsed_rows: Vec<Vec<_>> = rows
+        .iter()
+        .map(|row| {
+            (0..col_count)
+                .map(|c| parse_rich_inline(row.get(c).map_or("", String::as_str)))
+                .collect()
+        })
+        .collect();
+
+    let mut natural_cols = vec![3usize; col_count];
+    for (c, (plain, _, _)) in parsed_headers.iter().enumerate() {
+        natural_cols[c] = natural_cols[c].max(display_width(plain));
+    }
+    for row in &parsed_rows {
+        for (c, (plain, _, _)) in row.iter().enumerate() {
+            natural_cols[c] = natural_cols[c].max(display_width(plain));
+        }
+    }
+
+    let cell_font_px = typo.code_px;
+    let cell_line_h = typo.code_line_h;
+    let adv = typo.advance(cell_font_px);
+    let table_inner_w = (inner_w - TABLE_PAD_X * 2.0).max(8.0);
+
+    let col_ids: Vec<String> = (0..col_count).map(|c| format!("c{c}")).collect();
+    let specs: Vec<ColumnSpec<'_>> = (0..col_count)
+        .map(|c| {
+            let align = match aligns.get(c).copied().unwrap_or(TableAlign::Left) {
+                TableAlign::Left => ColAlign::Left,
+                TableAlign::Center => ColAlign::Center,
+                TableAlign::Right => ColAlign::Right,
+            };
+            let nat = natural_cols[c].clamp(3, 48);
+            let min_w = (natural_cols[c].clamp(3, 9) as f32 * adv).max(26.0);
+            ColumnSpec {
+                id: col_ids[c].as_str(),
+                label: parsed_headers[c].0.as_str(),
+                width: ColWidth::Flex {
+                    weight: nat as f32,
+                    min: min_w,
+                },
+                align,
+                priority: c.min(255) as u8,
+                min_width: min_w,
+            }
+        })
+        .collect();
+
+    let solved = SolvedColumns::solve_with_gap(0.0, table_inner_w, TABLE_COL_GAP, &specs);
+    if solved.columns.len() == col_count {
+        let columns: Vec<MeasuredTableCol> = solved
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(c, col)| MeasuredTableCol {
+                x_offset: col.x,
+                width: col.width,
+                align: aligns.get(c).copied().unwrap_or(TableAlign::Left),
+            })
+            .collect();
+
+        let wrap_grid_row = |cells_raw: &[(
+            String,
+            Vec<WrappedStyleSpan>,
+            Vec<crate::markdown::WrappedLinkSpan>,
+        )]|
+         -> MeasuredGridRow {
+            let mut cells = Vec::with_capacity(col_count);
+            let mut max_lines = 1usize;
+            for (c, (plain, styles, links)) in cells_raw.iter().enumerate() {
+                let col_cols = typo.cols_in(columns[c].width, cell_font_px).max(1);
+                let wrapped = if plain.is_empty() {
+                    vec![StyledLine {
+                        text: String::new(),
+                        styles: Vec::new(),
+                        links: Vec::new(),
+                    }]
+                } else {
+                    wrap_rich_text(plain, styles, links, col_cols)
+                };
+                max_lines = max_lines.max(wrapped.len());
+                cells.push(wrapped);
+            }
+            let plain_row = cells_raw
+                .iter()
+                .map(|(plain, _, _)| plain.as_str())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let height = max_lines as f32 * cell_line_h + TABLE_CELL_PAD_Y * 2.0;
+            MeasuredGridRow {
+                cells,
+                plain_row,
+                height,
+            }
+        };
+
+        let header = wrap_grid_row(&parsed_headers);
+        let grid_rows: Vec<MeasuredGridRow> =
+            parsed_rows.iter().map(|r| wrap_grid_row(r)).collect();
+        let total_h = header.height + grid_rows.iter().map(|r| r.height).sum::<f32>() + 6.0;
+        return MarkdownItem::Table {
+            layout: MeasuredTableLayout::Grid {
+                columns,
+                header,
+                rows: grid_rows,
+            },
+            height: total_h,
+        };
+    }
+
+    // Narrow fallback: wrap every column as `Header: value` card-rows so zero cells ever drop.
+    let full_cols = typo.cols_in(table_inner_w, cell_font_px).max(1);
+    let mut stacked_rows = Vec::new();
+    if parsed_rows.is_empty() {
+        let mut lines = Vec::new();
+        let mut joins = Vec::new();
+        for (plain, styles, links) in &parsed_headers {
+            if plain.is_empty() {
+                continue;
+            }
+            let segs = wrap_rich_text(plain, styles, links, full_cols);
+            joins.extend(classify_wrapped_joins(plain, &segs, |l| l.text.as_str()));
+            lines.extend(segs);
+        }
+        if lines.is_empty() {
+            lines.push(StyledLine {
+                text: String::new(),
+                styles: Vec::new(),
+                links: Vec::new(),
+            });
+            joins.push(ChatLineJoin::Newline);
+        }
+        let height = lines.len() as f32 * cell_line_h + TABLE_CELL_PAD_Y * 2.0;
+        stacked_rows.push(MeasuredStackedRow {
+            lines,
+            joins,
+            height,
+        });
+    } else {
+        for row in &parsed_rows {
+            let mut lines = Vec::new();
+            let mut joins = Vec::new();
+            for (c, (cell_plain, cell_styles, cell_links)) in row.iter().enumerate() {
+                let hdr_plain = parsed_headers[c].0.as_str();
+                if hdr_plain.is_empty() && cell_plain.is_empty() {
+                    continue;
+                }
+                let (combined, comb_styles, comb_links) = if hdr_plain.is_empty() {
+                    (cell_plain.clone(), cell_styles.clone(), cell_links.clone())
+                } else {
+                    let prefix = if cell_plain.is_empty() {
+                        format!("{hdr_plain}:")
+                    } else {
+                        format!("{hdr_plain}: ")
+                    };
+                    let hdr_chars = hdr_plain.chars().count();
+                    let prefix_chars = prefix.chars().count();
+                    let mut text = String::with_capacity(prefix.len() + cell_plain.len());
+                    text.push_str(&prefix);
+                    text.push_str(cell_plain);
+                    let mut styles = Vec::with_capacity(1 + cell_styles.len());
+                    styles.push(WrappedStyleSpan {
+                        char_start: 0,
+                        char_end: hdr_chars,
+                        kind: StyledRunKind::Bold,
+                    });
+                    for sp in cell_styles {
+                        styles.push(WrappedStyleSpan {
+                            char_start: sp.char_start + prefix_chars,
+                            char_end: sp.char_end + prefix_chars,
+                            kind: sp.kind,
+                        });
+                    }
+                    let mut links = Vec::with_capacity(cell_links.len());
+                    for lk in cell_links {
+                        links.push(crate::markdown::WrappedLinkSpan {
+                            char_start: lk.char_start + prefix_chars,
+                            char_end: lk.char_end + prefix_chars,
+                            target: lk.target.clone(),
+                            raw: lk.raw.clone(),
+                        });
+                    }
+                    (text, styles, links)
+                };
+                let segs = wrap_rich_text(&combined, &comb_styles, &comb_links, full_cols);
+                joins.extend(classify_wrapped_joins(&combined, &segs, |l| {
+                    l.text.as_str()
+                }));
+                lines.extend(segs);
+            }
+            if lines.is_empty() {
+                lines.push(StyledLine {
+                    text: String::new(),
+                    styles: Vec::new(),
+                    links: Vec::new(),
+                });
+                joins.push(ChatLineJoin::Newline);
+            }
+            let height = lines.len() as f32 * cell_line_h + TABLE_CELL_PAD_Y * 2.0;
+            stacked_rows.push(MeasuredStackedRow {
+                lines,
+                joins,
+                height,
+            });
+        }
+    }
+    let gaps = stacked_rows.len().saturating_sub(1) as f32 * TABLE_STACK_ROW_GAP;
+    let total_h = stacked_rows.iter().map(|r| r.height).sum::<f32>() + gaps + 6.0;
+    MarkdownItem::Table {
+        layout: MeasuredTableLayout::Stacked { rows: stacked_rows },
+        height: total_h,
+    }
+}
+
+fn measure_markdown_items_cached(
+    block_id: u64,
+    text: &str,
+    inner_w: f32,
+    typo: ChatTypo,
+    compact: bool,
+    cache: Option<&mut ChatMarkdownCache>,
+) -> Arc<[MarkdownItem]> {
+    if let Some(c) = cache {
+        c.get_or_measure(block_id, text, inner_w, typo, compact)
+    } else {
+        measure_markdown_items(text, inner_w, typo, compact).into()
+    }
+}
+
 fn measure_block(
     block: &ChatBlock,
     card_w: f32,
     typo: ChatTypo,
     theme: &ThemeTokens,
     copied_hit: Option<&str>,
+    cache: Option<&mut ChatMarkdownCache>,
 ) -> (f32, MeasuredBlockContent) {
     let inner_w = (card_w - CARD_PAD_X * 2.0).max(8.0);
     match &block.kind {
@@ -1046,12 +1423,14 @@ fn measure_block(
         } => match role {
             ChatPromptRole::Human | ChatPromptRole::Peer { .. } => {
                 let user_inner_w = (card_w - CARD_PAD_X * 2.0 - 5.0).max(8.0);
-                let items = measure_markdown_items(text, user_inner_w, typo, false);
+                let items =
+                    measure_markdown_items_cached(block.id, text, user_inner_w, typo, false, cache);
                 let body_h: f32 = items.iter().map(MarkdownItem::height).sum();
                 let h = CARD_PAD_Y * 2.0 + META_ROW_H + META_GAP + body_h;
                 (h, MeasuredBlockContent::User { items })
             }
-            ChatPromptRole::TaskNotification { summary } | ChatPromptRole::System { summary } => {
+            ChatPromptRole::TaskNotification { summary }
+            | ChatPromptRole::System { summary, .. } => {
                 let r = sanitize_reveal(*reveal);
                 let preview = if summary.trim().is_empty() {
                     text.lines()
@@ -1064,7 +1443,8 @@ fn measure_block(
                 };
                 if r > REVEAL_MIN_VISIBLE && !text.trim().is_empty() {
                     let body_w = (card_w - CARD_PAD_X * 2.0 - 10.0).max(8.0);
-                    let items = measure_markdown_items(text, body_w, typo, true);
+                    let items =
+                        measure_markdown_items_cached(block.id, text, body_w, typo, true, cache);
                     let items_h: f32 = items.iter().map(MarkdownItem::height).sum();
                     let full_body_h = 4.0 + items_h + 6.0;
                     let anim_body_h = reveal_height(full_body_h, r);
@@ -1083,7 +1463,7 @@ fn measure_block(
                         TOOL_HEADER_H,
                         MeasuredBlockContent::CollapsibleUser {
                             summary: preview,
-                            items: Vec::new(),
+                            items: Arc::from([]),
                             full_body_h: 0.0,
                             anim_body_h: 0.0,
                             reveal: r,
@@ -1093,12 +1473,24 @@ fn measure_block(
             }
         },
         ChatBlockKind::Assistant { text } => {
-            let items = measure_markdown_items(text, inner_w, typo, false);
+            let items = measure_markdown_items_cached(block.id, text, inner_w, typo, false, cache);
             let body_h: f32 = items.iter().map(MarkdownItem::height).sum();
             let h = CARD_PAD_Y * 2.0 + META_ROW_H + META_GAP + body_h;
             (h, MeasuredBlockContent::Assistant { items })
         }
-        ChatBlockKind::Thinking { text, reveal, .. } => {
+        ChatBlockKind::Thinking {
+            text,
+            redacted,
+            reveal,
+            ..
+        } => {
+            if *redacted {
+                let mut label = "Thinking (redacted)".to_owned();
+                if block.abandoned {
+                    label.push_str(" · abandoned");
+                }
+                return (NOTICE_H, MeasuredBlockContent::RedactedThinking { label });
+            }
             let line_count = text.lines().count();
             let r = sanitize_reveal(*reveal);
             if r > REVEAL_MIN_VISIBLE {
@@ -1361,41 +1753,73 @@ fn push_markdown_selectable_lines(
                     ly += *line_h;
                 }
             }
-            MarkdownItem::Table { header, rows, .. } => {
-                let row_h = typo.code_line_h + 2.0;
+            MarkdownItem::Table { layout, .. } => {
                 let adv = typo.advance(typo.code_px);
-                let x = tx + 6.0;
-                let w = (tw - 12.0).max(0.0);
+                let x = tx + TABLE_PAD_X;
+                let w = (tw - TABLE_PAD_X * 2.0).max(0.0);
                 let mut ly = cy + 3.0;
-                out.push(ChatSelectableLine {
-                    block_id,
-                    line_idx: *line_idx,
-                    content_y: ly,
-                    x,
-                    width: w,
-                    height: row_h,
-                    font_px: typo.code_px,
-                    char_advance: adv,
-                    text: header.clone(),
-                    join_prev: ChatLineJoin::Newline,
-                });
-                *line_idx += 1;
-                ly += row_h;
-                for row in rows {
-                    out.push(ChatSelectableLine {
-                        block_id,
-                        line_idx: *line_idx,
-                        content_y: ly,
-                        x,
-                        width: w,
-                        height: row_h,
-                        font_px: typo.code_px,
-                        char_advance: adv,
-                        text: row.clone(),
-                        join_prev: ChatLineJoin::Newline,
-                    });
-                    *line_idx += 1;
-                    ly += row_h;
+                match layout {
+                    MeasuredTableLayout::Grid { header, rows, .. } => {
+                        out.push(ChatSelectableLine {
+                            block_id,
+                            line_idx: *line_idx,
+                            content_y: ly,
+                            x,
+                            width: w,
+                            height: header.height,
+                            font_px: typo.code_px,
+                            char_advance: adv,
+                            text: header.plain_row.clone(),
+                            join_prev: ChatLineJoin::Newline,
+                        });
+                        *line_idx += 1;
+                        ly += header.height;
+                        for row in rows {
+                            out.push(ChatSelectableLine {
+                                block_id,
+                                line_idx: *line_idx,
+                                content_y: ly,
+                                x,
+                                width: w,
+                                height: row.height,
+                                font_px: typo.code_px,
+                                char_advance: adv,
+                                text: row.plain_row.clone(),
+                                join_prev: ChatLineJoin::Newline,
+                            });
+                            *line_idx += 1;
+                            ly += row.height;
+                        }
+                    }
+                    MeasuredTableLayout::Stacked { rows } => {
+                        for (ri, row) in rows.iter().enumerate() {
+                            let mut sub_y = ly + TABLE_CELL_PAD_Y;
+                            for (i, line) in row.lines.iter().enumerate() {
+                                out.push(ChatSelectableLine {
+                                    block_id,
+                                    line_idx: *line_idx,
+                                    content_y: sub_y,
+                                    x,
+                                    width: w,
+                                    height: typo.code_line_h,
+                                    font_px: typo.code_px,
+                                    char_advance: adv,
+                                    text: line.text.clone(),
+                                    join_prev: row
+                                        .joins
+                                        .get(i)
+                                        .copied()
+                                        .unwrap_or(ChatLineJoin::Newline),
+                                });
+                                *line_idx += 1;
+                                sub_y += typo.code_line_h;
+                            }
+                            ly += row.height;
+                            if ri + 1 < rows.len() {
+                                ly += TABLE_STACK_ROW_GAP;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1533,7 +1957,8 @@ fn collect_block_selectable_lines(
                 }
             }
         }
-        MeasuredBlockContent::Notice { label } => {
+        MeasuredBlockContent::Notice { label }
+        | MeasuredBlockContent::RedactedThinking { label } => {
             if !label.is_empty() && card_w > 0.0 {
                 let min_pill = card_w.min(36.0);
                 let pill_w = (theme.text_width(label, typo.tiny_px) + 18.0)
@@ -1566,7 +1991,11 @@ pub(super) fn measure_timeline(
     geom: &ChatChromeGeom,
     typo: ChatTypo,
     theme: &ThemeTokens,
+    mut cache: Option<&mut ChatMarkdownCache>,
 ) -> MeasuredTimeline {
+    if let Some(c) = cache.as_deref_mut() {
+        c.begin_frame();
+    }
     let mut y = LIST_PAD_TOP;
     let load_older_span = if model.has_older_history {
         let span = (y, y + LOAD_OLDER_H);
@@ -1581,7 +2010,14 @@ pub(super) fn measure_timeline(
     let mut selectable_lines = Vec::with_capacity(model.blocks.len() * 4);
 
     for (idx, block) in model.blocks.iter().enumerate() {
-        let (h, content) = measure_block(block, geom.card_w, typo, theme, model.copied_hit);
+        let (h, content) = measure_block(
+            block,
+            geom.card_w,
+            typo,
+            theme,
+            model.copied_hit,
+            cache.as_deref_mut(),
+        );
         let y0 = y;
         let y1 = y0 + h;
         let first_sel_idx = selectable_lines.len();
@@ -1603,6 +2039,10 @@ pub(super) fn measure_timeline(
             content,
         });
         y = y1 + BLOCK_GAP;
+    }
+
+    if let Some(c) = cache {
+        c.prune_if_oversized();
     }
 
     let content_height = if blocks.is_empty() && load_older_span.is_none() {
