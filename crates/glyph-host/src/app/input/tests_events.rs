@@ -1418,3 +1418,274 @@ fn relative_mouse_warps_to_center_only_when_pointer_is_outside_captured_output()
         vec![(out, false), (out, true), (out, true)]
     );
 }
+
+#[test]
+fn macos_event_tap_permission_prompt_runs_once_on_enable_never_at_startup_or_capture() {
+    let dir = private_dir("capture-tap-permission");
+    let (mut app, out, desk, _sid, mut host, _data) = focused_streamed_desktop(&dir.0);
+    app.test_accessibility_trusted = false;
+
+    // 1. Startup config load (`booted == false`) with `macos_event_tap = true` MUST NOT prompt.
+    assert!(!app.booted);
+    let mut cfg = app.live_config.clone();
+    cfg.desk.macos_event_tap = true;
+    app.apply_live_config_inner(cfg, false, false)
+        .expect("apply startup config");
+    assert_eq!(
+        app.test_accessibility_prompts, 0,
+        "startup config load must never trigger Accessibility prompt"
+    );
+
+    // 2. Capture entry without permission MUST NOT prompt; capture still forwards normal keys.
+    press_capture_toggle_chord(&mut app, out);
+    assert_eq!(
+        keys_sent(&mut host, "-ControlLeft"),
+        ["+ControlLeft", "+AltLeft", "-AltLeft", "-ControlLeft"]
+    );
+    assert_eq!(app.active_capture_on(out), Some(desk));
+    assert_eq!(
+        app.test_accessibility_prompts, 0,
+        "entering capture must never trigger Accessibility prompt"
+    );
+    assert!(!app.test_event_tap_running);
+    key_on(&mut app, out, KeyCode::KeyA, true, false);
+    key_on(&mut app, out, KeyCode::KeyA, false, false);
+    assert_eq!(keys_sent(&mut host, "-KeyA"), ["+KeyA", "-KeyA"]);
+
+    // 3. After boot, flipping `macos_event_tap` false -> true prompts macOS ONCE and shows notice.
+    app.booted = true;
+    let mut off_cfg = app.live_config.clone();
+    off_cfg.desk.macos_event_tap = false;
+    app.apply_live_config_inner(off_cfg, false, false)
+        .expect("disable tap");
+
+    let mut on_cfg = app.live_config.clone();
+    on_cfg.desk.macos_event_tap = true;
+    app.apply_live_config_inner(on_cfg.clone(), false, false)
+        .expect("enable tap");
+    assert_eq!(
+        app.test_accessibility_prompts, 1,
+        "enabling desk.macos_event_tap after boot must prompt macOS once"
+    );
+    assert!(
+        app.diagnostics.recent_events().iter().any(
+            |ev| ev.message.contains("System Settings") && ev.message.contains("Accessibility")
+        ),
+        "enabling untrusted tap must record an ACCESSIBILITY notice pointing to System Settings"
+    );
+    assert!(!app.test_event_tap_running);
+
+    // Toggling off and back on again must NOT prompt a second time in the same session.
+    let mut off2 = app.live_config.clone();
+    off2.desk.macos_event_tap = false;
+    app.apply_live_config_inner(off2, false, false)
+        .expect("disable tap again");
+    app.apply_live_config_inner(on_cfg, false, false)
+        .expect("re-enable tap");
+    assert_eq!(
+        app.test_accessibility_prompts, 1,
+        "must ask macOS at most once per session"
+    );
+
+    // 4. User switches to System Settings (blur), grants Accessibility, and returns -> tap starts.
+    app.on_focus_lost(out);
+    app.test_accessibility_trusted = true;
+    app.on_focus_gained(out);
+    assert_eq!(app.active_capture_on(out), Some(desk));
+    assert!(
+        app.test_event_tap_running,
+        "tap must start automatically on focus return once Accessibility is granted"
+    );
+}
+
+#[test]
+fn macos_event_tap_exists_only_during_active_capture_and_stops_on_every_exit() {
+    let dir = private_dir("capture-tap-lifetime");
+    let (mut app, out, desk, _sid, _host, _data) = focused_streamed_desktop(&dir.0);
+    app.booted = true;
+    app.test_accessibility_trusted = true;
+
+    // Setting off by default: capture does not start the tap.
+    assert!(!app.live_config.desk.macos_event_tap);
+    press_capture_toggle_chord(&mut app, out);
+    assert_eq!(app.active_capture_on(out), Some(desk));
+    assert!(!app.test_event_tap_running);
+    assert!(app.test_event_tap_starts.is_empty());
+
+    // Turning setting on while captured starts tap immediately with effective release chord.
+    let mut cfg = app.live_config.clone();
+    cfg.desk.macos_event_tap = true;
+    app.apply_live_config_inner(cfg, false, false)
+        .expect("enable tap");
+    assert!(app.test_event_tap_running);
+    assert_eq!(
+        app.test_event_tap_starts,
+        vec![app.keybinds.effective_capture_release_chord()]
+    );
+
+    // Blur pauses capture -> stops tap; focus return resumes -> restarts tap.
+    app.on_focus_lost(out);
+    assert!(!app.test_event_tap_running);
+    app.on_focus_gained(out);
+    assert!(app.test_event_tap_running);
+
+    // Opening a Stage modal pauses capture -> stops tap; closing restarts tap.
+    app.open_palette_with_prefix(out, None);
+    assert!(!app.test_event_tap_running);
+    app.close_palette();
+    assert!(app.test_event_tap_running);
+
+    // Release chord ends capture -> stops tap.
+    press_capture_toggle_chord(&mut app, out);
+    assert!(!app.test_event_tap_running);
+
+    // Start error stops retries while capture target is unchanged; capture still works.
+    app.test_event_tap_should_fail = true;
+    let starts_before = app.test_event_tap_starts.len();
+    press_capture_toggle_chord(&mut app, out);
+    assert_eq!(app.active_capture_on(out), Some(desk));
+    assert!(!app.test_event_tap_running);
+    assert_eq!(app.test_event_tap_starts.len(), starts_before + 1);
+    app.sync_capture_state();
+    app.sync_capture_state();
+    assert_eq!(
+        app.test_event_tap_starts.len(),
+        starts_before + 1,
+        "failed tap start must not retry repeatedly while target is unchanged"
+    );
+    app.test_event_tap_should_fail = false;
+    press_capture_toggle_chord(&mut app, out);
+
+    // Shutdown / Drop safety net stops active tap.
+    press_capture_toggle_chord(&mut app, out);
+    assert!(app.test_event_tap_running);
+    app.release_capture_on_shutdown();
+    assert!(!app.test_event_tap_running);
+
+    // Closing the captured desk window stops active tap.
+    press_capture_toggle_chord(&mut app, out);
+    assert!(app.test_event_tap_running);
+    app.wm.dispatch(WmAction::CloseFocused);
+    app.drain_wm_effects();
+    assert!(!app.test_event_tap_running);
+}
+
+#[test]
+fn macos_event_tap_keys_route_through_on_key_parts_with_remote_modifiers_and_callback_exit() {
+    use crate::macos_capture::TapKeyEvent;
+    use crate::media::PairedControlMsg;
+
+    let dir = private_dir("capture-tap-routing");
+    let (mut app, out, desk, _sid, mut host, _data) = focused_streamed_desktop(&dir.0);
+    app.booted = true;
+    app.test_accessibility_trusted = true;
+    app.live_config.desk.macos_event_tap = true;
+
+    press_capture_toggle_chord(&mut app, out);
+    assert_eq!(
+        keys_sent(&mut host, "-ControlLeft"),
+        ["+ControlLeft", "+AltLeft", "-AltLeft", "-ControlLeft"]
+    );
+    assert_eq!(app.active_capture_on(out), Some(desk));
+    assert!(app.test_event_tap_running);
+    assert!(app.capture_banner_visible);
+
+    // 1. Cmd+Space: Cmd arrives via winit FlagsChanged, Space via tap -> RemoteModifiers flushes
+    // MetaLeft + Space cleanly and dismisses the entry banner.
+    key_on(&mut app, out, KeyCode::SuperLeft, true, false);
+    app.on_macos_tap_key(
+        None,
+        TapKeyEvent {
+            code: KeyCode::Space,
+            pressed: true,
+            repeat: false,
+        },
+    );
+    assert!(
+        !app.capture_banner_visible,
+        "tapped discrete key press must dismiss entry banner via on_key_parts"
+    );
+    app.on_macos_tap_key(
+        None,
+        TapKeyEvent {
+            code: KeyCode::Space,
+            pressed: false,
+            repeat: false,
+        },
+    );
+    key_on(&mut app, out, KeyCode::SuperLeft, false, false);
+    assert_eq!(
+        keys_sent(&mut host, "-MetaLeft"),
+        ["+MetaLeft", "+Space", "-Space", "-MetaLeft"]
+    );
+
+    // 2. Ctrl+ArrowLeft: Ctrl via winit, ArrowLeft via tap -> delivered once with ControlLeft.
+    key_on(&mut app, out, KeyCode::ControlLeft, true, false);
+    app.on_macos_tap_key(
+        None,
+        TapKeyEvent {
+            code: KeyCode::ArrowLeft,
+            pressed: true,
+            repeat: false,
+        },
+    );
+    app.on_macos_tap_key(
+        None,
+        TapKeyEvent {
+            code: KeyCode::ArrowLeft,
+            pressed: false,
+            repeat: false,
+        },
+    );
+    key_on(&mut app, out, KeyCode::ControlLeft, false, false);
+    assert_eq!(
+        keys_sent(&mut host, "-ControlLeft"),
+        ["+ControlLeft", "+ArrowLeft", "-ArrowLeft", "-ControlLeft"]
+    );
+
+    // 3. Stale queued tap press arriving after blur is dropped (never reaches local Stage or stream).
+    app.on_focus_lost(out);
+    let _ = read_ctrl_until(&mut host, |m| matches!(m, PairedControlMsg::ReleaseKeys));
+    app.on_macos_tap_key(
+        None,
+        TapKeyEvent {
+            code: KeyCode::Space,
+            pressed: true,
+            repeat: false,
+        },
+    );
+    app.on_focus_gained(out);
+    assert!(app.test_event_tap_running);
+
+    // 4. Release chord handled in callback: ends capture, stops tap, sends ReleaseKeys, and
+    // swallows trailing Backspace repeat/release from winit so zero Backspace reaches stream.
+    app.on_macos_tap_release_capture(KeyCode::Backspace);
+    assert_eq!(app.input_capture, None);
+    assert!(!app.test_event_tap_running);
+    let _ = read_ctrl_until(&mut host, |m| matches!(m, PairedControlMsg::ReleaseKeys));
+    key_on(&mut app, out, KeyCode::Backspace, true, true);
+    key_on(&mut app, out, KeyCode::Backspace, false, false);
+    key_on(&mut app, out, KeyCode::KeyA, true, false);
+    assert_eq!(keys_sent(&mut host, "+KeyA"), ["+KeyA"]);
+    key_on(&mut app, out, KeyCode::KeyA, false, false);
+    let _ = keys_sent(&mut host, "-KeyA");
+
+    // 5. OS timeout disable: ends capture, stops tap, unlocks relative mouse, and records notice.
+    press_capture_toggle_chord(&mut app, out);
+    app.toggle_relative_mouse();
+    assert!(app.test_event_tap_running);
+    assert!(app.is_relative_mouse_locked_on(out));
+    app.on_macos_tap_disabled_by_timeout();
+    assert_eq!(app.input_capture, None);
+    assert!(!app.test_event_tap_running);
+    assert!(!app.is_relative_mouse_locked_on(out));
+    assert_eq!(app.screens.test_pointer_locked.get(&out), Some(&false));
+    let _ = read_ctrl_until(&mut host, |m| matches!(m, PairedControlMsg::ReleaseKeys));
+    assert!(
+        app.diagnostics
+            .recent_events()
+            .iter()
+            .any(|ev| ev.message.contains("system-key tap") && ev.message.contains("capture ended")),
+        "timeout disable must record a Stage notice saying capture ended"
+    );
+}
