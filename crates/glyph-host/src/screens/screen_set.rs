@@ -186,17 +186,17 @@ pub struct ScreenSet {
     #[cfg(test)]
     pub(super) can_raise_override: Option<bool>,
     #[cfg(test)]
-    pub(super) test_os_fullscreen: HashMap<OutputId, bool>,
+    pub(crate) test_os_fullscreen: HashMap<OutputId, bool>,
     #[cfg(test)]
-    pub(super) test_os_fullscreen_log: Vec<(OutputId, bool)>,
+    pub(crate) test_os_fullscreen_log: Vec<(OutputId, bool)>,
     #[cfg(test)]
-    pub(super) test_ime_allowed: HashMap<OutputId, bool>,
+    pub(crate) test_ime_allowed: HashMap<OutputId, bool>,
     #[cfg(test)]
-    pub(super) test_pointer_locked: HashMap<OutputId, bool>,
+    pub(crate) test_pointer_locked: HashMap<OutputId, bool>,
     #[cfg(test)]
-    pub(super) test_pointer_lock_log: Vec<(OutputId, bool)>,
+    pub(crate) test_pointer_lock_log: Vec<(OutputId, bool)>,
     #[cfg(test)]
-    pub(super) test_lock_should_fail: bool,
+    pub(crate) test_lock_should_fail: bool,
     #[cfg(target_os = "macos")]
     macos_option_as_alt: MacosOptionAsAlt,
     #[cfg(target_os = "macos")]

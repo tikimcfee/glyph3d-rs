@@ -508,3 +508,625 @@ fn a_key_still_held_when_the_palette_opens_types_again_after_it_closes() {
     assert_eq!(keys_sent(&mut host, "-KeyA"), ["+KeyA", "-KeyA"]);
     assert_eq!(keys_sent(&mut host, "+KeyA"), ["+KeyA"]);
 }
+
+/// Deliver one key with explicit repeat flag on `out`.
+fn key_on(app: &mut StageApp, out: glyph_wm::OutputId, code: KeyCode, pressed: bool, repeat: bool) {
+    let logical_key = match code {
+        KeyCode::SuperLeft => Key::Named(NamedKey::Super),
+        KeyCode::ControlLeft => Key::Named(NamedKey::Control),
+        KeyCode::AltLeft => Key::Named(NamedKey::Alt),
+        KeyCode::Backspace => Key::Named(NamedKey::Backspace),
+        KeyCode::Enter => Key::Named(NamedKey::Enter),
+        KeyCode::Escape => Key::Named(NamedKey::Escape),
+        KeyCode::KeyA => Key::Character("a".into()),
+        KeyCode::KeyF => Key::Character("f".into()),
+        KeyCode::KeyH => Key::Character("h".into()),
+        KeyCode::KeyK => Key::Character("k".into()),
+        KeyCode::KeyQ => Key::Character("q".into()),
+        _ => Key::Named(NamedKey::F20),
+    };
+    app.on_key_parts(
+        None,
+        out,
+        &KeyParts {
+            physical_key: PhysicalKey::Code(code),
+            logical_key,
+            text: None,
+            state: if pressed {
+                ElementState::Pressed
+            } else {
+                ElementState::Released
+            },
+            repeat,
+        },
+    );
+}
+
+/// Press and release the default capture release/toggle chord (`Ctrl+Alt+Super+Backspace`).
+fn press_capture_toggle_chord(app: &mut StageApp, out: glyph_wm::OutputId) {
+    key_on(app, out, KeyCode::ControlLeft, true, false);
+    key_on(app, out, KeyCode::AltLeft, true, false);
+    key_on(app, out, KeyCode::SuperLeft, true, false);
+    key_on(app, out, KeyCode::Backspace, true, false);
+    // Repeat while holding Backspace must stay swallowed and never toggle back.
+    key_on(app, out, KeyCode::Backspace, true, true);
+    key_on(app, out, KeyCode::Backspace, false, false);
+    key_on(app, out, KeyCode::SuperLeft, false, false);
+    key_on(app, out, KeyCode::AltLeft, false, false);
+    key_on(app, out, KeyCode::ControlLeft, false, false);
+}
+
+/// Press and release `Super+<code` (`Cmd+<key>` on macOS, `Super+<key>` on Linux).
+fn press_super_chord(app: &mut StageApp, out: glyph_wm::OutputId, code: KeyCode) {
+    key_on(app, out, KeyCode::SuperLeft, true, false);
+    key_on(app, out, code, true, false);
+    key_on(app, out, code, false, false);
+    key_on(app, out, KeyCode::SuperLeft, false, false);
+}
+
+/// Read control messages from `host` up to and including the first one matching `pred`.
+fn read_ctrl_until(
+    host: &mut UnixStream,
+    mut pred: impl FnMut(&crate::media::PairedControlMsg) -> bool,
+) -> Vec<crate::media::PairedControlMsg> {
+    let mut got = Vec::new();
+    loop {
+        let msg = crate::media::read_ctrl_msg(host).expect("control message");
+        let done = pred(&msg);
+        got.push(msg);
+        if done {
+            return got;
+        }
+    }
+}
+
+/// Build a focused, camera-backed `desk://` StageApp ready for input-capture tests.
+fn focused_streamed_desktop(
+    dir: &std::path::Path,
+) -> (
+    StageApp,
+    glyph_wm::OutputId,
+    glyph_wm::WindowId,
+    glyph_wm::SurfaceId,
+    UnixStream,
+    UnixStream,
+) {
+    let (mut app, host, host_data) = streamed_desktop(dir);
+    let out = *app.wm.outputs.keys().next().expect("output");
+    let vp = app.wm.outputs[&out].logical_size;
+    app.screens.register_test_camera(out, vp);
+    app.install_output_hud_layers(out);
+    app.live_config.anim.enabled = false;
+    app.on_focus_gained(out);
+    let win = app.wm.seat.keyboard_focus.expect("focused desk window");
+    let sid = app.wm.windows[&win].surface;
+    (app, out, win, sid, host, host_data)
+}
+
+#[test]
+fn capture_passthrough_and_release_chord_on_streamed_desktop() {
+    use crate::media::PairedControlMsg;
+    use glyph_wm::WindowSpec;
+
+    let dir = private_dir("capture-passthrough");
+    let (mut app, out, desk, _sid, mut host, _data) = focused_streamed_desktop(&dir.0);
+
+    // Enter capture via Ctrl+Alt+Super+Backspace.
+    press_capture_toggle_chord(&mut app, out);
+    assert_eq!(app.input_capture, Some(desk));
+    assert_eq!(app.active_capture_on(out), Some(desk));
+    assert_eq!(app.screens.test_ime_allowed.get(&out), Some(&false));
+    assert!(app.capture_banner_visible);
+
+    // While captured, Cmd+K, Cmd+Enter, Cmd+Q, Cmd+H, and Escape all go to the stream
+    // (never opening outer palette, never fullscreening outer Stage, never quitting).
+    press_super_chord(&mut app, out, KeyCode::KeyK);
+    press_super_chord(&mut app, out, KeyCode::Enter);
+    press_super_chord(&mut app, out, KeyCode::KeyQ);
+    press_super_chord(&mut app, out, KeyCode::KeyH);
+    key_on(&mut app, out, KeyCode::Escape, true, false);
+    key_on(&mut app, out, KeyCode::Escape, false, false);
+    assert!(
+        !app.palette.is_open(),
+        "Cmd+K must pass through while captured"
+    );
+    assert_eq!(
+        app.fullscreen_window_on_output(out),
+        None,
+        "Cmd+Enter must pass through while captured"
+    );
+    assert!(!app.shutting_down, "Cmd+Q must pass through while captured");
+
+    let forwarded = keys_sent(&mut host, "-Escape");
+    for expected in ["+KeyK", "+Enter", "+KeyQ", "+KeyH", "+Escape", "-Escape"] {
+        assert!(
+            forwarded.iter().any(|k| k == expected),
+            "expected {expected} forwarded to stream, got {forwarded:?}"
+        );
+    }
+    assert!(
+        !forwarded.iter().any(|k| k.contains("Backspace")),
+        "toggle chord Backspace must be swallowed, got {forwarded:?}"
+    );
+
+    // Release chord releases capture, sends ReleaseKeys, swallows Backspace, and restores local IME.
+    press_capture_toggle_chord(&mut app, out);
+    assert_eq!(app.input_capture, None);
+    assert_eq!(app.active_capture_on(out), None);
+    assert_eq!(app.screens.test_ime_allowed.get(&out), Some(&true));
+    assert!(!app.capture_banner_visible);
+    let release_msgs = read_ctrl_until(&mut host, |m| matches!(m, PairedControlMsg::ReleaseKeys));
+    assert!(
+        !release_msgs.iter().any(|m| matches!(
+            m,
+            PairedControlMsg::Input {
+                event: SurfaceInput::Key {
+                    code: Some(c),
+                    ..
+                }
+            } if c == "Backspace"
+        )),
+        "release chord Backspace must never leak to stream: {release_msgs:?}"
+    );
+
+    // After releasing capture, Cmd+K opens outer Stage palette again.
+    press_super_chord(&mut app, out, KeyCode::KeyK);
+    assert!(app.palette.is_open());
+    app.close_palette();
+
+    // Focusing a non-desk window: Ctrl+Alt+Super+Backspace must not enter capture.
+    let term_sid = app.alloc_surface_id();
+    let term = app
+        .wm
+        .open_window_split(
+            WindowSpec::new(term_sid, "term", "term"),
+            SplitPlacement::Default,
+        )
+        .expect("open terminal");
+    app.wm.dispatch(WmAction::FocusWindow(term));
+    app.drain_wm_effects();
+    press_capture_toggle_chord(&mut app, out);
+    assert_eq!(app.input_capture, None);
+}
+
+#[test]
+fn capture_pauses_and_resumes_on_blur_and_modal_and_ends_on_focus_change_or_close() {
+    use crate::media::PairedControlMsg;
+    use glyph_wm::WindowSpec;
+
+    let dir = private_dir("capture-pause-resume");
+    let (mut app, out, desk, _sid, mut host, _data) = focused_streamed_desktop(&dir.0);
+
+    press_capture_toggle_chord(&mut app, out);
+    assert_eq!(app.active_capture_on(out), Some(desk));
+    // Dismiss entry banner with a discrete key.
+    key_on(&mut app, out, KeyCode::KeyA, true, false);
+    key_on(&mut app, out, KeyCode::KeyA, false, false);
+    assert!(!app.capture_banner_visible);
+
+    // OS blur pauses capture (keeps intent), sends ReleaseKeys, restores IME.
+    app.on_focus_lost(out);
+    assert_eq!(app.input_capture, Some(desk));
+    assert_eq!(app.active_capture_on(out), None);
+    assert_eq!(app.screens.test_ime_allowed.get(&out), Some(&true));
+    let _ = read_ctrl_until(&mut host, |m| matches!(m, PairedControlMsg::ReleaseKeys));
+
+    // OS focus return resumes capture automatically, disables IME, and re-shows banner.
+    app.on_focus_gained(out);
+    assert_eq!(app.active_capture_on(out), Some(desk));
+    assert_eq!(app.screens.test_ime_allowed.get(&out), Some(&false));
+    assert!(app.capture_banner_visible);
+
+    // Opening a Stage modal pauses capture; closing it resumes capture.
+    app.open_palette_with_prefix(out, None);
+    assert_eq!(app.input_capture, Some(desk));
+    assert_eq!(app.active_capture_on(out), None);
+    let _ = read_ctrl_until(&mut host, |m| matches!(m, PairedControlMsg::ReleaseKeys));
+
+    app.close_palette();
+    assert_eq!(app.active_capture_on(out), Some(desk));
+    assert!(app.capture_banner_visible);
+
+    // Focusing another Stage window ends capture permanently.
+    let other_sid = app.alloc_surface_id();
+    let other = app
+        .wm
+        .open_window_split(
+            WindowSpec::new(other_sid, "other", "term"),
+            SplitPlacement::Default,
+        )
+        .expect("open sibling");
+    app.wm.dispatch(WmAction::FocusWindow(other));
+    app.drain_wm_effects();
+    assert_eq!(app.input_capture, None);
+    assert_eq!(app.active_capture_on(out), None);
+    // Focusing back to desk does not resurrect ended capture.
+    app.wm.dispatch(WmAction::FocusWindow(desk));
+    app.drain_wm_effects();
+    assert_eq!(app.input_capture, None);
+
+    // Closing a captured desk window clears capture cleanly.
+    press_capture_toggle_chord(&mut app, out);
+    assert_eq!(app.active_capture_on(out), Some(desk));
+    app.wm.dispatch(WmAction::CloseFocused);
+    app.drain_wm_effects();
+    assert_eq!(app.input_capture, None);
+    assert_eq!(app.active_capture_on(out), None);
+    assert_eq!(app.screens.test_ime_allowed.get(&out), Some(&true));
+}
+
+#[test]
+fn cmd_enter_takes_stage_and_owned_os_fullscreen_for_every_window_and_auto_captures_desk() {
+    use glyph_wm::WindowSpec;
+
+    let dir = private_dir("capture-cmd-enter-fs");
+    let (mut app, out_a, desk, _sid, _host, _data) = focused_streamed_desktop(&dir.0);
+    let (out_b, _) = app.wm.add_output("out-b", (1280.0, 800.0), 1.0);
+    app.install_output_hud_layers(out_b);
+    app.screens.register_test_camera(out_b, (1280.0, 800.0));
+
+    // 1. Non-desk window: Cmd+Enter enters Stage + owned OS fullscreen (no capture), and exits both.
+    let term_sid = app.alloc_surface_id();
+    let term = app
+        .wm
+        .open_window_split(
+            WindowSpec::new(term_sid, "term", "term"),
+            SplitPlacement::Default,
+        )
+        .expect("open terminal");
+    app.wm.dispatch(WmAction::FocusWindow(term));
+    app.drain_wm_effects();
+
+    press_super_chord(&mut app, out_a, KeyCode::Enter);
+    assert_eq!(app.fullscreen_window_on_output(out_a), Some(term));
+    assert!(app.screens.is_os_fullscreen(out_a));
+    assert!(!app.screens.is_os_fullscreen(out_b));
+    assert!(app.outputs[&out_a].os_fullscreen_owned_by_cmd_enter);
+    assert_eq!(app.input_capture, None);
+
+    press_super_chord(&mut app, out_a, KeyCode::Enter);
+    assert_eq!(app.fullscreen_window_on_output(out_a), None);
+    assert!(!app.screens.is_os_fullscreen(out_a));
+    assert!(!app.outputs[&out_a].os_fullscreen_owned_by_cmd_enter);
+
+    // 2. Manual OS fullscreen (e.g. macOS green button) is NOT exited when leaving Cmd+Enter.
+    app.screens.set_os_fullscreen(out_a, true);
+    assert!(!app.outputs[&out_a].os_fullscreen_owned_by_cmd_enter);
+    press_super_chord(&mut app, out_a, KeyCode::Enter);
+    assert_eq!(app.fullscreen_window_on_output(out_a), Some(term));
+    assert!(!app.outputs[&out_a].os_fullscreen_owned_by_cmd_enter);
+    press_super_chord(&mut app, out_a, KeyCode::Enter);
+    assert_eq!(app.fullscreen_window_on_output(out_a), None);
+    assert!(
+        app.screens.is_os_fullscreen(out_a),
+        "leaving Stage fullscreen must preserve manual OS fullscreen"
+    );
+    app.screens.set_os_fullscreen(out_a, false);
+
+    // 3. Cmd+F stays windowed full-width (no OS fullscreen, no capture).
+    app.wm.dispatch(WmAction::FocusWindow(desk));
+    app.drain_wm_effects();
+    press_super_chord(&mut app, out_a, KeyCode::KeyF);
+    assert_eq!(app.fullscreen_window_on_output(out_a), None);
+    assert!(!app.screens.is_os_fullscreen(out_a));
+    assert_eq!(app.input_capture, None);
+
+    // 4. desk:// with auto_capture_on_fullscreen = true: Cmd+Enter enters Stage + OS fullscreen + capture.
+    app.live_config.desk.auto_capture_on_fullscreen = true;
+    press_super_chord(&mut app, out_a, KeyCode::Enter);
+    assert_eq!(app.fullscreen_window_on_output(out_a), Some(desk));
+    assert!(app.screens.is_os_fullscreen(out_a));
+    assert_eq!(app.active_capture_on(out_a), Some(desk));
+
+    // Releasing capture keeps Stage + OS fullscreen so Cmd+Enter works right away.
+    press_capture_toggle_chord(&mut app, out_a);
+    assert_eq!(app.input_capture, None);
+    assert_eq!(app.fullscreen_window_on_output(out_a), Some(desk));
+    assert!(app.screens.is_os_fullscreen(out_a));
+
+    press_super_chord(&mut app, out_a, KeyCode::Enter);
+    assert_eq!(app.fullscreen_window_on_output(out_a), None);
+    assert!(!app.screens.is_os_fullscreen(out_a));
+
+    // 5. desk:// with auto_capture_on_fullscreen = false: Cmd+Enter fullscreens without capture.
+    app.live_config.desk.auto_capture_on_fullscreen = false;
+    press_super_chord(&mut app, out_a, KeyCode::Enter);
+    assert_eq!(app.fullscreen_window_on_output(out_a), Some(desk));
+    assert!(app.screens.is_os_fullscreen(out_a));
+    assert_eq!(app.input_capture, None);
+}
+
+#[test]
+fn relative_mouse_locks_on_hidden_cursor_or_toggle_forwards_deltas_and_unlocks_on_every_exit() {
+    use crate::media::{PairedControlMsg, RemoteCursorShape};
+
+    let dir = private_dir("capture-relative-mouse");
+    let (mut app, out, desk, sid, mut host, _data) = focused_streamed_desktop(&dir.0);
+
+    press_capture_toggle_chord(&mut app, out);
+    assert_eq!(app.active_capture_on(out), Some(desk));
+    assert!(!app.is_relative_mouse_locked_on(out));
+
+    // Remote hides cursor (0x0 CursorShape) -> auto-engages OS lock + PointerMode(true).
+    if let Some(HostProvider::RemoteMedia(m)) = app.providers.get(&sid) {
+        m.inject_cursor_shape_for_test(RemoteCursorShape {
+            hash: 0,
+            width: 0,
+            height: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: Vec::new(),
+        });
+    }
+    let _ = app.drain_remote_stream_events();
+    assert!(app.is_relative_mouse_locked_on(out));
+    assert_eq!(app.screens.test_pointer_locked.get(&out), Some(&true));
+    let _ = read_ctrl_until(&mut host, |m| {
+        matches!(m, PairedControlMsg::PointerMode { relative: true })
+    });
+
+    // DeviceEvent::MouseMotion streams PointerDelta; CursorMoved is suppressed; neither dismisses banner.
+    app.on_cursor_moved(None, out, winit::window::WindowId::dummy(), (250.0, 250.0));
+    app.on_device_mouse_motion(14.5, -6.25);
+    assert!(
+        app.capture_banner_visible,
+        "motion must not dismiss the entry banner"
+    );
+    let delta_msgs = read_ctrl_until(&mut host, |m| {
+        matches!(m, PairedControlMsg::PointerDelta { .. })
+    });
+    assert!(delta_msgs.iter().any(|m| matches!(
+        m,
+        PairedControlMsg::PointerDelta { dx, dy } if (*dx - 14.5).abs() < 1e-4 && (*dy + 6.25).abs() < 1e-4
+    )));
+    assert!(
+        !delta_msgs.iter().any(|m| matches!(
+            m,
+            PairedControlMsg::Input {
+                event: SurfaceInput::PointerMotion { .. }
+            }
+        )),
+        "absolute CursorMoved must be suppressed while relative lock is active: {delta_msgs:?}"
+    );
+
+    // Remote unhides cursor (16x16 CursorShape) -> auto-unlocks + PointerMode(false).
+    if let Some(HostProvider::RemoteMedia(m)) = app.providers.get(&sid) {
+        m.inject_cursor_shape_for_test(RemoteCursorShape {
+            hash: 42,
+            width: 16,
+            height: 16,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: vec![255; 16 * 16 * 4],
+        });
+    }
+    let _ = app.drain_remote_stream_events();
+    assert!(!app.is_relative_mouse_locked_on(out));
+    assert_eq!(app.screens.test_pointer_locked.get(&out), Some(&false));
+    let _ = read_ctrl_until(&mut host, |m| {
+        matches!(m, PairedControlMsg::PointerMode { relative: false })
+    });
+
+    // Manual ToggleRelativeMouse engages lock even when remote cursor is visible.
+    app.toggle_relative_mouse();
+    assert!(app.is_relative_mouse_locked_on(out));
+    assert_eq!(app.screens.test_pointer_locked.get(&out), Some(&true));
+    let _ = read_ctrl_until(&mut host, |m| {
+        matches!(m, PairedControlMsg::PointerMode { relative: true })
+    });
+
+    // Blur unlocks & restores local cursor; focus return re-locks.
+    app.on_focus_lost(out);
+    assert!(!app.is_relative_mouse_locked_on(out));
+    assert_eq!(app.screens.test_pointer_locked.get(&out), Some(&false));
+    let _ = read_ctrl_until(&mut host, |m| {
+        matches!(m, PairedControlMsg::PointerMode { relative: false })
+    });
+    app.on_focus_gained(out);
+    assert!(app.is_relative_mouse_locked_on(out));
+    assert_eq!(app.screens.test_pointer_locked.get(&out), Some(&true));
+    let _ = read_ctrl_until(&mut host, |m| {
+        matches!(m, PairedControlMsg::PointerMode { relative: true })
+    });
+
+    // Release chord unlocks & drops manual toggle.
+    press_capture_toggle_chord(&mut app, out);
+    assert!(!app.is_relative_mouse_locked_on(out));
+    assert_eq!(app.screens.test_pointer_locked.get(&out), Some(&false));
+    let _ = read_ctrl_until(&mut host, |m| {
+        matches!(m, PairedControlMsg::PointerMode { relative: false })
+    });
+
+    // Lock failure cleanly restores unlocked state and resets manual toggle.
+    press_capture_toggle_chord(&mut app, out);
+    app.screens.test_lock_should_fail = true;
+    app.toggle_relative_mouse();
+    assert!(!app.is_relative_mouse_locked_on(out));
+    assert_eq!(app.screens.test_pointer_locked.get(&out), Some(&false));
+    assert!(!app.manual_relative_mouse);
+    app.screens.test_lock_should_fail = false;
+
+    // Exit / Drop safety net always frees & shows the local pointer.
+    app.toggle_relative_mouse();
+    assert!(app.is_relative_mouse_locked_on(out));
+    app.release_capture_on_shutdown();
+    assert!(!app.is_relative_mouse_locked_on(out));
+    assert_eq!(app.screens.test_pointer_locked.get(&out), Some(&false));
+    assert_eq!(app.input_capture, None);
+}
+
+#[test]
+fn captured_multi_button_chord_banner_dismissal_and_macos_caps_lock() {
+    use crate::media::PairedControlMsg;
+
+    let dir = private_dir("capture-buttons-caps");
+    let (mut app, out, desk, _sid, mut host, _data) = focused_streamed_desktop(&dir.0);
+
+    // Compute a point squarely inside the tiled desk window's body.
+    let (vp, cam) = app.output_view(out).expect("test output camera");
+    let win = &app.wm.windows[&desk];
+    let center_world = win.pose.translation
+        + glam::Vec3::new(win.bounds.width * 0.5, -win.bounds.height * 0.5, 0.0);
+    let ndc = cam.view_proj(vp).project_point3(center_world);
+    let body_pt = (
+        f64::from((ndc.x * 0.5 + 0.5) * vp.0),
+        f64::from((0.5 - ndc.y * 0.5) * vp.1),
+    );
+
+    press_capture_toggle_chord(&mut app, out);
+    assert!(app.capture_banner_visible);
+
+    // Cursor motion inside body does NOT dismiss the entry banner.
+    let dummy_win = winit::window::WindowId::dummy();
+    app.on_cursor_moved(None, out, dummy_win, body_pt);
+    assert!(
+        app.capture_banner_visible,
+        "PointerMotion must not dismiss entry banner"
+    );
+
+    // Hold Right + Left (ADS + shoot), move pointer far outside tiled bounds, release Left then Right.
+    app.on_mouse_button(None, out, dummy_win, true, MouseButton::Right);
+    assert!(
+        !app.capture_banner_visible,
+        "discrete PointerButton press must dismiss entry banner"
+    );
+    app.on_mouse_button(None, out, dummy_win, true, MouseButton::Left);
+    app.on_cursor_moved(None, out, dummy_win, (5.0, 5.0));
+    app.on_mouse_button(None, out, dummy_win, false, MouseButton::Left);
+    app.on_mouse_button(None, out, dummy_win, false, MouseButton::Right);
+
+    let mut btns = Vec::new();
+    let msgs = read_ctrl_until(&mut host, |m| {
+        if let PairedControlMsg::Input {
+            event: SurfaceInput::PointerButton {
+                button, pressed, ..
+            },
+        } = m
+        {
+            btns.push((*button, *pressed));
+            btns.len() == 4
+        } else {
+            false
+        }
+    });
+    let _ = msgs;
+    assert_eq!(
+        btns,
+        vec![
+            (MouseButton::Right, true),
+            (MouseButton::Left, true),
+            (MouseButton::Left, false),
+            (MouseButton::Right, false),
+        ],
+        "multi-button chord must deliver every press and release even outside tiled bounds"
+    );
+
+    // Re-arm banner via blur+resume; scroll dismisses it and forwards to stream.
+    app.on_focus_lost(out);
+    app.on_focus_gained(out);
+    assert!(app.capture_banner_visible);
+    app.on_cursor_moved(None, out, dummy_win, body_pt);
+    app.on_wheel(
+        out,
+        dummy_win,
+        winit::event::MouseScrollDelta::LineDelta(0.0, -2.0),
+    );
+    assert!(
+        !app.capture_banner_visible,
+        "discrete Scroll must dismiss entry banner"
+    );
+    let _ = read_ctrl_until(&mut host, |m| {
+        matches!(
+            m,
+            PairedControlMsg::Input {
+                event: SurfaceInput::Scroll { .. }
+            }
+        )
+    });
+
+    // macOS local FlagsChanged CapsLock event synthesizes CapsLock press + release to captured stream.
+    app.on_macos_caps_lock_toggle(None);
+    let caps = keys_sent(&mut host, "-CapsLock");
+    assert!(
+        caps.windows(2).any(|w| w == ["+CapsLock", "-CapsLock"]),
+        "expected synthetic +CapsLock/-CapsLock, got {caps:?}"
+    );
+}
+
+#[test]
+fn capture_visuals_hide_fullscreen_chrome_emit_clickthrough_overlay_and_report_inspect() {
+    let dir = private_dir("capture-visuals-inspect");
+    let (mut app, out, desk, _sid, _host, _data) = focused_streamed_desktop(&dir.0);
+    let hud_ids = app.outputs[&out].hud;
+    let vp = app.wm.outputs[&out].logical_size;
+
+    // Tiled capture: dock & minimap stay present, capture_overlay_layer is emitted with 0 hit boxes.
+    press_capture_toggle_chord(&mut app, out);
+    let built_tiled = app.build_hud_for_output(out);
+    assert!(built_tiled.iter().any(|(id, _, _)| *id == hud_ids.dock));
+    assert!(built_tiled.iter().any(|(id, _, _)| *id == hud_ids.minimap));
+    let (_, _, tiled_overlay) = built_tiled
+        .iter()
+        .find(|(id, _, _)| *id == app.capture_overlay_layer)
+        .expect("capture_overlay_layer must be emitted when captured");
+    assert!(tiled_overlay.hit_boxes.is_empty());
+    assert!(!tiled_overlay.rects.is_empty());
+    assert_eq!(tiled_overlay.texts.len(), 1);
+    assert!(!app.is_wm_hud_hit_layer(app.capture_overlay_layer));
+    app.store_frame_tables(out, &[], &built_tiled);
+    assert!(
+        !app.outputs[&out]
+            .hit_regions
+            .iter()
+            .any(|hr| hr.layer_id == app.capture_overlay_layer),
+        "capture_overlay_layer must never enter hit_regions"
+    );
+
+    let inspect_tiled = app.build_inspect_json(false);
+    assert_eq!(inspect_tiled["input_capture_window"].as_u64(), Some(desk.0));
+    assert_eq!(inspect_tiled["input_capture_active"].as_bool(), Some(true));
+    assert_eq!(
+        inspect_tiled["input_capture_relative_mouse"].as_bool(),
+        Some(false)
+    );
+
+    // Fullscreen capture: outer dock & minimap hide, overlay frames full viewport.
+    app.wm.dispatch(WmAction::ToggleFullscreen);
+    app.drain_wm_effects();
+    let built_fs = app.build_hud_for_output(out);
+    assert!(
+        !built_fs.iter().any(|(id, _, _)| *id == hud_ids.dock),
+        "outer dock must hide when fullscreen-captured"
+    );
+    assert!(
+        !built_fs.iter().any(|(id, _, _)| *id == hud_ids.minimap),
+        "outer minimap must hide when fullscreen-captured"
+    );
+    let (_, _, fs_overlay) = built_fs
+        .iter()
+        .find(|(id, _, _)| *id == app.capture_overlay_layer)
+        .expect("capture_overlay_layer must be emitted when fullscreen-captured");
+    assert_eq!(fs_overlay.rects[0].rect, [0.0, 0.0, vp.0, vp.1]);
+    assert!(fs_overlay.hit_boxes.is_empty());
+
+    // Blur pauses capture: dock & minimap return, overlay disappears, inspect shows paused intent.
+    app.on_focus_lost(out);
+    let built_paused = app.build_hud_for_output(out);
+    assert!(built_paused.iter().any(|(id, _, _)| *id == hud_ids.dock));
+    assert!(built_paused.iter().any(|(id, _, _)| *id == hud_ids.minimap));
+    assert!(
+        !built_paused
+            .iter()
+            .any(|(id, _, _)| *id == app.capture_overlay_layer),
+        "capture_overlay_layer must hide while paused"
+    );
+    let inspect_paused = app.build_inspect_json(false);
+    assert_eq!(
+        inspect_paused["input_capture_window"].as_u64(),
+        Some(desk.0)
+    );
+    assert_eq!(
+        inspect_paused["input_capture_active"].as_bool(),
+        Some(false)
+    );
+}
