@@ -8,6 +8,19 @@ use super::types::{
     VirtualSlotSpec,
 };
 
+/// Controls whether [`plan_layout`] / [`solve_layout_patches`] reconciles physical outputs back
+/// to `physical_baseline` (startup fixup only) or leaves live physical outputs untouched
+/// (mid-session resize, compaction, and grid reorder).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhysicalPolicy {
+    /// Reconcile connected physical outputs against `physical_baseline` (used exclusively by
+    /// `register_virtual` startup fixup right after a portal virtual output spawns).
+    RestoreBaseline,
+    /// Hands-off physical outputs: emit zero physical patches and compute `anchor_x` solely from
+    /// live enabled physical outputs (used by resize/scale, compaction, and grid reorder).
+    RespectLive,
+}
+
 /// Result of planning the target layout for physical outputs and the 2D virtual grid.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayoutPlan {
@@ -21,8 +34,14 @@ pub struct LayoutPlan {
 /// virtual slots.
 ///
 /// Layout invariants:
-/// - Connected physical outputs in `physical_baseline` keep their baseline enabled state and
-///   position, except an output with `!live.can_disable` is NEVER issued `enable: Some(false)`.
+/// - Under [`PhysicalPolicy::RestoreBaseline`]: connected physical outputs in `physical_baseline`
+///   keep their baseline enabled state and position. An output with `!live.can_disable` is NEVER
+///   issued `enable: Some(false)` unless this same atomic commit enables at least one other
+///   connected physical output (guaranteeing `>= 1` physical monitor stays enabled post-commit).
+///   Enable patches are ordered ahead of disable patches.
+/// - Under [`PhysicalPolicy::RespectLive`]: emit zero physical patches and compute `anchor_x`
+///   strictly from live connected, enabled physical outputs so mid-session user moves or toggles
+///   are never fought or reverted.
 /// - The virtual 2D grid anchors at `anchor_x = max(p.pos.0 + p.logical_size().0)` across all
 ///   target-enabled physical outputs (or `0` when none are enabled), `anchor_y = 0`.
 /// - Active virtual slots are grouped by `coord.row` ascending and sorted by `(coord.col, slot)`
@@ -34,64 +53,96 @@ pub fn plan_layout(
     physical_baseline: &[CompositorOutput],
     active_virtuals: &[VirtualSlotSpec],
     live: &[CompositorOutput],
+    physical_policy: PhysicalPolicy,
 ) -> LayoutPlan {
     let live_by_name: HashMap<&str, &CompositorOutput> =
         live.iter().map(|o| (o.name.as_str(), o)).collect();
 
     let mut patches = Vec::new();
-    let mut baseline_seen: HashSet<&str> = HashSet::new();
     let mut target_enabled_physical_right_edges: Vec<i32> = Vec::new();
 
-    // 1. Reconcile connected physical outputs against `physical_baseline`.
-    for base in physical_baseline
-        .iter()
-        .filter(|o| o.kind == OutputKind::Physical && o.connected)
-    {
-        baseline_seen.insert(base.name.as_str());
-        let Some(&live_out) = live_by_name.get(base.name.as_str()) else {
-            continue;
-        };
-        if !live_out.connected {
-            continue;
+    match physical_policy {
+        PhysicalPolicy::RespectLive => {
+            for live_out in live
+                .iter()
+                .filter(|o| o.kind == OutputKind::Physical && o.connected && o.enabled)
+            {
+                let (lw, _) = live_out.logical_size();
+                target_enabled_physical_right_edges.push(live_out.pos.0.saturating_add(lw));
+            }
         }
+        PhysicalPolicy::RestoreBaseline => {
+            let mut baseline_seen: HashSet<&str> = HashSet::new();
 
-        // Respect compositor `can_disable`: never emit `enable: Some(false)` if `!live.can_disable`.
-        let target_enabled = if base.enabled {
-            true
-        } else {
-            live_out.enabled && !live_out.can_disable
-        };
-        let target_pos = if base.enabled { base.pos } else { live_out.pos };
+            // If this atomic commit enables at least one currently-disabled connected physical
+            // monitor, the resulting state keeps >= 1 physical monitor enabled, so disabling
+            // another physical monitor that was sole-enabled (`!live.can_disable`) is valid.
+            let enables_any_physical = physical_baseline
+                .iter()
+                .filter(|b| b.kind == OutputKind::Physical && b.connected && b.enabled)
+                .any(|b| {
+                    live_by_name
+                        .get(b.name.as_str())
+                        .is_some_and(|l| l.connected && !l.enabled)
+                });
 
-        if target_enabled {
-            let (lw, _) = live_out.logical_size();
-            target_enabled_physical_right_edges.push(target_pos.0.saturating_add(lw));
-        }
+            let mut enable_or_move_patches = Vec::new();
+            let mut disable_patches = Vec::new();
 
-        let enable = (live_out.enabled != target_enabled).then_some(target_enabled);
-        let pos = (target_enabled && (!live_out.enabled || live_out.pos != target_pos))
-            .then_some(target_pos);
-        let patch = OutputPatch {
-            name: live_out.name.clone(),
-            enable,
-            pos,
-            scale_pct: None,
-        };
-        if !patch.is_empty() {
-            patches.push(patch);
-        }
-    }
+            for base in physical_baseline
+                .iter()
+                .filter(|o| o.kind == OutputKind::Physical && o.connected)
+            {
+                baseline_seen.insert(base.name.as_str());
+                let Some(&live_out) = live_by_name.get(base.name.as_str()) else {
+                    continue;
+                };
+                if !live_out.connected {
+                    continue;
+                }
 
-    // Any live connected physical output not present in `physical_baseline` (e.g. hotplugged
-    // mid-session or empty baseline) is left untouched, and if enabled still contributes to
-    // `anchor_x` so virtual displays never overlap it.
-    for live_out in live
-        .iter()
-        .filter(|o| o.kind == OutputKind::Physical && o.connected && o.enabled)
-    {
-        if !baseline_seen.contains(live_out.name.as_str()) {
-            let (lw, _) = live_out.logical_size();
-            target_enabled_physical_right_edges.push(live_out.pos.0.saturating_add(lw));
+                let target_enabled = base.enabled
+                    || (live_out.enabled && !live_out.can_disable && !enables_any_physical);
+                let target_pos = if base.enabled { base.pos } else { live_out.pos };
+
+                if target_enabled {
+                    let (lw, _) = live_out.logical_size();
+                    target_enabled_physical_right_edges.push(target_pos.0.saturating_add(lw));
+                }
+
+                let enable = (live_out.enabled != target_enabled).then_some(target_enabled);
+                let pos = (target_enabled && (!live_out.enabled || live_out.pos != target_pos))
+                    .then_some(target_pos);
+                let patch = OutputPatch {
+                    name: live_out.name.clone(),
+                    enable,
+                    pos,
+                    scale_pct: None,
+                };
+                if !patch.is_empty() {
+                    if patch.enable == Some(false) {
+                        disable_patches.push(patch);
+                    } else {
+                        enable_or_move_patches.push(patch);
+                    }
+                }
+            }
+
+            patches.extend(enable_or_move_patches);
+            patches.extend(disable_patches);
+
+            // Any live connected physical output not present in `physical_baseline` (e.g.
+            // hotplugged mid-session or empty baseline) is left untouched, and if enabled still
+            // contributes to `anchor_x` so virtual displays never overlap it.
+            for live_out in live
+                .iter()
+                .filter(|o| o.kind == OutputKind::Physical && o.connected && o.enabled)
+            {
+                if !baseline_seen.contains(live_out.name.as_str()) {
+                    let (lw, _) = live_out.logical_size();
+                    target_enabled_physical_right_edges.push(live_out.pos.0.saturating_add(lw));
+                }
+            }
         }
     }
 
@@ -101,7 +152,7 @@ pub fn plan_layout(
         .unwrap_or(0);
     let anchor_y = 0i32;
 
-    // 2. Pack active virtual slots into a contiguous row-major 2D grid starting at `(anchor_x, anchor_y)`.
+    // Pack active virtual slots into a contiguous row-major 2D grid starting at `(anchor_x, anchor_y)`.
     let mut rows: BTreeMap<u32, Vec<&VirtualSlotSpec>> = BTreeMap::new();
     for spec in active_virtuals {
         rows.entry(spec.coord.row).or_default().push(spec);
@@ -146,15 +197,16 @@ pub fn plan_layout(
     }
 }
 
-/// Compute minimal-diff [`OutputPatch`]es reconciling physical monitors and the contiguous 2D
-/// virtual display grid against `live`.
+/// Compute minimal-diff [`OutputPatch`]es reconciling the 2D virtual display grid (and physical
+/// monitors when `physical_policy == PhysicalPolicy::RestoreBaseline`) against `live`.
 #[must_use]
 pub fn solve_layout_patches(
     physical_baseline: &[CompositorOutput],
     active_virtuals: &[VirtualSlotSpec],
     live: &[CompositorOutput],
+    physical_policy: PhysicalPolicy,
 ) -> Vec<OutputPatch> {
-    plan_layout(physical_baseline, active_virtuals, live).patches
+    plan_layout(physical_baseline, active_virtuals, live, physical_policy).patches
 }
 
 /// Pure teardown preservation planner for the last virtual slot (`1 -> 0`) close.
@@ -162,7 +214,8 @@ pub fn solve_layout_patches(
 /// Hands off (`Vec::new()`) unless the user deliberately toggled at least one physical monitor's
 /// `enabled` state mid-session (`baseline -> before_close`) AND the compositor reverted that
 /// physical toggle upon virtual output removal (`before_close -> after_close`). Emits only
-/// minimal-diff patches and never disables an output whose `after_close.can_disable == false`.
+/// minimal-diff patches and respects `after_close.can_disable` (allowing disable when this same
+/// atomic commit enables at least one other connected physical output).
 #[must_use]
 pub fn solve_teardown_preserve_patches(
     baseline: &[CompositorOutput],
@@ -202,16 +255,20 @@ pub fn solve_teardown_preserve_patches(
         return Vec::new();
     }
 
-    let mut patches = Vec::new();
+    let enables_any_physical = close_phys.iter().filter(|c| c.enabled).any(|c| {
+        after_phys
+            .get(c.name.as_str())
+            .is_some_and(|a| a.connected && !a.enabled)
+    });
+
+    let mut enable_or_move_patches = Vec::new();
+    let mut disable_patches = Vec::new();
     for c in close_phys {
         let Some(&after) = after_phys.get(c.name.as_str()) else {
             continue;
         };
-        let target_enabled = if c.enabled {
-            true
-        } else {
-            after.enabled && !after.can_disable
-        };
+        let target_enabled =
+            c.enabled || (after.enabled && !after.can_disable && !enables_any_physical);
         let enable = (after.enabled != target_enabled).then_some(target_enabled);
         let pos = (target_enabled && (!after.enabled || after.pos != c.pos)).then_some(c.pos);
         let patch = OutputPatch {
@@ -221,10 +278,15 @@ pub fn solve_teardown_preserve_patches(
             scale_pct: None,
         };
         if !patch.is_empty() {
-            patches.push(patch);
+            if patch.enable == Some(false) {
+                disable_patches.push(patch);
+            } else {
+                enable_or_move_patches.push(patch);
+            }
         }
     }
-    patches
+    enable_or_move_patches.extend(disable_patches);
+    enable_or_move_patches
 }
 
 /// Filter out daemon-owned virtual outputs (and unmanaged `Virtual-*` outputs by fallback) from a
@@ -344,24 +406,30 @@ mod tests {
         ];
         let v1_spec = slot_spec(1, 0, 0, "Virtual-1", 1920, 1080, 100);
 
-        // Clean placement: Virtual-1 already right-adjacent at (1920, 0) -> zero patches total!
         let live_clean = vec![
             phys("DP-5", true, (0, 0), (1920, 1080), 100, false),
             phys("HDMI-A-2", false, (-1920, 0), (1920, 1080), 100, true),
             virt_out("Virtual-1", true, (1920, 0), (1920, 1080), 100),
         ];
-        assert!(
-            solve_layout_patches(&baseline, std::slice::from_ref(&v1_spec), &live_clean).is_empty()
-        );
+        assert!(solve_layout_patches(
+            &baseline,
+            std::slice::from_ref(&v1_spec),
+            &live_clean,
+            PhysicalPolicy::RestoreBaseline,
+        )
+        .is_empty());
 
-        // Overlapping placement: Virtual-1 stacked at (0, 0) while physicals stayed untouched ->
-        // patch ONLY Virtual-1, zero patches for DP-5 or HDMI-A-2!
         let live_overlap = vec![
             phys("DP-5", true, (0, 0), (1920, 1080), 100, false),
             phys("HDMI-A-2", false, (-1920, 0), (1920, 1080), 100, true),
             virt_out("Virtual-1", true, (0, 0), (1920, 1080), 100),
         ];
-        let patches = solve_layout_patches(&baseline, &[v1_spec], &live_overlap);
+        let patches = solve_layout_patches(
+            &baseline,
+            &[v1_spec],
+            &live_overlap,
+            PhysicalPolicy::RestoreBaseline,
+        );
         assert_eq!(
             patches,
             vec![OutputPatch {
@@ -381,12 +449,13 @@ mod tests {
             virt_out("Virtual-1", true, (0, 0), (1920, 1080), 100),
         ];
         let v1 = slot_spec(1, 0, 0, "Virtual-1", 1920, 1080, 100);
-        let patches = solve_layout_patches(&baseline, &[v1], &live);
+        let patches =
+            solve_layout_patches(&baseline, &[v1], &live, PhysicalPolicy::RestoreBaseline);
         assert!(
             !patches
                 .iter()
                 .any(|p| p.name == "DP-5" && p.enable == Some(false)),
-            "must never emit enable: Some(false) when can_disable is false: {patches:?}"
+            "must never emit enable: Some(false) when no other physical is enabled: {patches:?}"
         );
         assert_eq!(
             patches,
@@ -400,10 +469,82 @@ mod tests {
     }
 
     #[test]
+    fn probe_p5_swapped_physical_enables_a_and_disables_sole_enabled_b_atomically() {
+        // Baseline: A enabled at (0,0), B disabled.
+        // Live: A disabled, B sole enabled physical at (0,0) (so live marked B `!can_disable`).
+        let baseline = vec![
+            phys("DP-A", true, (0, 0), (1920, 1080), 100, false),
+            phys("HDMI-B", false, (1920, 0), (2560, 1440), 100, true),
+        ];
+        let live = vec![
+            phys("DP-A", false, (0, 0), (1920, 1080), 100, true),
+            phys("HDMI-B", true, (0, 0), (2560, 1440), 100, false),
+            virt_out("Virtual-1", true, (2560, 0), (1920, 1080), 100),
+        ];
+        let v1 = slot_spec(1, 0, 0, "Virtual-1", 1920, 1080, 100);
+        let plan = plan_layout(&baseline, &[v1], &live, PhysicalPolicy::RestoreBaseline);
+
+        // Because DP-A is enabled in the same atomic commit, HDMI-B MUST be disabled (after DP-A
+        // enable) and Virtual-1 must anchor strictly at DP-A's right edge (1920), NOT HDMI-B's 2560!
+        assert_eq!(plan.virtual_positions, vec![(VirtualSlotId(1), (1920, 0))]);
+        assert_eq!(
+            plan.patches,
+            vec![
+                OutputPatch {
+                    name: "DP-A".to_owned(),
+                    enable: Some(true),
+                    pos: Some((0, 0)),
+                    scale_pct: None,
+                },
+                OutputPatch {
+                    name: "HDMI-B".to_owned(),
+                    enable: Some(false),
+                    pos: None,
+                    scale_pct: None,
+                },
+                OutputPatch {
+                    name: "Virtual-1".to_owned(),
+                    enable: None,
+                    pos: Some((1920, 0)),
+                    scale_pct: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn respect_live_emits_zero_physical_patches_and_anchors_to_live_physicals() {
+        // Baseline had DP-5 at (0,0) and HDMI-A-2 disabled; mid-session the user moved DP-5 to
+        // (0,500) and enabled HDMI-A-2 at (1920,0).
+        let baseline = vec![
+            phys("DP-5", true, (0, 0), (1920, 1080), 100, false),
+            phys("HDMI-A-2", false, (-1920, 0), (1920, 1080), 100, true),
+        ];
+        let live = vec![
+            phys("DP-5", true, (0, 500), (1920, 1080), 100, true),
+            phys("HDMI-A-2", true, (1920, 0), (1920, 1080), 100, true),
+            virt_out("Virtual-1", true, (1920, 0), (1920, 1080), 100),
+        ];
+        let v1 = slot_spec(1, 0, 0, "Virtual-1", 1920, 1080, 200);
+        let plan = plan_layout(&baseline, &[v1], &live, PhysicalPolicy::RespectLive);
+
+        // Anchor must be max(0+1920, 1920+1920) = 3840, with ZERO patches touching physicals!
+        assert_eq!(plan.virtual_positions, vec![(VirtualSlotId(1), (3840, 0))]);
+        assert_eq!(
+            plan.patches,
+            vec![OutputPatch {
+                name: "Virtual-1".to_owned(),
+                enable: None,
+                pos: Some((3840, 0)),
+                scale_pct: Some(200),
+            }]
+        );
+    }
+
+    #[test]
     fn one_two_three_virtual_slots_in_row0_pack_contiguously_with_zero_gap_and_reflow_on_resize_and_scale(
     ) {
         let baseline = vec![phys("DP-1", true, (0, 0), (3840, 2160), 150, true)];
-        // Anchor is 3840 / 1.5 = 2560.
         let v1 = slot_spec(1, 0, 0, "Virtual-1", 1920, 1080, 100);
         let v2 = slot_spec(2, 0, 1, "Virtual-2", 1280, 720, 100);
         let v3 = slot_spec(3, 0, 2, "Virtual-3", 1600, 900, 100);
@@ -412,7 +553,12 @@ mod tests {
             phys("DP-1", true, (0, 0), (3840, 2160), 150, true),
             virt_out("Virtual-1", true, (0, 0), (1920, 1080), 100),
         ];
-        let plan_1 = plan_layout(&baseline, std::slice::from_ref(&v1), &live_1);
+        let plan_1 = plan_layout(
+            &baseline,
+            std::slice::from_ref(&v1),
+            &live_1,
+            PhysicalPolicy::RestoreBaseline,
+        );
         assert_eq!(
             plan_1.virtual_positions,
             vec![(VirtualSlotId(1), (2560, 0))]
@@ -424,7 +570,12 @@ mod tests {
             virt_out("Virtual-2", true, (4480, 0), (1280, 720), 100),
             virt_out("Virtual-3", true, (5760, 0), (1600, 900), 100),
         ];
-        let plan_3 = plan_layout(&baseline, &[v1.clone(), v2.clone(), v3.clone()], &live_3);
+        let plan_3 = plan_layout(
+            &baseline,
+            &[v1.clone(), v2.clone(), v3.clone()],
+            &live_3,
+            PhysicalPolicy::RespectLive,
+        );
         assert_eq!(
             plan_3.virtual_positions,
             vec![
@@ -435,13 +586,13 @@ mod tests {
         );
         assert!(plan_3.patches.is_empty());
 
-        // Resize virt-1: 1920 -> 2560 (scale 100%) => virt-2 shifts to 5120, virt-3 to 6400.
         let mut v1_wide = v1.clone();
         v1_wide.physical_w = 2560;
         let patches_wide = solve_layout_patches(
             &baseline,
             &[v1_wide.clone(), v2.clone(), v3.clone()],
             &live_3,
+            PhysicalPolicy::RespectLive,
         );
         assert_eq!(
             patches_wide,
@@ -461,10 +612,14 @@ mod tests {
             ]
         );
 
-        // Shrink virt-1: 2560 -> 1280 at 100% => virt-2 at 3840, virt-3 at 5120.
         let mut v1_narrow = v1_wide.clone();
         v1_narrow.physical_w = 1280;
-        let plan_narrow = plan_layout(&baseline, &[v1_narrow, v2.clone(), v3.clone()], &live_3);
+        let plan_narrow = plan_layout(
+            &baseline,
+            &[v1_narrow, v2.clone(), v3.clone()],
+            &live_3,
+            PhysicalPolicy::RespectLive,
+        );
         assert_eq!(
             plan_narrow.virtual_positions,
             vec![
@@ -474,13 +629,15 @@ mod tests {
             ]
         );
 
-        // HiDPI scale virt-1: 2560x1440 at 200% (logical 1280x720) atomically sets scale on
-        // Virtual-1 AND reflows Virtual-2 (3840,0) and Virtual-3 (5120,0).
         let mut v1_hidpi = v1_wide;
         v1_hidpi.physical_h = 1440;
         v1_hidpi.scale_pct = 200;
-        let patches_hidpi =
-            solve_layout_patches(&baseline, &[v1_hidpi, v2.clone(), v3.clone()], &live_3);
+        let patches_hidpi = solve_layout_patches(
+            &baseline,
+            &[v1_hidpi, v2.clone(), v3.clone()],
+            &live_3,
+            PhysicalPolicy::RespectLive,
+        );
         assert_eq!(
             patches_hidpi,
             vec![
@@ -505,12 +662,16 @@ mod tests {
             ]
         );
 
-        // Closing virt-1 while virt-2 remains compacts virt-2 flush to anchor_x (2560, 0).
         let live_after_v1_close = vec![
             phys("DP-1", true, (0, 0), (3840, 2160), 150, true),
             virt_out("Virtual-2", true, (4480, 0), (1280, 720), 100),
         ];
-        let compact = solve_layout_patches(&baseline, &[v2], &live_after_v1_close);
+        let compact = solve_layout_patches(
+            &baseline,
+            &[v2],
+            &live_after_v1_close,
+            PhysicalPolicy::RespectLive,
+        );
         assert_eq!(
             compact,
             vec![OutputPatch {
@@ -526,10 +687,8 @@ mod tests {
     fn two_by_two_virtual_grid_with_mixed_scales_has_zero_overlap_and_exact_seams() {
         let baseline = vec![phys("DP-1", true, (0, 0), (1920, 1080), 100, false)];
         let specs = vec![
-            // Row 0: logical 1920x1080 (2.0x) and 1920x1200 (1.5x) -> row_h = 1200
             slot_spec(1, 0, 0, "Virtual-1", 3840, 2160, 200),
             slot_spec(2, 0, 1, "Virtual-2", 2880, 1800, 150),
-            // Row 1: logical 1280x720 (1.0x) and 2560x1440 (1.0x) -> y = 1200
             slot_spec(3, 1, 0, "Virtual-3", 1280, 720, 100),
             slot_spec(4, 1, 1, "Virtual-4", 2560, 1440, 100),
         ];
@@ -541,7 +700,7 @@ mod tests {
             virt_out("Virtual-4", true, (0, 0), (2560, 1440), 100),
         ];
 
-        let plan = plan_layout(&baseline, &specs, &live);
+        let plan = plan_layout(&baseline, &specs, &live, PhysicalPolicy::RestoreBaseline);
         assert_eq!(
             plan.virtual_positions,
             vec![
@@ -552,7 +711,6 @@ mod tests {
             ]
         );
 
-        // Build all 5 logical rects (1 physical + 4 virtual) and assert pairwise zero overlap.
         let mut rects = vec![(0, 0, 1920, 1080)];
         for (slot_id, pos) in &plan.virtual_positions {
             let spec = specs.iter().find(|s| s.slot == *slot_id).expect("spec");
@@ -578,7 +736,6 @@ mod tests {
             phys("DP-3", true, (2560, 360), (1920, 1080), 100, true),
             phys("HDMI-A-1", false, (-1920, 360), (1920, 1080), 100, true),
         ];
-        // Case A: no mid-session user toggle -> hands off.
         let close_same = vec![
             phys("DP-1", true, (0, 0), (3840, 2160), 150, true),
             phys("DP-3", true, (2560, 360), (1920, 1080), 100, true),
@@ -587,8 +744,6 @@ mod tests {
         ];
         assert!(solve_teardown_preserve_patches(&start, &close_same, &start).is_empty());
 
-        // Case B: user enabled HDMI-A-1 mid-session, compositor reverted HDMI-A-1 off on close ->
-        // minimal-diff patch touches ONLY HDMI-A-1 (DP-1 and DP-3 untouched!).
         let close_user_enabled = vec![
             phys("DP-1", true, (0, 0), (3840, 2160), 150, true),
             phys("DP-3", true, (2560, 360), (1920, 1080), 100, true),
@@ -654,7 +809,6 @@ mod tests {
             ]
         );
 
-        // Headless virtual-only fallback: when zero physical streams exist, return all unchanged.
         let virt_only = vec![
             FakeStream {
                 node: 201,
@@ -691,7 +845,8 @@ mod tests {
             ),
         ];
         let v1 = slot_spec(1, 0, 0, "Virtual-virtual-xdp-kde-", 1920, 1080, 100);
-        let patches = solve_layout_patches(&baseline, &[v1], &live);
+        let patches =
+            solve_layout_patches(&baseline, &[v1], &live, PhysicalPolicy::RestoreBaseline);
         assert_eq!(
             patches,
             vec![

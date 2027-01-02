@@ -552,6 +552,28 @@ fn build_screencast_stream_props() -> pw::properties::PropertiesBox {
     }
 }
 
+/// Decide whether a PipeWire `state_changed` transition represents an unexpected upstream
+/// disconnect (e.g., monitor disappeared while `node.dont-reconnect = "true"` prevents
+/// WirePlumber from relinking onto another node) that must close the monitor mailbox cleanly
+/// instead of leaving a frameless hung session.
+#[must_use]
+fn should_close_on_unexpected_unconnected(
+    old: &pw::stream::StreamState,
+    new: &pw::stream::StreamState,
+    local_disconnect: bool,
+    mailbox_closed: bool,
+) -> bool {
+    !local_disconnect
+        && !mailbox_closed
+        && matches!(new, pw::stream::StreamState::Unconnected)
+        && matches!(
+            old,
+            pw::stream::StreamState::Connecting
+                | pw::stream::StreamState::Paused
+                | pw::stream::StreamState::Streaming
+        )
+}
+
 struct StreamState {
     idx: usize,
     format: spa::param::video::VideoInfoRaw,
@@ -560,6 +582,8 @@ struct StreamState {
     stream_active: bool,
     negotiation: FormatNegotiationState,
     resize_pending: Arc<AtomicBool>,
+    local_disconnect: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
     preferred_size: (u32, u32),
     target_fps: u16,
     egl_modifiers: Vec<u64>,
@@ -621,7 +645,9 @@ fn run_pw_loop(
 
     let mut streams = Vec::with_capacity(targets.len());
     let mut resize_flags = Vec::with_capacity(targets.len());
+    let mut disconnect_flags = Vec::with_capacity(targets.len());
     let mut listeners = Vec::with_capacity(targets.len());
+    let stopping = Arc::new(AtomicBool::new(false));
     let dmabuf_disabled =
         std::env::var_os("G3D_DESK_DISABLE_DMABUF").is_some_and(|v| !v.is_empty() && v != "0");
     let egl_modifiers = if dmabuf_disabled {
@@ -653,6 +679,7 @@ fn run_pw_loop(
         .map_err(|e| format!("StreamRc::new({idx}): {e}"))?;
 
         let resize_pending = Arc::new(AtomicBool::new(false));
+        let local_disconnect = Arc::new(AtomicBool::new(false));
         let state = StreamState {
             idx,
             format: spa::param::video::VideoInfoRaw::default(),
@@ -661,6 +688,8 @@ fn run_pw_loop(
             stream_active: false,
             negotiation: FormatNegotiationState::Negotiating,
             resize_pending: Arc::clone(&resize_pending),
+            local_disconnect: Arc::clone(&local_disconnect),
+            stopping: Arc::clone(&stopping),
             preferred_size: target.initial_size,
             target_fps,
             egl_modifiers: egl_modifiers.clone(),
@@ -678,10 +707,27 @@ fn run_pw_loop(
                     new,
                     pw::stream::StreamState::Unconnected | pw::stream::StreamState::Error(_)
                 );
+                let local_disc = st.local_disconnect.load(Ordering::Acquire)
+                    || st.stopping.load(Ordering::Acquire);
                 if let pw::stream::StreamState::Error(msg) = new {
                     log::warn!("g3d-desk PipeWire mon[{}] error: {msg}", st.idx);
                     st.mailbox.close_with_error(format!(
                         "PipeWire capture error (monitor {}): {msg}",
+                        st.idx
+                    ));
+                    tell(&st.mailboxes, st.cursor.borrow_mut().stream_ended(st.idx));
+                } else if should_close_on_unexpected_unconnected(
+                    &old,
+                    &new,
+                    local_disc,
+                    st.mailbox.is_closed(),
+                ) {
+                    log::warn!(
+                        "g3d-desk PipeWire mon[{}] unexpectedly disconnected ({old:?} -> {new:?}); closing stream",
+                        st.idx
+                    );
+                    st.mailbox.close_with_error(format!(
+                        "PipeWire capture stream disconnected (monitor {})",
                         st.idx
                     ));
                     tell(&st.mailboxes, st.cursor.borrow_mut().stream_ended(st.idx));
@@ -1075,18 +1121,25 @@ fn run_pw_loop(
 
         streams.push(stream);
         resize_flags.push(resize_pending);
+        disconnect_flags.push(local_disconnect);
         listeners.push(listener);
     }
 
     let ml_cmd = mainloop.clone();
     let streams_cmd = streams.clone();
     let resize_flags_cmd = resize_flags;
+    let disconnect_flags_cmd = disconnect_flags;
+    let stopping_cmd = Arc::clone(&stopping);
     let egl_mods_cmd = egl_modifiers;
     let _cmd_attach = cmd_rx.attach(mainloop.loop_(), move |cmd| match cmd {
         PwCmd::Stop => {
+            stopping_cmd.store(true, Ordering::Release);
             ml_cmd.quit();
         }
         PwCmd::Disconnect { idx } => {
+            if let Some(flag) = disconnect_flags_cmd.get(idx) {
+                flag.store(true, Ordering::Release);
+            }
             if let Some(stream) = streams_cmd.get(idx) {
                 let _ = stream.disconnect();
                 tell(&mailboxes, cursor.borrow_mut().stream_ended(idx));
@@ -2277,20 +2330,73 @@ mod tests {
             3808,
             2328
         ));
-        // Zero dimensions, zero stride, or stride < width * 4 must fail even with backing_bytes == 0.
+        // Zero dimensions, zero stride, or stride < width * 4 (including extreme width where
+        // 4 * width exceeds u32::MAX) must fail even with backing_bytes == 0.
         assert!(!dmabuf_backing_size_is_valid(0, 0, full_stride, 0, 2328));
         assert!(!dmabuf_backing_size_is_valid(0, 0, full_stride, 3808, 0));
         assert!(!dmabuf_backing_size_is_valid(0, 0, 0, 3808, 2328));
         assert!(!dmabuf_backing_size_is_valid(
             full_bytes, 0, 1024, 3808, 2328
         ));
-        // Arithmetic overflow must return false cleanly without panicking.
         assert!(!dmabuf_backing_size_is_valid(
             u64::MAX,
             u32::MAX,
             u32::MAX,
             u32::MAX,
             u32::MAX
+        ));
+        // Maximum valid u32 geometry (width = u32::MAX / 4, stride = u32::MAX) fits cleanly in u64.
+        assert!(dmabuf_backing_size_is_valid(
+            u64::MAX,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX / 4,
+            u32::MAX
+        ));
+        assert!(!dmabuf_backing_size_is_valid(
+            1,
+            u32::MAX,
+            u32::MAX,
+            u32::MAX / 4,
+            u32::MAX
+        ));
+    }
+
+    #[test]
+    fn unexpected_unconnected_transition_closes_mailbox_unless_local_or_already_closed() {
+        use pw::stream::StreamState as S;
+
+        for old in [S::Connecting, S::Paused, S::Streaming] {
+            assert!(
+                should_close_on_unexpected_unconnected(&old, &S::Unconnected, false, false),
+                "expected {old:?} -> Unconnected to close mailbox"
+            );
+            assert!(
+                !should_close_on_unexpected_unconnected(&old, &S::Unconnected, true, false),
+                "local disconnect must not trigger unexpected disconnect error"
+            );
+            assert!(
+                !should_close_on_unexpected_unconnected(&old, &S::Unconnected, false, true),
+                "already-closed mailbox must be a no-op"
+            );
+        }
+        assert!(!should_close_on_unexpected_unconnected(
+            &S::Unconnected,
+            &S::Unconnected,
+            false,
+            false
+        ));
+        assert!(!should_close_on_unexpected_unconnected(
+            &S::Error("boom".to_owned()),
+            &S::Unconnected,
+            false,
+            false
+        ));
+        assert!(!should_close_on_unexpected_unconnected(
+            &S::Streaming,
+            &S::Paused,
+            false,
+            false
         ));
     }
 

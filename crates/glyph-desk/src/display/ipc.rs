@@ -2,6 +2,7 @@
 //! `UnixStream::pair()` FD handoff socket (zero new sockets, zero `/tmp` files).
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -22,6 +23,7 @@ const SUPERVISOR_IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct SupervisorInit {
     pub topology_gen: u64,
     pub assigned_slot: Option<VirtualSlotId>,
+    pub slot_epoch: Option<u64>,
     pub excluded_mapping_ids: Vec<String>,
 }
 
@@ -32,6 +34,7 @@ pub enum WorkerDisplayReq {
     GetExcludedVirtuals,
     RegisterVirtual {
         slot: VirtualSlotId,
+        epoch: u64,
         mapping_id_hint: Option<String>,
         physical_w: u32,
         physical_h: u32,
@@ -39,15 +42,18 @@ pub enum WorkerDisplayReq {
     },
     UpdateVirtualGeometry {
         slot: VirtualSlotId,
+        epoch: u64,
         physical_w: u32,
         physical_h: u32,
         scale_pct: u16,
     },
     PrepareVirtualClose {
         slot: VirtualSlotId,
+        epoch: u64,
     },
     FinishVirtualClose {
         slot: VirtualSlotId,
+        epoch: u64,
     },
 }
 
@@ -120,20 +126,21 @@ pub fn read_display_ipc_line<T: for<'de> Deserialize<'de>, R: BufRead>(
 /// Serve one worker's display IPC loop on the supervisor's reaper thread after `b"G3DW"`.
 ///
 /// Sends [`SupervisorInit`], then serves [`WorkerDisplayReq`] frames against `controller` until
-/// the worker closes the socket or exits (EOF). Enforces strict per-worker slot ownership so a
-/// worker can only mutate its own `assigned_slot`.
+/// the worker closes the socket or exits (EOF). Enforces strict per-worker `(slot, epoch)`
+/// ownership so a worker can never mutate another worker's slot or a reused slot's newer epoch.
 ///
 /// # Errors
 /// Returns an error only if the initial `SupervisorInit` handshake cannot be written.
 pub fn serve_worker_display_ipc(
     mut parent_ipc: UnixStream,
     controller: &DisplayController,
-    assigned_slot: Option<VirtualSlotId>,
+    assigned_allocation: Option<(VirtualSlotId, u64)>,
 ) -> Result<(), String> {
     let _ = parent_ipc.set_write_timeout(Some(SUPERVISOR_IPC_WRITE_TIMEOUT));
     let init = SupervisorInit {
         topology_gen: controller.topology_gen(),
-        assigned_slot,
+        assigned_slot: assigned_allocation.map(|(slot, _)| slot),
+        slot_epoch: assigned_allocation.map(|(_, epoch)| epoch),
         excluded_mapping_ids: controller.excluded_virtual_mapping_ids(),
     };
     write_display_ipc_line(&mut parent_ipc, &init)?;
@@ -153,7 +160,7 @@ pub fn serve_worker_display_ipc(
             }
         };
 
-        let reply = dispatch_worker_req(controller, assigned_slot, req);
+        let reply = dispatch_worker_req(controller, assigned_allocation, req);
         if let Err(err) = write_display_ipc_line(&mut writer, &reply) {
             log::warn!("g3d-desk display ipc write failed: {err}");
             break;
@@ -164,16 +171,16 @@ pub fn serve_worker_display_ipc(
 
 fn dispatch_worker_req(
     controller: &DisplayController,
-    assigned_slot: Option<VirtualSlotId>,
+    assigned_allocation: Option<(VirtualSlotId, u64)>,
     req: WorkerDisplayReq,
 ) -> SupervisorDisplayReply {
-    let check_owned = |slot: VirtualSlotId| -> Result<(), SupervisorDisplayReply> {
-        if assigned_slot == Some(slot) {
+    let check_owned = |slot: VirtualSlotId, epoch: u64| -> Result<(), SupervisorDisplayReply> {
+        if assigned_allocation == Some((slot, epoch)) {
             Ok(())
         } else {
             Err(SupervisorDisplayReply::Error {
                 message: format!(
-                    "worker is not authorized for virtual slot {} (assigned={assigned_slot:?})",
+                    "worker is not authorized for virtual slot {} epoch {epoch} (assigned={assigned_allocation:?})",
                     slot.0
                 ),
             })
@@ -187,16 +194,18 @@ fn dispatch_worker_req(
         },
         WorkerDisplayReq::RegisterVirtual {
             slot,
+            epoch,
             mapping_id_hint,
             physical_w,
             physical_h,
             scale_pct,
         } => {
-            if let Err(reply) = check_owned(slot) {
+            if let Err(reply) = check_owned(slot, epoch) {
                 return reply;
             }
             match controller.register_virtual(
                 slot,
+                epoch,
                 mapping_id_hint.as_deref(),
                 physical_w,
                 physical_h,
@@ -212,32 +221,34 @@ fn dispatch_worker_req(
         }
         WorkerDisplayReq::UpdateVirtualGeometry {
             slot,
+            epoch,
             physical_w,
             physical_h,
             scale_pct,
         } => {
-            if let Err(reply) = check_owned(slot) {
+            if let Err(reply) = check_owned(slot, epoch) {
                 return reply;
             }
-            match controller.update_virtual_geometry(slot, physical_w, physical_h, scale_pct) {
+            match controller.update_virtual_geometry(slot, epoch, physical_w, physical_h, scale_pct)
+            {
                 Ok(topology_gen) => SupervisorDisplayReply::Ack { topology_gen },
                 Err(message) => SupervisorDisplayReply::Error { message },
             }
         }
-        WorkerDisplayReq::PrepareVirtualClose { slot } => {
-            if let Err(reply) = check_owned(slot) {
+        WorkerDisplayReq::PrepareVirtualClose { slot, epoch } => {
+            if let Err(reply) = check_owned(slot, epoch) {
                 return reply;
             }
-            controller.prepare_virtual_close(slot);
+            controller.prepare_virtual_close(slot, epoch);
             SupervisorDisplayReply::Ack {
                 topology_gen: controller.topology_gen(),
             }
         }
-        WorkerDisplayReq::FinishVirtualClose { slot } => {
-            if let Err(reply) = check_owned(slot) {
+        WorkerDisplayReq::FinishVirtualClose { slot, epoch } => {
+            if let Err(reply) = check_owned(slot, epoch) {
                 return reply;
             }
-            controller.finish_virtual_close(slot);
+            controller.finish_virtual_close_for_epoch(slot, epoch);
             SupervisorDisplayReply::Ack {
                 topology_gen: controller.topology_gen(),
             }
@@ -256,13 +267,17 @@ struct WorkerIpcConn {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
     last_geometry: Option<(u32, u32, u16)>,
+    /// Set permanently on any write/read/timeout/parse error so late replies on a timed-out
+    /// request can never desynchronize subsequent round-trips.
+    dead: bool,
 }
 
 /// Thread-safe worker-side handle onto the supervisor's [`DisplayController`].
 ///
-/// Serializes all request/reply round-trips over the inherited `UnixStream::pair()` and
-/// deduplicates identical `(physical_w, physical_h, scale_pct)` geometry updates before sending
-/// any IPC traffic.
+/// Serializes all request/reply round-trips over the inherited `UnixStream::pair()`, deduplicates
+/// identical `(physical_w, physical_h, scale_pct)` geometry updates locally, and permanently
+/// poisons/shuts down the socket on any timeout or I/O/parse error so late replies can never
+/// desynchronize subsequent requests.
 #[cfg_attr(
     all(not(target_os = "linux"), not(test)),
     expect(
@@ -293,8 +308,15 @@ impl WorkerDisplayClient {
     /// Returns an error if the supervisor sent malformed JSON or I/O failed unexpectedly.
     pub fn connect_from_ipc(ipc: UnixStream) -> Result<Option<Self>, String> {
         const WORKER_IPC_IO_TIMEOUT: Duration = Duration::from_secs(10);
-        let _ = ipc.set_read_timeout(Some(WORKER_IPC_IO_TIMEOUT));
-        let _ = ipc.set_write_timeout(Some(WORKER_IPC_IO_TIMEOUT));
+        Self::connect_from_ipc_with_timeout(ipc, WORKER_IPC_IO_TIMEOUT)
+    }
+
+    fn connect_from_ipc_with_timeout(
+        ipc: UnixStream,
+        io_timeout: Duration,
+    ) -> Result<Option<Self>, String> {
+        let _ = ipc.set_read_timeout(Some(io_timeout));
+        let _ = ipc.set_write_timeout(Some(io_timeout));
         let writer = ipc
             .try_clone()
             .map_err(|e| format!("clone worker display ipc stream: {e}"))?;
@@ -308,6 +330,7 @@ impl WorkerDisplayClient {
                 reader,
                 writer,
                 last_geometry: None,
+                dead: false,
             }),
         }))
     }
@@ -318,6 +341,14 @@ impl WorkerDisplayClient {
     }
 
     #[must_use]
+    pub const fn assigned_allocation(&self) -> Option<(VirtualSlotId, u64)> {
+        match (self.init.assigned_slot, self.init.slot_epoch) {
+            (Some(slot), Some(epoch)) => Some((slot, epoch)),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn initial_excluded_mapping_ids(&self) -> &[String] {
         &self.init.excluded_mapping_ids
     }
@@ -325,7 +356,7 @@ impl WorkerDisplayClient {
     /// Fetch the latest set of active daemon-owned virtual `mapping_id`s from the supervisor.
     ///
     /// # Errors
-    /// Returns an error on IPC failure or unexpected reply variant.
+    /// Returns an error on IPC failure, poisoned channel, or unexpected reply variant.
     pub fn get_excluded_virtuals(&self) -> Result<Vec<String>, String> {
         match self.round_trip(&WorkerDisplayReq::GetExcludedVirtuals)? {
             SupervisorDisplayReply::ExcludedVirtuals { mapping_ids, .. } => Ok(mapping_ids),
@@ -337,10 +368,11 @@ impl WorkerDisplayClient {
     /// Register a newly spawned virtual portal output with the supervisor's [`DisplayController`].
     ///
     /// # Errors
-    /// Returns an error on IPC failure or compositor backend failure.
+    /// Returns an error on IPC failure, poisoned channel, or compositor backend failure.
     pub fn register_virtual(
         &self,
         slot: VirtualSlotId,
+        epoch: u64,
         mapping_id_hint: Option<&str>,
         physical_w: u32,
         physical_h: u32,
@@ -354,6 +386,7 @@ impl WorkerDisplayClient {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let req = WorkerDisplayReq::RegisterVirtual {
             slot,
+            epoch,
             mapping_id_hint: mapping_id_hint.map(str::to_owned),
             physical_w,
             physical_h,
@@ -383,10 +416,11 @@ impl WorkerDisplayClient {
     /// deduplicated locally.
     ///
     /// # Errors
-    /// Returns an error on IPC failure or compositor backend failure.
+    /// Returns an error on IPC failure, poisoned channel, or compositor backend failure.
     pub fn update_virtual_geometry(
         &self,
         slot: VirtualSlotId,
+        epoch: u64,
         physical_w: u32,
         physical_h: u32,
         scale_pct: u16,
@@ -413,6 +447,7 @@ impl WorkerDisplayClient {
 
         let req = WorkerDisplayReq::UpdateVirtualGeometry {
             slot,
+            epoch,
             physical_w: eff_w,
             physical_h: eff_h,
             scale_pct: eff_scale,
@@ -428,8 +463,8 @@ impl WorkerDisplayClient {
     }
 
     /// Ask the supervisor to snapshot live physical outputs immediately before dropping the portal.
-    pub fn prepare_virtual_close(&self, slot: VirtualSlotId) {
-        if let Err(err) = self.round_trip(&WorkerDisplayReq::PrepareVirtualClose { slot }) {
+    pub fn prepare_virtual_close(&self, slot: VirtualSlotId, epoch: u64) {
+        if let Err(err) = self.round_trip(&WorkerDisplayReq::PrepareVirtualClose { slot, epoch }) {
             log::warn!(
                 "g3d-desk display: prepare_virtual_close slot {} IPC failed: {err}",
                 slot.0
@@ -439,8 +474,8 @@ impl WorkerDisplayClient {
 
     /// Notify the supervisor right after dropping the portal session so remaining virtual slots
     /// compact immediately (and mid-session physical monitor toggles are preserved on `1 -> 0`).
-    pub fn finish_virtual_close(&self, slot: VirtualSlotId) {
-        if let Err(err) = self.round_trip(&WorkerDisplayReq::FinishVirtualClose { slot }) {
+    pub fn finish_virtual_close(&self, slot: VirtualSlotId, epoch: u64) {
+        if let Err(err) = self.round_trip(&WorkerDisplayReq::FinishVirtualClose { slot, epoch }) {
             log::warn!(
                 "g3d-desk display: finish_virtual_close slot {} IPC failed: {err}",
                 slot.0
@@ -465,14 +500,25 @@ fn round_trip_locked(
     conn: &mut WorkerIpcConn,
     req: &WorkerDisplayReq,
 ) -> Result<SupervisorDisplayReply, String> {
-    write_display_ipc_line(&mut conn.writer, req)?;
-    read_display_ipc_line::<SupervisorDisplayReply, _>(&mut conn.reader)?
-        .ok_or_else(|| "supervisor closed display IPC channel unexpectedly".to_owned())
+    if conn.dead {
+        return Err(
+            "display IPC channel poisoned after earlier timeout or transport error".to_owned(),
+        );
+    }
+    let res = write_display_ipc_line(&mut conn.writer, req).and_then(|()| {
+        read_display_ipc_line::<SupervisorDisplayReply, _>(&mut conn.reader)?
+            .ok_or_else(|| "supervisor closed display IPC channel unexpectedly".to_owned())
+    });
+    if res.is_err() {
+        conn.dead = true;
+        let _ = conn.writer.shutdown(Shutdown::Both);
+    }
+    res
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{mpsc, Arc};
     use std::thread;
 
     use super::*;
@@ -488,48 +534,48 @@ mod tests {
     }
 
     #[test]
-    fn supervisor_worker_ipc_round_trip_dedupe_exclusion_and_slot_auth() {
+    fn supervisor_worker_ipc_round_trip_dedupe_exclusion_and_slot_epoch_auth() {
         let ctl = Arc::new(DisplayController::new(Arc::new(NoopDisplayBackend)));
 
-        // Virtual worker 1
-        let slot1 = ctl.allocate_virtual_slot();
+        let (slot1, epoch1) = ctl.allocate_virtual_slot();
         let (parent_v1, child_v1) = UnixStream::pair().expect("v1 socketpair");
         let ctl_v1 = Arc::clone(&ctl);
         let srv_v1 = thread::spawn(move || {
-            serve_worker_display_ipc(parent_v1, &ctl_v1, Some(slot1)).expect("serve v1");
+            serve_worker_display_ipc(parent_v1, &ctl_v1, Some((slot1, epoch1))).expect("serve v1");
         });
 
         let client_v1 = WorkerDisplayClient::connect_from_ipc(child_v1)
             .expect("connect v1")
             .expect("v1 init");
         assert_eq!(client_v1.assigned_slot(), Some(VirtualSlotId(1)));
+        assert_eq!(client_v1.assigned_allocation(), Some((slot1, epoch1)));
         let (gen1, mid1, pos1) = client_v1
-            .register_virtual(slot1, Some("Virtual-ipc-1"), 1920, 1080, 100)
+            .register_virtual(slot1, epoch1, Some("Virtual-ipc-1"), 1920, 1080, 100)
             .expect("register v1");
         assert_eq!(gen1, 1);
         assert_eq!(mid1, "Virtual-ipc-1");
         assert_eq!(pos1, (0, 0));
 
-        // Identical geometry update is deduplicated locally (returns Ok(None) without bumping gen).
         assert_eq!(
             client_v1
-                .update_virtual_geometry(slot1, 1920, 1080, 100)
+                .update_virtual_geometry(slot1, epoch1, 1920, 1080, 100)
                 .expect("deduped update"),
             None
         );
-        // Real geometry change reaches supervisor and advances topology_gen.
         assert_eq!(
             client_v1
-                .update_virtual_geometry(slot1, 2560, 1440, 200)
+                .update_virtual_geometry(slot1, epoch1, 2560, 1440, 200)
                 .expect("real update"),
             Some(2)
         );
-        // Unauthorized cross-slot mutation is rejected cleanly.
+        // Wrong slot or wrong epoch is rejected cleanly without poisoning the transport.
         assert!(client_v1
-            .update_virtual_geometry(VirtualSlotId(99), 1280, 720, 100)
+            .update_virtual_geometry(VirtualSlotId(99), epoch1, 1280, 720, 100)
+            .is_err());
+        assert!(client_v1
+            .update_virtual_geometry(slot1, epoch1 + 1, 1280, 720, 100)
             .is_err());
 
-        // Screen worker connects and sees Virtual-ipc-1 in both init and live GetExcludedVirtuals!
         let (parent_scr, child_scr) = UnixStream::pair().expect("screen socketpair");
         let ctl_scr = Arc::clone(&ctl);
         let srv_scr = thread::spawn(move || {
@@ -539,6 +585,7 @@ mod tests {
             .expect("connect screen")
             .expect("screen init");
         assert_eq!(client_scr.assigned_slot(), None);
+        assert_eq!(client_scr.assigned_allocation(), None);
         assert_eq!(
             client_scr.initial_excluded_mapping_ids(),
             &["Virtual-ipc-1".to_owned()]
@@ -547,14 +594,12 @@ mod tests {
             client_scr.get_excluded_virtuals().expect("get excluded"),
             vec!["Virtual-ipc-1".to_owned()]
         );
-        // Screen worker cannot mutate virtual slots.
         assert!(client_scr
-            .register_virtual(slot1, Some("Virtual-ipc-1"), 1920, 1080, 100)
+            .register_virtual(slot1, epoch1, Some("Virtual-ipc-1"), 1920, 1080, 100)
             .is_err());
 
-        // Close v1 -> screen worker's fresh GetExcludedVirtuals sees empty list.
-        client_v1.prepare_virtual_close(slot1);
-        client_v1.finish_virtual_close(slot1);
+        client_v1.prepare_virtual_close(slot1, epoch1);
+        client_v1.finish_virtual_close(slot1, epoch1);
         assert!(client_scr
             .get_excluded_virtuals()
             .expect("get excluded after close")
@@ -567,6 +612,98 @@ mod tests {
     }
 
     #[test]
+    fn probe_p6_timeout_or_parse_error_poisons_client_and_never_reads_stale_reply() {
+        // Case A: real socket read timeout poisons the channel so a subsequent call fails fast
+        // instead of consuming a late reply from request 1.
+        let (mut server, client_sock) = UnixStream::pair().expect("socketpair");
+        let (timed_out_tx, timed_out_rx) = mpsc::channel::<()>();
+
+        let srv = thread::spawn(move || {
+            write_display_ipc_line(
+                &mut server,
+                &SupervisorInit {
+                    topology_gen: 1,
+                    assigned_slot: Some(VirtualSlotId(1)),
+                    slot_epoch: Some(7),
+                    excluded_mapping_ids: Vec::new(),
+                },
+            )
+            .expect("write init");
+
+            let mut reader = BufReader::new(server.try_clone().expect("clone server"));
+            let _req1: Option<WorkerDisplayReq> =
+                read_display_ipc_line(&mut reader).expect("read req1");
+            // Wait until the client has observed the read timeout before attempting a late reply.
+            let _ = timed_out_rx.recv();
+            let _ = write_display_ipc_line(
+                &mut server,
+                &SupervisorDisplayReply::Ack { topology_gen: 42 },
+            );
+        });
+
+        let client = WorkerDisplayClient::connect_from_ipc_with_timeout(
+            client_sock,
+            Duration::from_millis(20),
+        )
+        .expect("connect")
+        .expect("init");
+
+        let err1 = client
+            .update_virtual_geometry(VirtualSlotId(1), 7, 2560, 1440, 200)
+            .expect_err("first request must time out");
+        assert!(
+            err1.contains("read display ipc"),
+            "unexpected timeout err: {err1}"
+        );
+        let _ = timed_out_tx.send(());
+        srv.join().expect("join server");
+
+        // Second request MUST fail fast with poisoned error (never returning stale Ack(42)!).
+        let err2 = client
+            .get_excluded_virtuals()
+            .expect_err("poisoned client must reject subsequent requests");
+        assert!(
+            err2.contains("poisoned"),
+            "expected poisoned channel error, got: {err2}"
+        );
+
+        // Case B: corrupt JSON line followed immediately by a valid Ack in the same socket buffer
+        // must poison the client so the valid Ack is NEVER mistakenly returned for request 2.
+        let (mut srv2, cli2_sock) = UnixStream::pair().expect("socketpair 2");
+        write_display_ipc_line(
+            &mut srv2,
+            &SupervisorInit {
+                topology_gen: 1,
+                assigned_slot: Some(VirtualSlotId(1)),
+                slot_epoch: Some(8),
+                excluded_mapping_ids: Vec::new(),
+            },
+        )
+        .expect("init 2");
+        srv2.write_all(b"{corrupt json\n").expect("write corrupt");
+        write_display_ipc_line(
+            &mut srv2,
+            &SupervisorDisplayReply::ExcludedVirtuals {
+                topology_gen: 99,
+                mapping_ids: vec!["stale".to_owned()],
+            },
+        )
+        .expect("write queued reply");
+
+        let client2 = WorkerDisplayClient::connect_from_ipc_with_timeout(
+            cli2_sock,
+            Duration::from_millis(50),
+        )
+        .expect("connect 2")
+        .expect("init 2");
+        assert!(client2.get_excluded_virtuals().is_err());
+        let err_poison = client2
+            .get_excluded_virtuals()
+            .expect_err("must stay poisoned after parse failure");
+        assert!(err_poison.contains("poisoned"));
+    }
+
+    #[test]
     fn ipc_line_reader_handles_pipelining_and_rejects_oversized_lines() {
         let mut wire = Vec::new();
         write_display_ipc_line(&mut wire, &WorkerDisplayReq::GetExcludedVirtuals).expect("w1");
@@ -574,6 +711,7 @@ mod tests {
             &mut wire,
             &WorkerDisplayReq::FinishVirtualClose {
                 slot: VirtualSlotId(3),
+                epoch: 11,
             },
         )
         .expect("w2");
@@ -587,6 +725,7 @@ mod tests {
             read_display_ipc_line::<WorkerDisplayReq, _>(&mut reader).expect("r2"),
             Some(WorkerDisplayReq::FinishVirtualClose {
                 slot: VirtualSlotId(3),
+                epoch: 11,
             })
         );
         assert_eq!(

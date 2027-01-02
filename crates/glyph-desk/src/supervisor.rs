@@ -819,17 +819,20 @@ impl Drop for ChildReaper {
     }
 }
 
-/// RAII lease ensuring an allocated [`VirtualSlotId`] is ALWAYS released via idempotent
-/// [`DisplayController::finish_virtual_close`] after the worker process exits (or if spawn/IPC
-/// fails before wait). Declared before [`ChildReaper`] so the child is killed and reaped first.
+/// RAII lease ensuring an allocated `(VirtualSlotId, epoch)` is ALWAYS released via epoch-guarded
+/// [`DisplayController::finish_virtual_close_for_epoch`] after the worker process exits (or if
+/// spawn/IPC fails before wait), without ever releasing a newer worker that reused `slot`.
+/// Declared before [`ChildReaper`] so the child is killed and reaped first.
 struct VirtualSlotLease {
     controller: Arc<DisplayController>,
     slot: VirtualSlotId,
+    epoch: u64,
 }
 
 impl Drop for VirtualSlotLease {
     fn drop(&mut self) {
-        self.controller.finish_virtual_close(self.slot);
+        self.controller
+            .finish_virtual_close_for_epoch(self.slot, self.epoch);
     }
 }
 
@@ -848,15 +851,16 @@ fn spawn_ephemeral_worker(
     let use_display_ipc =
         matches!(mode, WorkerMode::Screen | WorkerMode::Virtual) && !opts.test_pattern;
     let slot_lease = if use_display_ipc && mode == WorkerMode::Virtual {
-        let slot = display_controller.allocate_virtual_slot();
+        let (slot, epoch) = display_controller.allocate_virtual_slot();
         Some(VirtualSlotLease {
             controller: Arc::clone(display_controller),
             slot,
+            epoch,
         })
     } else {
         None
     };
-    let assigned_slot = slot_lease.as_ref().map(|lease| lease.slot);
+    let assigned_allocation = slot_lease.as_ref().map(|lease| (lease.slot, lease.epoch));
 
     let exe = resolve_self_exe()?;
     let (parent_ipc, child_ipc) =
@@ -926,7 +930,9 @@ fn spawn_ephemeral_worker(
     drop(fds);
 
     if use_display_ipc {
-        if let Err(err) = serve_worker_display_ipc(parent_ipc, display_controller, assigned_slot) {
+        if let Err(err) =
+            serve_worker_display_ipc(parent_ipc, display_controller, assigned_allocation)
+        {
             log::warn!(
                 "g3d-desk: display IPC loop ({}, caller={caller}) failed: {err}",
                 mode.as_str()
@@ -1238,8 +1244,18 @@ pub(crate) fn run_worker(
     let stop = StopSignal::new()?;
     let _sig_guard = SignalGuard::install(Arc::clone(&stop), "worker", false)?;
     // SAFETY: `ipc_fd` is the anonymous `UnixStream::pair()` descriptor explicitly inherited from
-    // `spawn_ephemeral_worker` for this one-shot FD handoff.
+    // `spawn_ephemeral_worker` for this one-shot FD handoff and display IPC channel.
     let ipc = unsafe { UnixStream::from_raw_fd(ipc_fd) };
+    // Restore `FD_CLOEXEC` immediately so any child process spawned by this worker can never
+    // inherit `ipc_fd` and keep the supervisor's display IPC loop open past worker exit.
+    {
+        // SAFETY: `ipc` owns `ipc_fd` for the duration of these `fcntl(2)` calls.
+        let flags = unsafe { libc::fcntl(ipc_fd, libc::F_GETFD) };
+        if flags >= 0 {
+            // SAFETY: sets `FD_CLOEXEC` exclusively on our owned `ipc_fd`.
+            let _ = unsafe { libc::fcntl(ipc_fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+        }
+    }
     let mut magic = [0u8; 16];
     let (n, fds) =
         recv_with_fds(&ipc, &mut magic, 4).map_err(|e| format!("worker recv FDs: {e}"))?;
@@ -1920,5 +1936,44 @@ mod tests {
             AppCtlReply::Error { .. } => {}
             other => panic!("expected Error for malformed request, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn virtual_slot_lease_drop_is_epoch_guarded_against_reused_slots() {
+        let ctl = Arc::new(DisplayController::new(Arc::new(
+            crate::display::types::NoopDisplayBackend,
+        )));
+
+        // Worker A allocates slot 1 (epoch 1), registers, and closes cleanly via IPC while its
+        // supervisor `VirtualSlotLease` is still alive waiting on process exit.
+        let (slot_a, epoch_a) = ctl.allocate_virtual_slot();
+        let lease_a = VirtualSlotLease {
+            controller: Arc::clone(&ctl),
+            slot: slot_a,
+            epoch: epoch_a,
+        };
+        ctl.register_virtual(slot_a, epoch_a, Some("Virtual-A"), 1920, 1080, 100)
+            .expect("register A");
+        ctl.finish_virtual_close_for_epoch(slot_a, epoch_a);
+
+        // Worker B reconnects immediately and reuses slot 1 under epoch 2.
+        let (slot_b, epoch_b) = ctl.allocate_virtual_slot();
+        assert_eq!(slot_b, slot_a);
+        assert!(epoch_b > epoch_a);
+        let lease_b = VirtualSlotLease {
+            controller: Arc::clone(&ctl),
+            slot: slot_b,
+            epoch: epoch_b,
+        };
+        ctl.register_virtual(slot_b, epoch_b, Some("Virtual-B"), 1920, 1080, 100)
+            .expect("register B");
+
+        // Dropping Worker A's stale lease MUST NOT release Worker B's slot!
+        drop(lease_a);
+        assert_eq!(ctl.excluded_virtual_mapping_ids(), vec!["Virtual-B"]);
+
+        // Dropping Worker B's lease cleans up Worker B's slot on crash/exit.
+        drop(lease_b);
+        assert!(ctl.excluded_virtual_mapping_ids().is_empty());
     }
 }

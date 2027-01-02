@@ -33,7 +33,7 @@ struct LinuxDeskBackend {
     mailboxes: Vec<Arc<FrameMailbox>>,
     pw_shared: Arc<Mutex<Option<pw_capture::PwCaptureHandle>>>,
     display_client: Option<Arc<WorkerDisplayClient>>,
-    virtual_slot: Option<VirtualSlotId>,
+    virtual_alloc: Option<(VirtualSlotId, u64)>,
     eis_hub: Option<eis::EisHub>,
     activity: Arc<dyn ActivityObserver>,
     virtual_output: bool,
@@ -61,17 +61,21 @@ impl DeskHostBackend for LinuxDeskBackend {
         }
         let pw_cb = Arc::clone(&self.pw_shared);
         let dc_cb = self.display_client.clone();
-        let slot = self.virtual_slot;
+        let alloc = self.virtual_alloc;
         Some(Box::new(move |w: u16, h: u16, scale_pct: u16| {
             if let Ok(guard) = pw_cb.lock() {
                 if let Some(ref handle) = *guard {
                     handle.request_resize(0, w, h);
                 }
             }
-            if let (Some(ref client), Some(slot)) = (&dc_cb, slot) {
-                if let Err(err) =
-                    client.update_virtual_geometry(slot, u32::from(w), u32::from(h), scale_pct)
-                {
+            if let (Some(ref client), Some((slot, epoch))) = (&dc_cb, alloc) {
+                if let Err(err) = client.update_virtual_geometry(
+                    slot,
+                    epoch,
+                    u32::from(w),
+                    u32::from(h),
+                    scale_pct,
+                ) {
                     log::warn!(
                         "g3d-desk display: update_virtual_geometry slot {} ({w}x{h} @ {scale_pct}%) failed: {err}",
                         slot.0
@@ -115,10 +119,9 @@ pub fn run_linux_desk_worker(
         return Ok(());
     }
 
-    let assigned_slot = display_client
+    let assigned_alloc = display_client
         .as_ref()
-        .and_then(|c| c.assigned_slot())
-        .or_else(|| cfg.virtual_slot.map(VirtualSlotId));
+        .and_then(|c| c.assigned_allocation());
 
     // Acquire desktop idle/DPMS + suspend inhibition synchronously (waking any dimmed/DPMS
     // display before opening the portal), then supervise silence across all connected monitors so
@@ -145,16 +148,16 @@ pub fn run_linux_desk_worker(
     drop(cancel_guard);
     if worker_stop.as_ref().is_some_and(|s| s.is_stopped()) {
         if cfg.virtual_output {
-            if let (Some(ref client), Some(slot)) = (&display_client, assigned_slot) {
+            if let (Some(ref client), Some((slot, epoch))) = (&display_client, assigned_alloc) {
                 if portal_res.is_ok() {
-                    client.prepare_virtual_close(slot);
+                    client.prepare_virtual_close(slot, epoch);
                 }
             }
         }
         drop(portal_res);
         if cfg.virtual_output {
-            if let (Some(ref client), Some(slot)) = (&display_client, assigned_slot) {
-                client.finish_virtual_close(slot);
+            if let (Some(ref client), Some((slot, epoch))) = (&display_client, assigned_alloc) {
+                client.finish_virtual_close(slot, epoch);
             }
         }
         send_shutdown_close(ctrl_stream, data_stream, WORKER_SHUTDOWN_REASON);
@@ -164,11 +167,11 @@ pub fn run_linux_desk_worker(
     let mut portal = portal_res?;
 
     if cfg.virtual_output {
-        if let (Some(ref client), Some(slot)) = (&display_client, assigned_slot) {
+        if let (Some(ref client), Some((slot, epoch))) = (&display_client, assigned_alloc) {
             let (hint, init_w, init_h) = portal.streams.first().map_or((None, 0, 0), |s| {
                 (s.mapping_id.as_deref(), s.width, s.height)
             });
-            match client.register_virtual(slot, hint, init_w, init_h, 100) {
+            match client.register_virtual(slot, epoch, hint, init_w, init_h, 100) {
                 Ok((topology_gen, mapping_id, pos)) => {
                     log::info!(
                         "g3d-desk display: registered virtual slot {} ({mapping_id}) at {:?} (gen={topology_gen})",
@@ -304,7 +307,7 @@ pub fn run_linux_desk_worker(
         mailboxes,
         pw_shared: Arc::clone(&pw_shared),
         display_client: display_client.clone(),
-        virtual_slot: assigned_slot,
+        virtual_alloc: assigned_alloc,
         eis_hub,
         activity,
         virtual_output,
@@ -321,14 +324,14 @@ pub fn run_linux_desk_worker(
     // session so remaining virtual slots compact immediately and deliberate mid-session physical
     // monitor toggles are preserved when the last virtual output (`1 -> 0`) closes.
     if virtual_output {
-        if let (Some(ref client), Some(slot)) = (&display_client, assigned_slot) {
-            client.prepare_virtual_close(slot);
+        if let (Some(ref client), Some((slot, epoch))) = (&display_client, assigned_alloc) {
+            client.prepare_virtual_close(slot, epoch);
         }
     }
     drop(portal);
     if virtual_output {
-        if let (Some(ref client), Some(slot)) = (&display_client, assigned_slot) {
-            client.finish_virtual_close(slot);
+        if let (Some(ref client), Some((slot, epoch))) = (&display_client, assigned_alloc) {
+            client.finish_virtual_close(slot, epoch);
         }
     }
     res
