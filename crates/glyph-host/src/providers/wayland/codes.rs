@@ -34,45 +34,54 @@ pub fn mouse_button_to_linux(button: MouseButton) -> Option<u32> {
     }
 }
 
-/// Map a `wp_cursor_shape_device_v1` shape (`1..=34`) to the host window's cursor; unknown
-/// values fall back to the default arrow.
+/// Map a [`glyph_port::CursorShape`] (all 34 CSS / `wp_cursor_shape_device_v1` names) to winit's
+/// [`winit::window::CursorIcon`].
 #[must_use]
-pub fn wayland_cursor_shape_to_winit(shape: u32) -> winit::window::CursorIcon {
+pub const fn cursor_shape_to_winit(shape: glyph_port::CursorShape) -> winit::window::CursorIcon {
+    use glyph_port::CursorShape as S;
     use winit::window::CursorIcon as C;
     match shape {
-        2 => C::ContextMenu,
-        3 => C::Help,
-        4 => C::Pointer,
-        5 => C::Progress,
-        6 => C::Wait,
-        7 => C::Cell,
-        8 => C::Crosshair,
-        9 => C::Text,
-        10 => C::VerticalText,
-        11 => C::Alias,
-        12 => C::Copy,
-        13 => C::Move,
-        14 => C::NoDrop,
-        15 => C::NotAllowed,
-        16 => C::Grab,
-        17 => C::Grabbing,
-        18 => C::EResize,
-        19 => C::NResize,
-        20 => C::NeResize,
-        21 => C::NwResize,
-        22 => C::SResize,
-        23 => C::SeResize,
-        24 => C::SwResize,
-        25 => C::WResize,
-        26 => C::EwResize,
-        27 => C::NsResize,
-        28 => C::NeswResize,
-        29 => C::NwseResize,
-        30 => C::ColResize,
-        31 => C::RowResize,
-        32 => C::AllScroll,
-        33 => C::ZoomIn,
-        34 => C::ZoomOut,
-        _ => C::Default,
+        S::Default => C::Default,
+        S::ContextMenu => C::ContextMenu,
+        S::Help => C::Help,
+        S::Pointer => C::Pointer,
+        S::Progress => C::Progress,
+        S::Wait => C::Wait,
+        S::Cell => C::Cell,
+        S::Crosshair => C::Crosshair,
+        S::Text => C::Text,
+        S::VerticalText => C::VerticalText,
+        S::Alias => C::Alias,
+        S::Copy => C::Copy,
+        S::Move => C::Move,
+        S::NoDrop => C::NoDrop,
+        S::NotAllowed => C::NotAllowed,
+        S::Grab => C::Grab,
+        S::Grabbing => C::Grabbing,
+        S::EResize => C::EResize,
+        S::NResize => C::NResize,
+        S::NeResize => C::NeResize,
+        S::NwResize => C::NwResize,
+        S::SResize => C::SResize,
+        S::SeResize => C::SeResize,
+        S::SwResize => C::SwResize,
+        S::WResize => C::WResize,
+        S::EwResize => C::EwResize,
+        S::NsResize => C::NsResize,
+        S::NeswResize => C::NeswResize,
+        S::NwseResize => C::NwseResize,
+        S::ColResize => C::ColResize,
+        S::RowResize => C::RowResize,
+        S::AllScroll => C::AllScroll,
+        S::ZoomIn => C::ZoomIn,
+        S::ZoomOut => C::ZoomOut,
     }
+}
+
+/// Map a `wp_cursor_shape_device_v1` shape (`1..=34`) to the host window's cursor; unknown
+/// values fall back to the default arrow.
+#[cfg(test)]
+#[must_use]
+pub const fn wayland_cursor_shape_to_winit(shape: u32) -> winit::window::CursorIcon {
+    cursor_shape_to_winit(glyph_port::CursorShape::from_wayland_shape(shape))
 }

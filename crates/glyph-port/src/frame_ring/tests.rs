@@ -304,6 +304,7 @@ fn surface_port_end_to_end_streaming_configure_input_resize_and_drop() {
         ExternalSurfaceEvent::Connected {
             surface,
             meta: recv_meta,
+            ..
         } => {
             assert_eq!(surface, client.surface_id());
             assert_eq!(recv_meta.title, "Plasma Test");
@@ -485,6 +486,7 @@ fn surface_port_server_rejects_symlink_ring_in_hello_and_supports_multiple_produ
         height: 4,
         format: PixelFormat::Rgba8,
         premultiplied: false,
+        client_clipboard_chords: false,
     };
     write_json_line(&mut raw_stream, &bad_hello).expect("send bad hello");
     let mut reader = BufReader::new(raw_stream);

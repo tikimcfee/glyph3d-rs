@@ -282,6 +282,7 @@ impl StageApp {
             .as_mut()
             .and_then(HostClipboard::take_host_update)
         {
+            self.sync_clipboard_to_focused_remote(&text, None);
             self.wayland
                 .send(glyph_wayland::WaylandCommand::SetSelection { text });
         }
@@ -300,8 +301,8 @@ impl StageApp {
         override_gpu: Option<&glyph_gpu::gpu::GpuContext>,
         event_loop: Option<&ActiveEventLoop>,
     ) -> ProviderPumpOutcome {
-        let _wayland_events = self.drain_wayland_events();
-        let _ring_events = self.drain_frame_ring_events();
+        let _wayland_events = self.drain_wayland_events_with_event_loop(event_loop);
+        let _ring_events = self.drain_frame_ring_events_with_event_loop(event_loop);
         let _remote_events = self.drain_remote_stream_events_with_event_loop(event_loop);
         let mut wayland_frame_surfaces = Vec::new();
         for (&sid, provider) in &mut self.providers {

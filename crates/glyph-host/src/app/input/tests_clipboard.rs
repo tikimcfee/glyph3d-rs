@@ -305,7 +305,9 @@ fn host_paste_intercepts_terminal_ring_and_remote_stream_but_preserves_media_and
         }));
     }
 
-    // 2. RemoteStream: Paste intercepted, Copy not intercepted.
+    // 2. RemoteStream: neither Copy nor Paste is intercepted — host clipboard syncs directly into
+    //    the guest's Wayland selection on focus gain / host update via RemotePacket::SetClipboard
+    //    so in-app Cmd+V / Ctrl+V preserves rich MIME types just like local nested Wayland.
     let (rs_client, _rs_server) = UnixStream::pair().expect("pair");
     let rs_sid = app.alloc_surface_id();
     let rs_tex = app.alloc_texture_id();
@@ -327,7 +329,7 @@ fn host_paste_intercepts_terminal_ring_and_remote_stream_but_preserves_media_and
         )
         .expect("register RemoteStream");
     app.wm.dispatch(WmAction::FocusWindow(rs_win));
-    assert!(app.should_intercept_keybind(&HostKeyCommand::Paste, false));
+    assert!(!app.should_intercept_keybind(&HostKeyCommand::Paste, false));
     assert!(!app.should_intercept_keybind(&HostKeyCommand::Copy, false));
 
     // 3. RemoteMedia (glyph-desk): Paste MUST NOT be intercepted because EIS currently

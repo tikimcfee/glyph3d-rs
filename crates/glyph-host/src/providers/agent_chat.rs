@@ -2762,7 +2762,8 @@ impl AgentChatProvider {
                 self.handle_key(&key, text.as_deref(), mods);
             }
             SurfaceInput::Key { pressed: false, .. } => {}
-            SurfaceInput::Paste(text) => {
+            SurfaceInput::ImePreedit { .. } => {}
+            SurfaceInput::Paste(text) | SurfaceInput::ImeCommit { text } => {
                 if self.search_focused {
                     let clean = sanitize_single_line_text(&text);
                     if !clean.is_empty() && self.search_input.insert_str(&clean) {

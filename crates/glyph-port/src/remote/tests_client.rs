@@ -70,6 +70,7 @@ fn remote_stream_client_from_unix_stream_and_tcp_end_to_end() {
             &RemotePacket::TileBatch(TileBatch {
                 batch_seq: 2,
                 surface_gen: 1,
+                layer: 0,
                 ack_configure: 9,
                 surface_w: 4,
                 surface_h: 4,
@@ -194,6 +195,7 @@ fn remote_stream_client_unix_socket_roundtrip() {
             &RemotePacket::TileBatch(TileBatch {
                 batch_seq: 7,
                 surface_gen: 1,
+                layer: 0,
                 ack_configure: 0,
                 surface_w: 2,
                 surface_h: 2,

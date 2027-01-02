@@ -2,6 +2,7 @@
 
 pub mod agent_chat;
 pub mod frame_ring;
+pub mod overlays;
 pub mod pixels;
 pub mod remote;
 pub mod repo_scene;
@@ -18,7 +19,8 @@ pub use wayland::{WaylandManager, WaylandSurfaceProvider};
 
 use glyph_compose::{StageCompositor, SurfaceOverlay};
 use glyph_gpu::gpu::GpuContext;
-use glyph_port::{GpuSurfaceHandle, PixelBatch, PixelFrame, SurfaceProvider};
+use glyph_port::{GpuSurfaceHandle, PixelFrame, SurfaceProvider};
+use glyph_wm::Rect2D;
 use wayland::ChildContent;
 
 use crate::media::{GpuFenceToken, RemoteMediaProvider};
@@ -282,26 +284,18 @@ impl HostProvider {
         }
     }
 
-    /// Upload all pending [`PixelBatch`]es for batch-capable providers (`RemoteStream`) in FIFO
-    /// order through `upload(texture_id, batch)`. Returns `true` when at least one batch uploaded.
-    pub fn upload_pixel_batches_with(
-        &mut self,
-        upload: &mut dyn FnMut(u64, &PixelBatch) -> bool,
-    ) -> bool {
-        match self {
-            Self::RemoteStream(r) => r.upload_batches_with(upload),
-            _ => false,
-        }
-    }
-
     /// Import any pending zero-copy GPU surface or upload any pending CPU pixel frame/batches/NV12
     /// planes into `StageCompositor`, collecting any GPU import errors for Stage diagnostics.
+    ///
+    /// Also handles multi-layer `RemoteStream` batches (allocating overlay texture IDs through
+    /// `alloc_tex_id` in strict FIFO batch order).
     pub fn upload_pixels_with_errors(
         &mut self,
         gpu: &GpuContext,
         compositor: &mut StageCompositor,
+        alloc_tex_id: &mut dyn FnMut() -> u64,
         gpu_errors: &mut Vec<String>,
-    ) -> bool {
+    ) -> (bool, bool) {
         let imported = self.upload_gpu_with_errors(
             &mut |id, handle| compositor.import_gpu_surface(gpu, id, handle),
             Some(gpu_errors),
@@ -332,17 +326,22 @@ impl HostProvider {
         } else {
             false
         };
-        let batches_uploaded = self.upload_pixel_batches_with(&mut |id, batch| {
-            compositor.upload_pixel_batch(gpu, id, batch)
-        });
+        let (batches_main, batches_overlay) = match self {
+            Self::RemoteStream(r) => r.upload_batches_with_alloc(alloc_tex_id, &mut |id, batch| {
+                compositor.upload_pixel_batch(gpu, id, batch)
+            }),
+            _ => (false, false),
+        };
         let uploaded =
             self.upload_pixels_with(&mut |id, frame| compositor.upload_pixel_frame(gpu, id, frame));
-        imported || nv12_uploaded || batches_uploaded || uploaded
+        (
+            imported || nv12_uploaded || batches_main || uploaded,
+            batches_overlay,
+        )
     }
 
-    /// Synchronize child surfaces (Wayland `wl_subsurface` & `xdg_popup`) with `StageCompositor`:
-    /// frees stale child textures and uploads/imports pending child buffers, collecting any child
-    /// DMA-BUF import errors for Stage diagnostics.
+    /// Synchronize child surfaces / overlays (`Wayland` subsurfaces & popups, `ExternalRing` GPU
+    /// overlays, and `RemoteStream` stale overlay texture cleanup) with `StageCompositor`.
     pub fn sync_child_surfaces_with_errors(
         &mut self,
         gpu: &GpuContext,
@@ -350,63 +349,135 @@ impl HostProvider {
         alloc_tex_id: &mut dyn FnMut() -> u64,
         gpu_errors: &mut Vec<String>,
     ) -> bool {
-        let Self::Wayland(w) = self else {
-            return false;
-        };
-        let mut changed = false;
-        for stale_id in w.stale_child_texture_ids() {
-            compositor.unregister_texture(stale_id);
-            changed = true;
-        }
-        for upload in w.take_child_uploads(alloc_tex_id) {
-            match upload.content {
-                ChildContent::Pixels(frame) => {
-                    if compositor.upload_pixel_frame(gpu, upload.texture_id, &frame) {
-                        w.mark_child_presented(
-                            upload.surface_key,
-                            frame.width,
-                            frame.height,
-                            frame.premultiplied,
-                        );
-                        changed = true;
+        match self {
+            Self::Wayland(w) => {
+                let mut changed = false;
+                for stale_id in w.stale_child_texture_ids() {
+                    compositor.unregister_texture(stale_id);
+                    changed = true;
+                }
+                for upload in w.take_child_uploads(alloc_tex_id) {
+                    match upload.content {
+                        ChildContent::Pixels(frame) => {
+                            if compositor.upload_pixel_frame(gpu, upload.texture_id, &frame) {
+                                w.mark_child_presented(
+                                    upload.surface_key,
+                                    frame.width,
+                                    frame.height,
+                                    frame.premultiplied,
+                                );
+                                changed = true;
+                            }
+                        }
+                        ChildContent::Gpu(handle) => {
+                            let (width, height) = handle.size_px();
+                            let premul = handle.premultiplied();
+                            match compositor.import_gpu_surface(gpu, upload.texture_id, handle) {
+                                Ok(()) => {
+                                    w.mark_child_presented(
+                                        upload.surface_key,
+                                        width,
+                                        height,
+                                        premul,
+                                    );
+                                    changed = true;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        surface_key = ?upload.surface_key,
+                                        width,
+                                        height,
+                                        texture_id = upload.texture_id,
+                                        error = %err,
+                                        "glyph-host: child surface DMA-BUF import failed"
+                                    );
+                                    gpu_errors.push(format!(
+                                        "child DMA-BUF import failed ({width}x{height}, tex={}): {err}",
+                                        upload.texture_id
+                                    ));
+                                    w.mark_child_import_failed(upload.surface_key);
+                                }
+                            }
+                        }
                     }
                 }
-                ChildContent::Gpu(handle) => {
-                    let (width, height) = handle.size_px();
-                    let premul = handle.premultiplied();
-                    match compositor.import_gpu_surface(gpu, upload.texture_id, handle) {
+                changed
+            }
+            Self::ExternalRing(r) => {
+                let mut changed = false;
+                for stale_id in r.stale_overlay_texture_ids() {
+                    compositor.unregister_texture(stale_id);
+                    changed = true;
+                }
+                for upload in r.take_overlay_gpu_uploads(alloc_tex_id) {
+                    let (width, height) = upload.handle.size_px();
+                    let premul = upload.handle.premultiplied();
+                    match compositor.import_gpu_surface(gpu, upload.texture_id, upload.handle) {
                         Ok(()) => {
-                            w.mark_child_presented(upload.surface_key, width, height, premul);
+                            r.mark_overlay_gpu_presented(upload.overlay_id, width, height, premul);
                             changed = true;
                         }
                         Err(err) => {
                             tracing::warn!(
-                                surface_key = ?upload.surface_key,
+                                overlay_id = upload.overlay_id,
                                 width,
                                 height,
                                 texture_id = upload.texture_id,
                                 error = %err,
-                                "glyph-host: child surface DMA-BUF import failed"
+                                "glyph-host: SurfacePort overlay GPU import failed"
                             );
                             gpu_errors.push(format!(
-                                "child DMA-BUF import failed ({width}x{height}, tex={}): {err}",
-                                upload.texture_id
+                                "overlay GPU import failed (overlay={}, {width}x{height}, tex={}): {err}",
+                                upload.overlay_id, upload.texture_id
                             ));
-                            w.mark_child_import_failed(upload.surface_key);
+                            r.mark_overlay_gpu_import_failed(upload.overlay_id, err);
                         }
                     }
                 }
+                changed
             }
+            Self::RemoteStream(r) => {
+                let mut changed = false;
+                for stale_id in r.stale_overlay_texture_ids() {
+                    compositor.unregister_texture(stale_id);
+                    changed = true;
+                }
+                changed
+            }
+            _ => false,
         }
-        changed
     }
 
-    /// Child textured overlays (`wl_subsurface` and `xdg_popup`) belonging to this surface.
+    /// Child textured overlays (`wl_subsurface`, `xdg_popup`, `SurfacePort` and `remote` v2
+    /// overlays) belonging to this surface.
     #[must_use]
     pub fn overlays(&self) -> Vec<SurfaceOverlay> {
         match self {
             Self::Wayland(w) => w.overlays(),
+            Self::ExternalRing(r) => r.overlays(),
+            Self::RemoteStream(r) => r.overlays(),
             _ => Vec::new(),
+        }
+    }
+
+    /// Unclipped popup overlay rectangles in parent content-local coordinates (topmost last).
+    #[must_use]
+    pub fn popup_overlay_rects(&self) -> Vec<Rect2D> {
+        match self {
+            Self::Wayland(w) => w.popup_overlay_rects(),
+            Self::ExternalRing(r) => r.popup_overlay_rects(),
+            Self::RemoteStream(r) => r.popup_overlay_rects(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Dismiss any active grabbing popups/overlays on this provider.
+    pub fn dismiss_grab_popups(&mut self) -> bool {
+        match self {
+            Self::Wayland(w) => w.dismiss_grab_popups(),
+            Self::ExternalRing(r) => r.dismiss_grab_popups(),
+            Self::RemoteStream(r) => r.dismiss_grab_popups(),
+            _ => false,
         }
     }
 
@@ -512,6 +583,16 @@ impl HostProvider {
             for child_id in w.drain_all_child_texture_ids() {
                 compositor.unregister_texture(child_id);
             }
+        } else if let Self::ExternalRing(r) = self {
+            compositor.unregister_texture(r.pixels_mut().texture_id());
+            for ov_id in r.drain_all_overlay_texture_ids() {
+                compositor.unregister_texture(ov_id);
+            }
+        } else if let Self::RemoteStream(r) = self {
+            compositor.unregister_texture(r.pixels_mut().texture_id());
+            for ov_id in r.drain_all_overlay_texture_ids() {
+                compositor.unregister_texture(ov_id);
+            }
         } else if let Some(px) = self.pixel_surface_mut() {
             compositor.unregister_texture(px.texture_id());
         }
@@ -578,13 +659,18 @@ impl HostProvider {
     }
 
     /// Whether Stage's host `Paste` keybind should read the host clipboard and forward
-    /// `SurfaceInput::Paste` to this provider (`Terminal`, `AgentChat`, `ExternalRing`, `RemoteStream`).
+    /// `SurfaceInput::Paste` to this provider (`Terminal`, `AgentChat`, and `ExternalRing` unless
+    /// the producer opted into `client_clipboard_chords`). Nested `Wayland` and `RemoteStream`
+    /// receive host clipboard updates on focus gain and handle paste chords natively.
     #[must_use]
     pub const fn accepts_host_paste(&self) -> bool {
-        matches!(
-            self,
-            Self::Terminal(_) | Self::AgentChat(_) | Self::ExternalRing(_) | Self::RemoteStream(_)
-        )
+        match self {
+            Self::Terminal(_) | Self::AgentChat(_) => true,
+            Self::ExternalRing(r) => !r.client_clipboard_chords(),
+            Self::Wayland(_) | Self::RemoteStream(_) | Self::RemoteMedia(_) | Self::Scene3D(_) => {
+                false
+            }
+        }
     }
 }
 

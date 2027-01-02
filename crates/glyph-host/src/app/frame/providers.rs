@@ -176,11 +176,24 @@ impl StageApp {
         let mut sibling_spawns: Vec<(String, crate::media::DeskMonitorSpec)> = Vec::new();
         let mut ended: Vec<(&'static str, String)> = Vec::new();
         let mut cursor_changed: Vec<SurfaceId> = Vec::new();
+        let mut clipboard_writes: Vec<(SurfaceId, String, bool)> = Vec::new();
+        let mut overlay_dirty: Vec<SurfaceId> = Vec::new();
         let mut gpu_unregister: Vec<SurfaceId> = Vec::new();
         let mut dirty_media_ui: Vec<SurfaceId> = Vec::new();
         for (&sid, provider) in &mut self.providers {
             match provider {
-                HostProvider::RemoteStream(remote) => any |= remote.drain_client_events(),
+                HostProvider::RemoteStream(remote) => {
+                    any |= remote.drain_client_events();
+                    if remote.take_cursor_dirty() {
+                        cursor_changed.push(sid);
+                    }
+                    if let Some((text, primary)) = remote.take_pending_clipboard() {
+                        clipboard_writes.push((sid, text, primary));
+                    }
+                    if remote.take_overlay_visual_dirty() {
+                        overlay_dirty.push(sid);
+                    }
+                }
                 HostProvider::RemoteMedia(media) => {
                     any |= media.drain_mailbox();
                     if media.take_cursor_shape_dirty() {
@@ -252,9 +265,15 @@ impl StageApp {
         for sid in dirty_media_ui {
             self.mark_surface_output_if_shown(sid);
         }
+        for sid in overlay_dirty {
+            self.mark_surface_output_if_shown(sid);
+        }
+        for (sid, text, primary) in clipboard_writes {
+            let _ = self.apply_pane_clipboard_write(sid, text, primary);
+        }
         let mut hovered_cursors_refreshed = 0;
         for sid in cursor_changed {
-            if self.refresh_hovered_remote_cursor(event_loop, sid) {
+            if self.refresh_hovered_pane_cursor(event_loop, sid) {
                 hovered_cursors_refreshed += 1;
             }
         }

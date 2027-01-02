@@ -235,20 +235,20 @@ fn focused_key_and_ime_do_not_unconditionally_mark_redraw_but_selection_clear_an
     assert!(matches!(sent_keys[0], MockSent::Key(_)));
     assert!(matches!(sent_keys[1], MockSent::Key(_)));
 
-    // 2. IME paste text without selection: redraw_requests(out_a) unchanged AND Mock `sent`
-    //    holds the Paste.
+    // 2. IME committed text without selection: redraw_requests(out_a) unchanged AND Mock `sent`
+    //    holds raw Input bytes (never wrapped in bracketed-paste escape sequences).
     assert!(!app.route_ime_text(out_a, "nihao".into()));
     assert_eq!(
         app.screens.redraw_requests(out_a),
         req_a0,
-        "IME paste without selection must NOT schedule redraw"
+        "IME commit without selection must NOT schedule redraw"
     );
     assert!(!app.screens.needs_redraw(out_a));
-    let sent_paste = match app.providers.get_mut(&sid) {
+    let sent_ime = match app.providers.get_mut(&sid) {
         Some(HostProvider::Terminal(t)) => t.take_mock_sent_for_test(),
         _ => panic!("missing mock terminal"),
     };
-    assert_eq!(sent_paste, vec![MockSent::Paste("nihao".into())]);
+    assert_eq!(sent_ime, vec![MockSent::Input(b"nihao".to_vec())]);
 
     // 3. Active selection + selection_clear_on_typing: key press DOES clear selection and
     //    increments redraw_requests(out_a) by 1 — routing to out_a (focused surface's output)

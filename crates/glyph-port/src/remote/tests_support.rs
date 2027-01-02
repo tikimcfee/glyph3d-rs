@@ -29,6 +29,7 @@ pub(super) fn sample_batch_raw(
     TileBatch {
         batch_seq,
         surface_gen,
+        layer: 0,
         ack_configure: 0,
         surface_w: w,
         surface_h: h,

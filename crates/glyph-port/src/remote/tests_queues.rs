@@ -212,6 +212,7 @@ fn remote_event_queue_full_frame_supersedes_preserving_max_ack_and_overflow_requ
             TileBatch {
                 batch_seq: seq,
                 surface_gen: 1,
+                layer: 0,
                 ack_configure: u64::from(seq * 10),
                 surface_w: 4,
                 surface_h: 4,
@@ -241,6 +242,7 @@ fn remote_event_queue_full_frame_supersedes_preserving_max_ack_and_overflow_requ
         TileBatch {
             batch_seq: 4,
             surface_gen: 2,
+            layer: 0,
             ack_configure: 0,
             surface_w: 4,
             surface_h: 4,
@@ -317,6 +319,7 @@ fn retina_full_frame_plus_patch_succeeds_and_runaway_patch_cap_preserves_ack_con
         |seq: u32, w: u32, h: u32, rw: u32, rh: u32, full: bool, ack: Option<u64>| PixelBatch {
             batch_seq: seq,
             surface_gen: 1,
+            layer: 0,
             width: w,
             height: h,
             scale_fp8: 512,
@@ -609,4 +612,159 @@ fn outbound_input_queue_tier3_preserves_pointer_button_release_under_plain_press
         }),
         "tier-3 eviction must never evict a queued PointerButton release"
     );
+}
+
+#[test]
+fn remote_v2_tile_batch_layer_wire_roundtrip_and_per_layer_queue_isolation() {
+    use std::io::Cursor;
+
+    // 1. Wire roundtrip preserves non-zero `layer` and strips `ack_configure` on `layer != 0`.
+    let overlay_pkt = RemotePacket::TileBatch(TileBatch {
+        batch_seq: 9,
+        surface_gen: 1,
+        layer: 7,
+        ack_configure: 42,
+        surface_w: 8,
+        surface_h: 8,
+        scale_fp8: 256,
+        format: PixelFormat::Bgra8,
+        color_space: ColorSpace::Srgb,
+        full_frame: true,
+        premultiplied: true,
+        rects: vec![TileRect {
+            x: 0,
+            y: 0,
+            w: 8,
+            h: 8,
+            codec: FrameEncoding::Raw,
+            solid_fill: true,
+            payload: vec![1, 2, 3, 255],
+        }],
+    });
+    let mut wire = Vec::new();
+    write_packet(&mut wire, &overlay_pkt).expect("write overlay batch");
+    let decoded_pkt = read_packet(&mut Cursor::new(&wire)).expect("read overlay batch");
+    assert_eq!(decoded_pkt, overlay_pkt);
+    let RemotePacket::TileBatch(tb) = decoded_pkt else {
+        unreachable!();
+    };
+    let pb = decode_tile_batch(tb, MAX_RING_DIM).expect("decode overlay batch");
+    assert_eq!(pb.layer, 7);
+    assert_eq!(
+        pb.ack_configure, None,
+        "non-zero overlay layer must not carry main-pane ack_configure"
+    );
+
+    // 2. Per-layer queue isolation: layer 1 FULL_FRAME and overflow never wipe layer 0 deltas;
+    //    OverlayRemoved { id: 1 } drops layer 1 batches while leaving layer 0 intact.
+    let make_layer = |layer: u32, seq: u32, full: bool| PixelBatch {
+        batch_seq: seq,
+        surface_gen: 1,
+        layer,
+        width: 4,
+        height: 4,
+        scale_fp8: 256,
+        format: PixelFormat::Bgra8,
+        color_space: ColorSpace::Srgb,
+        premultiplied: true,
+        full_frame: full,
+        ack_configure: (layer == 0).then_some(u64::from(seq)),
+        rects: vec![PixelRectUpdate {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+            stride: 16,
+            data: vec![seq as u8; 64],
+        }],
+    };
+    let mut q = RemoteEventQueue::default();
+    assert!(matches!(
+        q.push_batch(make_layer(0, 1, false)),
+        PushBatchOutcome::Queued
+    ));
+    assert!(matches!(
+        q.push_batch(make_layer(1, 2, true)),
+        PushBatchOutcome::Queued
+    ));
+    // Overflow layer 1 only (layer 1 already holds 1 FULL_FRAME batch from seq=2).
+    for seq in 3u32..2 + (MAX_QUEUED_TILE_BATCHES as u32) {
+        assert!(matches!(
+            q.push_batch(make_layer(1, seq, false)),
+            PushBatchOutcome::Queued
+        ));
+    }
+    assert!(matches!(
+        q.push_batch(make_layer(1, 50, false)),
+        PushBatchOutcome::OverflowRequestFull
+    ));
+    // Layer 0 still accepts new patches cleanly!
+    assert!(matches!(
+        q.push_batch(make_layer(0, 51, false)),
+        PushBatchOutcome::Queued
+    ));
+    // Removing overlay 1 purges pending layer 1 batches and keeps layer 0.
+    q.push_event(RemoteStreamEvent::OverlayRemoved { id: 1 });
+    let drained = q.drain();
+    let layer0_seqs: Vec<u32> = drained
+        .iter()
+        .filter_map(|e| match e {
+            RemoteStreamEvent::Batch(b) if b.layer == 0 => Some(b.batch_seq),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(layer0_seqs, vec![1, 51]);
+    assert!(
+        !drained
+            .iter()
+            .any(|e| matches!(e, RemoteStreamEvent::Batch(b) if b.layer == 1)),
+        "OverlayRemoved must purge queued layer 1 batches"
+    );
+}
+
+#[test]
+fn remote_v2_tile_batch_sender_multilayer_shares_seq_and_request_full_marks_all_layers() {
+    let now = std::time::Instant::now();
+    let mut sender = TileBatchSender::new(
+        8,
+        8,
+        256,
+        PixelFormat::Bgra8,
+        ColorSpace::Srgb,
+        true,
+        4,
+        120,
+        now,
+    );
+    assert!(sender.layer_reconfigure(1, 4, 4, 256, PixelFormat::Bgra8, ColorSpace::Srgb, true));
+    let main_fb = vec![0x11; 8 * 8 * 4];
+    let ov_fb = vec![0x22; 4 * 4 * 4];
+
+    let b0 = sender
+        .emit_from_framebuffer(&main_fb, 8 * 4, now)
+        .expect("emit main")
+        .expect("main batch");
+    assert_eq!((b0.layer, b0.batch_seq, b0.full_frame), (0, 1, true));
+
+    let b1 = sender
+        .emit_layer_from_framebuffer(1, &ov_fb, 4 * 4, now)
+        .expect("emit layer 1")
+        .expect("layer 1 batch");
+    assert_eq!(
+        (b1.layer, b1.batch_seq, b1.full_frame, b1.ack_configure),
+        (1, 2, true, 0)
+    );
+    assert!(!sender.any_damage());
+
+    // RequestFull must mark both main and overlay layers full.
+    sender.handle_control(
+        &RemotePacket::RequestFull {
+            reason: "resync".to_owned(),
+        },
+        now,
+    );
+    assert!(!sender.damage().is_empty());
+    assert!(sender.layer_has_damage(1));
+    sender.layer_remove(1);
+    assert!(!sender.layer_has_damage(1));
 }

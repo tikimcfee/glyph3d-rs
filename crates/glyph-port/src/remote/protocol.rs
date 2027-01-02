@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::frame_ring::MAX_RING_DIM;
+use crate::pane::{OverlayPlacement, PaneCursor};
 use crate::surface::{ColorSpace, PixelBatch, PixelFormat, SurfaceInput, SurfaceMeta};
 
 /// Remote stream wire protocol version (`TileBatch` v2, little-endian framing).
@@ -130,7 +131,9 @@ pub struct TileRect {
 pub struct TileBatch {
     pub batch_seq: u32,
     pub surface_gen: u32,
-    /// `0` = none, else the `ConfigureSerial` applied by this batch.
+    /// Target surface layer (`0` = main pane, non-zero = overlay id).
+    pub layer: u32,
+    /// `0` = none, else the `ConfigureSerial` applied by this batch (`layer == 0` only).
     pub ack_configure: u64,
     pub surface_w: u16,
     pub surface_h: u16,
@@ -192,6 +195,28 @@ pub enum RemotePacket {
     Input {
         event: SurfaceInput,
     },
+    /// Producer -> Stage: named, hidden, or inline custom cursor (`<= 64×64` px).
+    SetCursor {
+        cursor: PaneCursor,
+    },
+    /// Bidirectional inline UTF-8 clipboard sync (`<= MAX_INLINE_CLIPBOARD_BYTES`):
+    /// - Producer -> Stage: guest copied text (honored only while pane holds Stage focus).
+    /// - Stage -> Producer: host clipboard synced into the guest on focus gain.
+    SetClipboard {
+        text: String,
+        #[serde(default)]
+        primary: bool,
+    },
+    /// Producer -> Stage: create or update a child overlay (`id != 0`) anchored to this pane.
+    UpsertOverlay {
+        overlay: OverlayPlacement,
+    },
+    /// Producer -> Stage: remove a child overlay (`id != 0`) and free its texture.
+    RemoveOverlay {
+        id: u32,
+    },
+    /// Stage -> Producer: dismiss any active grabbing overlays on this pane.
+    DismissOverlays,
     Ping {
         nonce: u64,
     },
@@ -213,6 +238,15 @@ pub enum RemoteStreamEvent {
         max_dim: u32,
     },
     Batch(PixelBatch),
+    CursorChanged(PaneCursor),
+    ClipboardSet {
+        text: String,
+        primary: bool,
+    },
+    OverlayUpserted(OverlayPlacement),
+    OverlayRemoved {
+        id: u32,
+    },
     Pong {
         nonce: u64,
     },

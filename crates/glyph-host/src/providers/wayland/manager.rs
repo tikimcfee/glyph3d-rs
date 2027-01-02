@@ -56,8 +56,14 @@ pub enum WaylandRoute {
     Closed(Vec<SurfaceId>),
     /// A guest client set the clipboard (feed it to [`crate::clipboard::HostClipboard`]).
     SelectionChanged(String),
-    /// A guest client asked for a named cursor ([`wayland_cursor_shape_to_winit`]).
+    /// A guest client asked for a named cursor (`wp_cursor_shape_device_v1`).
     CursorShape(ClientId, u32),
+    /// A guest client attached or cleared a custom cursor surface (`wl_pointer.set_cursor`).
+    CursorSurface {
+        client: ClientId,
+        hotspot: (i32, i32),
+        frame: Option<ShmFrame>,
+    },
     /// A guest toplevel requested a WM action (CSD move, resize, maximize, fullscreen, minimize).
     ToplevelRequest(SurfaceId, ToplevelAction),
     /// A new Wayland client connected to the nested socket.
@@ -87,6 +93,8 @@ pub struct WaylandManager {
     tree_children: HashMap<SurfaceKey, Vec<SurfaceKey>>,
     /// Peer PIDs observed on `ClientConnected` (cleaned up on `ClientDisconnected`).
     client_pids: HashMap<ClientId, u32>,
+    /// Recently disconnected Wayland clients (drained by `StageApp` to purge cached cursors).
+    disconnected_clients: Vec<ClientId>,
     epoch: Instant,
 }
 
@@ -101,6 +109,7 @@ impl WaylandManager {
             child_to_root: HashMap::new(),
             tree_children: HashMap::new(),
             client_pids: HashMap::new(),
+            disconnected_clients: Vec::new(),
             epoch: Instant::now(),
         }
     }
@@ -242,6 +251,11 @@ impl WaylandManager {
         self.client_pids.get(&client).copied()
     }
 
+    /// Drain clients disconnected since the last call (used to clear cached per-client cursors).
+    pub fn take_disconnected_clients(&mut self) -> Vec<ClientId> {
+        std::mem::take(&mut self.disconnected_clients)
+    }
+
     /// The toplevel a surface belongs to (itself for a toplevel).
     #[must_use]
     pub fn root_of(&self, key: SurfaceKey) -> SurfaceKey {
@@ -322,6 +336,7 @@ impl WaylandManager {
             },
             WaylandEvent::ClientDisconnected { client } => {
                 self.client_pids.remove(&client);
+                self.disconnected_clients.push(client);
                 self.child_to_root.retain(|k, _| k.client != client);
                 self.tree_children.retain(|k, _| k.client != client);
                 let gone = self.take_client(client);
@@ -337,10 +352,17 @@ impl WaylandManager {
             }
             WaylandEvent::SelectionChanged { text } => WaylandRoute::SelectionChanged(text),
             WaylandEvent::CursorShape { client, shape } => WaylandRoute::CursorShape(client, shape),
-            // Custom cursor images and pointer constraints are handled by remote-app hosts.
-            WaylandEvent::CursorSurface { .. } | WaylandEvent::PointerConstraint { .. } => {
-                WaylandRoute::Ignore
-            }
+            WaylandEvent::CursorSurface {
+                client,
+                hotspot,
+                frame,
+            } => WaylandRoute::CursorSurface {
+                client,
+                hotspot,
+                frame,
+            },
+            // Pointer constraints are handled by remote-app hosts.
+            WaylandEvent::PointerConstraint { .. } => WaylandRoute::Ignore,
             WaylandEvent::ToplevelRequest { surface, action } => match self.sid_of(surface) {
                 Some(sid) => WaylandRoute::ToplevelRequest(sid, action),
                 None => WaylandRoute::Ignore,

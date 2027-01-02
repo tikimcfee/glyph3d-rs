@@ -91,6 +91,7 @@ fn make_key_msg(
 
 fn sample_tile_batch(batch_seq: u32, full_frame: bool) -> RemotePacket {
     RemotePacket::TileBatch(TileBatch {
+        layer: 0,
         batch_seq,
         surface_gen: 1,
         ack_configure: 0,

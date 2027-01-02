@@ -2,7 +2,7 @@
 //! queue ([`OutboundState`] / [`OutboundChannel`]), and shared sans-IO outbound framing state
 //! machine ([`OutboundTxFramer`]).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Condvar, Mutex};
 
 use crate::surface::{PixelBatch, SurfaceInput};
@@ -15,7 +15,7 @@ use super::wire::{write_packet_inner, WritePacketError};
 
 enum QueuedRemote {
     Event(RemoteStreamEvent),
-    BatchSlot,
+    BatchSlot(u32),
 }
 
 pub(super) enum PushBatchOutcome {
@@ -24,18 +24,24 @@ pub(super) enum PushBatchOutcome {
     OverflowRequestFull,
 }
 
+#[derive(Default)]
+struct LayerBatchQueue {
+    pending_batches: VecDeque<PixelBatch>,
+    queued_delta_bytes: usize,
+    awaiting_full: bool,
+}
+
 pub(super) struct RemoteEventQueue {
     items: VecDeque<QueuedRemote>,
-    pending_batches: VecDeque<PixelBatch>,
-    /// Decoded pixel bytes belonging strictly to queued delta (non-`FULL_FRAME`) patches.
-    /// Kept separate from the single `FULL_FRAME` baseline so large Retina full frames (up to
-    /// `MAX_DECODED_FRAME_BYTES`) never trip the delta cap on the very next small patch.
-    queued_delta_bytes: usize,
+    layers: HashMap<u32, LayerBatchQueue>,
+    /// Decoded pixel bytes belonging strictly to queued delta (non-`FULL_FRAME`) patches across
+    /// all layers. Kept separate from each layer's `FULL_FRAME` baseline so large Retina full
+    /// frames never trip the delta cap on the next small patch.
+    total_delta_bytes: usize,
     max_queued_batches: usize,
     max_queued_bytes: usize,
-    awaiting_full: bool,
-    /// Highest `ack_configure` observed on batches discarded during overflow or `awaiting_full`,
-    /// preserved and re-attached to the next `FULL_FRAME` so configure acks are never lost.
+    /// Highest `ack_configure` observed on `layer == 0` batches discarded during overflow or
+    /// `awaiting_full`, preserved and re-attached to the next `layer == 0` `FULL_FRAME`.
     dropped_max_ack: Option<u64>,
 }
 
@@ -43,11 +49,10 @@ impl Default for RemoteEventQueue {
     fn default() -> Self {
         Self {
             items: VecDeque::new(),
-            pending_batches: VecDeque::new(),
-            queued_delta_bytes: 0,
+            layers: HashMap::new(),
+            total_delta_bytes: 0,
             max_queued_batches: MAX_QUEUED_TILE_BATCHES,
             max_queued_bytes: MAX_QUEUED_TILE_BYTES_DESKTOP,
-            awaiting_full: false,
             dropped_max_ack: None,
         }
     }
@@ -65,12 +70,23 @@ fn fold_max_ack(dst: &mut Option<u64>, incoming: Option<u64>) {
 
 impl RemoteEventQueue {
     pub(super) fn push_event(&mut self, ev: RemoteStreamEvent) {
+        if let RemoteStreamEvent::OverlayRemoved { id } = &ev {
+            if let Some(removed) = self.layers.remove(id) {
+                self.total_delta_bytes = self
+                    .total_delta_bytes
+                    .saturating_sub(removed.queued_delta_bytes);
+            }
+            self.items
+                .retain(|item| !matches!(item, QueuedRemote::BatchSlot(l) if *l == *id));
+        }
         if self.items.len() >= MAX_QUEUED_CONTROL_EVENTS {
             if let Some(pos) = self.items.iter().position(|i| {
                 matches!(
                     i,
                     QueuedRemote::Event(
-                        RemoteStreamEvent::Pong { .. } | RemoteStreamEvent::Hello { .. }
+                        RemoteStreamEvent::Pong { .. }
+                            | RemoteStreamEvent::Hello { .. }
+                            | RemoteStreamEvent::CursorChanged(_)
                     )
                 )
             }) {
@@ -80,55 +96,75 @@ impl RemoteEventQueue {
         self.items.push_back(QueuedRemote::Event(ev));
     }
 
-    /// Push a decoded [`PixelBatch`]:
-    /// - A `FULL_FRAME` batch supersedes all older un-uploaded batches while preserving
-    ///   `max(ack_configure)` (including acks from previously dropped overflow/awaiting-full
-    ///   batches) and resetting `queued_delta_bytes` to `0`.
-    /// - A patch batch never drops individual older delta rects: if the mailbox exceeds
-    ///   `max_queued_batches` or cumulative follow-up delta bytes exceed `max_queued_bytes`, it
-    ///   clears all queued batches (preserving their `max(ack_configure)`), enters
-    ///   `awaiting_full = true`, and asks the caller to send `RequestFull`.
+    /// Push a decoded [`PixelBatch`] scoped strictly to `batch.layer`:
+    /// - A `FULL_FRAME` batch supersedes only older un-uploaded batches of the SAME layer
+    ///   (preserving `max(ack_configure)` on `layer == 0`), never wiping sibling layers.
+    /// - A patch batch never drops individual older delta rects: if the layer's pending count
+    ///   exceeds `max_queued_batches` or total follow-up delta bytes exceed `max_queued_bytes`,
+    ///   it clears that layer's queued batches, marks that layer `awaiting_full = true`, and asks
+    ///   the caller to send `RequestFull`.
     pub(super) fn push_batch(&mut self, mut batch: PixelBatch) -> PushBatchOutcome {
+        let layer = batch.layer;
         let bytes = batch_byte_len(&batch);
+        let layer_q = self.layers.entry(layer).or_default();
+
         if batch.full_frame {
-            let mut max_ack = batch.ack_configure;
-            fold_max_ack(&mut max_ack, self.dropped_max_ack.take());
-            for old in self.pending_batches.drain(..) {
-                fold_max_ack(&mut max_ack, old.ack_configure);
+            if layer == 0 {
+                let mut max_ack = batch.ack_configure;
+                fold_max_ack(&mut max_ack, self.dropped_max_ack.take());
+                for old in layer_q.pending_batches.drain(..) {
+                    fold_max_ack(&mut max_ack, old.ack_configure);
+                }
+                batch.ack_configure = max_ack;
+            } else {
+                layer_q.pending_batches.clear();
+                batch.ack_configure = None;
             }
-            batch.ack_configure = max_ack;
-            self.queued_delta_bytes = 0;
-            self.awaiting_full = false;
+            self.total_delta_bytes = self
+                .total_delta_bytes
+                .saturating_sub(layer_q.queued_delta_bytes);
+            layer_q.queued_delta_bytes = 0;
+            layer_q.awaiting_full = false;
             self.items
-                .retain(|item| !matches!(item, QueuedRemote::BatchSlot));
-            self.pending_batches.push_back(batch);
-            self.items.push_back(QueuedRemote::BatchSlot);
+                .retain(|item| !matches!(item, QueuedRemote::BatchSlot(l) if *l == layer));
+            layer_q.pending_batches.push_back(batch);
+            self.items.push_back(QueuedRemote::BatchSlot(layer));
             return PushBatchOutcome::Queued;
         }
 
-        if self.awaiting_full {
-            fold_max_ack(&mut self.dropped_max_ack, batch.ack_configure);
+        if layer_q.awaiting_full {
+            if layer == 0 {
+                fold_max_ack(&mut self.dropped_max_ack, batch.ack_configure);
+            }
             return PushBatchOutcome::DroppedAwaitingFull;
         }
 
-        if self.pending_batches.len() >= self.max_queued_batches
-            || (self.queued_delta_bytes > 0
-                && self.queued_delta_bytes.saturating_add(bytes) > self.max_queued_bytes)
+        if layer_q.pending_batches.len() >= self.max_queued_batches
+            || (self.total_delta_bytes > 0
+                && self.total_delta_bytes.saturating_add(bytes) > self.max_queued_bytes)
         {
-            for old in self.pending_batches.drain(..) {
-                fold_max_ack(&mut self.dropped_max_ack, old.ack_configure);
+            if layer == 0 {
+                for old in layer_q.pending_batches.drain(..) {
+                    fold_max_ack(&mut self.dropped_max_ack, old.ack_configure);
+                }
+                fold_max_ack(&mut self.dropped_max_ack, batch.ack_configure);
+            } else {
+                layer_q.pending_batches.clear();
             }
-            fold_max_ack(&mut self.dropped_max_ack, batch.ack_configure);
-            self.queued_delta_bytes = 0;
-            self.awaiting_full = true;
+            self.total_delta_bytes = self
+                .total_delta_bytes
+                .saturating_sub(layer_q.queued_delta_bytes);
+            layer_q.queued_delta_bytes = 0;
+            layer_q.awaiting_full = true;
             self.items
-                .retain(|item| !matches!(item, QueuedRemote::BatchSlot));
+                .retain(|item| !matches!(item, QueuedRemote::BatchSlot(l) if *l == layer));
             return PushBatchOutcome::OverflowRequestFull;
         }
 
-        self.queued_delta_bytes = self.queued_delta_bytes.saturating_add(bytes);
-        self.pending_batches.push_back(batch);
-        self.items.push_back(QueuedRemote::BatchSlot);
+        layer_q.queued_delta_bytes = layer_q.queued_delta_bytes.saturating_add(bytes);
+        self.total_delta_bytes = self.total_delta_bytes.saturating_add(bytes);
+        layer_q.pending_batches.push_back(batch);
+        self.items.push_back(QueuedRemote::BatchSlot(layer));
         PushBatchOutcome::Queued
     }
 
@@ -136,14 +172,23 @@ impl RemoteEventQueue {
         while let Some(item) = self.items.pop_front() {
             match item {
                 QueuedRemote::Event(ev) => return Some(ev),
-                QueuedRemote::BatchSlot => {
-                    if let Some(batch) = self.pending_batches.pop_front() {
-                        if !batch.full_frame {
-                            self.queued_delta_bytes = self
-                                .queued_delta_bytes
-                                .saturating_sub(batch_byte_len(&batch));
+                QueuedRemote::BatchSlot(layer) => {
+                    if let Some(layer_q) = self.layers.get_mut(&layer) {
+                        if let Some(batch) = layer_q.pending_batches.pop_front() {
+                            if !batch.full_frame {
+                                let b = batch_byte_len(&batch);
+                                layer_q.queued_delta_bytes =
+                                    layer_q.queued_delta_bytes.saturating_sub(b);
+                                self.total_delta_bytes = self.total_delta_bytes.saturating_sub(b);
+                            }
+                            if layer != 0
+                                && layer_q.pending_batches.is_empty()
+                                && !layer_q.awaiting_full
+                            {
+                                self.layers.remove(&layer);
+                            }
+                            return Some(RemoteStreamEvent::Batch(batch));
                         }
-                        return Some(RemoteStreamEvent::Batch(batch));
                     }
                 }
             }
@@ -307,6 +352,14 @@ impl OutboundState {
                     .control
                     .iter()
                     .position(|p| matches!(p, RemotePacket::RequestFull { .. })),
+                RemotePacket::SetClipboard { .. } => self
+                    .control
+                    .iter()
+                    .position(|p| matches!(p, RemotePacket::SetClipboard { .. })),
+                RemotePacket::DismissOverlays => self
+                    .control
+                    .iter()
+                    .position(|p| matches!(p, RemotePacket::DismissOverlays)),
                 _ => None,
             }
             .or_else(|| {

@@ -1,7 +1,7 @@
 //! Compositor-side SurfacePort Unix-socket listener ([`SurfacePortServer`]) and per-producer
 //! session state machine.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::BufReader;
 use std::net::Shutdown;
 use std::ops::ControlFlow;
@@ -25,8 +25,11 @@ use super::protocol::{
     MAX_CONCURRENT_PRODUCERS, MAX_SURFACE_PORT_LINE_BYTES,
 };
 use super::ring::FrameRingReader;
-use super::shm::RING_SLOTS;
+use super::shm::{MAX_RING_DIM, RING_SLOTS};
 use crate::gpu_handle::GpuSurfaceHandle;
+use crate::pane::{
+    OverlayPlacement, PaneCursor, MAX_INLINE_CLIPBOARD_BYTES, MAX_OVERLAYS_PER_PANE,
+};
 use crate::surface::{PixelFormat, SurfaceMeta, PROTOCOL_VERSION};
 
 /// Every accepted producer stream, keyed by connection, so [`SurfacePortServer`]'s `Drop` can
@@ -63,7 +66,7 @@ struct ServerShared {
 
 impl ServerShared {
     fn push_event(&self, ev: ExternalSurfaceEvent) {
-        let superseded = {
+        let released = {
             let mut q = self
                 .events
                 .0
@@ -71,7 +74,7 @@ impl ServerShared {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             q.push(ev)
         };
-        if let Some((surface, iosurface_id, serial)) = superseded {
+        if let Some((surface, iosurface_id, serial)) = released {
             let outbox = self
                 .clients
                 .lock()
@@ -390,6 +393,7 @@ struct HelloArgs {
     height: u32,
     format: PixelFormat,
     premultiplied: bool,
+    client_clipboard_chords: bool,
 }
 
 struct GpuFrameArgs {
@@ -401,6 +405,8 @@ struct GpuFrameArgs {
     serial: u64,
     ack_configure: Option<u64>,
     scale_factor: Option<f32>,
+    src_crop: Option<[u32; 4]>,
+    overlay: Option<u32>,
 }
 
 /// Per-connection server-side protocol state for one connected external producer.
@@ -412,6 +418,7 @@ struct ProducerSession {
     last_delivered_serial: u64,
     carried_ack: Option<u64>,
     last_gpu_serial: u64,
+    overlays: HashSet<u32>,
 }
 
 impl ProducerSession {
@@ -431,6 +438,7 @@ impl ProducerSession {
                 height,
                 format,
                 premultiplied,
+                client_clipboard_chords,
             } => self.on_hello(
                 HelloArgs {
                     protocol_version,
@@ -440,6 +448,7 @@ impl ProducerSession {
                     height,
                     format,
                     premultiplied,
+                    client_clipboard_chords,
                 },
                 stream,
                 shared,
@@ -473,6 +482,8 @@ impl ProducerSession {
                 serial,
                 ack_configure,
                 scale_factor,
+                src_crop,
+                overlay,
             } => {
                 self.on_gpu_frame_ready(
                     GpuFrameArgs {
@@ -484,6 +495,8 @@ impl ProducerSession {
                         serial,
                         ack_configure,
                         scale_factor,
+                        src_crop,
+                        overlay,
                     },
                     shared,
                     outbox,
@@ -492,6 +505,30 @@ impl ProducerSession {
             }
             SurfacePortRequest::UpdateMeta { title, urgent } => {
                 self.on_update_meta(title, urgent, shared, outbox);
+                ControlFlow::Continue(())
+            }
+            SurfacePortRequest::SetCursor { cursor } => {
+                self.on_set_cursor(cursor, shared, outbox);
+                ControlFlow::Continue(())
+            }
+            SurfacePortRequest::SetClipboard { text, primary } => {
+                self.on_set_clipboard(text, primary, shared, outbox);
+                ControlFlow::Continue(())
+            }
+            SurfacePortRequest::SetImeArea { rect } => {
+                self.on_set_ime_area(rect, shared, outbox);
+                ControlFlow::Continue(())
+            }
+            SurfacePortRequest::UpsertOverlay { overlay } => {
+                self.on_upsert_overlay(overlay, shared, outbox);
+                ControlFlow::Continue(())
+            }
+            SurfacePortRequest::RemoveOverlay { id } => {
+                self.on_remove_overlay(id, shared, outbox);
+                ControlFlow::Continue(())
+            }
+            SurfacePortRequest::SetFullscreen { fullscreen } => {
+                self.on_set_fullscreen(fullscreen, shared, outbox);
                 ControlFlow::Continue(())
             }
             SurfacePortRequest::Bye => ControlFlow::Break(()),
@@ -545,6 +582,7 @@ impl ProducerSession {
                 shared.push_event(ExternalSurfaceEvent::Connected {
                     surface: id,
                     meta: args.meta,
+                    client_clipboard_chords: args.client_clipboard_chords,
                 });
                 ControlFlow::Continue(())
             }
@@ -655,13 +693,39 @@ impl ProducerSession {
             });
             return;
         };
-        if let Err(err) = validate_gpu_frame(args.iosurface_id, args.width, args.height) {
+        if let Err(err) = validate_gpu_frame(
+            args.iosurface_id,
+            args.width,
+            args.height,
+            args.src_crop,
+            args.overlay,
+        ) {
+            if args.iosurface_id != 0 {
+                outbox.push(SurfacePortResponse::GpuFrameReleased {
+                    iosurface_id: args.iosurface_id,
+                    serial: args.serial,
+                });
+            }
             outbox.push(SurfacePortResponse::Error { message: err });
             return;
         }
+        if let Some(ov_id) = args.overlay {
+            if !self.overlays.contains(&ov_id) {
+                outbox.push(SurfacePortResponse::GpuFrameReleased {
+                    iosurface_id: args.iosurface_id,
+                    serial: args.serial,
+                });
+                outbox.push(SurfacePortResponse::Error {
+                    message: format!("GpuFrameReady for unregistered overlay {ov_id}"),
+                });
+                return;
+            }
+        }
         if args.serial <= self.last_gpu_serial {
-            if let Some(ack) = args.ack_configure {
-                self.carried_ack = Some(self.carried_ack.map_or(ack, |prev| prev.max(ack)));
+            if args.overlay.is_none() {
+                if let Some(ack) = args.ack_configure {
+                    self.carried_ack = Some(self.carried_ack.map_or(ack, |prev| prev.max(ack)));
+                }
             }
             outbox.push(SurfacePortResponse::GpuFrameReleased {
                 iosurface_id: args.iosurface_id,
@@ -670,9 +734,13 @@ impl ProducerSession {
             return;
         }
         self.last_gpu_serial = args.serial;
-        let effective_ack = match (self.carried_ack.take(), args.ack_configure) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
+        let effective_ack = if args.overlay.is_none() {
+            match (self.carried_ack.take(), args.ack_configure) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            }
+        } else {
+            None
         };
         shared.push_event(ExternalSurfaceEvent::GpuFrame {
             surface: id,
@@ -686,6 +754,8 @@ impl ProducerSession {
             serial: args.serial,
             ack_configure: effective_ack,
             scale_factor: sanitize_scale_factor(args.scale_factor),
+            src_crop: args.src_crop,
+            overlay: args.overlay,
         });
     }
 
@@ -706,6 +776,136 @@ impl ProducerSession {
             surface: id,
             title,
             urgent,
+        });
+    }
+
+    fn on_set_cursor(&self, cursor: PaneCursor, shared: &ServerShared, outbox: &ClientOutbox) {
+        let Some(id) = self.surface_id else {
+            outbox.push(SurfacePortResponse::Error {
+                message: "SetCursor received before Hello".to_owned(),
+            });
+            return;
+        };
+        if let Err(err) = cursor.validate_wire() {
+            outbox.push(SurfacePortResponse::Error { message: err });
+            return;
+        }
+        shared.push_event(ExternalSurfaceEvent::CursorChanged {
+            surface: id,
+            cursor,
+        });
+    }
+
+    fn on_set_clipboard(
+        &self,
+        text: String,
+        primary: bool,
+        shared: &ServerShared,
+        outbox: &ClientOutbox,
+    ) {
+        let Some(id) = self.surface_id else {
+            outbox.push(SurfacePortResponse::Error {
+                message: "SetClipboard received before Hello".to_owned(),
+            });
+            return;
+        };
+        if text.len() > MAX_INLINE_CLIPBOARD_BYTES {
+            outbox.push(SurfacePortResponse::Error {
+                message: format!(
+                    "SetClipboard payload {} bytes exceeds {MAX_INLINE_CLIPBOARD_BYTES}-byte cap",
+                    text.len()
+                ),
+            });
+            return;
+        }
+        if text.is_empty() {
+            return;
+        }
+        shared.push_event(ExternalSurfaceEvent::ClipboardSet {
+            surface: id,
+            text,
+            primary,
+        });
+    }
+
+    fn on_set_ime_area(&self, rect: [f32; 4], shared: &ServerShared, outbox: &ClientOutbox) {
+        let Some(id) = self.surface_id else {
+            outbox.push(SurfacePortResponse::Error {
+                message: "SetImeArea received before Hello".to_owned(),
+            });
+            return;
+        };
+        if !rect.iter().all(|v| v.is_finite()) || rect[2] < 0.0 || rect[3] < 0.0 {
+            outbox.push(SurfacePortResponse::Error {
+                message: format!("invalid SetImeArea rect {rect:?}"),
+            });
+            return;
+        }
+        shared.push_event(ExternalSurfaceEvent::ImeAreaSet { surface: id, rect });
+    }
+
+    fn on_upsert_overlay(
+        &mut self,
+        overlay: OverlayPlacement,
+        shared: &ServerShared,
+        outbox: &ClientOutbox,
+    ) {
+        let Some(id) = self.surface_id else {
+            outbox.push(SurfacePortResponse::Error {
+                message: "UpsertOverlay received before Hello".to_owned(),
+            });
+            return;
+        };
+        if let Err(err) = overlay.validate(MAX_RING_DIM) {
+            outbox.push(SurfacePortResponse::Error { message: err });
+            return;
+        }
+        if !self.overlays.contains(&overlay.id) && self.overlays.len() >= MAX_OVERLAYS_PER_PANE {
+            outbox.push(SurfacePortResponse::Error {
+                message: format!(
+                    "overlay limit ({MAX_OVERLAYS_PER_PANE}) exceeded for surface {id:?}"
+                ),
+            });
+            return;
+        }
+        self.overlays.insert(overlay.id);
+        shared.push_event(ExternalSurfaceEvent::OverlayUpserted {
+            surface: id,
+            overlay,
+        });
+    }
+
+    fn on_remove_overlay(&mut self, ov_id: u32, shared: &ServerShared, outbox: &ClientOutbox) {
+        let Some(id) = self.surface_id else {
+            outbox.push(SurfacePortResponse::Error {
+                message: "RemoveOverlay received before Hello".to_owned(),
+            });
+            return;
+        };
+        if ov_id == 0 {
+            outbox.push(SurfacePortResponse::Error {
+                message: "RemoveOverlay id 0 is reserved for the main pane".to_owned(),
+            });
+            return;
+        }
+        if self.overlays.remove(&ov_id) {
+            shared.push_event(ExternalSurfaceEvent::OverlayRemoved {
+                surface: id,
+                id: ov_id,
+            });
+        }
+    }
+
+    fn on_set_fullscreen(&self, fullscreen: bool, shared: &ServerShared, outbox: &ClientOutbox) {
+        let Some(id) = self.surface_id else {
+            outbox.push(SurfacePortResponse::Error {
+                message: "SetFullscreen received before Hello".to_owned(),
+            });
+            return;
+        };
+        shared.push_event(ExternalSurfaceEvent::FullscreenRequested {
+            surface: id,
+            fullscreen,
         });
     }
 

@@ -12,14 +12,17 @@ use std::collections::VecDeque;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
+use glyph_compose::SurfaceOverlay;
 use glyph_port::remote::{validate_remote_addr, RemoteStreamClient, RemoteStreamEvent};
 use glyph_port::{
-    ColorSpace, CompositorMessage, ContentKind, ExternalTextureDesc, Modifiers, PixelBatch,
-    PixelFormat, RemotePacket, SurfaceInput, SurfaceMessage, SurfaceMeta, SurfaceProvider,
-    DEFAULT_INFLIGHT_WINDOW_DESKTOP, DEFAULT_SCALE_FP8, MAX_RING_DIM, MAX_SCALE_FP8, MIN_SCALE_FP8,
+    truncate_utf8_bytes, ColorSpace, CompositorMessage, ContentKind, ExternalTextureDesc,
+    Modifiers, PaneCursor, PixelBatch, PixelFormat, RemotePacket, SurfaceInput, SurfaceMessage,
+    SurfaceMeta, SurfaceProvider, DEFAULT_INFLIGHT_WINDOW_DESKTOP, DEFAULT_SCALE_FP8,
+    MAX_INLINE_CLIPBOARD_BYTES, MAX_RING_DIM, MAX_SCALE_FP8, MIN_SCALE_FP8,
 };
-use glyph_wm::SurfaceId;
+use glyph_wm::{Rect2D, SurfaceId};
 
+use super::overlays::{OverlayBatchState, OverlaySet};
 use super::pixels::{validate_batch, AckMode, PixelSurface, SurfaceLifecycle};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +108,12 @@ pub struct RemoteStreamProvider {
     /// Keys currently depressed on this remote stream (`(id, logical_key, physical_code)`),
     /// released synthetically on focus loss, hide, or close so remote peers never latch keys.
     held_keys: Vec<(String, String, Option<String>)>,
+    cursor: Option<PaneCursor>,
+    cursor_dirty: bool,
+    pending_clipboard: Option<(String, bool)>,
+    last_host_clipboard_sent: Option<String>,
+    overlays: OverlaySet,
+    overlay_visual_dirty: bool,
     lifecycle: SurfaceLifecycle,
 }
 
@@ -154,6 +163,12 @@ impl RemoteStreamProvider {
             dropped_max_ack: None,
             connected: false,
             held_keys: Vec::new(),
+            cursor: None,
+            cursor_dirty: false,
+            pending_clipboard: None,
+            last_host_clipboard_sent: None,
+            overlays: OverlaySet::new(),
+            overlay_visual_dirty: false,
             lifecycle: SurfaceLifecycle::new(),
         }
     }
@@ -217,6 +232,68 @@ impl RemoteStreamProvider {
 
     pub fn pixels_mut(&mut self) -> &mut PixelSurface {
         &mut self.pixels
+    }
+
+    #[must_use]
+    pub fn pane_cursor(&self) -> Option<&PaneCursor> {
+        self.cursor.as_ref()
+    }
+
+    pub fn take_cursor_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.cursor_dirty, false)
+    }
+
+    pub fn take_pending_clipboard(&mut self) -> Option<(String, bool)> {
+        self.pending_clipboard.take()
+    }
+
+    pub fn take_overlay_visual_dirty(&mut self) -> bool {
+        std::mem::replace(&mut self.overlay_visual_dirty, false)
+    }
+
+    /// Push host clipboard text to the remote guest (deduplicated against the last value sent or
+    /// received from this peer so focus gain never echoes back).
+    pub fn sync_host_clipboard(&mut self, text: &str) {
+        let clamped = truncate_utf8_bytes(text, MAX_INLINE_CLIPBOARD_BYTES);
+        if clamped.is_empty() || self.lifecycle.is_closed() {
+            return;
+        }
+        if self.last_host_clipboard_sent.as_deref() == Some(clamped) {
+            return;
+        }
+        self.last_host_clipboard_sent = Some(clamped.to_owned());
+        if self.connected {
+            self.send(RemotePacket::SetClipboard {
+                text: clamped.to_owned(),
+                primary: false,
+            });
+        }
+    }
+
+    #[must_use]
+    pub fn overlays(&self) -> Vec<SurfaceOverlay> {
+        self.overlays.overlays()
+    }
+
+    #[must_use]
+    pub fn popup_overlay_rects(&self) -> Vec<Rect2D> {
+        self.overlays.popup_overlay_rects()
+    }
+
+    pub fn dismiss_grab_popups(&mut self) -> bool {
+        if !self.connected || self.lifecycle.is_closed() || !self.overlays.has_grab() {
+            return false;
+        }
+        self.send(RemotePacket::DismissOverlays);
+        true
+    }
+
+    pub fn stale_overlay_texture_ids(&mut self) -> Vec<u64> {
+        self.overlays.take_stale_texture_ids()
+    }
+
+    pub fn drain_all_overlay_texture_ids(&mut self) -> Vec<u64> {
+        self.overlays.drain_all_texture_ids()
     }
 
     /// Attach a deterministic test transport implementing [`RemoteStreamLink`].
@@ -353,6 +430,14 @@ impl RemoteStreamProvider {
                     }
                     if let Some(focused) = self.last_focus_sent {
                         self.send(RemotePacket::Focus { focused });
+                        if focused {
+                            if let Some(text) = self.last_host_clipboard_sent.clone() {
+                                self.send(RemotePacket::SetClipboard {
+                                    text,
+                                    primary: false,
+                                });
+                            }
+                        }
                     }
                     if let Some(hz) = self.last_pace_hz_sent {
                         self.send(RemotePacket::SetPace { hz });
@@ -377,31 +462,74 @@ impl RemoteStreamProvider {
                 }
                 RemoteStreamEvent::Batch(mut batch) => match validate_batch(&batch) {
                     Ok(()) => {
-                        if batch.full_frame {
-                            let mut max_ack = batch.ack_configure;
-                            if let Some(a) = self.dropped_max_ack.take() {
-                                max_ack = Some(max_ack.map_or(a, |cur| cur.max(a)));
-                            }
-                            for old in self.pending_batches.drain(..) {
-                                if let Some(a) = old.ack_configure {
+                        let layer = batch.layer;
+                        if layer == 0 {
+                            if batch.full_frame {
+                                let mut max_ack = batch.ack_configure;
+                                if let Some(a) = self.dropped_max_ack.take() {
                                     max_ack = Some(max_ack.map_or(a, |cur| cur.max(a)));
                                 }
+                                let mut kept = VecDeque::with_capacity(self.pending_batches.len());
+                                for old in self.pending_batches.drain(..) {
+                                    if old.layer == 0 {
+                                        if let Some(a) = old.ack_configure {
+                                            max_ack = Some(max_ack.map_or(a, |cur| cur.max(a)));
+                                        }
+                                    } else {
+                                        kept.push_back(old);
+                                    }
+                                }
+                                self.pending_batches = kept;
+                                batch.ack_configure = max_ack;
+                                self.awaiting_full = false;
+                                self.pending_batches.push_back(batch);
+                            } else if !self.awaiting_full {
+                                self.pending_batches.push_back(batch);
+                            } else {
+                                self.record_dropped_ack(batch.ack_configure);
                             }
-                            batch.ack_configure = max_ack;
-                            self.awaiting_full = false;
-                            self.pending_batches.push_back(batch);
-                        } else if !self.awaiting_full {
-                            self.pending_batches.push_back(batch);
-                        } else {
-                            self.record_dropped_ack(batch.ack_configure);
+                        } else if self.overlays.contains(layer) {
+                            if batch.full_frame {
+                                self.pending_batches.retain(|old| old.layer != layer);
+                                self.overlays.set_awaiting_full(layer, false);
+                                self.pending_batches.push_back(batch);
+                            } else if !self.overlays.is_awaiting_full(layer) {
+                                self.pending_batches.push_back(batch);
+                            }
                         }
                     }
                     Err(err) => {
-                        self.record_dropped_ack(batch.ack_configure);
+                        if batch.layer == 0 {
+                            self.record_dropped_ack(batch.ack_configure);
+                        }
                         log::warn!("glyph-host: remote stream {} bad batch: {err}", self.addr);
                         self.request_full_once(format!("invalid_batch: {err}"));
                     }
                 },
+                RemoteStreamEvent::CursorChanged(cursor) => {
+                    if self.cursor.as_ref() != Some(&cursor) {
+                        self.cursor = Some(cursor);
+                        self.cursor_dirty = true;
+                    }
+                }
+                RemoteStreamEvent::ClipboardSet { text, primary } => {
+                    if !primary {
+                        self.last_host_clipboard_sent = Some(text.clone());
+                    }
+                    self.pending_clipboard = Some((text, primary));
+                }
+                RemoteStreamEvent::OverlayUpserted(overlay) => {
+                    if self.overlays.upsert(overlay) {
+                        self.overlay_visual_dirty = true;
+                    }
+                }
+                RemoteStreamEvent::OverlayRemoved { id } => {
+                    let (existed, _, _) = self.overlays.remove(id);
+                    self.pending_batches.retain(|b| b.layer != id);
+                    if existed {
+                        self.overlay_visual_dirty = true;
+                    }
+                }
                 RemoteStreamEvent::Pong { .. } => {}
                 RemoteStreamEvent::Closed { reason } => {
                     if let Some(reason) = reason {
@@ -409,6 +537,7 @@ impl RemoteStreamProvider {
                     }
                     self.connected = false;
                     self.held_keys.clear();
+                    let _ = self.overlays.close_all();
                     self.lifecycle.mark_closed();
                 }
             }
@@ -416,71 +545,111 @@ impl RemoteStreamProvider {
         true
     }
 
-    /// Upload all pending [`PixelBatch`]es in strict FIFO order through `upload(texture_id, batch)`,
-    /// enforcing strict `surface_gen` / geometry / format guards before touching the GPU texture,
-    /// arming `PixelSurface` commit on success, and emitting cumulative `BatchAck` right after
-    /// upload.
+    /// Upload all pending [`PixelBatch`]es in strict FIFO order (both `layer == 0` main pane and
+    /// `layer != 0` overlay layers), enforcing per-layer `surface_gen` / geometry / format guards
+    /// before touching GPU textures and emitting one cumulative `BatchAck` right after upload.
     ///
-    /// On any patch mismatch or compositor rejection, drops remaining stale patches without
-    /// partial upload and sends rate-limited `RequestFull`.
-    pub fn upload_batches_with(
+    /// Returns `(any_main_uploaded, any_overlay_uploaded)`.
+    pub fn upload_batches_with_alloc(
         &mut self,
+        alloc_tex_id: &mut dyn FnMut() -> u64,
         upload: &mut dyn FnMut(u64, &PixelBatch) -> bool,
-    ) -> bool {
+    ) -> (bool, bool) {
         let batches = self.take_pixel_batches();
         if batches.is_empty() {
-            return false;
+            return (false, false);
         }
-        let tex_id = self.pixels.texture_id();
-        let mut uploaded_count: u16 = 0;
+        let main_tex_id = self.pixels.texture_id();
+        let mut main_uploaded = false;
+        let mut overlay_uploaded = false;
+        let mut acked_any = false;
         let mut last_uploaded_seq: u32 = 0;
         let mut mismatch_reason: Option<String> = None;
 
         for batch in batches {
-            let expected = ActiveSurfaceState::from_batch(&batch);
-            if !batch.full_frame {
-                match self.active_state {
-                    None => {
-                        mismatch_reason = Some("patch_without_full_frame".to_owned());
-                        break;
+            if batch.layer == 0 {
+                let expected = ActiveSurfaceState::from_batch(&batch);
+                if !batch.full_frame {
+                    match self.active_state {
+                        None => {
+                            mismatch_reason = Some("patch_without_full_frame".to_owned());
+                            break;
+                        }
+                        Some(cur) if cur.surface_gen != expected.surface_gen => {
+                            mismatch_reason = Some(format!(
+                                "surface_gen_mismatch: got {} expected {}",
+                                expected.surface_gen, cur.surface_gen
+                            ));
+                            break;
+                        }
+                        Some(cur) if cur != expected => {
+                            mismatch_reason =
+                                Some("surface_geometry_or_format_mismatch".to_owned());
+                            break;
+                        }
+                        Some(_) => {}
                     }
-                    Some(cur) if cur.surface_gen != expected.surface_gen => {
-                        mismatch_reason = Some(format!(
-                            "surface_gen_mismatch: got {} expected {}",
-                            expected.surface_gen, cur.surface_gen
-                        ));
-                        break;
-                    }
-                    Some(cur) if cur != expected => {
-                        mismatch_reason = Some("surface_geometry_or_format_mismatch".to_owned());
-                        break;
-                    }
-                    Some(_) => {}
                 }
-            }
-
-            if upload(tex_id, &batch) {
-                self.active_state = Some(expected);
-                self.shown_scale_fp8 = batch.scale_fp8.clamp(MIN_SCALE_FP8, MAX_SCALE_FP8);
-                self.pixels.mark_batch_presented(&batch);
-                self.awaiting_full = false;
-                uploaded_count = uploaded_count.saturating_add(1);
-                last_uploaded_seq = batch.batch_seq;
+                if upload(main_tex_id, &batch) {
+                    self.active_state = Some(expected);
+                    self.shown_scale_fp8 = batch.scale_fp8.clamp(MIN_SCALE_FP8, MAX_SCALE_FP8);
+                    self.pixels.mark_batch_presented(&batch);
+                    self.awaiting_full = false;
+                    main_uploaded = true;
+                    acked_any = true;
+                    last_uploaded_seq = batch.batch_seq;
+                } else {
+                    self.record_dropped_ack(batch.ack_configure);
+                    mismatch_reason = Some("compositor_upload_rejected".to_owned());
+                    break;
+                }
             } else {
-                self.record_dropped_ack(batch.ack_configure);
-                mismatch_reason = Some("compositor_upload_rejected".to_owned());
-                break;
+                let Some(ov_tex_id) = self.overlays.texture_id_or_alloc(batch.layer, alloc_tex_id)
+                else {
+                    // Overlay was removed before its batch uploaded: advance ack cleanly.
+                    acked_any = true;
+                    last_uploaded_seq = batch.batch_seq;
+                    continue;
+                };
+                let expected = OverlayBatchState::from_batch(&batch);
+                if !batch.full_frame {
+                    match self.overlays.batch_state(batch.layer) {
+                        None => {
+                            self.overlays.set_awaiting_full(batch.layer, true);
+                            mismatch_reason =
+                                Some(format!("overlay_{}_patch_without_full_frame", batch.layer));
+                            break;
+                        }
+                        Some(cur) if cur != expected => {
+                            self.overlays.set_awaiting_full(batch.layer, true);
+                            mismatch_reason =
+                                Some(format!("overlay_{}_surface_state_mismatch", batch.layer));
+                            break;
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if upload(ov_tex_id, &batch) {
+                    self.overlays.mark_batch_presented(batch.layer, expected);
+                    overlay_uploaded = true;
+                    acked_any = true;
+                    last_uploaded_seq = batch.batch_seq;
+                } else {
+                    self.overlays.set_awaiting_full(batch.layer, true);
+                    mismatch_reason = Some("overlay_compositor_upload_rejected".to_owned());
+                    break;
+                }
             }
         }
 
-        if uploaded_count > 0 {
+        if acked_any {
             self.send(RemotePacket::BatchAck {
                 last_batch_seq: last_uploaded_seq,
                 window: None,
             });
         }
         if let Some(reason) = mismatch_reason {
-            if uploaded_count == 0 {
+            if !main_uploaded {
                 self.pixels.cancel_pending_commit();
             }
             log::debug!(
@@ -489,7 +658,25 @@ impl RemoteStreamProvider {
             );
             self.request_full_once(reason);
         }
-        uploaded_count > 0
+        (main_uploaded, overlay_uploaded)
+    }
+
+    /// Single-layer convenience wrapper for callers/tests uploading main-pane batches.
+    #[cfg(test)]
+    pub fn upload_batches_with(
+        &mut self,
+        upload: &mut dyn FnMut(u64, &PixelBatch) -> bool,
+    ) -> bool {
+        let mut fallback_tex = u64::MAX / 2;
+        let (main, ov) = self.upload_batches_with_alloc(
+            &mut || {
+                let id = fallback_tex;
+                fallback_tex += 1;
+                id
+            },
+            upload,
+        );
+        main || ov
     }
 }
 
@@ -528,6 +715,7 @@ impl SurfaceProvider for RemoteStreamProvider {
             CompositorMessage::Visibility { visible, .. } => {
                 if !visible {
                     self.release_held_keys();
+                    let _ = self.dismiss_grab_popups();
                 }
                 if self.last_visible_sent != Some(visible) {
                     self.last_visible_sent = Some(visible);
@@ -571,6 +759,7 @@ impl SurfaceProvider for RemoteStreamProvider {
             }
             CompositorMessage::CloseRequested { .. } => {
                 self.release_held_keys();
+                let _ = self.overlays.close_all();
                 self.send(RemotePacket::Close);
                 self.connected = false;
                 self.lifecycle.mark_closed_by_compositor();
@@ -578,6 +767,7 @@ impl SurfaceProvider for RemoteStreamProvider {
             CompositorMessage::Focus { focused, .. } => {
                 if !focused {
                     self.release_held_keys();
+                    let _ = self.dismiss_grab_popups();
                 }
                 if self.last_focus_sent != Some(focused) {
                     self.last_focus_sent = Some(focused);
@@ -722,6 +912,7 @@ mod tests {
             write_packet(
                 &mut s,
                 &RemotePacket::TileBatch(TileBatch {
+                    layer: 0,
                     batch_seq: 11,
                     surface_gen: 1,
                     ack_configure: 1,
@@ -885,6 +1076,7 @@ mod tests {
             write_packet(
                 &mut server_sock,
                 &RemotePacket::TileBatch(TileBatch {
+                    layer: 0,
                     batch_seq: 1,
                     surface_gen: 2,
                     ack_configure: 2,
@@ -929,6 +1121,7 @@ mod tests {
             write_packet(
                 &mut server_sock,
                 &RemotePacket::TileBatch(TileBatch {
+                    layer: 0,
                     batch_seq: 2,
                     surface_gen: 1,
                     ack_configure: 0,

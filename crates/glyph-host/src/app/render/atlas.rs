@@ -63,19 +63,32 @@ impl StageApp {
                 return false;
             };
             for (&sid, provider) in &mut self.providers {
-                uploaded |= provider.upload_pixels_with_errors(gpu, compositor, &mut gpu_errors);
+                let mut alloc_tex = || {
+                    let id = next_tex;
+                    next_tex += 1;
+                    id
+                };
+                let (main_up, ov_up) = provider.upload_pixels_with_errors(
+                    gpu,
+                    compositor,
+                    &mut alloc_tex,
+                    &mut gpu_errors,
+                );
+                uploaded |= main_up;
+                if ov_up {
+                    uploaded = true;
+                    child_synced_surfaces.push(sid);
+                }
                 if provider.sync_child_surfaces_with_errors(
                     gpu,
                     compositor,
-                    &mut || {
-                        let id = next_tex;
-                        next_tex += 1;
-                        id
-                    },
+                    &mut alloc_tex,
                     &mut gpu_errors,
                 ) {
                     uploaded = true;
-                    child_synced_surfaces.push(sid);
+                    if !child_synced_surfaces.contains(&sid) {
+                        child_synced_surfaces.push(sid);
+                    }
                 }
             }
         }

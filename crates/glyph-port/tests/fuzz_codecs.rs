@@ -346,6 +346,11 @@ fn valid_packet(rng: &mut Rng) -> RemotePacket {
             RemotePacket::TileBatch(TileBatch {
                 batch_seq: (rng.next() as u32).max(1),
                 surface_gen: (rng.next() as u32).max(1),
+                layer: if rng.chance(1, 3) {
+                    (rng.next() as u32) % 8
+                } else {
+                    0
+                },
                 ack_configure: rng.next(),
                 surface_w: w,
                 surface_h: h,

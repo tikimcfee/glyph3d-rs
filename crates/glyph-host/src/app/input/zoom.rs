@@ -125,7 +125,8 @@ fn format_doc_zoom_notice(name: &str, px: f32, base_px: f32, is_reset: bool) -> 
 
 impl StageApp {
     /// True when content zoom chords (`Super+= / - / 0`) arriving on `output_id` should pass
-    /// straight through to a focused nested Wayland app rather than being intercepted by Stage.
+    /// straight through to a focused nested Wayland, SurfacePort, or remote-stream app rather than
+    /// being intercepted by Stage.
     pub(in crate::app) fn should_pass_zoom_to_wayland_on(&self, output_id: OutputId) -> bool {
         if self.zoom_blocked_by_chrome_on(output_id)
             || self.viewer_open_on(output_id)
@@ -139,11 +140,19 @@ impl StageApp {
             .keyboard_focus
             .and_then(|win_id| self.wm.windows.get(&win_id))
             .and_then(|win| self.providers.get(&win.surface))
-            .is_some_and(|p| matches!(p, HostProvider::Wayland(_)))
+            .is_some_and(|p| {
+                matches!(
+                    p,
+                    HostProvider::Wayland(_)
+                        | HostProvider::ExternalRing(_)
+                        | HostProvider::RemoteStream(_)
+                )
+            })
     }
 
     /// True when content zoom chords (`Super+= / - / 0`) on the active output should pass
-    /// straight through to a focused nested Wayland app rather than being intercepted by Stage.
+    /// straight through to a focused nested Wayland, SurfacePort, or remote-stream app rather than
+    /// being intercepted by Stage.
     pub(in crate::app) fn should_pass_zoom_to_wayland(&self) -> bool {
         match self.active_overlay_output() {
             Some(out) => self.should_pass_zoom_to_wayland_on(out),
@@ -160,7 +169,14 @@ impl StageApp {
                     .keyboard_focus
                     .and_then(|win_id| self.wm.windows.get(&win_id))
                     .and_then(|win| self.providers.get(&win.surface))
-                    .is_some_and(|p| matches!(p, HostProvider::Wayland(_)))
+                    .is_some_and(|p| {
+                        matches!(
+                            p,
+                            HostProvider::Wayland(_)
+                                | HostProvider::ExternalRing(_)
+                                | HostProvider::RemoteStream(_)
+                        )
+                    })
             }
         }
     }

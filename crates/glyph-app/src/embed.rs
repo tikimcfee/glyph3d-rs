@@ -17,13 +17,14 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Result};
 use glyph_port::frame_ring::{private_runtime_dir, SurfacePortClient, SurfacePortResponse};
 use glyph_port::{
-    ContentKind, Modifiers as PortModifiers, MouseButton as PortMouseButton, PixelFormat,
-    SurfaceInput, SurfaceMeta,
+    ContentKind, CursorShape, Modifiers as PortModifiers, MouseButton as PortMouseButton,
+    PaneCursor, PixelFormat, SurfaceInput, SurfaceMeta,
 };
 use glyph_ui::{
-    service_flags, AppSurface, DesktopThemeBase, GrantedCapabilities, KeyMods, SurfaceAction,
-    SurfaceButton, SurfaceDescriptor, SurfaceEnv, SurfaceEvent, SurfaceFrame, SurfaceMetrics,
-    SurfaceScrollUnit, SurfaceStep, ThemeState, WakeHandle, WakeRequest, WakeSink,
+    service_flags, AppSurface, CursorIcon as UiCursorIcon, DesktopThemeBase, GrantedCapabilities,
+    KeyMods, SurfaceAction, SurfaceButton, SurfaceDescriptor, SurfaceEnv, SurfaceEvent,
+    SurfaceFrame, SurfaceMetrics, SurfaceScrollUnit, SurfaceStep, ThemeState, WakeHandle,
+    WakeRequest, WakeSink,
 };
 use glyph_wm::SizeConstraints;
 
@@ -353,8 +354,11 @@ fn run_connected_surface(
         dirty: true,
         timer_deadline: None,
         anim_next_at: None,
+        next_frame_interval: NEXT_FRAME_INTERVAL,
         last_tick_at: None,
         last_anim_tick: None,
+        last_cursor: None,
+        last_ime_area: None,
         attached: false,
         shutting_down: false,
     };
@@ -390,8 +394,11 @@ struct EmbeddedRunner {
     dirty: bool,
     timer_deadline: Option<Instant>,
     anim_next_at: Option<Instant>,
+    next_frame_interval: Duration,
     last_tick_at: Option<Instant>,
     last_anim_tick: Option<Instant>,
+    last_cursor: Option<UiCursorIcon>,
+    last_ime_area: Option<[f32; 4]>,
     attached: bool,
     shutting_down: bool,
 }
@@ -555,6 +562,13 @@ impl EmbeddedRunner {
             } => {
                 self.renderer.on_gpu_frame_released(iosurface_id, serial);
             }
+            SurfacePortResponse::FramePresented { refresh_hz, .. } => {
+                if refresh_hz > 0 {
+                    let hz = f64::from(refresh_hz.clamp(1, 1000));
+                    self.next_frame_interval = Duration::from_secs_f64(1.0 / hz);
+                }
+            }
+            SurfacePortResponse::DismissOverlays => {}
             SurfacePortResponse::CloseRequested => {
                 self.on_compositor_close();
             }
@@ -686,6 +700,14 @@ impl EmbeddedRunner {
                 let capped = truncate_utf8_bytes(text, MAX_INLINE_TEXT_BYTES);
                 self.deliver(SurfaceEvent::Paste { text: capped });
             }
+            SurfaceInput::ImeCommit { text } => {
+                if text.is_empty() {
+                    return;
+                }
+                let capped = truncate_utf8_bytes(text, MAX_INLINE_TEXT_BYTES);
+                self.deliver(SurfaceEvent::ImeCommit { text: capped });
+            }
+            SurfaceInput::ImePreedit { .. } => {}
         }
     }
 
@@ -722,7 +744,8 @@ impl EmbeddedRunner {
                 let now = Instant::now();
                 self.timer_deadline = None;
                 self.last_anim_tick.get_or_insert(now);
-                self.anim_next_at.get_or_insert(now + NEXT_FRAME_INTERVAL);
+                self.anim_next_at
+                    .get_or_insert(now + self.next_frame_interval);
                 self.dirty = true;
             }
         }
@@ -771,10 +794,24 @@ impl EmbeddedRunner {
                     self.shutting_down = true;
                     return;
                 }
-                SurfaceAction::SetCursor { .. }
-                | SurfaceAction::SetImeCursorArea { .. }
-                | SurfaceAction::CopyClipboard { .. }
-                | SurfaceAction::OpenUri { .. }
+                SurfaceAction::SetCursor { icon } => {
+                    if self.last_cursor != Some(icon) {
+                        self.last_cursor = Some(icon);
+                        let _ = self.client.set_cursor(PaneCursor::Shape {
+                            shape: map_ui_cursor_icon(icon),
+                        });
+                    }
+                }
+                SurfaceAction::SetImeCursorArea { rect } => {
+                    if self.last_ime_area != Some(rect) {
+                        self.last_ime_area = Some(rect);
+                        let _ = self.client.set_ime_area(rect);
+                    }
+                }
+                SurfaceAction::CopyClipboard { text, primary } => {
+                    let _ = self.client.set_clipboard(&text, primary);
+                }
+                SurfaceAction::OpenUri { .. }
                 | SurfaceAction::RegisterShader(_)
                 | SurfaceAction::UnregisterShader { .. } => {}
             }
@@ -976,7 +1013,7 @@ impl EmbeddedRunner {
         match frame_wake {
             WakeRequest::NextFrame if self.env.visible => {
                 self.last_anim_tick = Some(now);
-                self.anim_next_at = Some(now + NEXT_FRAME_INTERVAL);
+                self.anim_next_at = Some(now + self.next_frame_interval);
                 self.timer_deadline = None;
             }
             WakeRequest::AfterMs { ms } if self.env.visible => {
@@ -1011,6 +1048,18 @@ impl EmbeddedRunner {
             self.surface.on_detach();
             self.attached = false;
         }
+    }
+}
+
+const fn map_ui_cursor_icon(icon: UiCursorIcon) -> CursorShape {
+    match icon {
+        UiCursorIcon::Default => CursorShape::Default,
+        UiCursorIcon::Pointer => CursorShape::Pointer,
+        UiCursorIcon::Text => CursorShape::Text,
+        UiCursorIcon::ResizeEw => CursorShape::EwResize,
+        UiCursorIcon::ResizeNs => CursorShape::NsResize,
+        UiCursorIcon::Grab => CursorShape::Grab,
+        UiCursorIcon::Grabbing => CursorShape::Grabbing,
     }
 }
 
@@ -1254,7 +1303,7 @@ mod tests {
 
         let wait = Duration::from_secs(10);
         let surface_id = match server.recv_event_timeout(wait) {
-            Some(ExternalSurfaceEvent::Connected { surface, meta }) => {
+            Some(ExternalSurfaceEvent::Connected { surface, meta, .. }) => {
                 assert_eq!(meta.title, "Embedded Test App");
                 assert_eq!(meta.app_id, "test.embedded.app");
                 surface
@@ -1807,5 +1856,139 @@ mod tests {
 
         server.send(surface_id, SurfacePortResponse::CloseRequested);
         handle.join().expect("join").expect("clean exit");
+    }
+
+    #[test]
+    fn embedded_runner_forwards_cursor_clipboard_ime_area_and_receives_ime_commit() {
+        struct SignalSurface {
+            ime_commits: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl AppSurface for SignalSurface {
+            fn describe(&self) -> SurfaceDescriptor {
+                SurfaceDescriptor {
+                    title: "Signal Test".to_owned(),
+                    app_id: "test.signal.app".to_owned(),
+                    initial_size: (200, 120),
+                    min_size: (100.0, 80.0),
+                    takes_key_focus: true,
+                    default_theme: glyph_ui::ThemePreference::default(),
+                    capabilities: glyph_ui::CapabilityRequest::default(),
+                }
+            }
+
+            fn on_attach(&mut self, _env: &SurfaceEnv, _wake: WakeHandle) -> SurfaceStep {
+                SurfaceStep {
+                    dirty: true,
+                    wake: WakeRequest::Idle,
+                    actions: vec![
+                        SurfaceAction::SetCursor {
+                            icon: UiCursorIcon::Pointer,
+                        },
+                        // Duplicate cursor must be deduplicated by EmbeddedRunner.
+                        SurfaceAction::SetCursor {
+                            icon: UiCursorIcon::Pointer,
+                        },
+                        SurfaceAction::CopyClipboard {
+                            text: "embed-clip".to_owned(),
+                            primary: false,
+                        },
+                        SurfaceAction::SetImeCursorArea {
+                            rect: [10.0, 24.0, 2.0, 16.0],
+                        },
+                        // Duplicate IME rect must be deduplicated by EmbeddedRunner.
+                        SurfaceAction::SetImeCursorArea {
+                            rect: [10.0, 24.0, 2.0, 16.0],
+                        },
+                    ],
+                }
+            }
+
+            fn on_event(&mut self, event: SurfaceEvent, _env: &SurfaceEnv) -> SurfaceStep {
+                if let SurfaceEvent::ImeCommit { text } = event {
+                    self.ime_commits.lock().unwrap().push(text);
+                }
+                SurfaceStep::default()
+            }
+
+            fn render(&mut self, env: &SurfaceEnv) -> SurfaceFrame {
+                let (w, h) = env.metrics.logical_size;
+                SurfaceFrame {
+                    main: glyph_ui::UiDrawList::new(w, h),
+                    overlay: None,
+                    clear_color: None,
+                    wake: WakeRequest::Idle,
+                }
+            }
+
+            fn on_detach(&mut self) {}
+        }
+
+        let dir = PrivateSockDir::new("wave2-signals");
+        let sock = dir.join("surface.sock");
+        let server = SurfacePortServer::bind(&sock, Arc::new(|| {})).expect("bind server");
+        let ime_commits = Arc::new(Mutex::new(Vec::new()));
+        let surface = Box::new(SignalSurface {
+            ime_commits: Arc::clone(&ime_commits),
+        });
+        let sock_bg = sock.clone();
+        let handle = thread::spawn(move || {
+            let cli = HostCliArgs::fixture_default();
+            run_embedded_with_options(surface, &cli, &sock_bg, true)
+        });
+
+        let wait = Duration::from_secs(10);
+        let surface_id = match server.recv_event_timeout(wait) {
+            Some(ExternalSurfaceEvent::Connected { surface, .. }) => surface,
+            other => panic!("expected Connected, got {other:?}"),
+        };
+
+        let mut cursor_events = Vec::new();
+        let mut clip_events = Vec::new();
+        let mut ime_events = Vec::new();
+        let mut saw_frame = false;
+        while !(saw_frame
+            && !cursor_events.is_empty()
+            && !clip_events.is_empty()
+            && !ime_events.is_empty())
+        {
+            match server.recv_event_timeout(wait).expect("signal event") {
+                ExternalSurfaceEvent::CursorChanged { cursor, .. } => cursor_events.push(cursor),
+                ExternalSurfaceEvent::ClipboardSet { text, primary, .. } => {
+                    clip_events.push((text, primary));
+                }
+                ExternalSurfaceEvent::ImeAreaSet { rect, .. } => ime_events.push(rect),
+                ExternalSurfaceEvent::Frame { .. } => saw_frame = true,
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(
+            cursor_events,
+            vec![PaneCursor::Shape {
+                shape: CursorShape::Pointer
+            }]
+        );
+        assert_eq!(clip_events, vec![("embed-clip".to_owned(), false)]);
+        assert_eq!(ime_events, vec![[10.0, 24.0, 2.0, 16.0]]);
+
+        server.send(
+            surface_id,
+            SurfacePortResponse::FramePresented {
+                serial: 1,
+                refresh_hz: 120,
+            },
+        );
+        server.send(
+            surface_id,
+            SurfacePortResponse::Input {
+                event: SurfaceInput::ImeCommit {
+                    text: "日本語".to_owned(),
+                },
+            },
+        );
+        server.send(surface_id, SurfacePortResponse::CloseRequested);
+        handle.join().expect("join").expect("clean exit");
+
+        assert_eq!(*ime_commits.lock().unwrap(), vec!["日本語".to_owned()]);
     }
 }

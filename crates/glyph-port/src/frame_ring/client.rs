@@ -21,7 +21,8 @@ use super::protocol::{
     MAX_SURFACE_PORT_LINE_BYTES,
 };
 use super::ring::FrameRingWriter;
-use super::shm::{private_runtime_dir, unlink_if_same_inode};
+use super::shm::{private_runtime_dir, unlink_if_same_inode, MAX_RING_DIM};
+use crate::pane::{truncate_utf8_bytes, OverlayPlacement, PaneCursor, MAX_INLINE_CLIPBOARD_BYTES};
 use crate::surface::{PixelFormat, SurfaceMeta, PROTOCOL_VERSION};
 
 fn next_temp_ring_path() -> Result<PathBuf, String> {
@@ -83,6 +84,18 @@ impl ManagedRing {
     }
 }
 
+/// Optional connection flags for [`SurfacePortClient::connect_with_options`].
+#[derive(Default)]
+pub struct SurfacePortConnectOptions {
+    /// Allocate a private SHM ring file on connect (`false` for GPU-only `IOSurface` producers).
+    pub create_shm_ring: bool,
+    /// When `true`, Stage forwards raw paste chords (`Cmd+V`/`Ctrl+V`) instead of intercepting
+    /// them into `SurfaceInput::Paste` (enables rich DOM/image paste for same-host browsers).
+    pub client_clipboard_chords: bool,
+    /// Optional wake callback invoked from the reader thread on any response or disconnect.
+    pub wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
 /// Producer-side helper that connects to a [`super::SurfacePortServer`], manages an optional
 /// private `0o600` SHM ring file, publishes SHM or zero-copy GPU frames, handles resizes, and
 /// receives compositor responses.
@@ -102,6 +115,29 @@ pub struct SurfacePortClient {
 }
 
 impl SurfacePortClient {
+    /// Connect to `socket_path` with explicit [`SurfacePortConnectOptions`].
+    pub fn connect_with_options(
+        socket_path: impl AsRef<Path>,
+        meta: SurfaceMeta,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        premultiplied: bool,
+        options: SurfacePortConnectOptions,
+    ) -> Result<Self, String> {
+        Self::connect_inner(
+            socket_path.as_ref(),
+            meta,
+            width,
+            height,
+            format,
+            premultiplied,
+            options.create_shm_ring,
+            options.client_clipboard_chords,
+            options.wake,
+        )
+    }
+
     /// Connect to `socket_path`, create an initial private SHM ring, complete the `Hello` /
     /// `Welcome` handshake, and start a background reader for compositor responses.
     pub fn connect(
@@ -120,6 +156,7 @@ impl SurfacePortClient {
             format,
             premultiplied,
             true,
+            false,
             None,
         )
     }
@@ -143,6 +180,7 @@ impl SurfacePortClient {
             format,
             premultiplied,
             true,
+            false,
             Some(wake),
         )
     }
@@ -165,6 +203,7 @@ impl SurfacePortClient {
             height,
             format,
             premultiplied,
+            false,
             false,
             None,
         )
@@ -189,6 +228,7 @@ impl SurfacePortClient {
             format,
             premultiplied,
             false,
+            false,
             Some(wake),
         )
     }
@@ -205,6 +245,7 @@ impl SurfacePortClient {
         format: PixelFormat,
         premultiplied: bool,
         create_shm_ring: bool,
+        client_clipboard_chords: bool,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, String> {
         validate_surface_dims("SurfacePortClient::connect", width, height)?;
@@ -240,6 +281,7 @@ impl SurfacePortClient {
                 height,
                 format,
                 premultiplied,
+                client_clipboard_chords,
             };
             write_json_line(&mut stream, &hello)
                 .map_err(|e| format!("failed sending Hello: {e}"))?;
@@ -475,7 +517,39 @@ impl SurfacePortClient {
         ack_configure: Option<u64>,
         scale_factor: Option<f32>,
     ) -> Result<u64, String> {
-        validate_gpu_frame(iosurface_id, width, height)?;
+        self.publish_iosurface_frame_ext(
+            iosurface_id,
+            width,
+            height,
+            format,
+            premultiplied,
+            ack_configure,
+            scale_factor,
+            None,
+            None,
+        )
+    }
+
+    /// Publish a rendered macOS global `IOSurface` as a zero-copy GPU frame (`GpuFrameReady`),
+    /// with optional `scale_factor`, buffer-pixel `src_crop`, and target `overlay` ID (`None` =
+    /// main pane, `Some(id)` = overlay registered via [`Self::upsert_overlay`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors full GpuFrameReady wire fields cleanly for zero-copy producers"
+    )]
+    pub fn publish_iosurface_frame_ext(
+        &mut self,
+        iosurface_id: u32,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        premultiplied: bool,
+        ack_configure: Option<u64>,
+        scale_factor: Option<f32>,
+        src_crop: Option<[u32; 4]>,
+        overlay: Option<u32>,
+    ) -> Result<u64, String> {
+        validate_gpu_frame(iosurface_id, width, height, src_crop, overlay)?;
         let serial = self.gpu_serial + 1;
         write_json_line(
             &mut self.stream,
@@ -486,14 +560,22 @@ impl SurfacePortClient {
                 format,
                 premultiplied,
                 serial,
-                ack_configure,
+                ack_configure: if overlay.is_none() {
+                    ack_configure
+                } else {
+                    None
+                },
                 scale_factor: sanitize_scale_factor(scale_factor),
+                src_crop,
+                overlay,
             },
         )
         .map_err(|e| format!("failed sending GpuFrameReady: {e}"))?;
         self.gpu_serial = serial;
-        self.width = width;
-        self.height = height;
+        if overlay.is_none() {
+            self.width = width;
+            self.height = height;
+        }
         Ok(serial)
     }
 
@@ -559,6 +641,69 @@ impl SurfacePortClient {
             &SurfacePortRequest::UpdateMeta { title, urgent },
         )
         .map_err(|e| format!("failed sending UpdateMeta: {e}"))
+    }
+
+    /// Update the pointer cursor displayed while hovering this pane.
+    pub fn set_cursor(&mut self, cursor: PaneCursor) -> Result<(), String> {
+        cursor.validate_wire()?;
+        write_json_line(&mut self.stream, &SurfacePortRequest::SetCursor { cursor })
+            .map_err(|e| format!("failed sending SetCursor: {e}"))
+    }
+
+    /// Write UTF-8 text to the host clipboard (`primary = false`) or Linux `PRIMARY` selection
+    /// (`primary = true`). Truncates cleanly along UTF-8 char boundaries at
+    /// [`MAX_INLINE_CLIPBOARD_BYTES`]; ignores empty strings.
+    pub fn set_clipboard(&mut self, text: &str, primary: bool) -> Result<(), String> {
+        let clamped = truncate_utf8_bytes(text, MAX_INLINE_CLIPBOARD_BYTES);
+        if clamped.is_empty() {
+            return Ok(());
+        }
+        write_json_line(
+            &mut self.stream,
+            &SurfacePortRequest::SetClipboard {
+                text: clamped.to_owned(),
+                primary,
+            },
+        )
+        .map_err(|e| format!("failed sending SetClipboard: {e}"))
+    }
+
+    /// Report the caret rectangle `[x, y, width, height]` in pane content-local logical pixels
+    /// for OS IME candidate popup positioning.
+    pub fn set_ime_area(&mut self, rect: [f32; 4]) -> Result<(), String> {
+        if !rect.iter().all(|v| v.is_finite()) || rect[2] < 0.0 || rect[3] < 0.0 {
+            return Err(format!("invalid SetImeArea rect {rect:?}"));
+        }
+        write_json_line(&mut self.stream, &SurfacePortRequest::SetImeArea { rect })
+            .map_err(|e| format!("failed sending SetImeArea: {e}"))
+    }
+
+    /// Register or reposition a child overlay (`id != 0`) anchored to this pane.
+    pub fn upsert_overlay(&mut self, overlay: OverlayPlacement) -> Result<(), String> {
+        overlay.validate(MAX_RING_DIM)?;
+        write_json_line(
+            &mut self.stream,
+            &SurfacePortRequest::UpsertOverlay { overlay },
+        )
+        .map_err(|e| format!("failed sending UpsertOverlay: {e}"))
+    }
+
+    /// Remove a child overlay (`id != 0`) anchored to this pane.
+    pub fn remove_overlay(&mut self, id: u32) -> Result<(), String> {
+        if id == 0 {
+            return Err("RemoveOverlay id 0 is reserved for the main pane".to_owned());
+        }
+        write_json_line(&mut self.stream, &SurfacePortRequest::RemoveOverlay { id })
+            .map_err(|e| format!("failed sending RemoveOverlay: {e}"))
+    }
+
+    /// Ask Stage to enter (`true`) or exit (`false`) fullscreen for this pane.
+    pub fn set_fullscreen(&mut self, fullscreen: bool) -> Result<(), String> {
+        write_json_line(
+            &mut self.stream,
+            &SurfacePortRequest::SetFullscreen { fullscreen },
+        )
+        .map_err(|e| format!("failed sending SetFullscreen: {e}"))
     }
 
     /// Non-blockingly drain all queued [`SurfacePortResponse`]s from the compositor.

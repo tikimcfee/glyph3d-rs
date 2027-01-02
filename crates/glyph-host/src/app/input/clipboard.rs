@@ -73,7 +73,8 @@ pub(in crate::app) fn sanitize_single_line_paste(text: &str) -> String {
 
 impl StageApp {
     /// Write text copied from Stage (terminal selection, UI text field, or OSC 52 `"c"`) to the
-    /// host OS clipboard and publish it to nested Wayland clients.
+    /// host OS clipboard, publish it to nested Wayland clients, and sync to any focused remote
+    /// stream pane.
     pub(in crate::app) fn write_stage_clipboard(&mut self, text: String) {
         if text.is_empty() {
             return;
@@ -81,8 +82,69 @@ impl StageApp {
         if let Some(cb) = self.clipboard.as_mut() {
             cb.write_from_stage(text.clone());
         }
+        self.sync_clipboard_to_focused_remote(&text, None);
         self.wayland
             .send(glyph_wayland::WaylandCommand::SetSelection { text });
+    }
+
+    /// Push `text` into the currently keyboard-focused [`HostProvider::RemoteStream`] pane (unless
+    /// `exclude` matches that pane, preventing echo loops when the write originated from it).
+    pub(in crate::app) fn sync_clipboard_to_focused_remote(
+        &mut self,
+        text: &str,
+        exclude: Option<SurfaceId>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(win_id) = self.wm.seat.keyboard_focus else {
+            return;
+        };
+        let Some(sid) = self.wm.windows.get(&win_id).map(|w| w.surface) else {
+            return;
+        };
+        if exclude == Some(sid) {
+            return;
+        }
+        if let Some(HostProvider::RemoteStream(remote)) = self.providers.get_mut(&sid) {
+            remote.sync_host_clipboard(text);
+        }
+    }
+
+    /// Apply a clipboard write emitted by an external pane (`ExternalRing` or `RemoteStream`),
+    /// gated strictly on `sid` being the currently keyboard-focused surface so background panes
+    /// can never clobber the host clipboard.
+    pub(in crate::app) fn apply_pane_clipboard_write(
+        &mut self,
+        sid: SurfaceId,
+        text: String,
+        primary: bool,
+    ) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let focused_sid = self
+            .wm
+            .seat
+            .keyboard_focus
+            .and_then(|win_id| self.wm.windows.get(&win_id))
+            .map(|w| w.surface);
+        if focused_sid != Some(sid) {
+            return false;
+        }
+        if primary {
+            if let Some(cb) = self.clipboard.as_mut() {
+                cb.set_primary_text(text);
+            }
+            return true;
+        }
+        if let Some(cb) = self.clipboard.as_mut() {
+            cb.on_guest_selection(text.clone());
+        }
+        self.sync_clipboard_to_focused_remote(&text, Some(sid));
+        self.wayland
+            .send(glyph_wayland::WaylandCommand::SetSelection { text });
+        true
     }
 
     /// Queue a non-blocking OS clipboard / Linux `PRIMARY` read whose completion is routed to

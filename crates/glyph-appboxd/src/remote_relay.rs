@@ -631,6 +631,7 @@ mod tests {
         write_packet(
             &mut guest,
             &RemotePacket::TileBatch(TileBatch {
+                layer: 0,
                 batch_seq: 1,
                 surface_gen: 1,
                 ack_configure: 0,

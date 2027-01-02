@@ -328,6 +328,7 @@ fn upload_pixel_batch_atomic_rects_srgb_parity_and_imported_rejection() {
 
     // 1. Patch without existing texture must fail cleanly.
     let no_backing = glyph_port::PixelBatch {
+        layer: 0,
         batch_seq: 1,
         surface_gen: 1,
         width: 64,
@@ -351,6 +352,7 @@ fn upload_pixel_batch_atomic_rects_srgb_parity_and_imported_rejection() {
 
     // 2. FULL_FRAME premultiplied 50%-alpha white matches upload_pixel_frame TextureEncoding::SrgbValues.
     let full_premul = glyph_port::PixelBatch {
+        layer: 0,
         batch_seq: 1,
         surface_gen: 1,
         width: 64,
@@ -381,6 +383,7 @@ fn upload_pixel_batch_atomic_rects_srgb_parity_and_imported_rejection() {
 
     // 3. Multi-rect dirty patch (4 quadrants: red, green, blue, yellow) with non-256-aligned stride.
     let patch_4 = glyph_port::PixelBatch {
+        layer: 0,
         batch_seq: 2,
         surface_gen: 1,
         width: 64,
@@ -440,6 +443,7 @@ fn upload_pixel_batch_atomic_rects_srgb_parity_and_imported_rejection() {
     // 4. Atomic out-of-bounds rejection: rect #1 is valid (cyan over top-left red), rect #2 is OOB.
     //    Entire batch MUST fail and top-left MUST remain red (zero partial upload!).
     let oob_atomic = glyph_port::PixelBatch {
+        layer: 0,
         batch_seq: 3,
         surface_gen: 1,
         width: 64,
@@ -484,6 +488,7 @@ fn upload_pixel_batch_atomic_rects_srgb_parity_and_imported_rejection() {
     //    while `FULL_FRAME` cleanly reallocates an owned (`imported == false`) texture.
     comp.textures.owned.get_mut(&810).expect("owned").imported = true;
     let patch_on_imported = glyph_port::PixelBatch {
+        layer: 0,
         batch_seq: 4,
         surface_gen: 1,
         width: 64,
@@ -516,6 +521,7 @@ fn upload_pixel_batch_atomic_rects_srgb_parity_and_imported_rejection() {
 
     // FULL_FRAME transitions cleanly from imported -> owned (and resizes to 128x128).
     let full_replaces_imported = glyph_port::PixelBatch {
+        layer: 0,
         batch_seq: 5,
         surface_gen: 2,
         width: 128,
@@ -896,6 +902,7 @@ fn upload_pixel_frame_and_batch_delegate_validation_and_preserve_state_on_reject
     };
     let make_batch =
         |full_frame: bool, rects: Vec<glyph_port::PixelRectUpdate>| glyph_port::PixelBatch {
+            layer: 0,
             batch_seq: 1,
             surface_gen: 1,
             width: 8,

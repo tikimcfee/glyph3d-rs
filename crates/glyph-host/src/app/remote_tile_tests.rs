@@ -151,6 +151,7 @@ fn m9_four_rect_tile_batch_followed_by_silence_renders_on_same_tick_n() {
     write_packet(
         &mut server_sock,
         &RemotePacket::TileBatch(TileBatch {
+            layer: 0,
             batch_seq: 1,
             surface_gen: 1,
             ack_configure: 0,
@@ -200,6 +201,7 @@ fn m9_four_rect_tile_batch_followed_by_silence_renders_on_same_tick_n() {
     write_packet(
         &mut server_sock,
         &RemotePacket::TileBatch(TileBatch {
+            layer: 0,
             batch_seq: 2,
             surface_gen: 1,
             ack_configure: 0,
@@ -368,6 +370,7 @@ fn retina_2x_scale_fp8_renders_full_buffer_and_rejects_stale_surface_gen() {
     write_packet(
         &mut server_sock,
         &RemotePacket::TileBatch(TileBatch {
+            layer: 0,
             batch_seq: 1,
             surface_gen: 2,
             ack_configure: 0,
@@ -447,6 +450,7 @@ fn retina_2x_scale_fp8_renders_full_buffer_and_rejects_stale_surface_gen() {
     write_packet(
         &mut server_sock,
         &RemotePacket::TileBatch(TileBatch {
+            layer: 0,
             batch_seq: 2,
             surface_gen: 1,
             ack_configure: 0,
@@ -666,6 +670,7 @@ fn dial_data_socket_in_place_upgrade_preserves_pipelined_tile_batch() {
         write_packet(
             &mut conn,
             &RemotePacket::TileBatch(TileBatch {
+                layer: 0,
                 batch_seq: 1,
                 surface_gen: 1,
                 ack_configure: 0,

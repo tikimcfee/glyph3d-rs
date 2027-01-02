@@ -637,6 +637,8 @@ fn stage_app_surface_port_gpu_fence_emits_release_only_after_submitted_work_done
             serial: 1,
             ack_configure: None,
             scale_factor: Some(2.0),
+            src_crop: None,
+            overlay: None,
         });
         assert!(ring.take_gpu_surface().is_some());
         ring.mark_gpu_presented(64, 64, true);
@@ -653,6 +655,8 @@ fn stage_app_surface_port_gpu_fence_emits_release_only_after_submitted_work_done
             serial: 2,
             ack_configure: None,
             scale_factor: Some(2.0),
+            src_crop: None,
+            overlay: None,
         });
         assert!(ring.take_gpu_surface().is_some());
         ring.mark_gpu_presented(64, 64, true);

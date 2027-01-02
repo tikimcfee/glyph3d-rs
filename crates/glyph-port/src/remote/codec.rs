@@ -412,6 +412,7 @@ pub fn decode_tile_batch(batch: TileBatch, max_dim: u32) -> Result<PixelBatch, S
     Ok(PixelBatch {
         batch_seq: batch.batch_seq,
         surface_gen: batch.surface_gen,
+        layer: batch.layer,
         width: u32::from(batch.surface_w),
         height: u32::from(batch.surface_h),
         scale_fp8,
@@ -419,7 +420,8 @@ pub fn decode_tile_batch(batch: TileBatch, max_dim: u32) -> Result<PixelBatch, S
         color_space: batch.color_space,
         premultiplied: batch.premultiplied,
         full_frame: batch.full_frame,
-        ack_configure: (batch.ack_configure != 0).then_some(batch.ack_configure),
+        ack_configure: (batch.layer == 0 && batch.ack_configure != 0)
+            .then_some(batch.ack_configure),
         rects,
     })
 }

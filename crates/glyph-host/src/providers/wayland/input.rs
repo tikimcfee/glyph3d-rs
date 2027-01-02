@@ -166,7 +166,9 @@ impl WaylandSurfaceProvider {
                     time_ms,
                 });
             }
-            SurfaceInput::Paste(_) => {
+            SurfaceInput::Paste(_)
+            | SurfaceInput::ImeCommit { .. }
+            | SurfaceInput::ImePreedit { .. } => {
                 // Do not clobber the user's clipboard on IME commits; text-input-v3 will route
                 // composed text directly without mutating wl_data_device selection.
             }

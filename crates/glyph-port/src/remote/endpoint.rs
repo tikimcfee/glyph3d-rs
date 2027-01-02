@@ -2,6 +2,7 @@
 //! driver.
 
 use crate::frame_ring::MAX_RING_DIM;
+use crate::pane::{truncate_utf8_bytes, OverlayPlacement, PaneCursor, MAX_INLINE_CLIPBOARD_BYTES};
 use crate::surface::{PixelBatch, SurfaceMeta};
 
 use super::codec::decode_tile_batch;
@@ -20,6 +21,15 @@ pub(super) enum DecodedInbound {
         max_dim: u32,
     },
     Batch(PixelBatch),
+    CursorChanged(PaneCursor),
+    ClipboardSet {
+        text: String,
+        primary: bool,
+    },
+    OverlayUpserted(OverlayPlacement),
+    OverlayRemoved {
+        id: u32,
+    },
     Ping {
         nonce: u64,
     },
@@ -59,6 +69,31 @@ pub(super) fn decode_inbound_packet(
         RemotePacket::TileBatch(batch) => {
             decode_tile_batch(batch, *max_dim).map(DecodedInbound::Batch)
         }
+        RemotePacket::SetCursor { cursor } => {
+            cursor.validate_wire()?;
+            Ok(DecodedInbound::CursorChanged(cursor))
+        }
+        RemotePacket::SetClipboard { text, primary } => {
+            let clamped = truncate_utf8_bytes(&text, MAX_INLINE_CLIPBOARD_BYTES);
+            if clamped.is_empty() {
+                Ok(DecodedInbound::Ignore)
+            } else {
+                Ok(DecodedInbound::ClipboardSet {
+                    text: clamped.to_owned(),
+                    primary,
+                })
+            }
+        }
+        RemotePacket::UpsertOverlay { overlay } => {
+            overlay.validate(*max_dim)?;
+            Ok(DecodedInbound::OverlayUpserted(overlay))
+        }
+        RemotePacket::RemoveOverlay { id } => {
+            if id == 0 {
+                return Err("RemoveOverlay id 0 is reserved for the main pane".to_owned());
+            }
+            Ok(DecodedInbound::OverlayRemoved { id })
+        }
         RemotePacket::Ping { nonce } => Ok(DecodedInbound::Ping { nonce }),
         RemotePacket::Pong { nonce } => Ok(DecodedInbound::Pong { nonce }),
         RemotePacket::Close => Ok(DecodedInbound::Close),
@@ -68,7 +103,8 @@ pub(super) fn decode_inbound_packet(
         | RemotePacket::Focus { .. }
         | RemotePacket::SetPace { .. }
         | RemotePacket::RequestFull { .. }
-        | RemotePacket::Input { .. } => Ok(DecodedInbound::Ignore),
+        | RemotePacket::Input { .. }
+        | RemotePacket::DismissOverlays => Ok(DecodedInbound::Ignore),
     }
 }
 
@@ -120,6 +156,38 @@ pub(super) fn apply_decoded_inbound(
                 close: false,
             },
         },
+        DecodedInbound::CursorChanged(cursor) => {
+            events.push_event(RemoteStreamEvent::CursorChanged(cursor));
+            InboundAction {
+                wake: true,
+                reply: None,
+                close: false,
+            }
+        }
+        DecodedInbound::ClipboardSet { text, primary } => {
+            events.push_event(RemoteStreamEvent::ClipboardSet { text, primary });
+            InboundAction {
+                wake: true,
+                reply: None,
+                close: false,
+            }
+        }
+        DecodedInbound::OverlayUpserted(overlay) => {
+            events.push_event(RemoteStreamEvent::OverlayUpserted(overlay));
+            InboundAction {
+                wake: true,
+                reply: None,
+                close: false,
+            }
+        }
+        DecodedInbound::OverlayRemoved { id } => {
+            events.push_event(RemoteStreamEvent::OverlayRemoved { id });
+            InboundAction {
+                wake: true,
+                reply: None,
+                close: false,
+            }
+        }
         DecodedInbound::Ping { nonce } => InboundAction {
             wake: false,
             reply: Some(RemotePacket::Pong { nonce }),

@@ -99,6 +99,7 @@ fn tile_batch_codecs_roundtrip_and_reject_zip_bomb_and_out_of_bounds() {
     let batch = TileBatch {
         batch_seq: 42,
         surface_gen: 7,
+        layer: 0,
         ack_configure: 0x1_0000_0009, // > u32::MAX proves full u64 ack_configure preservation
         surface_w: 64,
         surface_h: 64,
@@ -189,6 +190,7 @@ fn tile_batch_codecs_roundtrip_and_reject_zip_bomb_and_out_of_bounds() {
     let bomb_batch = TileBatch {
         batch_seq: 43,
         surface_gen: 7,
+        layer: 0,
         ack_configure: 0,
         surface_w: 16,
         surface_h: 16,
@@ -220,6 +222,7 @@ fn tile_batch_codecs_roundtrip_and_reject_zip_bomb_and_out_of_bounds() {
     let oob_batch = TileBatch {
         batch_seq: 44,
         surface_gen: 1,
+        layer: 0,
         ack_configure: 0,
         surface_w: 16,
         surface_h: 16,
@@ -253,6 +256,7 @@ fn tile_batch_codecs_roundtrip_and_reject_zip_bomb_and_out_of_bounds() {
     let bad_solid = TileBatch {
         batch_seq: 45,
         surface_gen: 1,
+        layer: 0,
         ack_configure: 0,
         surface_w: 16,
         surface_h: 16,
@@ -346,6 +350,7 @@ fn packet_codec_roundtrips_all_variants_and_rejects_oversized_packets() {
     let huge_pkt = RemotePacket::TileBatch(TileBatch {
         batch_seq: 1,
         surface_gen: 1,
+        layer: 0,
         ack_configure: 0,
         surface_w: 1,
         surface_h: 1,
@@ -427,6 +432,7 @@ fn partial_full_frame_rejected_and_peer_scale_fp8_clamped() {
     let partial_full = TileBatch {
         batch_seq: 1,
         surface_gen: 1,
+        layer: 0,
         ack_configure: 0,
         surface_w: 8,
         surface_h: 8,

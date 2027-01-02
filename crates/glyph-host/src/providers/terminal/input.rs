@@ -381,6 +381,16 @@ impl TerminalProvider {
                 }
                 self.send_wire_paste(text, now);
             }
+            SurfaceInput::ImeCommit { text } => {
+                if self.backend_handle().is_none() || text.is_empty() {
+                    return;
+                }
+                if self.config.selection_clear_on_typing {
+                    self.clear_selection();
+                }
+                self.send_wire_input(text.into_bytes(), now);
+            }
+            SurfaceInput::ImePreedit { .. } => {}
             SurfaceInput::PointerButton {
                 button,
                 pressed,

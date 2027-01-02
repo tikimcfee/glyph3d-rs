@@ -161,6 +161,8 @@ pub struct PixelBatch {
     pub batch_seq: u32,
     /// Surface generation incremented by the sender on every resize, format, or scale change.
     pub surface_gen: u32,
+    /// Target surface layer (`0` = main pane, non-zero = overlay id).
+    pub layer: u32,
     /// Backing texture width in physical pixels.
     pub width: u32,
     /// Backing texture height in physical pixels.
@@ -293,6 +295,17 @@ pub enum SurfaceInput {
         mods: Modifiers,
     },
     Paste(String),
+    /// Active OS IME composition text (uncommitted preedit). `cursor` holds UTF-8 byte offsets
+    /// `(start, end)` within `text`; empty `text` with `cursor: None` clears active preedit.
+    ImePreedit {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<(u32, u32)>,
+    },
+    /// Committed OS IME string (distinct from clipboard [`Self::Paste`]).
+    ImeCommit {
+        text: String,
+    },
 }
 
 /// Messages sent from a surface provider to the compositor.
@@ -547,6 +560,17 @@ mod tests {
                 mods: Modifiers::default(),
             },
             SurfaceInput::Paste("hello\nworld".to_owned()),
+            SurfaceInput::ImePreedit {
+                text: "nihao".to_owned(),
+                cursor: Some((0, 5)),
+            },
+            SurfaceInput::ImePreedit {
+                text: String::new(),
+                cursor: None,
+            },
+            SurfaceInput::ImeCommit {
+                text: "你好".to_owned(),
+            },
         ];
 
         let mut msgs = vec![
@@ -773,6 +797,7 @@ mod tests {
         let base = |full_frame: bool, rects: Vec<PixelRectUpdate>| PixelBatch {
             batch_seq: 1,
             surface_gen: 1,
+            layer: 0,
             width: 8,
             height: 8,
             scale_fp8: 256,

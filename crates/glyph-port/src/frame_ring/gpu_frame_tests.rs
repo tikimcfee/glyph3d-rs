@@ -14,6 +14,7 @@ use glyph_wm::SurfaceId;
 use super::protocol::{write_json_line, SurfaceEventQueue};
 use super::*;
 use crate::gpu_handle::GpuSurfaceHandle;
+use crate::pane::{CursorImage, CursorShape, OverlayPlacement, PaneCursor, MAX_OVERLAYS_PER_PANE};
 use crate::surface::{PixelFormat, PixelFrame, SurfaceMeta, PROTOCOL_VERSION};
 
 struct PrivateGpuDir(PathBuf);
@@ -53,6 +54,8 @@ fn gpu_frame(surface: u64, id: u32, serial: u64, ack: Option<u64>) -> ExternalSu
         serial,
         ack_configure: ack,
         scale_factor: None,
+        src_crop: None,
+        overlay: None,
     }
 }
 
@@ -84,6 +87,8 @@ fn gpu_frame_ready_wire_round_trip() {
         serial: 9,
         ack_configure: Some(4),
         scale_factor: Some(2.0),
+        src_crop: None,
+        overlay: None,
     };
     let line = serde_json::to_string(&req).expect("encode");
     assert!(line.contains("\"type\":\"gpu_frame_ready\""), "{line}");
@@ -414,6 +419,7 @@ fn surface_port_server_validates_gpu_frames_and_carries_stale_acks() {
             height: 4,
             format: PixelFormat::Bgra8,
             premultiplied: true,
+            client_clipboard_chords: false,
         },
     );
     let mut reader = BufReader::new(raw.try_clone().expect("clone"));
@@ -440,10 +446,19 @@ fn surface_port_server_validates_gpu_frames_and_carries_stale_acks() {
         serial,
         ack_configure: ack,
         scale_factor: None,
+        src_crop: None,
+        overlay: None,
     };
     send(&mut raw, &gpu(0, 8, 1, None));
     assert!(matches!(next_response(), SurfacePortResponse::Error { .. }));
     send(&mut raw, &gpu(7, MAX_RING_DIM + 1, 1, None));
+    assert_eq!(
+        next_response(),
+        SurfacePortResponse::GpuFrameReleased {
+            iosurface_id: 7,
+            serial: 1,
+        }
+    );
     assert!(matches!(next_response(), SurfacePortResponse::Error { .. }));
 
     send(&mut raw, &gpu(7, 8, 5, None));
@@ -470,4 +485,313 @@ fn surface_port_server_validates_gpu_frames_and_carries_stale_acks() {
         Some(ExternalSurfaceEvent::Disconnected { .. })
     ));
     let _ = std::fs::remove_file(&ring);
+}
+
+#[test]
+fn surface_port_wave2_signals_and_fullscreen_roundtrip() {
+    let dir = PrivateGpuDir::new("wave2-signals");
+    let sock = dir.join("surface.sock");
+    let server = SurfacePortServer::bind(&sock, Arc::new(|| {})).expect("bind server");
+    let mut client = SurfacePortClient::connect_with_options(
+        &sock,
+        SurfaceMeta::default(),
+        16,
+        16,
+        PixelFormat::Bgra8,
+        true,
+        SurfacePortConnectOptions {
+            create_shm_ring: false,
+            client_clipboard_chords: true,
+            wake: None,
+        },
+    )
+    .expect("connect wave2 client");
+
+    let wait = Duration::from_secs(5);
+    let sid = match server.recv_event_timeout(wait) {
+        Some(ExternalSurfaceEvent::Connected {
+            surface,
+            client_clipboard_chords,
+            ..
+        }) => {
+            assert!(client_clipboard_chords);
+            surface
+        }
+        other => panic!("expected Connected, got {other:?}"),
+    };
+
+    // Named, hidden, and inline custom image cursors roundtrip cleanly; oversized rejected.
+    client
+        .set_cursor(PaneCursor::Shape {
+            shape: CursorShape::Pointer,
+        })
+        .expect("set shape cursor");
+    assert!(matches!(
+        server.recv_event_timeout(wait),
+        Some(ExternalSurfaceEvent::CursorChanged {
+            cursor: PaneCursor::Shape {
+                shape: CursorShape::Pointer
+            },
+            ..
+        })
+    ));
+
+    let img = CursorImage {
+        width: 2,
+        height: 2,
+        hotspot: (1, 0),
+        rgba: vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128,
+        ],
+    };
+    client
+        .set_cursor(PaneCursor::Image(img.clone()))
+        .expect("set image cursor");
+    assert!(matches!(
+        server.recv_event_timeout(wait),
+        Some(ExternalSurfaceEvent::CursorChanged {
+            cursor: PaneCursor::Image(got),
+            ..
+        }) if got == img
+    ));
+
+    let too_big = CursorImage {
+        width: 65,
+        height: 65,
+        hotspot: (0, 0),
+        rgba: vec![0; 65 * 65 * 4],
+    };
+    assert!(client.set_cursor(PaneCursor::Image(too_big)).is_err());
+
+    // Clipboard + primary + IME area + SetFullscreen.
+    client
+        .set_clipboard("copied-text", false)
+        .expect("set clipboard");
+    assert!(matches!(
+        server.recv_event_timeout(wait),
+        Some(ExternalSurfaceEvent::ClipboardSet {
+            text,
+            primary: false,
+            ..
+        }) if text == "copied-text"
+    ));
+    client
+        .set_clipboard("primary-sel", true)
+        .expect("set primary");
+    assert!(matches!(
+        server.recv_event_timeout(wait),
+        Some(ExternalSurfaceEvent::ClipboardSet {
+            text,
+            primary: true,
+            ..
+        }) if text == "primary-sel"
+    ));
+
+    client
+        .set_ime_area([12.5, 44.0, 2.0, 18.0])
+        .expect("set ime area");
+    assert!(matches!(
+        server.recv_event_timeout(wait),
+        Some(ExternalSurfaceEvent::ImeAreaSet { rect, .. })
+            if rect == [12.5, 44.0, 2.0, 18.0]
+    ));
+    assert!(client.set_ime_area([f32::NAN, 0.0, 1.0, 1.0]).is_err());
+
+    client.set_fullscreen(true).expect("set fullscreen true");
+    assert!(matches!(
+        server.recv_event_timeout(wait),
+        Some(ExternalSurfaceEvent::FullscreenRequested {
+            fullscreen: true,
+            ..
+        })
+    ));
+
+    // Compositor -> producer FramePresented & DismissOverlays responses.
+    server.send(
+        sid,
+        SurfacePortResponse::FramePresented {
+            serial: 42,
+            refresh_hz: 120,
+        },
+    );
+    server.send(sid, SurfacePortResponse::DismissOverlays);
+    assert_eq!(
+        client.recv_response_timeout(wait),
+        Some(SurfacePortResponse::FramePresented {
+            serial: 42,
+            refresh_hz: 120,
+        })
+    );
+    assert_eq!(
+        client.recv_response_timeout(wait),
+        Some(SurfacePortResponse::DismissOverlays)
+    );
+}
+
+#[test]
+fn surface_port_overlays_coalesce_per_layer_validate_crop_and_release_gpu_on_remove() {
+    let dir = PrivateGpuDir::new("wave2-overlays");
+    let sock = dir.join("surface.sock");
+    let server = SurfacePortServer::bind(&sock, Arc::new(|| {})).expect("bind server");
+    let mut client = SurfacePortClient::connect_gpu_only(
+        &sock,
+        SurfaceMeta::default(),
+        64,
+        64,
+        PixelFormat::Bgra8,
+        true,
+    )
+    .expect("connect");
+
+    let wait = Duration::from_secs(5);
+    assert!(matches!(
+        server.recv_event_timeout(wait),
+        Some(ExternalSurfaceEvent::Connected { .. })
+    ));
+
+    // Publishing to an unregistered overlay releases the iosurface_id and returns Error.
+    let bad_s = client
+        .publish_iosurface_frame_ext(
+            999,
+            16,
+            16,
+            PixelFormat::Bgra8,
+            true,
+            None,
+            Some(1.0),
+            None,
+            Some(7),
+        )
+        .expect("send unregistered overlay frame");
+    assert_eq!(
+        client.recv_response_timeout(wait),
+        Some(SurfacePortResponse::GpuFrameReleased {
+            iosurface_id: 999,
+            serial: bad_s,
+        })
+    );
+    assert!(matches!(
+        client.recv_response_timeout(wait),
+        Some(SurfacePortResponse::Error { .. })
+    ));
+
+    // Register overlay 1 and publish main + two overlay frames before draining:
+    // main and overlay coalesce independently, and overlay #1 is released on overwrite.
+    let ov1 = OverlayPlacement {
+        id: 1,
+        rect: [10, 20, 120, 80],
+        z: 100,
+        clipped: false,
+        grab: true,
+    };
+    client.upsert_overlay(ov1).expect("upsert overlay 1");
+    assert!(matches!(
+        server.recv_event_timeout(wait),
+        Some(ExternalSurfaceEvent::OverlayUpserted { overlay, .. }) if overlay == ov1
+    ));
+
+    let s_main = client
+        .publish_iosurface_frame_ext(
+            101,
+            64,
+            64,
+            PixelFormat::Bgra8,
+            true,
+            Some(5),
+            Some(2.0),
+            Some([0, 0, 32, 32]),
+            None,
+        )
+        .expect("main gpu frame");
+    let s_ov_a = client
+        .publish_iosurface_frame_ext(
+            201,
+            32,
+            32,
+            PixelFormat::Bgra8,
+            true,
+            Some(99),
+            Some(2.0),
+            Some([4, 4, 16, 16]),
+            Some(1),
+        )
+        .expect("ov frame a");
+    let s_ov_b = client
+        .publish_iosurface_frame_ext(
+            202,
+            32,
+            32,
+            PixelFormat::Bgra8,
+            true,
+            None,
+            Some(2.0),
+            None,
+            Some(1),
+        )
+        .expect("ov frame b");
+
+    // Superseded overlay frame 201 must release immediately while main frame 101 stays queued!
+    assert_eq!(
+        client.recv_response_timeout(wait),
+        Some(SurfacePortResponse::GpuFrameReleased {
+            iosurface_id: 201,
+            serial: s_ov_a,
+        })
+    );
+
+    // Removing overlay 1 before draining must ALSO release undrained overlay frame 202!
+    client.remove_overlay(1).expect("remove overlay 1");
+    assert_eq!(
+        client.recv_response_timeout(wait),
+        Some(SurfacePortResponse::GpuFrameReleased {
+            iosurface_id: 202,
+            serial: s_ov_b,
+        })
+    );
+
+    // Draining now delivers the intact main frame (with src_crop + ack_configure=5) and OverlayRemoved.
+    match server.recv_event_timeout(wait) {
+        Some(ExternalSurfaceEvent::GpuFrame {
+            handle:
+                GpuSurfaceHandle::IoSurface {
+                    iosurface_id: 101, ..
+                },
+            serial,
+            ack_configure: Some(5),
+            src_crop: Some([0, 0, 32, 32]),
+            overlay: None,
+            ..
+        }) => assert_eq!(serial, s_main),
+        other => panic!("expected intact main GpuFrame 101, got {other:?}"),
+    }
+    assert!(matches!(
+        server.recv_event_timeout(wait),
+        Some(ExternalSurfaceEvent::OverlayRemoved { id: 1, .. })
+    ));
+
+    // Enforce MAX_OVERLAYS_PER_PANE cap.
+    for id in 1..=(MAX_OVERLAYS_PER_PANE as u32) {
+        client
+            .upsert_overlay(OverlayPlacement {
+                id,
+                rect: [0, 0, 10, 10],
+                z: id as i32,
+                clipped: false,
+                grab: false,
+            })
+            .expect("upsert within cap");
+    }
+    client
+        .upsert_overlay(OverlayPlacement {
+            id: (MAX_OVERLAYS_PER_PANE as u32) + 1,
+            rect: [0, 0, 10, 10],
+            z: 99,
+            clipped: false,
+            grab: false,
+        })
+        .expect("send over cap");
+    assert!(matches!(
+        client.recv_response_timeout(wait),
+        Some(SurfacePortResponse::Error { .. })
+    ));
 }

@@ -455,6 +455,12 @@ impl HostClipboard {
         Some(text)
     }
 
+    /// Last clipboard text synchronized between host and guests, if known.
+    #[must_use]
+    pub fn last_synced(&self) -> Option<&str> {
+        self.last_synced.as_deref()
+    }
+
     /// A guest client or Stage terminal wrote the clipboard: write it to the host clipboard and
     /// update `last_synced` so focus-gain sync never echoes it back.
     pub fn on_guest_selection(&mut self, text: String) {

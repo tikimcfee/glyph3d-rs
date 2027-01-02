@@ -1211,7 +1211,9 @@ impl EisWorker {
             SurfaceInput::PointerLeave => {
                 self.last_sent_abs = None;
             }
-            SurfaceInput::Paste(_) => {}
+            SurfaceInput::Paste(_)
+            | SurfaceInput::ImePreedit { .. }
+            | SurfaceInput::ImeCommit { .. } => {}
         }
     }
 

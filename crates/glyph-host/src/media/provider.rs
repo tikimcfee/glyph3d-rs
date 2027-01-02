@@ -384,6 +384,7 @@ pub struct RemoteMediaProvider {
     pending_nv12: Option<PendingNv12Frame>,
     pending_gpu: Option<(GpuSurfaceHandle, SurfaceLease)>,
     cursor_shape: Option<RemoteCursorShape>,
+    pane_cursor: Option<glyph_port::PaneCursor>,
     cursor_shape_dirty: bool,
     audio_endpoint: Option<String>,
     in_flight_gpu_lease: Option<SurfaceLease>,
@@ -1090,6 +1091,7 @@ impl RemoteMediaProvider {
             pending_nv12: None,
             pending_gpu: None,
             cursor_shape: None,
+            pane_cursor: None,
             cursor_shape_dirty: false,
             audio_endpoint: None,
             in_flight_gpu_lease: None,
@@ -1380,6 +1382,12 @@ impl RemoteMediaProvider {
         self.cursor_shape.as_ref()
     }
 
+    /// Unified [`glyph_port::PaneCursor`] view of [`Self::cursor_shape`].
+    #[must_use]
+    pub fn pane_cursor(&self) -> Option<&glyph_port::PaneCursor> {
+        self.pane_cursor.as_ref()
+    }
+
     /// Consume and return whether a distinct remote cursor shape arrived during [`Self::drain_mailbox`].
     pub fn take_cursor_shape_dirty(&mut self) -> bool {
         std::mem::replace(&mut self.cursor_shape_dirty, false)
@@ -1654,6 +1662,16 @@ impl RemoteMediaProvider {
             .take()
         {
             if self.cursor_shape.as_ref().map(|s| s.hash) != Some(shape.hash) {
+                self.pane_cursor = Some(if shape.width == 0 || shape.height == 0 {
+                    glyph_port::PaneCursor::Hidden
+                } else {
+                    glyph_port::PaneCursor::Image(glyph_port::CursorImage {
+                        width: shape.width,
+                        height: shape.height,
+                        hotspot: (shape.hotspot_x, shape.hotspot_y),
+                        rgba: shape.rgba.clone(),
+                    })
+                });
                 self.cursor_shape = Some(shape);
                 self.cursor_shape_dirty = true;
                 changed = true;
@@ -1761,6 +1779,7 @@ impl RemoteMediaProvider {
             let _ = self.pixels.take_frame();
             self.pixels.cancel_pending_commit();
             if self.cursor_shape.take().is_some() {
+                self.pane_cursor = None;
                 self.cursor_shape_dirty = true;
             }
             let _ = self.audio_endpoint.take();

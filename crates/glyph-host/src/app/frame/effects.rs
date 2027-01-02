@@ -319,9 +319,18 @@ impl StageApp {
                 self.wm.dispatch(glyph_wm::WmAction::CloseWindow(chat_win));
             }
         }
-        let mut closed_remote_media = false;
+        let mut closed_custom_cursor_pane = false;
+        if self.ime_preedit_active_surface == Some(surface) {
+            self.ime_preedit_active_surface = None;
+        }
         if let Some(mut provider) = self.providers.remove(&surface) {
-            closed_remote_media = matches!(provider, HostProvider::RemoteMedia(_));
+            closed_custom_cursor_pane = matches!(
+                provider,
+                HostProvider::Wayland(_)
+                    | HostProvider::ExternalRing(_)
+                    | HostProvider::RemoteStream(_)
+                    | HostProvider::RemoteMedia(_)
+            );
             provider
                 .as_provider_mut()
                 .handle_message(CompositorMessage::CloseRequested { surface });
@@ -336,9 +345,9 @@ impl StageApp {
         } else if let Some(comp) = self.compositor.as_mut() {
             comp.forget_window(window);
         }
-        if closed_remote_media {
-            // Restore the OS cursor immediately if the closed desktop pane left a hidden or
-            // custom remote cursor active on any Stage output (J4b).
+        if closed_custom_cursor_pane {
+            // Restore the OS cursor immediately if the closed pane left a hidden or custom
+            // hardware cursor active on any Stage output (J4b).
             let reset_outputs: Vec<OutputId> = self
                 .outputs
                 .iter()
@@ -365,6 +374,9 @@ impl StageApp {
             }
         }
         let _ = self.kill_arm.cancel_if_focus_changed(current);
+        if previous != current {
+            self.clear_active_ime_preedit();
+        }
         // A window opened in the background is seen once it has focus.
         if let Some(win) = current.and_then(|w| self.wm.windows.get(&w)) {
             self.terms.unseen.remove(&win.surface);
@@ -391,13 +403,33 @@ impl StageApp {
         }
         if let Some(cur_win) = current {
             if let Some(cur_sid) = self.wm.windows.get(&cur_win).map(|w| w.surface) {
+                let mut focused_remote = false;
+                let mut focused_ring = false;
                 if let Some(p) = self.providers.get_mut(&cur_sid) {
+                    focused_remote = matches!(p, HostProvider::RemoteStream(_));
+                    focused_ring = matches!(p, HostProvider::ExternalRing(_));
                     p.as_provider_mut()
                         .handle_message(CompositorMessage::Focus {
                             surface: cur_sid,
                             focused: true,
                         });
                     p.flush_outbox(&self.wayland, ring);
+                }
+                if focused_remote {
+                    if let Some(text) = self
+                        .clipboard
+                        .as_ref()
+                        .and_then(crate::clipboard::HostClipboard::last_synced)
+                        .map(str::to_owned)
+                    {
+                        self.sync_clipboard_to_focused_remote(&text, None);
+                    }
+                    if let Some(cb) = self.clipboard.as_ref() {
+                        cb.request_host_sync();
+                    }
+                }
+                if focused_ring {
+                    let _ = self.apply_focused_ime_area(cur_sid);
                 }
             }
         }

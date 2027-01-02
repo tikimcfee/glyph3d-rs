@@ -14,7 +14,12 @@ use serde::{Deserialize, Serialize};
 use super::shm::MAX_RING_DIM;
 use crate::control::encode_line;
 use crate::gpu_handle::GpuSurfaceHandle;
+use crate::pane::{validate_src_crop, OverlayPlacement, PaneCursor};
 use crate::surface::{PixelFormat, PixelFrame, SurfaceInput, SurfaceMeta};
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
 
 /// Maximum single JSON line accepted on the SurfacePort control socket (64 KiB).
 pub const MAX_SURFACE_PORT_LINE_BYTES: usize = 64 * 1024;
@@ -42,6 +47,11 @@ pub enum SurfacePortRequest {
         height: u32,
         format: PixelFormat,
         premultiplied: bool,
+        /// When `true`, Stage forwards raw paste chords (`Cmd+V`/`Ctrl+V`) as key events instead
+        /// of intercepting them into `SurfaceInput::Paste`, allowing same-host producers (such as
+        /// `glyph-web` / CEF) to handle rich DOM/image paste directly.
+        #[serde(default, skip_serializing_if = "is_false")]
+        client_clipboard_chords: bool,
     },
     ResizeRing {
         ring_path: String,
@@ -76,10 +86,47 @@ pub enum SurfacePortRequest {
         /// Omitted (`None`) by legacy 1.0x producers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scale_factor: Option<f32>,
+        /// Optional buffer-pixel source crop `[x, y, width, height]` inside the backing surface.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        src_crop: Option<[u32; 4]>,
+        /// When `Some(id)`, publishes pixels for overlay `id` (registered via `UpsertOverlay`)
+        /// instead of the main pane (`None`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overlay: Option<u32>,
     },
     UpdateMeta {
         title: Option<String>,
         urgent: Option<bool>,
+    },
+    /// Request a named, hidden, or inline custom cursor while the pointer hovers this pane.
+    SetCursor {
+        cursor: PaneCursor,
+    },
+    /// Write UTF-8 text (up to `MAX_INLINE_CLIPBOARD_BYTES`) to the host clipboard (`primary:
+    /// false`) or Linux `PRIMARY` selection (`primary: true`). Honored only while focused.
+    SetClipboard {
+        text: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        primary: bool,
+    },
+    /// Report the active text-input caret rectangle `[x, y, width, height]` in pane content-local
+    /// logical pixels so Stage positions the OS IME candidate popup accurately.
+    SetImeArea {
+        rect: [f32; 4],
+    },
+    /// Create or update placement/stacking for a child overlay (`id != 0`) anchored to this pane.
+    UpsertOverlay {
+        overlay: OverlayPlacement,
+    },
+    /// Remove a previously registered child overlay (`id != 0`) and release its texture/GPU frame.
+    RemoveOverlay {
+        id: u32,
+    },
+    /// Ask Stage to enter (`true`) or exit (`false`) fullscreen for this pane (e.g. HTML5
+    /// `<video>.requestFullscreen()`). Honored on entry only while focused; Stage always
+    /// answers with a `Configure` reflecting the resulting fullscreen state.
+    SetFullscreen {
+        fullscreen: bool,
     },
     Bye,
 }
@@ -117,6 +164,15 @@ pub enum SurfacePortResponse {
         iosurface_id: u32,
         serial: u64,
     },
+    /// Paced presentation feedback sent once per newly presented frame serial after swapchain
+    /// present, carrying the hosting output's target display refresh rate in Hz (e.g. `60`/`120`).
+    FramePresented {
+        serial: u64,
+        refresh_hz: u16,
+    },
+    /// Compositor requests that any active grabbing overlays on this pane close (outside click,
+    /// focus loss, or pane hide).
+    DismissOverlays,
     CloseRequested,
     Error {
         message: String,
@@ -131,6 +187,7 @@ pub enum ExternalSurfaceEvent {
     Connected {
         surface: SurfaceId,
         meta: SurfaceMeta,
+        client_clipboard_chords: bool,
     },
     Frame {
         surface: SurfaceId,
@@ -139,19 +196,46 @@ pub enum ExternalSurfaceEvent {
         ack_configure: Option<u64>,
         scale_factor: Option<f32>,
     },
-    /// A zero-copy GPU frame, coalesced with [`ExternalSurfaceEvent::Frame`]: per surface the
-    /// latest frame of either kind wins.
+    /// A zero-copy GPU frame, coalesced per `(surface, overlay)`: per layer, the latest frame of
+    /// either kind wins.
     GpuFrame {
         surface: SurfaceId,
         handle: GpuSurfaceHandle,
         serial: u64,
         ack_configure: Option<u64>,
         scale_factor: Option<f32>,
+        src_crop: Option<[u32; 4]>,
+        overlay: Option<u32>,
     },
     MetaUpdated {
         surface: SurfaceId,
         title: Option<String>,
         urgent: Option<bool>,
+    },
+    CursorChanged {
+        surface: SurfaceId,
+        cursor: PaneCursor,
+    },
+    ClipboardSet {
+        surface: SurfaceId,
+        text: String,
+        primary: bool,
+    },
+    ImeAreaSet {
+        surface: SurfaceId,
+        rect: [f32; 4],
+    },
+    OverlayUpserted {
+        surface: SurfaceId,
+        overlay: OverlayPlacement,
+    },
+    OverlayRemoved {
+        surface: SurfaceId,
+        id: u32,
+    },
+    FullscreenRequested {
+        surface: SurfaceId,
+        fullscreen: bool,
     },
     Disconnected {
         surface: SurfaceId,
@@ -160,7 +244,7 @@ pub enum ExternalSurfaceEvent {
 
 enum QueuedExternal {
     Event(ExternalSurfaceEvent),
-    FrameSlot(SurfaceId),
+    FrameSlot(SurfaceId, Option<u32>),
 }
 
 /// A frame's content: CPU pixels or a zero-copy GPU handle.
@@ -174,19 +258,21 @@ struct PendingExternalFrame {
     serial: u64,
     ack_configure: Option<u64>,
     scale_factor: Option<f32>,
+    src_crop: Option<[u32; 4]>,
 }
 
-/// Ordered event queue with latest-frame-wins coalescing per producer surface.
+/// Ordered event queue with latest-frame-wins coalescing per `(surface, overlay)` layer.
 #[derive(Default)]
 pub(super) struct SurfaceEventQueue {
     items: VecDeque<QueuedExternal>,
-    frames: HashMap<SurfaceId, PendingExternalFrame>,
+    frames: HashMap<(SurfaceId, Option<u32>), PendingExternalFrame>,
 }
 
 impl SurfaceEventQueue {
-    /// Enqueue one event. When a newer CPU or GPU frame supersedes an undrained GPU `IOSurface`
-    /// frame for the same surface, returns `Some((surface, iosurface_id, serial))` so the server
-    /// can emit `GpuFrameReleased` immediately (that handle was never handed to the compositor).
+    /// Enqueue one event. When a newer frame supersedes an undrained GPU `IOSurface` frame on the
+    /// same `(surface, overlay)` layer — or `OverlayRemoved` drops an undrained overlay GPU frame
+    /// — returns `Some((surface, iosurface_id, serial))` so the server can emit `GpuFrameReleased`
+    /// immediately.
     pub(super) fn push(&mut self, ev: ExternalSurfaceEvent) -> Option<(SurfaceId, u32, u64)> {
         match ev {
             ExternalSurfaceEvent::Frame {
@@ -197,10 +283,12 @@ impl SurfaceEventQueue {
                 scale_factor,
             } => self.push_frame(
                 surface,
+                None,
                 PendingContent::Pixels(frame),
                 serial,
                 ack_configure,
                 scale_factor,
+                None,
             ),
             ExternalSurfaceEvent::GpuFrame {
                 surface,
@@ -208,36 +296,45 @@ impl SurfaceEventQueue {
                 serial,
                 ack_configure,
                 scale_factor,
+                src_crop,
+                overlay,
             } => self.push_frame(
                 surface,
+                overlay,
                 PendingContent::Gpu(handle),
                 serial,
                 ack_configure,
                 scale_factor,
+                src_crop,
             ),
-            other => {
-                self.push_event(other);
-                None
-            }
+            other => self.push_event(other),
         }
     }
 
-    /// Latest-frame-wins per surface, across CPU and GPU frames alike.
+    /// Latest-frame-wins per `(surface, overlay)` layer, across CPU and GPU frames alike.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal frame-slot insert carries exact wire metadata for coalescing"
+    )]
     fn push_frame(
         &mut self,
         surface: SurfaceId,
+        overlay: Option<u32>,
         content: PendingContent,
         serial: u64,
         ack_configure: Option<u64>,
         scale_factor: Option<f32>,
+        src_crop: Option<[u32; 4]>,
     ) -> Option<(SurfaceId, u32, u64)> {
+        let key = (surface, overlay);
         let prev = self.frames.insert(
-            surface,
+            key,
             PendingExternalFrame {
                 content,
                 serial,
                 ack_configure,
                 scale_factor,
+                src_crop,
             },
         );
         let mut superseded_gpu = None;
@@ -247,44 +344,75 @@ impl SurfaceEventQueue {
             {
                 superseded_gpu = Some((surface, iosurface_id, old.serial));
             }
-            // Preserve the highest explicit configure ack across coalesced frames.
-            if let Some(cur) = self.frames.get_mut(&surface) {
-                cur.ack_configure = match (old.ack_configure, cur.ack_configure) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (a, b) => a.or(b),
-                };
+            // Preserve the highest explicit configure ack across coalesced main-pane frames.
+            if overlay.is_none() {
+                if let Some(cur) = self.frames.get_mut(&key) {
+                    cur.ack_configure = match (old.ack_configure, cur.ack_configure) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                }
             }
-            // Move FrameSlot to the back so intervening MetaUpdated stays ahead of the newer frame.
-            self.items
-                .retain(|item| !matches!(item, QueuedExternal::FrameSlot(s) if *s == surface));
+            // Move FrameSlot to the back so intervening control events stay ahead of the newer frame.
+            self.items.retain(
+                |item| !matches!(item, QueuedExternal::FrameSlot(s, o) if *s == surface && *o == overlay),
+            );
         }
-        self.items.push_back(QueuedExternal::FrameSlot(surface));
+        self.items
+            .push_back(QueuedExternal::FrameSlot(surface, overlay));
         superseded_gpu
     }
 
-    fn push_event(&mut self, ev: ExternalSurfaceEvent) {
-        if let ExternalSurfaceEvent::Disconnected { surface } = &ev {
-            self.frames.remove(surface);
+    fn push_event(&mut self, ev: ExternalSurfaceEvent) -> Option<(SurfaceId, u32, u64)> {
+        let mut released = None;
+        match &ev {
+            ExternalSurfaceEvent::OverlayRemoved { surface, id } => {
+                let key = (*surface, Some(*id));
+                if let Some(old) = self.frames.remove(&key) {
+                    if let PendingContent::Gpu(GpuSurfaceHandle::IoSurface {
+                        iosurface_id, ..
+                    }) = old.content
+                    {
+                        released = Some((*surface, iosurface_id, old.serial));
+                    }
+                }
+                self.items.retain(|item| {
+                    !matches!(item, QueuedExternal::FrameSlot(s, o) if *s == *surface && *o == Some(*id))
+                });
+            }
+            ExternalSurfaceEvent::Disconnected { surface } => {
+                let target = *surface;
+                self.frames.retain(|(s, _), _| *s != target);
+                self.items.retain(
+                    |item| !matches!(item, QueuedExternal::FrameSlot(s, _) if *s == target),
+                );
+            }
+            _ => {}
         }
         if self.items.len() >= MAX_QUEUED_CONTROL_EVENTS {
             if let Some(pos) = self.items.iter().position(|item| {
                 matches!(
                     item,
-                    QueuedExternal::Event(ExternalSurfaceEvent::MetaUpdated { .. })
+                    QueuedExternal::Event(
+                        ExternalSurfaceEvent::MetaUpdated { .. }
+                            | ExternalSurfaceEvent::CursorChanged { .. }
+                            | ExternalSurfaceEvent::ImeAreaSet { .. }
+                    )
                 )
             }) {
                 self.items.remove(pos);
             }
         }
         self.items.push_back(QueuedExternal::Event(ev));
+        released
     }
 
     pub(super) fn pop_front(&mut self) -> Option<ExternalSurfaceEvent> {
         while let Some(item) = self.items.pop_front() {
             match item {
                 QueuedExternal::Event(ev) => return Some(ev),
-                QueuedExternal::FrameSlot(surface) => {
-                    if let Some(pf) = self.frames.remove(&surface) {
+                QueuedExternal::FrameSlot(surface, overlay) => {
+                    if let Some(pf) = self.frames.remove(&(surface, overlay)) {
                         return Some(match pf.content {
                             PendingContent::Pixels(frame) => ExternalSurfaceEvent::Frame {
                                 surface,
@@ -299,6 +427,8 @@ impl SurfaceEventQueue {
                                 serial: pf.serial,
                                 ack_configure: pf.ack_configure,
                                 scale_factor: pf.scale_factor,
+                                src_crop: pf.src_crop,
+                                overlay,
                             },
                         });
                     }
@@ -479,12 +609,26 @@ pub(super) fn sanitize_scale_factor(scale_factor: Option<f32>) -> Option<f32> {
         .map(|s| s.clamp(0.25, 16.0))
 }
 
-/// Refuse a `GpuFrameReady` naming no surface or an empty / over-limit size.
-pub(super) fn validate_gpu_frame(iosurface_id: u32, width: u32, height: u32) -> Result<(), String> {
+/// Refuse a `GpuFrameReady` naming no surface, an empty / over-limit size, an out-of-bounds
+/// `src_crop`, or reserved overlay id `0`.
+pub(super) fn validate_gpu_frame(
+    iosurface_id: u32,
+    width: u32,
+    height: u32,
+    src_crop: Option<[u32; 4]>,
+    overlay: Option<u32>,
+) -> Result<(), String> {
     if iosurface_id == 0 {
         return Err("GpuFrameReady with IOSurface id 0".to_owned());
     }
-    validate_surface_dims("GpuFrameReady", width, height)
+    if overlay == Some(0) {
+        return Err("GpuFrameReady overlay id 0 is reserved for the main pane".to_owned());
+    }
+    validate_surface_dims("GpuFrameReady", width, height)?;
+    if let Some(crop) = src_crop {
+        validate_src_crop(crop, width, height)?;
+    }
+    Ok(())
 }
 
 pub(super) fn write_json_line<T: Serialize>(

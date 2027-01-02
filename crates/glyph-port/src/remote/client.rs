@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::frame_ring::MAX_RING_DIM;
+use crate::pane::{truncate_utf8_bytes, MAX_INLINE_CLIPBOARD_BYTES};
 use crate::surface::SurfaceInput;
 
 use super::endpoint::{apply_decoded_inbound, decode_inbound_packet};
@@ -373,6 +374,23 @@ impl RemoteStreamClient {
     /// Forward a [`SurfaceInput`] event to the remote producer.
     pub fn send_input(&self, event: SurfaceInput) -> bool {
         self.send(RemotePacket::Input { event })
+    }
+
+    /// Sync host clipboard text to the remote producer (`<= MAX_INLINE_CLIPBOARD_BYTES`).
+    pub fn send_clipboard(&self, text: &str, primary: bool) -> bool {
+        let clamped = truncate_utf8_bytes(text, MAX_INLINE_CLIPBOARD_BYTES);
+        if clamped.is_empty() {
+            return false;
+        }
+        self.send(RemotePacket::SetClipboard {
+            text: clamped.to_owned(),
+            primary,
+        })
+    }
+
+    /// Ask the remote producer to dismiss any active grabbing overlays on this pane.
+    pub fn send_dismiss_overlays(&self) -> bool {
+        self.send(RemotePacket::DismissOverlays)
     }
 
     /// Send a graceful `Close` packet to the remote producer.

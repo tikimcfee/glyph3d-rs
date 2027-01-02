@@ -62,6 +62,7 @@ impl Rig {
             height: 4,
             format: PixelFormat::Bgra8,
             premultiplied: true,
+            client_clipboard_chords: false,
         };
         write_json_line(&mut self.raw, &hello).expect("send Hello");
         assert!(matches!(

@@ -1,5 +1,6 @@
 //! Sender-side dirty-region tracking, token-bucket pacing, and [`TileBatchSender`] flow control.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::surface::{ColorSpace, PixelFormat};
@@ -452,9 +453,19 @@ impl SurfaceConfig {
     }
 }
 
+/// Per-overlay dirty-region and surface configuration sharing the parent stream's
+/// [`SlidingWindow`] and [`PaceBucket`].
+#[derive(Clone, Debug)]
+struct OverlayLayerState {
+    damage: DirtyRectAccumulator,
+    surface: SurfaceConfig,
+}
+
 /// Sender-side RFB dirty-tile state machine combining [`DirtyRectAccumulator`], sliding in-flight
 /// window (`W = 2..3` desktop, `W = 1` E-Ink), leading-edge [`PaceBucket`], visibility gating
-/// (`0 bps` when hidden), and `surface_gen` / `RequestFull` recovery.
+/// (`0 bps` when hidden), multi-layer overlay tracking (`layer = 0` main pane, `layer != 0`
+/// overlays sharing one `batch_seq` / `BatchAck` window), and `surface_gen` / `RequestFull`
+/// recovery.
 ///
 /// Sliding-window flow control derives strictly from
 /// `in_flight = batch_seq.wrapping_sub(last_acked_batch_seq) < inflight_window`, so `FULL_FRAME`
@@ -466,6 +477,7 @@ pub struct TileBatchSender {
     pace: PaceBucket,
     window: SlidingWindow,
     surface: SurfaceConfig,
+    overlays: HashMap<u32, OverlayLayerState>,
     visible: bool,
     needs_full_on_reveal: bool,
 }
@@ -494,6 +506,7 @@ impl TileBatchSender {
             pace: PaceBucket::new(pace_hz, now),
             window: SlidingWindow::new(inflight_window),
             surface: SurfaceConfig::new(scale_fp8, format, color_space, premultiplied),
+            overlays: HashMap::new(),
             visible: true,
             needs_full_on_reveal: false,
         }
@@ -607,6 +620,9 @@ impl TileBatchSender {
                     self.window.reset_floor();
                     if self.needs_full_on_reveal {
                         self.damage.mark_full();
+                        for ov in self.overlays.values_mut() {
+                            ov.damage.mark_full();
+                        }
                         self.needs_full_on_reveal = false;
                     }
                 }
@@ -616,6 +632,9 @@ impl TileBatchSender {
             }
             RemotePacket::RequestFull { .. } => {
                 self.damage.mark_full();
+                for ov in self.overlays.values_mut() {
+                    ov.damage.mark_full();
+                }
                 self.window.reset_floor();
             }
             RemotePacket::Configure { serial, .. } if *serial != 0 => {
@@ -623,6 +642,111 @@ impl TileBatchSender {
             }
             _ => {}
         }
+    }
+
+    /// Create or reconfigure a non-zero overlay layer (`layer != 0`) sharing this stream's
+    /// sliding window and pacer. Returns `true` when the layer was newly created or its
+    /// `surface_gen` bumped (meaning a `FULL_FRAME` is already queued).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors reconfigure surface fields cleanly for overlay layers"
+    )]
+    pub fn layer_reconfigure(
+        &mut self,
+        layer: u32,
+        surface_w: u16,
+        surface_h: u16,
+        scale_fp8: u16,
+        format: PixelFormat,
+        color_space: ColorSpace,
+        premultiplied: bool,
+    ) -> bool {
+        if layer == 0 {
+            let before = self.surface.surface_gen;
+            self.reconfigure(
+                surface_w,
+                surface_h,
+                scale_fp8,
+                format,
+                color_space,
+                premultiplied,
+                0,
+            );
+            return self.surface.surface_gen != before;
+        }
+        match self.overlays.get_mut(&layer) {
+            Some(ov) => {
+                let size_changed = ov.damage.surface_size() != (surface_w, surface_h);
+                if ov.surface.apply_reconfigure(
+                    size_changed,
+                    scale_fp8,
+                    format,
+                    color_space,
+                    premultiplied,
+                    0,
+                ) {
+                    ov.damage.resize(surface_w, surface_h);
+                    true
+                } else {
+                    false
+                }
+            }
+            None => {
+                let mut damage = DirtyRectAccumulator::new(surface_w, surface_h);
+                damage.mark_full();
+                self.overlays.insert(
+                    layer,
+                    OverlayLayerState {
+                        damage,
+                        surface: SurfaceConfig::new(scale_fp8, format, color_space, premultiplied),
+                    },
+                );
+                true
+            }
+        }
+    }
+
+    /// Accumulate a dirty rectangle on overlay `layer` (`layer == 0` targets the main pane).
+    pub fn layer_mark_dirty(&mut self, layer: u32, rect: DirtyRect) {
+        if layer == 0 {
+            self.damage.push(rect);
+        } else if let Some(ov) = self.overlays.get_mut(&layer) {
+            ov.damage.push(rect);
+        }
+    }
+
+    /// Force a `FULL_FRAME` on overlay `layer` (`layer == 0` targets the main pane).
+    pub fn layer_mark_full(&mut self, layer: u32) {
+        if layer == 0 {
+            self.damage.mark_full();
+        } else if let Some(ov) = self.overlays.get_mut(&layer) {
+            ov.damage.mark_full();
+        }
+    }
+
+    /// Forget a closed overlay layer (`layer != 0`).
+    pub fn layer_remove(&mut self, layer: u32) {
+        if layer != 0 {
+            self.overlays.remove(&layer);
+        }
+    }
+
+    /// Whether `layer` currently has unsent damage (`layer == 0` targets the main pane).
+    #[must_use]
+    pub fn layer_has_damage(&self, layer: u32) -> bool {
+        if layer == 0 {
+            !self.damage.is_empty()
+        } else {
+            self.overlays
+                .get(&layer)
+                .is_some_and(|ov| !ov.damage.is_empty())
+        }
+    }
+
+    /// Whether the main pane or any active overlay layer has unsent damage.
+    #[must_use]
+    pub fn any_damage(&self) -> bool {
+        !self.damage.is_empty() || self.overlays.values().any(|ov| !ov.damage.is_empty())
     }
 
     #[must_use]
@@ -633,8 +757,9 @@ impl TileBatchSender {
             && self.pace.has_token(now)
     }
 
-    /// Snapshot current pixels for the accumulated dirty region and emit one atomic [`TileBatch`]
-    /// if `visible && !damage.is_empty() && in_flight() < inflight_window && pace.has_token(now)`.
+    /// Snapshot current pixels for the accumulated dirty region on `layer == 0` (main pane) and
+    /// emit one atomic [`TileBatch`] if
+    /// `visible && !damage.is_empty() && in_flight() < inflight_window && pace.has_token(now)`.
     ///
     /// Returns `Ok(None)` when idle, hidden, sliding window is full, or paced (`0 bps`).
     pub fn emit_from_framebuffer(
@@ -643,10 +768,34 @@ impl TileBatchSender {
         stride: usize,
         now: Instant,
     ) -> Result<Option<TileBatch>, String> {
-        if !self.visible || self.damage.is_empty() || !self.window.has_capacity() {
+        self.emit_layer_from_framebuffer(0, framebuffer, stride, now)
+    }
+
+    /// Snapshot current pixels for the accumulated dirty region on `layer` (`0` = main pane,
+    /// non-zero = overlay id) and emit one atomic [`TileBatch`] sharing this stream's sliding
+    /// window and pacer.
+    pub fn emit_layer_from_framebuffer(
+        &mut self,
+        layer: u32,
+        framebuffer: &[u8],
+        stride: usize,
+        now: Instant,
+    ) -> Result<Option<TileBatch>, String> {
+        if !self.visible || !self.window.has_capacity() {
             return Ok(None);
         }
-        let (surface_w, surface_h) = self.damage.surface_size();
+        let (damage, surface) = if layer == 0 {
+            (&mut self.damage, &mut self.surface)
+        } else {
+            let Some(ov) = self.overlays.get_mut(&layer) else {
+                return Ok(None);
+            };
+            (&mut ov.damage, &mut ov.surface)
+        };
+        if damage.is_empty() {
+            return Ok(None);
+        }
+        let (surface_w, surface_h) = damage.surface_size();
         let min_stride = usize::from(surface_w) * 4;
         if stride < min_stride {
             return Err(format!(
@@ -665,7 +814,7 @@ impl TileBatchSender {
         if !self.pace.try_consume(now) {
             return Ok(None);
         }
-        let Some((full_frame, dirty_rects)) = self.damage.take() else {
+        let Some((full_frame, dirty_rects)) = damage.take() else {
             return Ok(None);
         };
 
@@ -685,18 +834,23 @@ impl TileBatchSender {
         }
 
         let batch_seq = self.window.next_seq();
-        let ack_configure = std::mem::take(&mut self.surface.pending_ack_configure);
+        let ack_configure = if layer == 0 {
+            std::mem::take(&mut surface.pending_ack_configure)
+        } else {
+            0
+        };
         Ok(Some(TileBatch {
             batch_seq,
-            surface_gen: self.surface.surface_gen,
+            surface_gen: surface.surface_gen,
+            layer,
             ack_configure,
             surface_w,
             surface_h,
-            scale_fp8: self.surface.scale_fp8,
-            format: self.surface.format,
-            color_space: self.surface.color_space,
+            scale_fp8: surface.scale_fp8,
+            format: surface.format,
+            color_space: surface.color_space,
             full_frame,
-            premultiplied: self.surface.premultiplied,
+            premultiplied: surface.premultiplied,
             rects: encoded_rects,
         }))
     }

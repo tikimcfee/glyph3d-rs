@@ -160,7 +160,7 @@ fn write_tile_batch<W: Write>(w: &mut W, batch: &TileBatch) -> Result<(), WriteP
     hdr[28] = encode_color_space_u8(batch.color_space);
     hdr[29..31].copy_from_slice(&batch_flags.to_le_bytes());
     hdr[31..33].copy_from_slice(&rect_count_u16.to_le_bytes());
-    hdr[33..37].copy_from_slice(&0u32.to_le_bytes());
+    hdr[33..37].copy_from_slice(&batch.layer.to_le_bytes());
 
     w.write_all(&hdr)
         .map_err(|e| WritePacketError::Io(format!("failed writing TileBatch header: {e}")))?;
@@ -277,15 +277,10 @@ fn read_tile_batch<R: Read>(r: &mut R, wire_len: usize) -> Result<TileBatch, Str
     let color_space = decode_color_space_u8(hdr[23])?;
     let batch_flags = u16::from_le_bytes([hdr[24], hdr[25]]);
     let rect_count = u16::from_le_bytes([hdr[26], hdr[27]]) as usize;
-    let reserved = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
+    let layer = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
 
     if batch_flags & !BATCH_FLAGS_KNOWN_MASK != 0 {
         return Err(format!("unknown TileBatch batch_flags 0x{batch_flags:04x}"));
-    }
-    if reserved != 0 {
-        return Err(format!(
-            "non-zero TileBatch reserved field 0x{reserved:08x}"
-        ));
     }
     if surface_w == 0
         || u32::from(surface_w) > MAX_RING_DIM
@@ -328,6 +323,7 @@ fn read_tile_batch<R: Read>(r: &mut R, wire_len: usize) -> Result<TileBatch, Str
     Ok(TileBatch {
         batch_seq,
         surface_gen,
+        layer,
         ack_configure,
         surface_w,
         surface_h,

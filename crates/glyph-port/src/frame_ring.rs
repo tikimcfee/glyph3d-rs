@@ -21,7 +21,7 @@ mod surface_port_teardown_tests;
 #[cfg(test)]
 mod tests;
 
-pub use client::SurfacePortClient;
+pub use client::{SurfacePortClient, SurfacePortConnectOptions};
 pub use protocol::{
     ExternalSurfaceEvent, SurfacePortRequest, SurfacePortResponse, MAX_CONCURRENT_PRODUCERS,
     MAX_SURFACE_PORT_LINE_BYTES,

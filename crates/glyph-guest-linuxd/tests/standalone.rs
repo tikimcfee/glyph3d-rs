@@ -424,3 +424,90 @@ fn control_sideband_handles_epoch_exec_procexit_takeover_and_shutdown() {
         "expected clean exit on Shutdown, got {status}"
     );
 }
+
+#[test]
+fn guest_forwards_custom_cursor_and_bidirectional_clipboard_without_echo() {
+    use glyph_port::PaneCursor;
+
+    let d = Daemon::start("wave2-cursor-clip");
+    let mut app = App {
+        c: ShmClient::connect(&d.wayland, "wave2", "org.glyph.wave2"),
+        backlog: std::collections::VecDeque::new(),
+    };
+    let stage = connect_stage(&d.listen);
+    loop {
+        if let RemoteStreamEvent::Hello { .. } = next_event(&stage) {
+            break;
+        }
+    }
+
+    // Focus + hover so client receives PointerEnter { serial }.
+    assert!(stage.send_focus(true));
+    app.expect(&ClientEvent::KeyboardEnter);
+    assert!(stage.send_input(SurfaceInput::PointerMotion {
+        x: 10.0,
+        y: 12.0,
+        mods: Modifiers::default(),
+    }));
+    let evs = app.until(|e| matches!(e, ClientEvent::PointerEnter { .. }));
+    let Some(ClientEvent::PointerEnter { serial, .. }) = evs.last().cloned() else {
+        unreachable!()
+    };
+
+    // Custom 4x4 XRGB8888 cursor -> Stage receives PaneCursor::Image with RGBA + hotspot (1, 2).
+    let mut cursor_bgra = Vec::with_capacity(4 * 4 * 4);
+    for _ in 0..16 {
+        cursor_bgra.extend_from_slice(&[0x10, 0x20, 0x30, 0x00]); // XRGB: B=0x10 G=0x20 R=0x30
+    }
+    app.c.set_cursor(serial, Some((4, 4, &cursor_bgra)), (1, 2));
+    app.c.roundtrip();
+    loop {
+        match next_event(&stage) {
+            RemoteStreamEvent::CursorChanged(PaneCursor::Image(img)) => {
+                assert_eq!((img.width, img.height), (4, 4));
+                assert_eq!(img.hotspot, (1, 2));
+                assert_eq!(&img.rgba[..4], &[0x30, 0x20, 0x10, 0xff]);
+                break;
+            }
+            RemoteStreamEvent::Batch(_) => {}
+            other => panic!("expected CursorChanged Image, got {other:?}"),
+        }
+    }
+
+    // Null cursor -> Stage receives PaneCursor::Hidden.
+    app.c.set_cursor(serial, None, (0, 0));
+    app.c.roundtrip();
+    loop {
+        match next_event(&stage) {
+            RemoteStreamEvent::CursorChanged(PaneCursor::Hidden) => break,
+            RemoteStreamEvent::Batch(_) => {}
+            other => panic!("expected CursorChanged Hidden, got {other:?}"),
+        }
+    }
+
+    // Bidirectional clipboard: Stage SetClipboard reaches focused client and does NOT echo back.
+    assert!(stage.send_clipboard("from-stage-v2", false));
+    let sel_evs =
+        app.until(|e| matches!(e, ClientEvent::Selection { mime_types } if !mime_types.is_empty()));
+    assert!(matches!(
+        sel_evs.last(),
+        Some(ClientEvent::Selection { .. })
+    ));
+
+    // ImeCommit does not break the stream or clobber selection; verify clean Ping/Close after.
+    assert!(stage.send_input(SurfaceInput::ImeCommit {
+        text: "こんにちは".to_owned(),
+    }));
+    assert!(stage.send_close());
+    app.expect(&ClientEvent::Close);
+    drop(app);
+    loop {
+        match next_event(&stage) {
+            RemoteStreamEvent::ClipboardSet { text, .. } => {
+                panic!("host SetClipboard must not echo back to Stage: {text:?}");
+            }
+            RemoteStreamEvent::Closed { .. } => break,
+            _ => {}
+        }
+    }
+}

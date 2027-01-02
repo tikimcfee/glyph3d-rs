@@ -30,6 +30,8 @@ mod render;
 mod smooth_resize_tests;
 mod templates;
 mod terminals;
+#[cfg(test)]
+mod wave2_tests;
 mod wayland;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -95,7 +97,7 @@ use crate::providers::terminal::{
     parse_remote_tty_target, resolve_bus_stream_socket, stage_terminal_env, TerminalProvider,
     TerminalSpawner,
 };
-use crate::providers::wayland::{wayland_cursor_shape_to_winit, WaylandRoute};
+use crate::providers::wayland::WaylandRoute;
 use crate::providers::{
     ExternalRingProvider, FrameRingManager, HostProvider, Scene3DProvider, WaylandManager,
     WaylandSurfaceProvider,
@@ -270,10 +272,12 @@ pub struct StageApp {
     desk_rf_abr: HashMap<String, remote_stream::RfCanaryAbrController>,
     /// Whether active remote desktop audio sessions are muted.
     desk_audio_muted: bool,
-    /// Bounded LRU cache (`<= 32` entries) of compiled OS hardware cursors keyed by `(host, hash)` (`m7`).
+    /// Bounded LRU cache (`<= 32` entries) of compiled OS hardware cursors keyed by `(scope, hash)` (`m7`).
     remote_custom_cursors: input::BoundedLruCache<(String, u64), winit::window::CustomCursor>,
     #[cfg(test)]
     pub(super) remote_cursor_applied: Vec<(OutputId, String, u64)>,
+    #[cfg(test)]
+    pub(super) pane_cursor_applied: Vec<(OutputId, glyph_port::PaneCursor)>,
     /// Event-driven completion channel for off-UI-thread `+Repo` loads (paired with `self.wake`).
     repo_load_tx: mpsc::Sender<crate::providers::repo_scene::RepoLoadCompletion>,
     repo_load_rx: mpsc::Receiver<crate::providers::repo_scene::RepoLoadCompletion>,
@@ -311,7 +315,10 @@ pub struct StageApp {
     titlebar_cache: HashMap<WindowId, render::CachedTitleBar>,
     pointer_router: PointerRouter,
     wayland: WaylandManager,
-    wayland_cursors: HashMap<glyph_wayland::ClientId, CursorIcon>,
+    wayland_cursors: HashMap<glyph_wayland::ClientId, glyph_port::PaneCursor>,
+    /// Surface that currently holds an active non-empty IME preedit string so focus changes or
+    /// OS blur always flush an empty `ImePreedit` clear before another surface takes input.
+    ime_preedit_active_surface: Option<SurfaceId>,
     /// Generalized GPU fence retirement queue (`on_submitted_work_done`) covering both Wayland
     /// DMA-BUF `BufferDone` releases and hardware media `SurfaceLease` (`IOSurface`/DMA-BUF) pools.
     gpu_retirer: crate::media::GpuFenceRetirer,
@@ -536,6 +543,8 @@ impl StageApp {
             remote_custom_cursors: input::BoundedLruCache::new(input::REMOTE_CURSOR_CACHE_CAP),
             #[cfg(test)]
             remote_cursor_applied: Vec::new(),
+            #[cfg(test)]
+            pane_cursor_applied: Vec::new(),
             repo_load_tx,
             repo_load_rx,
             control_server: None,
@@ -560,6 +569,7 @@ impl StageApp {
             pointer_router: PointerRouter::new(),
             wayland: WaylandManager::disabled(),
             wayland_cursors: HashMap::new(),
+            ime_preedit_active_surface: None,
             gpu_retirer: crate::media::GpuFenceRetirer::new(),
             frame_ring: None,
             palette,

@@ -18,8 +18,13 @@ use std::time::{Duration, Instant};
 
 use glyph_appbox_ctl::{write_message, CtlMessage};
 use glyph_port::remote::{read_packet, write_packet, RemotePacket};
+use glyph_port::{
+    truncate_utf8_bytes, CursorImage, CursorShape, PaneCursor, SurfaceInput,
+    MAX_INLINE_CLIPBOARD_BYTES, MAX_WIRE_CURSOR_DIM,
+};
 use glyph_wayland::{
-    SurfaceKey, ToplevelAction, WaylandCommand, WaylandConfig, WaylandEvent, WaylandHost,
+    ClientId, ShmFormat, SurfaceKey, ToplevelAction, WaylandCommand, WaylandConfig, WaylandEvent,
+    WaylandHost,
 };
 
 use crate::ctl::{
@@ -95,6 +100,9 @@ struct Daemon {
     seat: Seat,
     slots: BTreeMap<u64, Slot>,
     by_key: HashMap<SurfaceKey, u64>,
+    popup_to_pane: HashMap<SurfaceKey, u64>,
+    client_cursors: HashMap<ClientId, PaneCursor>,
+    last_host_clipboard: Option<String>,
     /// Panes waiting for a connection on the listening socket, oldest first.
     waiting: VecDeque<u64>,
     /// Accepted connections with no pane waiting yet.
@@ -279,6 +287,9 @@ pub fn run_with_reaper(
         tx,
         slots: BTreeMap::new(),
         by_key: HashMap::new(),
+        popup_to_pane: HashMap::new(),
+        client_cursors: HashMap::new(),
+        last_host_clipboard: None,
         waiting: VecDeque::new(),
         spare: VecDeque::new(),
         next_id: 1,
@@ -582,11 +593,22 @@ impl Daemon {
                     s.pane.app_id = app_id;
                 }
             }
-            WaylandEvent::CommitShm { surface, frame } => match self.pane_mut(surface) {
-                Some(s) => s.pane.on_frame(frame, now),
-                // Popups and subsurfaces are not streamed yet: never stall their clients.
-                None => self.frame_done(surface, now),
-            },
+            WaylandEvent::CommitShm { surface, frame } => {
+                if let Some(s) = self.pane_mut(surface) {
+                    s.pane.on_frame(frame, now);
+                } else if let Some(&pane_id) = self.popup_to_pane.get(&surface) {
+                    let resized = self
+                        .slots
+                        .get_mut(&pane_id)
+                        .and_then(|s| s.pane.on_popup_frame(surface, frame, now));
+                    if let Some(overlay) = resized {
+                        self.write(pane_id, &RemotePacket::UpsertOverlay { overlay });
+                    }
+                } else {
+                    // Subsurfaces are not streamed yet: never stall their clients.
+                    self.frame_done(surface, now);
+                }
+            }
             WaylandEvent::CommitDmabuf { surface, frame } => {
                 // Not advertised; answer anything that arrives anyway.
                 self.host.send(WaylandCommand::BufferDone {
@@ -595,10 +617,17 @@ impl Daemon {
                     commit_id: frame.commit_id,
                 });
             }
-            WaylandEvent::FrameRequested { surface } => match self.pane_mut(surface) {
-                Some(s) => s.pane.on_frame_requested(),
-                None => self.frame_done(surface, now),
-            },
+            WaylandEvent::FrameRequested { surface } => {
+                if let Some(s) = self.pane_mut(surface) {
+                    s.pane.on_frame_requested();
+                } else if let Some(&pane_id) = self.popup_to_pane.get(&surface) {
+                    if let Some(s) = self.slots.get_mut(&pane_id) {
+                        s.pane.on_popup_frame_requested(surface);
+                    }
+                } else {
+                    self.frame_done(surface, now);
+                }
+            }
             WaylandEvent::AckConfigure { surface, .. } => {
                 if let Some(s) = self.pane_mut(surface) {
                     s.pane.on_client_ack();
@@ -617,6 +646,156 @@ impl Daemon {
                     }
                 }
             }
+            WaylandEvent::WindowGeometry {
+                surface,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if let Some(pane_id) = self.pane_id_of_surface(surface) {
+                    let updated = self
+                        .slots
+                        .get_mut(&pane_id)
+                        .map(|s| s.pane.on_window_geometry(surface, x, y, width, height))
+                        .unwrap_or_default();
+                    for overlay in updated {
+                        self.write(pane_id, &RemotePacket::UpsertOverlay { overlay });
+                    }
+                }
+            }
+            WaylandEvent::PopupNew {
+                surface,
+                parent,
+                x,
+                y,
+                width,
+                height,
+                grab,
+            } => {
+                let Some(pane_id) = self.pane_id_of_surface(parent) else {
+                    self.host.send(WaylandCommand::DismissPopup { surface });
+                    return;
+                };
+                let placement = self.slots.get_mut(&pane_id).and_then(|s| {
+                    s.pane
+                        .popup_opened(surface, parent, (x, y, width, height), grab)
+                });
+                let Some(overlay) = placement else {
+                    self.host.send(WaylandCommand::DismissPopup { surface });
+                    return;
+                };
+                self.popup_to_pane.insert(surface, pane_id);
+                self.write(pane_id, &RemotePacket::UpsertOverlay { overlay });
+                if grab && self.focused_pane_id() == Some(pane_id) {
+                    let cmds = self.seat.switch_keyboard_surface(surface);
+                    self.send_all(cmds);
+                }
+            }
+            WaylandEvent::PopupMoved {
+                surface,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if let Some(&pane_id) = self.popup_to_pane.get(&surface) {
+                    let updated = self
+                        .slots
+                        .get_mut(&pane_id)
+                        .map(|s| s.pane.popup_moved(surface, (x, y, width, height)))
+                        .unwrap_or_default();
+                    for overlay in updated {
+                        self.write(pane_id, &RemotePacket::UpsertOverlay { overlay });
+                    }
+                }
+            }
+            WaylandEvent::PopupClosed { surface } => {
+                if let Some(pane_id) = self.popup_to_pane.remove(&surface) {
+                    let had_focus = self.seat.focused().is_some_and(|f| {
+                        f == surface || self.popup_to_pane.get(&f) == Some(&pane_id)
+                    });
+                    let (removed, fallback_kb) = match self.slots.get_mut(&pane_id) {
+                        Some(s) => {
+                            let rem = s.pane.popup_closed(surface);
+                            let next = s.pane.topmost_grab_popup().unwrap_or(s.pane.key);
+                            (rem, Some(next))
+                        }
+                        None => (Vec::new(), None),
+                    };
+                    let mut focus_was_closed = false;
+                    for (k, ov_id) in removed {
+                        self.popup_to_pane.remove(&k);
+                        if self.seat.focused() == Some(k) {
+                            focus_was_closed = true;
+                        }
+                        self.seat.surface_gone(k);
+                        self.write(pane_id, &RemotePacket::RemoveOverlay { id: ov_id });
+                    }
+                    if had_focus && focus_was_closed {
+                        if let Some(next_kb) = fallback_kb {
+                            let cmds = self.seat.switch_keyboard_surface(next_kb);
+                            self.send_all(cmds);
+                        }
+                    }
+                }
+            }
+            WaylandEvent::CursorShape { client, shape } => {
+                let cursor = PaneCursor::Shape {
+                    shape: CursorShape::from_wayland_shape(shape),
+                };
+                self.update_client_cursor(client, cursor);
+            }
+            WaylandEvent::CursorSurface {
+                client,
+                hotspot,
+                frame,
+            } => {
+                let cursor = match frame.and_then(|f| {
+                    CursorImage::from_wayland_shm(
+                        f.width,
+                        f.height,
+                        f.stride,
+                        f.format == ShmFormat::Xrgb8888,
+                        &f.data,
+                        hotspot,
+                        f.logical_size,
+                        MAX_WIRE_CURSOR_DIM,
+                    )
+                }) {
+                    Some(img) => PaneCursor::Image(img),
+                    None => PaneCursor::Hidden,
+                };
+                self.update_client_cursor(client, cursor);
+            }
+            WaylandEvent::SelectionChanged { text } => {
+                if text.is_empty() {
+                    return;
+                }
+                let clamped = truncate_utf8_bytes(&text, MAX_INLINE_CLIPBOARD_BYTES);
+                if clamped.is_empty() {
+                    return;
+                }
+                if self.last_host_clipboard.as_deref() == Some(clamped) {
+                    return;
+                }
+                // Clear the host-echo guard now that a guest client owns the selection: if
+                // Stage's clipboard later changes and the user re-copies the same text in the
+                // guest, it must still forward back to Stage.
+                self.last_host_clipboard = None;
+                if let Some(pane_id) = self.focused_pane_id() {
+                    self.write(
+                        pane_id,
+                        &RemotePacket::SetClipboard {
+                            text: clamped.to_owned(),
+                            primary: false,
+                        },
+                    );
+                }
+            }
+            WaylandEvent::ClientDisconnected { client } => {
+                self.client_cursors.remove(&client);
+            }
             WaylandEvent::ToplevelClosed { surface } => self.close_pane(surface),
             WaylandEvent::ClientError {
                 client,
@@ -628,21 +807,12 @@ impl Daemon {
                     client.0
                 );
             }
-            // Clipboard out, cursors, popups and subsurface trees travel in later milestones.
             WaylandEvent::ToplevelLimits { .. }
             | WaylandEvent::SurfaceState { .. }
-            | WaylandEvent::PopupNew { .. }
-            | WaylandEvent::PopupMoved { .. }
-            | WaylandEvent::PopupClosed { .. }
             | WaylandEvent::SubsurfaceTree { .. }
-            | WaylandEvent::CursorShape { .. }
-            | WaylandEvent::CursorSurface { .. }
-            | WaylandEvent::WindowGeometry { .. }
             | WaylandEvent::Mapped { .. }
             | WaylandEvent::Unmapped { .. }
             | WaylandEvent::ClientConnected { .. }
-            | WaylandEvent::ClientDisconnected { .. }
-            | WaylandEvent::SelectionChanged { .. }
             | WaylandEvent::PointerConstraint { .. } => {}
         }
     }
@@ -652,6 +822,35 @@ impl Daemon {
             surface,
             time_ms: self.time_ms(now),
         });
+    }
+
+    fn pane_id_of_surface(&self, key: SurfaceKey) -> Option<u64> {
+        self.by_key
+            .get(&key)
+            .copied()
+            .or_else(|| self.popup_to_pane.get(&key).copied())
+    }
+
+    fn focused_pane_id(&self) -> Option<u64> {
+        let focused = self.seat.focused()?;
+        self.pane_id_of_surface(focused)
+    }
+
+    fn update_client_cursor(&mut self, client: ClientId, cursor: PaneCursor) {
+        if self.client_cursors.get(&client) == Some(&cursor) {
+            return;
+        }
+        self.client_cursors.insert(client, cursor.clone());
+        let pane_ids: Vec<u64> = self
+            .slots
+            .iter()
+            .filter(|(_, s)| s.pane.key.client == client && s.stream.is_some())
+            .map(|(&id, _)| id)
+            .collect();
+        let pkt = RemotePacket::SetCursor { cursor };
+        for id in pane_ids {
+            self.write(id, &pkt);
+        }
     }
 
     fn pane_mut(&mut self, key: SurfaceKey) -> Option<&mut Slot> {
@@ -730,14 +929,26 @@ impl Daemon {
             eprintln!("glyph-guest-linuxd: stream thread: {e}");
             return;
         }
-        let Some(slot) = self.slots.get_mut(&id) else {
-            return;
+        let (hello, client, overlays) = {
+            let Some(slot) = self.slots.get_mut(&id) else {
+                return;
+            };
+            self.redial_after.remove(&id);
+            slot.stream = Some((sid, stream));
+            slot.pane.attach(now);
+            (
+                slot.pane.hello(),
+                slot.pane.key.client,
+                slot.pane.overlay_placements(),
+            )
         };
-        self.redial_after.remove(&id);
-        slot.stream = Some((sid, stream));
-        slot.pane.attach(now);
-        let hello = slot.pane.hello();
         self.write(id, &hello);
+        if let Some(cursor) = self.client_cursors.get(&client).cloned() {
+            self.write(id, &RemotePacket::SetCursor { cursor });
+        }
+        for overlay in overlays {
+            self.write(id, &RemotePacket::UpsertOverlay { overlay });
+        }
     }
 
     fn write(&mut self, id: u64, p: &RemotePacket) {
@@ -764,7 +975,8 @@ impl Daemon {
             );
         }
         slot.pane.detach();
-        let key = slot.pane.key;
+        let owned = slot.pane.owned_surfaces();
+        let grab_popup = slot.pane.oldest_grab_popup();
         // Stage may dial again (Listen) or we re-dial on a bounded backoff (Vsock/Connect).
         if matches!(self.cfg.source, StreamSource::Listen(_)) {
             if !self.waiting.contains(&id) {
@@ -774,8 +986,14 @@ impl Daemon {
             self.redial_after
                 .insert(id, Instant::now() + Duration::from_millis(250));
         }
+        if let Some(popup) = grab_popup {
+            self.host
+                .send(WaylandCommand::DismissPopup { surface: popup });
+        }
         // Keys held through a lost stream must not latch.
-        let cmds = self.seat.focus(key, false, self.time_ms(Instant::now()));
+        let cmds = self
+            .seat
+            .blur_if_owned(&owned, self.time_ms(Instant::now()));
         self.send_all(cmds);
     }
 
@@ -787,6 +1005,10 @@ impl Daemon {
         self.redial_after.remove(&id);
         self.seat.surface_gone(key);
         if let Some(mut slot) = self.slots.remove(&id) {
+            for pk in slot.pane.popup_keys() {
+                self.popup_to_pane.remove(&pk);
+                self.seat.surface_gone(pk);
+            }
             if let Some((_, mut s)) = slot.stream.take() {
                 let _ = write_packet(&mut s, &RemotePacket::Close);
                 let _ = s.shutdown(std::net::Shutdown::Both);
@@ -805,12 +1027,12 @@ impl Daemon {
             self.host.send(c);
         }
         if focus_changed {
-            // xdg `activated` follows the seat's keyboard focus.
-            let focused = self.seat.focused();
+            // xdg `activated` follows the pane whose toplevel (or grabbing popup) holds focus.
+            let focused_pane = self.focused_pane_id();
             let cmds: Vec<WaylandCommand> = self
                 .slots
-                .values_mut()
-                .filter_map(|s| s.pane.set_activated(focused == Some(s.pane.key)))
+                .iter_mut()
+                .filter_map(|(&pane_id, s)| s.pane.set_activated(focused_pane == Some(pane_id)))
                 .collect();
             for c in cmds {
                 self.host.send(c);
@@ -847,23 +1069,73 @@ impl Daemon {
                 }
             }
             RemotePacket::Focus { focused } => {
-                let cmds = self.seat.focus(key, focused, t);
-                self.send_all(cmds);
+                if focused {
+                    let target = slot.pane.topmost_grab_popup().unwrap_or(key);
+                    let cmds = self.seat.focus(target, true, t);
+                    self.send_all(cmds);
+                } else {
+                    let owned = slot.pane.owned_surfaces();
+                    if let Some(popup) = slot.pane.oldest_grab_popup() {
+                        self.host
+                            .send(WaylandCommand::DismissPopup { surface: popup });
+                    }
+                    let cmds = self.seat.blur_if_owned(&owned, t);
+                    self.send_all(cmds);
+                }
             }
             RemotePacket::Input { event } => {
-                let cmds = self.seat.input(key, event, t);
+                let owned = slot.pane.owned_surfaces();
+                let target = match &event {
+                    SurfaceInput::PointerMotion { x, y, .. }
+                    | SurfaceInput::PointerButton { x, y, .. }
+                    | SurfaceInput::Scroll { x, y, .. } => slot.pane.pointer_target_at(*x, *y),
+                    _ => (key, 0.0, 0.0, false),
+                };
+                let grab_popup = slot.pane.oldest_grab_popup();
+                let cmds = self
+                    .seat
+                    .input_routed(key, &owned, target, grab_popup, event, t);
                 self.send_all(cmds);
             }
+            RemotePacket::SetClipboard { text, primary } => {
+                if !primary && !text.is_empty() {
+                    let clamped = truncate_utf8_bytes(&text, MAX_INLINE_CLIPBOARD_BYTES);
+                    if !clamped.is_empty() {
+                        self.last_host_clipboard = Some(clamped.to_owned());
+                        self.host.send(WaylandCommand::SetSelection {
+                            text: clamped.to_owned(),
+                        });
+                    }
+                }
+            }
+            RemotePacket::DismissOverlays => {
+                if let Some(popup) = slot.pane.oldest_grab_popup() {
+                    self.host
+                        .send(WaylandCommand::DismissPopup { surface: popup });
+                }
+            }
+            RemotePacket::Visibility { visible } => {
+                if !visible {
+                    if let Some(popup) = slot.pane.oldest_grab_popup() {
+                        self.host
+                            .send(WaylandCommand::DismissPopup { surface: popup });
+                    }
+                }
+                slot.pane.on_control(&p, now);
+            }
             RemotePacket::BatchAck { .. }
-            | RemotePacket::Visibility { .. }
             | RemotePacket::SetPace { .. }
             | RemotePacket::RequestFull { .. } => slot.pane.on_control(&p, now),
             RemotePacket::Ping { nonce } => self.write(id, &RemotePacket::Pong { nonce }),
             RemotePacket::Close => self
                 .host
                 .send(WaylandCommand::CloseToplevel { surface: key }),
-            RemotePacket::Hello { .. } | RemotePacket::TileBatch(_) | RemotePacket::Pong { .. } => {
-            }
+            RemotePacket::Hello { .. }
+            | RemotePacket::TileBatch(_)
+            | RemotePacket::Pong { .. }
+            | RemotePacket::SetCursor { .. }
+            | RemotePacket::UpsertOverlay { .. }
+            | RemotePacket::RemoveOverlay { .. } => {}
         }
     }
 
@@ -914,12 +1186,13 @@ impl Daemon {
                 Ok(None) => {}
                 Err(e) => eprintln!("glyph-guest-linuxd: {:?}: {e}", slot.pane.title),
             }
-            let Some(slot) = self.slots.get_mut(&id) else {
-                continue;
-            };
-            if slot.pane.take_frame_done() {
-                let key = slot.pane.key;
-                self.frame_done(key, now);
+            let done_surfaces = self
+                .slots
+                .get_mut(&id)
+                .map(|s| s.pane.take_frame_done_surfaces())
+                .unwrap_or_default();
+            for surf in done_surfaces {
+                self.frame_done(surf, now);
             }
             if let Some(hz) = self.slots.get(&id).and_then(|s| s.pane.paced()) {
                 let d = Duration::from_millis((1000 / u64::from(hz)).max(1));

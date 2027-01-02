@@ -92,8 +92,8 @@ impl StageApp {
     }
 
     /// Route committed IME text (after Stage modal text boxes have been checked) to the
-    /// keyboard-focused surface and drain terminal side effects. Returns `true` when a local
-    /// visual mutation marked a shown output dirty.
+    /// keyboard-focused surface as [`SurfaceInput::ImeCommit`] and drain terminal side effects.
+    /// Returns `true` when a local visual mutation marked a shown output dirty.
     pub(in crate::app) fn route_ime_text(&mut self, _output_id: OutputId, text: String) -> bool {
         if text.is_empty() {
             return false;
@@ -104,7 +104,89 @@ impl StageApp {
         let Some(surface) = self.wm.windows.get(&win_id).map(|w| w.surface) else {
             return false;
         };
-        self.route_surface_events(vec![(surface, SurfaceInput::Paste(text))])
+        if self.ime_preedit_active_surface == Some(surface) {
+            self.ime_preedit_active_surface = None;
+        }
+        self.route_surface_events(vec![(surface, SurfaceInput::ImeCommit { text })])
+    }
+
+    /// Forward an in-progress OS IME preedit string (or empty clear) to the currently focused
+    /// surface when no Stage modal owns text input on `output_id`.
+    pub(in crate::app) fn on_ime_preedit(
+        &mut self,
+        output_id: OutputId,
+        text: String,
+        cursor: Option<(usize, usize)>,
+    ) {
+        if self.context_menu.is_open() && self.context_menu.output() == Some(output_id) {
+            return;
+        }
+        if self.palette_open_on(output_id)
+            || self.spawn_modal_open_on(output_id)
+            || (self.viewer_open_on(output_id) && self.viewer.is_search_focused())
+            || (self.guide_open_on(output_id) && self.guide.is_search_focused())
+            || self.settings_open_on(output_id)
+        {
+            self.clear_active_ime_preedit();
+            return;
+        }
+        let Some(win_id) = self.wm.seat.keyboard_focus else {
+            self.clear_active_ime_preedit();
+            return;
+        };
+        let Some(surface) = self.wm.windows.get(&win_id).map(|w| w.surface) else {
+            self.clear_active_ime_preedit();
+            return;
+        };
+        if self
+            .ime_preedit_active_surface
+            .is_some_and(|prev| prev != surface)
+        {
+            self.clear_active_ime_preedit();
+        }
+        let clamped_cursor = cursor.map(|(a, b)| {
+            (
+                a.min(u32::MAX as usize) as u32,
+                b.min(u32::MAX as usize) as u32,
+            )
+        });
+        if text.is_empty() {
+            if self.ime_preedit_active_surface.take() == Some(surface) {
+                self.route_surface_events(vec![(
+                    surface,
+                    SurfaceInput::ImePreedit {
+                        text: String::new(),
+                        cursor: None,
+                    },
+                )]);
+            }
+            return;
+        }
+        self.ime_preedit_active_surface = Some(surface);
+        self.route_surface_events(vec![(
+            surface,
+            SurfaceInput::ImePreedit {
+                text,
+                cursor: clamped_cursor,
+            },
+        )]);
+    }
+
+    /// Clear any active IME preedit composition on the surface that last received one (called on
+    /// focus switch, blur, or modal open so stale underlines never stick).
+    pub(in crate::app) fn clear_active_ime_preedit(&mut self) {
+        let Some(surface) = self.ime_preedit_active_surface.take() else {
+            return;
+        };
+        if self.providers.contains_key(&surface) {
+            self.route_surface_events(vec![(
+                surface,
+                SurfaceInput::ImePreedit {
+                    text: String::new(),
+                    cursor: None,
+                },
+            )]);
+        }
     }
 
     pub(super) fn on_ime_commit(

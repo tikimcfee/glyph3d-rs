@@ -288,7 +288,9 @@ fn main() -> ExitCode {
                 }
                 SurfacePortResponse::Welcome { .. }
                 | SurfacePortResponse::Visibility { .. }
-                | SurfacePortResponse::GpuFrameReleased { .. } => {}
+                | SurfacePortResponse::GpuFrameReleased { .. }
+                | SurfacePortResponse::FramePresented { .. }
+                | SurfacePortResponse::DismissOverlays => {}
             }
         }
 

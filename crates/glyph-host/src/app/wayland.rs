@@ -28,6 +28,50 @@ pub(super) fn format_exited_app_detail(app: &ExitedApp) -> String {
     parts.join(" | ")
 }
 
+/// Project a pane content-local rectangle `[x, y, width, height]` (top-left origin, +Y down,
+/// below `titlebar_h`) through `pose` and `view_proj` into OS-window logical coordinates
+/// `[x, y, width, height]`. Returns `None` if any corner lies behind the camera.
+pub(super) fn project_pane_rect_to_screen(
+    pose: glyph_wm::Transform3D,
+    view_proj: glam::Mat4,
+    viewport: (f32, f32),
+    titlebar_h: f32,
+    rect: [f32; 4],
+) -> Option<[f32; 4]> {
+    let [x, y, w, h] = rect;
+    if !rect.iter().all(|v| v.is_finite()) || w < 0.0 || h < 0.0 {
+        return None;
+    }
+    let y0 = y + titlebar_h;
+    let project_pt = |lx: f32, ly: f32| -> Option<Vec2> {
+        let world = pose.transform_point(glam::Vec3::new(lx, -ly, 0.0));
+        let clip = view_proj * world.extend(1.0);
+        if clip.w <= 1e-6 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        Some(Vec2::new(
+            (ndc.x * 0.5 + 0.5) * viewport.0,
+            (0.5 - ndc.y * 0.5) * viewport.1,
+        ))
+    };
+    let corners = [
+        project_pt(x, y0)?,
+        project_pt(x + w, y0)?,
+        project_pt(x, y0 + h)?,
+        project_pt(x + w, y0 + h)?,
+    ];
+    let min = corners.iter().fold(Vec2::INFINITY, |a, c| a.min(*c));
+    let max = corners.iter().fold(Vec2::NEG_INFINITY, |a, c| a.max(*c));
+    let vw = viewport.0.max(1.0);
+    let vh = viewport.1.max(1.0);
+    let sx = min.x.clamp(0.0, vw);
+    let sy = min.y.clamp(0.0, vh);
+    let sw = (max.x - min.x).max(1.0).min(vw);
+    let sh = (max.y - min.y).max(1.0).min(vh);
+    Some([sx, sy, sw, sh])
+}
+
 impl StageApp {
     pub(super) fn launch_wayland_app(&mut self, argv: &[String]) -> Result<TrackedAppInfo, String> {
         if let Some(display) = self.wayland.display().map(str::to_owned) {
@@ -200,9 +244,79 @@ impl StageApp {
         }
     }
 
+    /// Handle a `SurfacePort` producer's fullscreen request (`SetFullscreen { fullscreen }`).
+    /// Entering fullscreen is gated on keyboard focus so background tabs cannot steal fullscreen;
+    /// exiting fullscreen is always honored. Always resends the last `Configure` when the request
+    /// produces no WM configure change so the producer is never left waiting.
+    pub(super) fn handle_surface_fullscreen_request(&mut self, sid: SurfaceId, want: bool) {
+        let Some(&win_id) = self.wm.surface_window.get(&sid) else {
+            return;
+        };
+        let allowed = !want || self.wm.seat.keyboard_focus == Some(win_id);
+        let prev_cfg = self.wm.windows.get(&win_id).and_then(|w| w.configured);
+        if allowed {
+            self.wm.set_window_fullscreen(win_id, want);
+            self.mark_state_dirty();
+        }
+        let new_cfg = self.wm.windows.get(&win_id).and_then(|w| w.configured);
+        if !allowed || new_cfg == prev_cfg {
+            if let Some(HostProvider::ExternalRing(r)) = self.providers.get_mut(&sid) {
+                r.resend_last_configure();
+            }
+        }
+    }
+
+    /// Project the focused pane's reported IME caret rectangle into OS-window logical coordinates
+    /// and forward it to `winit::window::Window::set_ime_cursor_area`. Returns the projected
+    /// `[x, y, width, height]` when `sid` is focused, shown, and has a valid IME area.
+    pub(super) fn apply_focused_ime_area(&self, sid: SurfaceId) -> Option<[f32; 4]> {
+        let win_id = self.wm.seat.keyboard_focus?;
+        let win = self.wm.windows.get(&win_id)?;
+        if win.surface != sid {
+            return None;
+        }
+        let rect = match self.providers.get(&sid)? {
+            HostProvider::ExternalRing(r) => r.ime_area()?,
+            _ => return None,
+        };
+        let out_id = self.shown_output_of_surface(sid)?;
+        let (viewport, camera) = self.output_view(out_id)?;
+        let titlebar_h = if win.flags.fullscreen {
+            0.0
+        } else {
+            self.live_config.theme.titlebar_height
+        };
+        let pose = self.animator.visual_window(win).transform;
+        let screen_rect = project_pane_rect_to_screen(
+            pose,
+            camera.view_proj(viewport),
+            viewport,
+            titlebar_h,
+            rect,
+        )?;
+        if let Some(screen) = self.screens.get(out_id) {
+            screen.window.set_ime_cursor_area(
+                winit::dpi::LogicalPosition::new(
+                    f64::from(screen_rect[0]),
+                    f64::from(screen_rect[1]),
+                ),
+                winit::dpi::LogicalSize::new(f64::from(screen_rect[2]), f64::from(screen_rect[3])),
+            );
+        }
+        Some(screen_rect)
+    }
+
     /// Route nested Wayland server events: new toplevels open windows, the rest reach their
     /// provider.
+    #[cfg(test)]
     pub(super) fn drain_wayland_events(&mut self) -> bool {
+        self.drain_wayland_events_with_event_loop(None)
+    }
+
+    pub(super) fn drain_wayland_events_with_event_loop(
+        &mut self,
+        event_loop: Option<&ActiveEventLoop>,
+    ) -> bool {
         let events = self.wayland.drain_events();
         if events.is_empty() {
             return false;
@@ -273,27 +387,39 @@ impl StageApp {
                 }
                 WaylandRoute::SelectionChanged(text) => {
                     if let Some(cb) = self.clipboard.as_mut() {
-                        cb.on_guest_selection(text);
+                        cb.on_guest_selection(text.clone());
                     }
+                    self.sync_clipboard_to_focused_remote(&text, None);
                 }
                 WaylandRoute::CursorShape(client, shape) => {
-                    let icon = wayland_cursor_shape_to_winit(shape);
-                    self.wayland_cursors.insert(client, icon);
-                    if !self.drag.is_active() {
-                        let hovered_matches = matches!(
-                            self.pointer_router.hovered(),
-                            Some(HoverOwner::WindowSurface(_, sid))
-                                if matches!(
-                                    self.providers.get(&sid),
-                                    Some(HostProvider::Wayland(w)) if w.client_id() == client
-                                )
-                        );
-                        if hovered_matches {
-                            if let Some(active_out) = self.wm.seat.active_output {
-                                self.set_output_cursor(active_out, icon);
-                            }
-                        }
-                    }
+                    let cursor = glyph_port::PaneCursor::Shape {
+                        shape: glyph_port::CursorShape::from_wayland_shape(shape),
+                    };
+                    self.wayland_cursors.insert(client, cursor);
+                    self.refresh_hovered_wayland_client_cursor(event_loop, client);
+                }
+                WaylandRoute::CursorSurface {
+                    client,
+                    hotspot,
+                    frame,
+                } => {
+                    let cursor = match frame.and_then(|f| {
+                        glyph_port::CursorImage::from_wayland_shm(
+                            f.width,
+                            f.height,
+                            f.stride,
+                            f.format == glyph_wayland::ShmFormat::Xrgb8888,
+                            &f.data,
+                            hotspot,
+                            f.logical_size,
+                            glyph_port::MAX_CURSOR_DIM,
+                        )
+                    }) {
+                        Some(img) => glyph_port::PaneCursor::Image(img),
+                        None => glyph_port::PaneCursor::Hidden,
+                    };
+                    self.wayland_cursors.insert(client, cursor);
+                    self.refresh_hovered_wayland_client_cursor(event_loop, client);
                 }
                 WaylandRoute::ToplevelRequest(sid, action) => {
                     self.handle_wayland_toplevel_request(sid, action);
@@ -333,11 +459,22 @@ impl StageApp {
                 WaylandRoute::Ignore => {}
             }
         }
+        for client in self.wayland.take_disconnected_clients() {
+            self.wayland_cursors.remove(&client);
+        }
         true
     }
 
     /// Route SurfacePort producer events: connections open windows, frames reach providers.
+    #[cfg(test)]
     pub(super) fn drain_frame_ring_events(&mut self) -> bool {
+        self.drain_frame_ring_events_with_event_loop(None)
+    }
+
+    pub(super) fn drain_frame_ring_events_with_event_loop(
+        &mut self,
+        event_loop: Option<&ActiveEventLoop>,
+    ) -> bool {
         let events = match self.frame_ring.as_ref() {
             Some(ring) => ring.drain_events(),
             None => return false,
@@ -350,7 +487,11 @@ impl StageApp {
                 break;
             };
             match route {
-                RingRoute::New { port, meta } => {
+                RingRoute::New {
+                    port,
+                    meta,
+                    client_clipboard_chords,
+                } => {
                     let sid = self.alloc_surface_id();
                     let tex_id = self.alloc_texture_id();
                     let initial_scale = self
@@ -365,7 +506,8 @@ impl StageApp {
                         })
                         .unwrap_or(1.0);
                     let provider = ExternalRingProvider::new(sid, port, tex_id, meta)
-                        .with_initial_scale(initial_scale);
+                        .with_initial_scale(initial_scale)
+                        .with_client_clipboard_chords(client_clipboard_chords);
                     if self
                         .register_provider_window(
                             HostProvider::ExternalRing(Box::new(provider)),
@@ -382,9 +524,33 @@ impl StageApp {
                     }
                 }
                 RingRoute::Surface(sid, ev) => {
-                    if let Some(HostProvider::ExternalRing(r)) = self.providers.get_mut(&sid) {
-                        r.handle_ring_event(ev);
+                    let (cursor_dirty, pending_clip, ime_dirty, overlay_dirty) =
+                        if let Some(HostProvider::ExternalRing(r)) = self.providers.get_mut(&sid) {
+                            r.handle_ring_event(ev);
+                            (
+                                r.take_cursor_dirty(),
+                                r.take_pending_clipboard(),
+                                r.take_ime_area_dirty(),
+                                r.take_overlay_visual_dirty(),
+                            )
+                        } else {
+                            (false, None, false, false)
+                        };
+                    if cursor_dirty {
+                        self.refresh_hovered_pane_cursor(event_loop, sid);
                     }
+                    if let Some((text, primary)) = pending_clip {
+                        let _ = self.apply_pane_clipboard_write(sid, text, primary);
+                    }
+                    if ime_dirty {
+                        let _ = self.apply_focused_ime_area(sid);
+                    }
+                    if overlay_dirty {
+                        self.mark_surface_output_if_shown(sid);
+                    }
+                }
+                RingRoute::FullscreenRequest(sid, want) => {
+                    self.handle_surface_fullscreen_request(sid, want);
                 }
                 RingRoute::Closed(sid) => {
                     if let Some(HostProvider::ExternalRing(r)) = self.providers.get_mut(&sid) {
@@ -506,8 +672,8 @@ impl StageApp {
                 if !win.visible {
                     continue;
                 }
-                if let Some(HostProvider::Wayland(w)) = self.providers.get(&win.surface) {
-                    for content_rect in w.popup_overlay_rects() {
+                if let Some(provider) = self.providers.get(&win.surface) {
+                    for content_rect in provider.popup_overlay_rects() {
                         out_regions.push(PopupHitRegion {
                             window: win.id,
                             surface: win.surface,
@@ -526,9 +692,7 @@ impl StageApp {
             if keep == Some(sid) {
                 continue;
             }
-            if let HostProvider::Wayland(w) = provider {
-                dismissed_any |= w.dismiss_grab_popups();
-            }
+            dismissed_any |= provider.dismiss_grab_popups();
         }
         if dismissed_any {
             self.flush_provider_outboxes();

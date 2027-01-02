@@ -174,6 +174,148 @@ impl StageApp {
         }
     }
 
+    /// Apply a unified [`glyph_port::PaneCursor`] (`Shape`, `Hidden`, or inline RGBA `Image`)
+    /// on `output_id`, backed by the bounded custom-cursor LRU cache.
+    pub(super) fn set_output_pane_cursor(
+        &mut self,
+        event_loop: Option<&ActiveEventLoop>,
+        output_id: OutputId,
+        scope: &str,
+        cursor: &glyph_port::PaneCursor,
+        hash_override: Option<u64>,
+    ) -> bool {
+        if self.is_relative_mouse_locked_on(output_id) {
+            return false;
+        }
+        match cursor {
+            glyph_port::PaneCursor::Shape { shape } => {
+                let icon = crate::providers::wayland::cursor_shape_to_winit(*shape);
+                let unchanged = self.outputs.get(&output_id).is_some_and(|out| {
+                    out.cursor == Some(icon)
+                        && out.custom_cursor_hash.is_none()
+                        && !out.cursor_hidden
+                });
+                if unchanged {
+                    return false;
+                }
+                #[cfg(test)]
+                self.pane_cursor_applied.push((output_id, cursor.clone()));
+                self.set_output_cursor(output_id, icon);
+                true
+            }
+            glyph_port::PaneCursor::Hidden => {
+                let Some(out) = self.outputs.get_mut(&output_id) else {
+                    return false;
+                };
+                if out
+                    .custom_cursor_hash
+                    .as_ref()
+                    .is_some_and(|(h, cur)| h == scope && *cur == 0)
+                {
+                    return false;
+                }
+                #[cfg(test)]
+                {
+                    self.remote_cursor_applied
+                        .push((output_id, scope.to_owned(), 0));
+                    self.pane_cursor_applied.push((output_id, cursor.clone()));
+                }
+                let key = (scope.to_owned(), 0);
+                let Some(screen) = self.screens.get(output_id) else {
+                    #[cfg(test)]
+                    {
+                        out.cursor = None;
+                        out.cursor_hidden = true;
+                        out.custom_cursor_hash = Some(key);
+                        return true;
+                    }
+                    #[cfg(not(test))]
+                    return false;
+                };
+                if !out.cursor_hidden {
+                    screen.window.set_cursor_visible(false);
+                    out.cursor_hidden = true;
+                }
+                out.cursor = None;
+                out.custom_cursor_hash = Some(key);
+                true
+            }
+            glyph_port::PaneCursor::Image(img) => {
+                if img.width == 0 || img.height == 0 {
+                    return self.set_output_pane_cursor(
+                        event_loop,
+                        output_id,
+                        scope,
+                        &glyph_port::PaneCursor::Hidden,
+                        None,
+                    );
+                }
+                let eff_hash = hash_override.unwrap_or_else(|| img.content_hash()).max(1);
+                let Some(out) = self.outputs.get_mut(&output_id) else {
+                    return false;
+                };
+                if out
+                    .custom_cursor_hash
+                    .as_ref()
+                    .is_some_and(|(h, cur)| h == scope && *cur == eff_hash)
+                {
+                    return false;
+                }
+                #[cfg(test)]
+                {
+                    self.remote_cursor_applied
+                        .push((output_id, scope.to_owned(), eff_hash));
+                    self.pane_cursor_applied.push((output_id, cursor.clone()));
+                }
+                let key = (scope.to_owned(), eff_hash);
+                let Some(screen) = self.screens.get(output_id) else {
+                    #[cfg(test)]
+                    {
+                        out.cursor = None;
+                        out.cursor_hidden = false;
+                        out.custom_cursor_hash = Some(key);
+                        return true;
+                    }
+                    #[cfg(not(test))]
+                    return false;
+                };
+                let custom = if let Some(cached) = self.remote_custom_cursors.get(&key) {
+                    Some(cached)
+                } else if let Some(el) = event_loop {
+                    winit::window::CustomCursor::from_rgba(
+                        img.rgba.clone(),
+                        img.width,
+                        img.height,
+                        img.hotspot.0,
+                        img.hotspot.1,
+                    )
+                    .ok()
+                    .map(|src| {
+                        let cc = el.create_custom_cursor(src);
+                        self.remote_custom_cursors.insert(key.clone(), cc.clone());
+                        cc
+                    })
+                } else {
+                    None
+                };
+                if out.cursor_hidden {
+                    screen.window.set_cursor_visible(true);
+                    out.cursor_hidden = false;
+                }
+                if let Some(cc) = custom {
+                    screen.window.set_cursor(winit::window::Cursor::Custom(cc));
+                    out.cursor = None;
+                    out.custom_cursor_hash = Some(key);
+                } else {
+                    screen.window.set_cursor(CursorIcon::Default);
+                    out.cursor = Some(CursorIcon::Default);
+                    out.custom_cursor_hash = None;
+                }
+                true
+            }
+        }
+    }
+
     pub(super) fn set_output_remote_cursor(
         &mut self,
         event_loop: Option<&ActiveEventLoop>,
@@ -181,76 +323,22 @@ impl StageApp {
         host: &str,
         shape: &crate::media::RemoteCursorShape,
     ) -> bool {
-        if self.is_relative_mouse_locked_on(output_id) {
-            return false;
-        }
-        let Some(out) = self.outputs.get_mut(&output_id) else {
-            return false;
-        };
-        let eff_hash = if shape.width == 0 || shape.height == 0 {
-            0
-        } else {
-            shape.hash
-        };
-        if out
-            .custom_cursor_hash
-            .as_ref()
-            .is_some_and(|(h, cur)| h == host && *cur == eff_hash)
-        {
-            return false;
-        }
-        #[cfg(test)]
-        self.remote_cursor_applied
-            .push((output_id, host.to_owned(), eff_hash));
-        let Some(screen) = self.screens.get(output_id) else {
-            #[cfg(test)]
-            return true;
-            #[cfg(not(test))]
-            return false;
-        };
-        let key = (host.to_owned(), eff_hash);
         if shape.width == 0 || shape.height == 0 {
-            if !out.cursor_hidden {
-                screen.window.set_cursor_visible(false);
-                out.cursor_hidden = true;
-            }
-            out.cursor = None;
-            out.custom_cursor_hash = Some(key);
-            return true;
+            return self.set_output_pane_cursor(
+                event_loop,
+                output_id,
+                host,
+                &glyph_port::PaneCursor::Hidden,
+                None,
+            );
         }
-        let custom = if let Some(cached) = self.remote_custom_cursors.get(&key) {
-            Some(cached)
-        } else if let Some(el) = event_loop {
-            winit::window::CustomCursor::from_rgba(
-                shape.rgba.clone(),
-                shape.width,
-                shape.height,
-                shape.hotspot_x,
-                shape.hotspot_y,
-            )
-            .ok()
-            .map(|src| {
-                let cc = el.create_custom_cursor(src);
-                self.remote_custom_cursors.insert(key.clone(), cc.clone());
-                cc
-            })
-        } else {
-            None
-        };
-        if out.cursor_hidden {
-            screen.window.set_cursor_visible(true);
-            out.cursor_hidden = false;
-        }
-        if let Some(cc) = custom {
-            screen.window.set_cursor(winit::window::Cursor::Custom(cc));
-            out.cursor = None;
-            out.custom_cursor_hash = Some(key);
-        } else {
-            screen.window.set_cursor(CursorIcon::Default);
-            out.cursor = Some(CursorIcon::Default);
-            out.custom_cursor_hash = None;
-        }
-        true
+        let cursor = glyph_port::PaneCursor::Image(glyph_port::CursorImage {
+            width: shape.width,
+            height: shape.height,
+            hotspot: (shape.hotspot_x, shape.hotspot_y),
+            rgba: shape.rgba.clone(),
+        });
+        self.set_output_pane_cursor(event_loop, output_id, host, &cursor, Some(shape.hash))
     }
 
     pub(super) fn on_output_occluded(&mut self, output_id: OutputId, occluded: bool) {
@@ -317,6 +405,12 @@ impl StageApp {
             WindowEvent::Focused(false) => self.on_focus_lost(output_id),
             WindowEvent::Occluded(occluded) => self.on_output_occluded(output_id, occluded),
             WindowEvent::Ime(Ime::Commit(text)) => self.on_ime_commit(event_loop, output_id, text),
+            WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
+                self.on_ime_preedit(output_id, text, cursor);
+            }
+            WindowEvent::Ime(Ime::Disabled) => {
+                self.on_ime_preedit(output_id, String::new(), None);
+            }
             WindowEvent::Resized(new_size) => {
                 if let Some(wid) = window_id {
                     self.on_output_resized(wid, new_size, None);
@@ -543,6 +637,7 @@ impl StageApp {
                 self.screens.mark_redraw_all();
             }
             self.wayland.release_all_keys();
+            self.clear_active_ime_preedit();
             self.send_focus_to_focused_window(false);
             self.sync_capture_state();
         }

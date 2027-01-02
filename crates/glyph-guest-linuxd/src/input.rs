@@ -18,12 +18,13 @@ const KEY_RIGHTCTRL: u32 = 97;
 const KEY_LEFTMETA: u32 = 125;
 const KEY_RIGHTMETA: u32 = 126;
 
-/// The guest seat's keyboard focus, held keys and pointer surface.
+/// The guest seat's keyboard focus, held keys, pointer surface, and swallowed grab-dismiss buttons.
 #[derive(Debug, Default)]
 pub struct Seat {
     focused: Option<SurfaceKey>,
     held: BTreeSet<u32>,
     pointer_on: Option<SurfaceKey>,
+    swallowed_buttons: BTreeSet<u32>,
     remap_super_to_ctrl: bool,
 }
 
@@ -78,6 +79,31 @@ impl Seat {
         out
     }
 
+    /// Blur keyboard focus if it currently sits on any surface in `owned` (toplevel or its popups).
+    pub fn blur_if_owned(&mut self, owned: &[SurfaceKey], time_ms: u32) -> Vec<WaylandCommand> {
+        let mut out = Vec::new();
+        if self.focused.is_some_and(|f| owned.contains(&f)) {
+            self.leave(time_ms, &mut out);
+        }
+        out
+    }
+
+    /// Move keyboard focus to a grabbing popup (or back to its toplevel) within an already-focused
+    /// pane without releasing held keys.
+    pub fn switch_keyboard_surface(&mut self, surface: SurfaceKey) -> Vec<WaylandCommand> {
+        if self.focused == Some(surface) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some(old) = self.focused.replace(surface) {
+            out.push(WaylandCommand::KeyboardLeave { surface: old });
+        }
+        out.push(WaylandCommand::KeyboardFocus {
+            surface: Some(surface),
+        });
+        out
+    }
+
     /// `surface` is gone: forget it without commands (the compositor already dropped it).
     pub fn surface_gone(&mut self, surface: SurfaceKey) {
         if self.focused == Some(surface) {
@@ -113,14 +139,36 @@ impl Seat {
         }
     }
 
-    /// One Stage [`SurfaceInput`] on the pane showing `surface`. A key for a pane without focus
-    /// focuses it first (Stage routes keys only to the pane it focused).
+    /// One Stage [`SurfaceInput`] on the pane showing `surface` (toplevel-only shortcut).
+    #[cfg(test)]
     pub fn input(
         &mut self,
         surface: SurfaceKey,
         event: SurfaceInput,
         time_ms: u32,
     ) -> Vec<WaylandCommand> {
+        let target = match &event {
+            SurfaceInput::PointerMotion { x, y, .. }
+            | SurfaceInput::PointerButton { x, y, .. }
+            | SurfaceInput::Scroll { x, y, .. } => (surface, *x, *y, false),
+            _ => (surface, 0.0, 0.0, false),
+        };
+        self.input_routed(surface, &[surface], target, None, event, time_ms)
+    }
+
+    /// One Stage [`SurfaceInput`] routed against `pane_toplevel` and its open popups (`owned` =
+    /// toplevel + open popups; `target` = `(hit_surface, local_x, local_y, on_popup)`;
+    /// `grab_popup` = oldest grabbing popup to dismiss on outside presses).
+    pub fn input_routed(
+        &mut self,
+        pane_toplevel: SurfaceKey,
+        owned: &[SurfaceKey],
+        target: (SurfaceKey, f32, f32, bool),
+        grab_popup: Option<SurfaceKey>,
+        event: SurfaceInput,
+        time_ms: u32,
+    ) -> Vec<WaylandCommand> {
+        let (target_surf, lx, ly, on_popup) = target;
         let mut out = Vec::new();
         match event {
             SurfaceInput::Key {
@@ -136,7 +184,9 @@ impl Seat {
                         k => k,
                     };
                 }
-                self.enter(surface, time_ms, &mut out);
+                if !self.focused.is_some_and(|f| owned.contains(&f)) {
+                    self.enter(pane_toplevel, time_ms, &mut out);
+                }
                 // Clients repeat keys themselves: forward a press once, a release always.
                 let forward = if pressed {
                     self.held.insert(evdev_keycode)
@@ -152,41 +202,49 @@ impl Seat {
                     });
                 }
             }
-            SurfaceInput::PointerMotion { x, y, .. } => {
-                self.pointer_at(surface, x, y, time_ms, &mut out)
+            SurfaceInput::PointerMotion { .. } => {
+                self.pointer_at(target_surf, lx, ly, time_ms, &mut out)
             }
             SurfaceInput::PointerLeave => {
-                if self.pointer_on == Some(surface) {
-                    self.pointer_on = None;
-                    out.push(WaylandCommand::PointerLeave { surface });
+                if let Some(cur) = self.pointer_on {
+                    if owned.contains(&cur) {
+                        self.pointer_on = None;
+                        out.push(WaylandCommand::PointerLeave { surface: cur });
+                    }
                 }
             }
             SurfaceInput::PointerButton {
-                button,
-                pressed,
-                x,
-                y,
-                ..
+                button, pressed, ..
             } => {
                 let Some(linux_button) = mouse_button_to_evdev(button) else {
                     return out;
                 };
-                self.pointer_at(surface, x, y, time_ms, &mut out);
+                if !pressed && self.swallowed_buttons.remove(&linux_button) {
+                    return out;
+                }
+                if pressed && !on_popup {
+                    if let Some(grab_surf) = grab_popup {
+                        out.push(WaylandCommand::DismissPopup { surface: grab_surf });
+                        self.swallowed_buttons.insert(linux_button);
+                        return out;
+                    }
+                }
+                self.pointer_at(target_surf, lx, ly, time_ms, &mut out);
                 out.push(WaylandCommand::PointerButton {
-                    surface,
+                    surface: target_surf,
                     linux_button,
                     pressed,
                     time_ms,
                 });
             }
-            SurfaceInput::Scroll { dx, dy, x, y, .. } => {
+            SurfaceInput::Scroll { dx, dy, .. } => {
                 if !(dx.is_finite() && dy.is_finite()) || (dx == 0.0 && dy == 0.0) {
                     return out;
                 }
-                self.pointer_at(surface, x, y, time_ms, &mut out);
+                self.pointer_at(target_surf, lx, ly, time_ms, &mut out);
                 // Stage deltas are positive for wheel-up; Wayland's axis is positive downward.
                 out.push(WaylandCommand::PointerWheel {
-                    surface,
+                    surface: target_surf,
                     dx_steps: -f64::from(dx),
                     dy_steps: -f64::from(dy),
                     time_ms,
@@ -194,6 +252,9 @@ impl Seat {
             }
             // The host clipboard becomes the guest selection; the app pastes it on its own key.
             SurfaceInput::Paste(text) => out.push(WaylandCommand::SetSelection { text }),
+            // Never clobber wl_data_device selection on IME commit/preedit (text-input-v3 is
+            // the proper future path; raw keys / compose still flow via Key events).
+            SurfaceInput::ImeCommit { .. } | SurfaceInput::ImePreedit { .. } => {}
         }
         out
     }
@@ -351,5 +412,79 @@ mod tests {
             &seat.input(s, SurfaceInput::Paste("hi".into()), 10)[..],
             [WaylandCommand::SetSelection { text }] if text == "hi"
         ));
+    }
+
+    #[test]
+    fn ime_commit_does_not_clobber_selection_and_outside_click_dismisses_grab_swallowing_release() {
+        let mut seat = Seat::new(false);
+        let root = key(10);
+        let popup = key(11);
+        let owned = [root, popup];
+
+        // IME commits & preedits must NEVER overwrite wl_data_device selection.
+        assert!(seat
+            .input_routed(
+                root,
+                &owned,
+                (root, 0.0, 0.0, false),
+                None,
+                SurfaceInput::ImeCommit {
+                    text: "漢字".to_owned()
+                },
+                1,
+            )
+            .is_empty());
+        assert!(seat
+            .input_routed(
+                root,
+                &owned,
+                (root, 0.0, 0.0, false),
+                None,
+                SurfaceInput::ImePreedit {
+                    text: "kan".to_owned(),
+                    cursor: Some((0, 3)),
+                },
+                2,
+            )
+            .is_empty());
+
+        // Clicking outside a grabbing popup emits DismissPopup and swallows press + release.
+        let press_cmds = seat.input_routed(
+            root,
+            &owned,
+            (root, 5.0, 5.0, false),
+            Some(popup),
+            SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: true,
+                x: 5.0,
+                y: 5.0,
+                mods: Modifiers::default(),
+            },
+            3,
+        );
+        assert_eq!(press_cmds.len(), 1);
+        assert!(matches!(
+            press_cmds[0],
+            WaylandCommand::DismissPopup { surface } if surface == popup
+        ));
+        let rel_cmds = seat.input_routed(
+            root,
+            &owned,
+            (root, 5.0, 5.0, false),
+            None,
+            SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: false,
+                x: 5.0,
+                y: 5.0,
+                mods: Modifiers::default(),
+            },
+            4,
+        );
+        assert!(
+            rel_cmds.is_empty(),
+            "release of grab-dismissing button must be swallowed: {rel_cmds:?}"
+        );
     }
 }

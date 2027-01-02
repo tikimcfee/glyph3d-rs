@@ -470,10 +470,10 @@ impl StageApp {
 
         // Pace nested Wayland clients at display refresh: complete their frame callbacks
         // and flush immediately so 60/120fps clients never stall a full turn.
+        let drawn: Vec<WindowId> = prepared.iter().map(|pw| pw.id).collect();
         if self.wayland.is_active() {
             let now_ms = self.wayland.now_ms();
-            let drawn: Vec<WindowId> = prepared.iter().map(|pw| pw.id).collect();
-            for win_id in drawn {
+            for &win_id in &drawn {
                 let Some(sid) = self.wm.windows.get(&win_id).map(|w| w.surface) else {
                     continue;
                 };
@@ -481,6 +481,24 @@ impl StageApp {
                     w.frame_done(now_ms);
                     for cmd in w.take_commands() {
                         self.wayland.send(cmd);
+                    }
+                }
+            }
+        }
+        // Notify drawn SurfacePort producers once per newly presented frame serial with the
+        // hosting output's display refresh rate so 60/120Hz renderers can pace to VSync.
+        if let Some(ring) = self.frame_ring.as_ref() {
+            let refresh_hz = self.output_pace_hz(output_id);
+            for &win_id in &drawn {
+                let Some(sid) = self.wm.windows.get(&win_id).map(|w| w.surface) else {
+                    continue;
+                };
+                if let Some(HostProvider::ExternalRing(r)) = self.providers.get_mut(&sid) {
+                    if let Some(serial) = r.take_presented_serial() {
+                        ring.send(
+                            r.port_surface(),
+                            glyph_port::SurfacePortResponse::FramePresented { serial, refresh_hz },
+                        );
                     }
                 }
             }

@@ -10,6 +10,7 @@ pub mod control;
 pub mod frame_ring;
 pub mod gpu_handle;
 pub mod input;
+pub mod pane;
 pub mod remote;
 pub mod surface;
 
@@ -30,6 +31,11 @@ pub use gpu_handle::{
 pub use input::{
     InputAt, InputButton, InputEvent, KeyAction, ScrollUnit, INPUT_INJECTION_FLAG, INPUT_MOD_ALT,
     INPUT_MOD_CTRL, INPUT_MOD_SHIFT, INPUT_MOD_SUPER, MAX_INPUT_CLICK_COUNT, MAX_INPUT_TEXT_BYTES,
+};
+pub use pane::{
+    truncate_utf8_bytes, validate_src_crop, CursorImage, CursorShape, OverlayPlacement, PaneCursor,
+    MAX_CURSOR_DIM, MAX_CURSOR_RGBA_BYTES, MAX_INLINE_CLIPBOARD_BYTES, MAX_OVERLAYS_PER_PANE,
+    MAX_OVERLAY_COORD, MAX_WIRE_CURSOR_DIM, MAX_WIRE_CURSOR_RGBA_BYTES,
 };
 pub use remote::{
     full_frame_covers_surface, DirtyRect, DirtyRectAccumulator, FrameEncoding, PaceBucket,

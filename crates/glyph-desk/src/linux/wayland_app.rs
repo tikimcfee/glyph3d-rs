@@ -659,6 +659,7 @@ impl InputSink for WaylandInputSink {
             SurfaceInput::Paste(text) => {
                 self.send_cmd(WaylandCommand::SetSelection { text });
             }
+            SurfaceInput::ImePreedit { .. } | SurfaceInput::ImeCommit { .. } => {}
         }
     }
 

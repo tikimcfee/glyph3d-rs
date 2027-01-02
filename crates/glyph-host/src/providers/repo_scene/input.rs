@@ -141,7 +141,9 @@ impl SceneInputState {
                 self.clear_drag();
                 false
             }
-            SurfaceInput::Paste(_) => false,
+            SurfaceInput::Paste(_)
+            | SurfaceInput::ImeCommit { .. }
+            | SurfaceInput::ImePreedit { .. } => false,
         }
     }
 }

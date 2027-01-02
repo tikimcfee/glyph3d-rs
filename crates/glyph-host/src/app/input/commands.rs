@@ -432,21 +432,34 @@ impl StageApp {
             HostKeyCommand::CycleZStack { forward } => {
                 // On macOS with Super/Cmd as wm_mod, Mod+Z / Mod+Shift+Z are Cmd+Z / Cmd+Shift+Z
                 // (Undo / Redo); yield to a focused AgentChat composer while it has matching
-                // undo/redo history so typing edits can be undone naturally.
-                !(cfg!(target_os = "macos")
+                // undo/redo history, or to a focused non-Z-stacked ExternalRing/Wayland/
+                // RemoteStream pane so in-app Undo/Redo works naturally.
+                let yield_to_app = cfg!(target_os = "macos")
                     && self.keybinds.wm_mod() == crate::StageModKey::Super
-                    && focused_provider.is_some_and(|p| {
-                        matches!(
-                            p,
-                            HostProvider::AgentChat(chat)
-                                if chat.is_composer_focused()
-                                    && if *forward {
-                                        chat.can_undo()
-                                    } else {
-                                        chat.can_redo()
-                                    }
-                        )
-                    }))
+                    && focused_provider.is_some_and(|p| match p {
+                        HostProvider::AgentChat(chat) => {
+                            chat.is_composer_focused()
+                                && if *forward {
+                                    chat.can_undo()
+                                } else {
+                                    chat.can_redo()
+                                }
+                        }
+                        HostProvider::ExternalRing(_)
+                        | HostProvider::Wayland(_)
+                        | HostProvider::RemoteStream(_) => {
+                            self.wm.seat.keyboard_focus.is_some_and(|win_id| {
+                                self.wm.z_stack_siblings(win_id).len() < 2
+                                    && self
+                                        .wm
+                                        .windows
+                                        .get(&win_id)
+                                        .is_none_or(|w| w.z_stack_home.is_none())
+                            })
+                        }
+                        _ => false,
+                    });
+                !yield_to_app
             }
             HostKeyCommand::ContentZoomIn
             | HostKeyCommand::ContentZoomOut

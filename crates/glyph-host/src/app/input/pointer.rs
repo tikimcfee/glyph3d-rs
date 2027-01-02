@@ -373,8 +373,7 @@ impl StageApp {
                             || id.starts_with(glyph_ui::TITLEBAR_ZRESTACK_HIT_PREFIX)
                     })
             });
-        let mut remote_cursor: Option<(String, crate::media::RemoteCursorShape)> = None;
-        let mut remote_cursor_unchanged = false;
+        let mut pane_cursor: Option<(String, Option<u64>, glyph_port::PaneCursor)> = None;
         let icon = if let Some(icon) = dock_cursor {
             icon
         } else if minimap_hovered.is_some()
@@ -388,11 +387,6 @@ impl StageApp {
             drag_cursor.to_winit_cursor()
         } else if let Some(HoverOwner::WindowSurface(win_id, sid)) = res.owner {
             match self.providers.get(&sid) {
-                Some(HostProvider::Wayland(w)) => self
-                    .wayland_cursors
-                    .get(&w.client_id())
-                    .copied()
-                    .unwrap_or(CursorIcon::Default),
                 Some(HostProvider::Terminal(term)) => {
                     if term.wants_text_cursor(mods) {
                         CursorIcon::Text
@@ -420,55 +414,43 @@ impl StageApp {
                         crate::providers::ChatCursorHint::NsResize => CursorIcon::NsResize,
                     }
                 }
-                Some(HostProvider::RemoteMedia(m)) => {
-                    if m.is_disconnected() {
-                        let over_btn = res
-                            .window_ray_hit
-                            .filter(|(w, _)| *w == win_id)
-                            .is_some_and(|(_, local)| {
-                                let th = self
-                                    .wm
-                                    .windows
-                                    .get(&win_id)
-                                    .filter(|w| !w.flags.fullscreen)
-                                    .map_or(0.0, |_| titlebar_height);
-                                m.cursor_hint_at(local.x, (local.y - th).max(0.0))
-                            });
-                        if over_btn {
-                            CursorIcon::Pointer
-                        } else {
-                            CursorIcon::Default
-                        }
-                    } else if let Some(shape) = m.cursor_shape() {
-                        let host = m.remote_host().unwrap_or("");
-                        let eff_hash = if shape.width == 0 || shape.height == 0 {
-                            0
-                        } else {
-                            shape.hash
-                        };
-                        let already_active = self
-                            .outputs
-                            .get(&output_id)
-                            .and_then(|o| o.custom_cursor_hash.as_ref())
-                            .is_some_and(|(h, cur)| h == host && *cur == eff_hash);
-                        if already_active {
-                            remote_cursor_unchanged = true;
-                        } else {
-                            remote_cursor = Some((host.to_owned(), shape.clone()));
-                        }
-                        CursorIcon::Default
+                Some(HostProvider::RemoteMedia(m)) if m.is_disconnected() => {
+                    let over_btn = res
+                        .window_ray_hit
+                        .filter(|(w, _)| *w == win_id)
+                        .is_some_and(|(_, local)| {
+                            let th = self
+                                .wm
+                                .windows
+                                .get(&win_id)
+                                .filter(|w| !w.flags.fullscreen)
+                                .map_or(0.0, |_| titlebar_height);
+                            m.cursor_hint_at(local.x, (local.y - th).max(0.0))
+                        });
+                    if over_btn {
+                        CursorIcon::Pointer
                     } else {
                         CursorIcon::Default
                     }
+                }
+                Some(
+                    HostProvider::Wayland(_)
+                    | HostProvider::ExternalRing(_)
+                    | HostProvider::RemoteStream(_)
+                    | HostProvider::RemoteMedia(_),
+                ) => {
+                    pane_cursor = self.pane_cursor_for(sid);
+                    CursorIcon::Default
                 }
                 _ => CursorIcon::Default,
             }
         } else {
             CursorIcon::Default
         };
-        if let Some((ref host, ref shape)) = remote_cursor {
-            self.set_output_remote_cursor(event_loop, output_id, host, shape);
-        } else if !remote_cursor_unchanged {
+        if let Some((ref scope, hash_override, ref cursor)) = pane_cursor {
+            let _ =
+                self.set_output_pane_cursor(event_loop, output_id, scope, cursor, hash_override);
+        } else {
             self.set_output_cursor(output_id, icon);
         }
         if !res.surface_events.is_empty() {
@@ -479,12 +461,42 @@ impl StageApp {
         }
     }
 
-    /// Resolve whether `sid` is currently the hovered remote-media surface on an active output
-    /// (not mid-drag, not under a local overlay, and not showing a local resize/grab cursor).
-    pub(in crate::app) fn resolve_hovered_remote_cursor(
+    /// Look up the unified `(scope, optional_hash_override, PaneCursor)` for `sid` across all
+    /// cursor-capable providers (`Wayland`, `ExternalRing`, `RemoteStream`, live `RemoteMedia`).
+    pub(in crate::app) fn pane_cursor_for(
         &self,
         sid: glyph_wm::SurfaceId,
-    ) -> Option<(OutputId, String, crate::media::RemoteCursorShape)> {
+    ) -> Option<(String, Option<u64>, glyph_port::PaneCursor)> {
+        match self.providers.get(&sid)? {
+            HostProvider::Wayland(w) => {
+                let cid = w.client_id();
+                let cursor = self.wayland_cursors.get(&cid)?.clone();
+                Some((format!("wl:{}", cid.0), None, cursor))
+            }
+            HostProvider::ExternalRing(r) => {
+                let cursor = r.pane_cursor()?.clone();
+                Some((format!("ring:{}", sid.0), None, cursor))
+            }
+            HostProvider::RemoteStream(r) => {
+                let cursor = r.pane_cursor()?.clone();
+                Some((format!("remote:{}", sid.0), None, cursor))
+            }
+            HostProvider::RemoteMedia(m) if !m.is_disconnected() => {
+                let cursor = m.pane_cursor()?.clone();
+                let host = m.remote_host().unwrap_or("").to_owned();
+                let hash = m.cursor_shape().map(|s| s.hash);
+                Some((host, hash, cursor))
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolve whether `sid` is currently the hovered pane surface on an active output (not
+    /// mid-drag, not under a local overlay, and not showing a local resize/grab cursor).
+    pub(in crate::app) fn resolve_hovered_pane_cursor(
+        &self,
+        sid: glyph_wm::SurfaceId,
+    ) -> Option<(OutputId, String, Option<u64>, glyph_port::PaneCursor)> {
         if self.drag.is_active()
             || self.palette.is_open()
             || self.spawn_modal.is_open()
@@ -522,25 +534,44 @@ impl StageApp {
                 return None;
             }
         }
-        let HostProvider::RemoteMedia(m) = self.providers.get(&sid)? else {
-            return None;
-        };
-        let shape = m.cursor_shape()?.clone();
-        let host = m.remote_host().unwrap_or("").to_owned();
-        Some((output_id, host, shape))
+        let (scope, hash_override, cursor) = self.pane_cursor_for(sid)?;
+        Some((output_id, scope, hash_override, cursor))
     }
 
-    /// Immediately apply a newly arrived remote cursor shape on the hovered output without
-    /// waiting for the next `CursorMoved` event.
-    pub(in crate::app) fn refresh_hovered_remote_cursor(
+    /// Immediately apply a newly arrived cursor on the hovered output for `sid` (covering
+    /// `Wayland`, `ExternalRing`, `RemoteStream`, and `RemoteMedia`) without waiting for the next
+    /// `CursorMoved` event.
+    pub(in crate::app) fn refresh_hovered_pane_cursor(
         &mut self,
         event_loop: Option<&ActiveEventLoop>,
         sid: glyph_wm::SurfaceId,
     ) -> bool {
-        let Some((output_id, host, shape)) = self.resolve_hovered_remote_cursor(sid) else {
+        let Some((output_id, scope, hash_override, cursor)) = self.resolve_hovered_pane_cursor(sid)
+        else {
             return false;
         };
-        self.set_output_remote_cursor(event_loop, output_id, &host, &shape)
+        self.set_output_pane_cursor(event_loop, output_id, &scope, &cursor, hash_override)
+    }
+
+    /// Refresh the hovered output's cursor if the currently hovered Wayland surface belongs to
+    /// `client`.
+    pub(in crate::app) fn refresh_hovered_wayland_client_cursor(
+        &mut self,
+        event_loop: Option<&ActiveEventLoop>,
+        client: glyph_wayland::ClientId,
+    ) -> bool {
+        let hovered_sid = match self.pointer_router.hovered() {
+            Some(HoverOwner::WindowSurface(_, sid))
+                if matches!(
+                    self.providers.get(&sid),
+                    Some(HostProvider::Wayland(w)) if w.client_id() == client
+                ) =>
+            {
+                Some(sid)
+            }
+            _ => None,
+        };
+        hovered_sid.is_some_and(|sid| self.refresh_hovered_pane_cursor(event_loop, sid))
     }
 
     pub(in crate::app) fn on_mouse_button(
