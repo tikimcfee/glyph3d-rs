@@ -1015,6 +1015,23 @@ pub fn build_terminal_row_unified(
     stats
 }
 
+/// Map optional `glyph-ui` [`TextStyle`] to the corresponding [`glyph_font::Face`] variant
+/// (`None` maps bit-identically to [`glyph_font::Face::Regular`]).
+#[inline]
+#[must_use]
+pub(crate) fn face_for_ui_style(style: Option<glyph_ui::TextStyle>) -> glyph_font::Face {
+    let Some(style) = style else {
+        return glyph_font::Face::Regular;
+    };
+    let bold = style.weight.as_u16() >= 600;
+    match (bold, style.italic) {
+        (false, false) => glyph_font::Face::Regular,
+        (true, false) => glyph_font::Face::Bold,
+        (false, true) => glyph_font::Face::Italic,
+        (true, true) => glyph_font::Face::BoldItalic,
+    }
+}
+
 /// Resolve one `UiText` run into unified [`DerivedSlot`]s (relative to `ItemParamsGpu`'s
 /// `(origin_x = x, origin_y = -y, cell_w = adv, glyph_h = font_px)`) and, when `cached` is
 /// `Some`, monochrome cached-atlas [`CellInstance`]s while routing `MODE_BITMAP` colour emojis
@@ -1041,6 +1058,7 @@ pub fn push_text_unified(
     push_text_unified_with_scratch(
         atlas,
         metrics,
+        glyph_font::Face::Regular,
         text,
         x,
         y,
@@ -1056,14 +1074,15 @@ pub fn push_text_unified(
 }
 
 /// Like [`push_text_unified`], reusing a caller-owned `glyphs_scratch` buffer to avoid a heap
-/// allocation per text run.
+/// allocation per text run and resolving glyphs in `face` (`Regular`, `Bold`, `Italic`, `BoldItalic`).
 #[expect(
     clippy::too_many_arguments,
-    reason = "a text run's full placement, item lane, optional cache partition, and reusable glyph scratch"
+    reason = "a text run's full placement, font face, item lane, optional cache partition, and reusable glyph scratch"
 )]
 pub(crate) fn push_text_unified_with_scratch(
     atlas: &mut FontAtlas,
     metrics: &StageFontMetrics,
+    face: glyph_font::Face,
     text: &str,
     x: f32,
     y: f32,
@@ -1089,12 +1108,7 @@ pub(crate) fn push_text_unified_with_scratch(
         ]
     });
     glyphs_scratch.clear();
-    let _ = atlas.resolve_text_into(
-        metrics.family,
-        glyph_font::Face::Regular,
-        text,
-        glyphs_scratch,
-    );
+    let _ = atlas.resolve_text_into(metrics.family, face, text, glyphs_scratch);
     let mut n = 0;
     for g in glyphs_scratch.iter() {
         let span_cols = u32::from(g.span_cols.max(1));
@@ -2081,5 +2095,75 @@ mod tests {
             None,
         );
         assert_eq!(slots[0].color, fg);
+    }
+
+    #[test]
+    fn ui_text_style_maps_to_distinct_bold_and_italic_font_faces() {
+        use glyph_font::Face;
+        use glyph_ui::{FontWeight, TextStyle};
+
+        assert_eq!(face_for_ui_style(None), Face::Regular);
+        assert_eq!(
+            face_for_ui_style(Some(TextStyle::monospace(14.0))),
+            Face::Regular
+        );
+        assert_eq!(
+            face_for_ui_style(Some(
+                TextStyle::monospace(14.0).with_weight(FontWeight::Bold)
+            )),
+            Face::Bold
+        );
+        assert_eq!(
+            face_for_ui_style(Some(TextStyle::monospace(14.0).with_italic(true))),
+            Face::Italic
+        );
+        assert_eq!(
+            face_for_ui_style(Some(
+                TextStyle::monospace(14.0)
+                    .with_weight(FontWeight::SemiBold)
+                    .with_italic(true)
+            )),
+            Face::BoldItalic
+        );
+
+        let dir = crate::fonts::find_bundled_fonts_dir().expect("bundled fonts");
+        let mut font = crate::fonts::load_stage_font(Some(&dir)).expect("load stage font");
+        let metrics = font.metrics();
+        let mut scratch = Vec::new();
+        let mut resolve_ids = |face: Face| -> Vec<u32> {
+            let mut slots = Vec::new();
+            let n = push_text_unified_with_scratch(
+                &mut font.atlas,
+                &metrics,
+                face,
+                "Ag",
+                0.0,
+                0.0,
+                16.0,
+                [1.0; 4],
+                None,
+                0.5,
+                1,
+                &mut slots,
+                None,
+                &mut scratch,
+            );
+            assert_eq!(n, 2);
+            slots.iter().map(DerivedSlot::glyph_id).collect()
+        };
+        let reg = resolve_ids(Face::Regular);
+        let bold = resolve_ids(Face::Bold);
+        let italic = resolve_ids(Face::Italic);
+        let bold_italic = resolve_ids(Face::BoldItalic);
+        assert_ne!(reg, bold, "Bold face must resolve distinct glyph slots");
+        assert_ne!(reg, italic, "Italic face must resolve distinct glyph slots");
+        assert_ne!(
+            bold, italic,
+            "Bold and Italic must resolve distinct glyph slots"
+        );
+        assert_ne!(
+            bold, bold_italic,
+            "BoldItalic must resolve distinct glyph slots from Bold"
+        );
     }
 }

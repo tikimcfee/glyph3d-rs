@@ -114,6 +114,19 @@ fn hash_ui_text(t: &UiText) -> u64 {
     h.write_f32(t.font_px);
     h.write_f32(t.max_width.unwrap_or(-1.0));
     h.write_f32(t.z);
+    if let Some(style) = t.style {
+        h.write_u32(1);
+        h.write_u32(match style.role {
+            glyph_ui::FontRole::Monospace => 0,
+            glyph_ui::FontRole::ProportionalSans => 1,
+        });
+        h.write_u32(u32::from(style.weight.as_u16()));
+        h.write_u32(u32::from(style.italic));
+        h.write_f32(style.font_size_px);
+    } else {
+        h.write_u32(0);
+    }
+    h.write_u32(u32::from(t.ellipsize));
     h.finish()
 }
 
@@ -842,5 +855,60 @@ mod tests {
             "single 2-col ZWJ cluster must match 2-col ASCII width, not 5 scalars ({w_5})"
         );
         assert!(w_zwj < w_5);
+    }
+
+    #[test]
+    fn toggling_bold_or_italic_style_on_ui_text_emits_damage() {
+        let mut dt = DamageTracker::new(400, 80, 0.6).with_align_px(1);
+        let rect = Rect2D::new(0.0, 0.0, 400.0, 80.0);
+
+        let mut plain = UiDrawList::new(400.0, 80.0);
+        plain.texts.push(UiText::plain(
+            [10.0, 10.0],
+            "Hello",
+            [1.0; 4],
+            16.0,
+            None,
+            1.0,
+        ));
+        let _ = dt.diff_and_commit(
+            &[],
+            &[LayerDamageInput {
+                id: 1,
+                rect,
+                draw_list: &plain,
+            }],
+        );
+
+        let mut bold = plain.clone();
+        bold.texts[0].style =
+            Some(glyph_ui::TextStyle::monospace(16.0).with_weight(glyph_ui::FontWeight::Bold));
+        let dmg_bold = dt.diff_and_commit(
+            &[],
+            &[LayerDamageInput {
+                id: 1,
+                rect,
+                draw_list: &bold,
+            }],
+        );
+        assert!(
+            dmg_bold.is_some_and(|r| !r.is_empty()),
+            "switching UiText to Bold must emit compositor damage"
+        );
+
+        let mut italic = bold.clone();
+        italic.texts[0].style = Some(glyph_ui::TextStyle::monospace(16.0).with_italic(true));
+        let dmg_italic = dt.diff_and_commit(
+            &[],
+            &[LayerDamageInput {
+                id: 1,
+                rect,
+                draw_list: &italic,
+            }],
+        );
+        assert!(
+            dmg_italic.is_some_and(|r| !r.is_empty()),
+            "switching UiText to Italic must emit compositor damage"
+        );
     }
 }

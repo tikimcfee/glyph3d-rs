@@ -10,9 +10,9 @@ use glyph_gpu::gpu::GpuContext;
 use glyph_wm::{CameraProjection, ClipBox, Transform3D, WindowId};
 
 use crate::batch::{
-    floor_grid, floor_model, hud_view_proj, push_text_unified_with_scratch, push_ui_rects,
-    slab_model, CellInstance, DrawUniform, ShapeInstance, StageFontMetrics, SHAPE_MODE_COMET,
-    SHAPE_MODE_EMPTY_GLOW,
+    face_for_ui_style, floor_grid, floor_model, hud_view_proj, push_text_unified_with_scratch,
+    push_ui_rects, slab_model, CellInstance, DrawUniform, ShapeInstance, StageFontMetrics,
+    SHAPE_MODE_COMET, SHAPE_MODE_EMPTY_GLOW,
 };
 use crate::frame::{ComposeFrame, HudLayerDraw, WorldEmptySlot};
 
@@ -46,6 +46,7 @@ pub(super) struct UiTextRun<'a> {
     pub x: f32,
     pub y: f32,
     pub font_px: f32,
+    pub face: glyph_font::Face,
     pub color: [f32; 4],
     pub max_width: Option<f32>,
     pub z: f32,
@@ -766,6 +767,7 @@ impl StageCompositor {
                 x: badge.bx + badge.pad_x,
                 y: badge.by + badge.pad_y,
                 font_px: badge.font_px,
+                face: glyph_font::Face::Regular,
                 color: label_color,
                 max_width: Some(badge.max_text_w),
                 z: Z_LABEL,
@@ -882,6 +884,7 @@ impl StageCompositor {
                             x: t.pos[0],
                             y: t.pos[1],
                             font_px: t.font_px,
+                            face: face_for_ui_style(t.style),
                             color: t.color,
                             max_width: t.max_width,
                             z: t.z * crate::batch::z::UI_SCALE + crate::batch::z::UI_TEXT_BIAS,
@@ -946,6 +949,7 @@ impl StageCompositor {
                             x: t.pos[0],
                             y: t.pos[1],
                             font_px: t.font_px,
+                            face: face_for_ui_style(t.style),
                             color: t.color,
                             max_width: t.max_width,
                             z: t.z * crate::batch::z::UI_SCALE + crate::batch::z::UI_TEXT_BIAS,
@@ -1040,6 +1044,7 @@ impl StageCompositor {
                                 x: t.pos[0],
                                 y: t.pos[1],
                                 font_px: t.font_px,
+                                face: face_for_ui_style(t.style),
                                 color: t.color,
                                 max_width: t.max_width,
                                 z: t.z * crate::batch::z::UI_SCALE + crate::batch::z::UI_TEXT_BIAS,
@@ -1106,6 +1111,7 @@ impl StageCompositor {
             let _ = push_text_unified_with_scratch(
                 font_atlas,
                 metrics,
+                run.face,
                 run.text,
                 run.x,
                 run.y,
