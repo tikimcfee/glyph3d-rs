@@ -17,6 +17,9 @@ const BADGE_ERROR_TEXT: [f32; 4] = [0.98, 0.44, 0.40, 1.0];
 const BADGE_ERROR_BG: [f32; 4] = [0.96, 0.34, 0.28, 0.16];
 const BADGE_ERROR_BORDER: [f32; 4] = [0.96, 0.34, 0.28, 0.45];
 
+/// Maximum number of wrapped reason lines shown in the card.
+const MAX_REASON_LINES: usize = 4;
+
 /// Inputs for building a disconnected remote media pane card.
 pub struct DisconnectedMediaModel<'a> {
     pub title: &'a str,
@@ -24,6 +27,41 @@ pub struct DisconnectedMediaModel<'a> {
     pub reason: &'a str,
     pub can_reconnect: bool,
     pub hovered_hit: Option<&'a str>,
+}
+
+/// Split a long word into chunks of at most `max_cols` characters, pushing full chunks into
+/// `lines` and appending the final chunk to `current`. Returns `true` when the word overflowed
+/// the remaining line budget.
+fn split_long_word(
+    word: &str,
+    max_cols: usize,
+    max_lines: usize,
+    lines: &mut Vec<String>,
+    current: &mut String,
+    current_cols: &mut usize,
+) -> bool {
+    let mut rest = word;
+    let mut overflowed = false;
+    while !rest.is_empty() {
+        if lines.len() + 1 >= max_lines {
+            *current = truncate_with_ellipsis(rest, max_cols).into_owned();
+            overflowed = rest.chars().count() > max_cols;
+            break;
+        }
+        let split_byte = rest
+            .char_indices()
+            .nth(max_cols)
+            .map_or(rest.len(), |(idx, _)| idx);
+        let chunk = &rest[..split_byte];
+        rest = &rest[split_byte..];
+        if rest.is_empty() {
+            current.push_str(chunk);
+            *current_cols = chunk.chars().count();
+        } else {
+            lines.push(chunk.to_owned());
+        }
+    }
+    overflowed
 }
 
 /// Word-wrap `text` into at most `max_lines` lines of `max_cols` characters (truncating the final
@@ -49,26 +87,14 @@ fn wrap_reason_lines(text: &str, max_cols: usize, max_lines: usize) -> Vec<Strin
                 current.push_str(word);
                 current_cols = word_cols;
             } else {
-                let mut rest = word;
-                while !rest.is_empty() {
-                    if lines.len() + 1 >= max_lines {
-                        current = truncate_with_ellipsis(rest, max_cols).into_owned();
-                        overflowed = rest.chars().count() > max_cols;
-                        break;
-                    }
-                    let split_byte = rest
-                        .char_indices()
-                        .nth(max_cols)
-                        .map_or(rest.len(), |(idx, _)| idx);
-                    let chunk = &rest[..split_byte];
-                    rest = &rest[split_byte..];
-                    if rest.is_empty() {
-                        current.push_str(chunk);
-                        current_cols = chunk.chars().count();
-                    } else {
-                        lines.push(chunk.to_owned());
-                    }
-                }
+                overflowed = split_long_word(
+                    word,
+                    max_cols,
+                    max_lines,
+                    &mut lines,
+                    &mut current,
+                    &mut current_cols,
+                );
                 if overflowed {
                     break;
                 }
@@ -83,26 +109,14 @@ fn wrap_reason_lines(text: &str, max_cols: usize, max_lines: usize) -> Vec<Strin
                 current.push_str(word);
                 current_cols = word_cols;
             } else {
-                let mut rest = word;
-                while !rest.is_empty() {
-                    if lines.len() + 1 >= max_lines {
-                        current = truncate_with_ellipsis(rest, max_cols).into_owned();
-                        overflowed = rest.chars().count() > max_cols;
-                        break;
-                    }
-                    let split_byte = rest
-                        .char_indices()
-                        .nth(max_cols)
-                        .map_or(rest.len(), |(idx, _)| idx);
-                    let chunk = &rest[..split_byte];
-                    rest = &rest[split_byte..];
-                    if rest.is_empty() {
-                        current.push_str(chunk);
-                        current_cols = chunk.chars().count();
-                    } else {
-                        lines.push(chunk.to_owned());
-                    }
-                }
+                overflowed = split_long_word(
+                    word,
+                    max_cols,
+                    max_lines,
+                    &mut lines,
+                    &mut current,
+                    &mut current_cols,
+                );
                 if overflowed {
                     break;
                 }
@@ -193,7 +207,7 @@ pub fn build_disconnected_media_card(
 
     let body_adv = (body_font * char_aspect).max(1.0);
     let body_cols = (inner_w / body_adv).floor().max(12.0) as usize;
-    let reason_lines = wrap_reason_lines(model.reason, body_cols, 4);
+    let reason_lines = wrap_reason_lines(model.reason, body_cols, MAX_REASON_LINES);
 
     let show_meta = !model.label.trim().is_empty() && h >= 200.0;
     let show_title = !model.title.trim().is_empty() && h >= 140.0;

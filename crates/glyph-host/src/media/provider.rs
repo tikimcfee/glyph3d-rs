@@ -1508,6 +1508,22 @@ impl RemoteMediaProvider {
             .is_some_and(|c| c.width == 0 || c.height == 0)
     }
 
+    fn record_close_reason(&mut self, reason: String, force: bool) -> bool {
+        let shown = self.mailbox.last_good_gop.load(Ordering::Acquire) > 0;
+        let formatted = if shown {
+            reason
+        } else {
+            format!("{reason} (before the first frame)")
+        };
+        if force || self.disconnected_reason.as_deref() != Some(formatted.as_str()) {
+            self.close_reason = Some(formatted.clone());
+            self.disconnected_reason = Some(formatted);
+            self.disconnected_ui_dirty = true;
+            return true;
+        }
+        false
+    }
+
     /// Drain the off-thread 1-slot latest-wins mailbox into pending upload slots **BEFORE**
     /// `upload_provider_pixels()` (preserving `M9` zero-strand ordering).
     pub fn drain_mailbox(&mut self) -> bool {
@@ -1633,14 +1649,7 @@ impl RemoteMediaProvider {
                 .unwrap_or_else(|e| e.into_inner())
                 .take()
                 .unwrap_or_else(|| "no reason recorded".to_owned());
-            let shown = self.mailbox.last_good_gop.load(Ordering::Acquire) > 0;
-            let formatted = if shown {
-                reason
-            } else {
-                format!("{reason} (before the first frame)")
-            };
-            self.close_reason = Some(formatted.clone());
-            self.disconnected_reason = Some(formatted);
+            changed |= self.record_close_reason(reason, true);
             self.pending_nv12 = None;
             self.pending_gpu = None;
             let _ = self.pixels.take_frame();
@@ -1652,33 +1661,20 @@ impl RemoteMediaProvider {
                 self.retired_gpu_leases.push(active);
             }
             self.needs_gpu_unregister = true;
-            self.disconnected_ui_dirty = true;
-            changed = true;
         } else if self.is_disconnected()
             && self
                 .mailbox
                 .host_reason_updated
                 .swap(false, Ordering::AcqRel)
         {
-            if let Some(reason) = self
+            let reason = self
                 .mailbox
                 .close_reason
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .take()
-            {
-                let shown = self.mailbox.last_good_gop.load(Ordering::Acquire) > 0;
-                let formatted = if shown {
-                    reason
-                } else {
-                    format!("{reason} (before the first frame)")
-                };
-                if self.disconnected_reason.as_deref() != Some(formatted.as_str()) {
-                    self.close_reason = Some(formatted.clone());
-                    self.disconnected_reason = Some(formatted);
-                    self.disconnected_ui_dirty = true;
-                    changed = true;
-                }
+                .take();
+            if let Some(reason) = reason {
+                changed |= self.record_close_reason(reason, false);
             }
         }
         changed

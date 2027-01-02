@@ -322,6 +322,24 @@ pub(crate) fn dial_data_socket_split_with_timeout(
         .map_err(|e| format!("data.sock split open failed: {e}"))
 }
 
+fn media_error_tag(capability: &str, app_id: &str) -> &'static str {
+    if capability.starts_with("stage.desk.virtual") {
+        "VIRT ERR"
+    } else if capability.starts_with("stage.desk.") || app_id == "glyph.desk" {
+        "DESK ERR"
+    } else {
+        "MEDIA ERR"
+    }
+}
+
+fn is_desk_media(m: &RemoteMediaProvider) -> bool {
+    m.app_id() == "glyph.desk" || m.label().contains("/stage.desk.")
+}
+
+fn is_ephemeral_mon_target(capability: &str) -> bool {
+    capability.starts_with("stage.desk.mon.")
+}
+
 impl StageApp {
     fn active_output_scale_factor(&self) -> f32 {
         self.wm
@@ -468,7 +486,7 @@ impl StageApp {
         provider.set_remote_host(host_for_provider.clone());
         // Ephemeral per-session sibling monitor endpoints (`stage.desk.mon.<pid>.<idx>/v1`) live
         // only for the primary stream's session; offer in-place Reconnect on durable targets.
-        if !cap_for_reconnect.starts_with("stage.desk.mon.") {
+        if !is_ephemeral_mon_target(&cap_for_reconnect) {
             provider.set_reconnect_target(host_for_provider, cap_for_reconnect);
         }
         provider.set_scale_factor(self.active_output_scale_factor());
@@ -496,13 +514,7 @@ impl StageApp {
         let Some((host, capability, tag)) = self.providers.get(&sid).and_then(|p| match p {
             HostProvider::RemoteMedia(m) if m.is_disconnected() => {
                 let (h, c) = m.reconnect_target()?;
-                let tag = if c.starts_with("stage.desk.virtual") {
-                    "VIRT ERR"
-                } else if c.starts_with("stage.desk.") || m.app_id() == "glyph.desk" {
-                    "DESK ERR"
-                } else {
-                    "MEDIA ERR"
-                };
+                let tag = media_error_tag(c, m.app_id());
                 Some((h.to_owned(), c.to_owned(), tag))
             }
             _ => None,
@@ -540,13 +552,7 @@ impl StageApp {
             self.providers.get(&sid).and_then(|p| match p {
                 HostProvider::RemoteMedia(m) if m.is_disconnected() => {
                     let (h, c) = m.reconnect_target()?;
-                    let tag = if c.starts_with("stage.desk.virtual") {
-                        "VIRT ERR"
-                    } else if c.starts_with("stage.desk.") || m.app_id() == "glyph.desk" {
-                        "DESK ERR"
-                    } else {
-                        "MEDIA ERR"
-                    };
+                    let tag = media_error_tag(c, m.app_id());
                     Some((h.to_owned(), c.to_owned(), m.carryover(), tag))
                 }
                 _ => None,
@@ -580,7 +586,7 @@ impl StageApp {
 
         new_provider.mark_already_registered();
         new_provider.set_remote_host(host.clone());
-        if !capability.starts_with("stage.desk.mon.") {
+        if !is_ephemeral_mon_target(&capability) {
             new_provider.set_reconnect_target(host.clone(), capability);
         }
         new_provider.set_scale_factor(carryover.scale_factor);
@@ -754,7 +760,7 @@ impl StageApp {
             if !media.is_open() {
                 continue;
             }
-            let is_desk = media.app_id() == "glyph.desk" || media.label().contains("/stage.desk.");
+            let is_desk = is_desk_media(media);
             if !is_desk {
                 continue;
             }

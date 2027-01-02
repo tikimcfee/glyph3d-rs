@@ -43,37 +43,61 @@ impl DbusInhibitBackend {
         let conn = Connection::session().map_err(|e| format!("session D-Bus connect: {e}"))?;
         Ok(Self { conn })
     }
+
+    fn call_inhibit(
+        &self,
+        dest: &str,
+        path: &str,
+        iface: &str,
+        app: &str,
+        reason: &str,
+        err_prefix: &str,
+    ) -> Result<u32, String> {
+        let reply = self
+            .conn
+            .call_method(Some(dest), path, Some(iface), "Inhibit", &(app, reason))
+            .map_err(|e| format!("{err_prefix}: {e}"))?;
+        reply
+            .body()
+            .deserialize::<u32>()
+            .map_err(|e| format!("{err_prefix} reply: {e}"))
+    }
+
+    fn call_uninhibit(
+        &self,
+        dest: &str,
+        path: &str,
+        iface: &str,
+        cookie: u32,
+        err_prefix: &str,
+    ) -> Result<(), String> {
+        self.conn
+            .call_method(Some(dest), path, Some(iface), "UnInhibit", &(cookie,))
+            .map(|_| ())
+            .map_err(|e| format!("{err_prefix}: {e}"))
+    }
 }
 
 impl InhibitBackend for DbusInhibitBackend {
     fn inhibit_screensaver(&self, app: &str, reason: &str) -> Result<u32, String> {
-        let reply = self
-            .conn
-            .call_method(
-                Some(SCREENSAVER_DEST),
-                SCREENSAVER_PATH,
-                Some(SCREENSAVER_IFACE),
-                "Inhibit",
-                &(app, reason),
-            )
-            .map_err(|e| format!("ScreenSaver.Inhibit: {e}"))?;
-        reply
-            .body()
-            .deserialize::<u32>()
-            .map_err(|e| format!("ScreenSaver.Inhibit reply: {e}"))
+        self.call_inhibit(
+            SCREENSAVER_DEST,
+            SCREENSAVER_PATH,
+            SCREENSAVER_IFACE,
+            app,
+            reason,
+            "ScreenSaver.Inhibit",
+        )
     }
 
     fn uninhibit_screensaver(&self, cookie: u32) -> Result<(), String> {
-        self.conn
-            .call_method(
-                Some(SCREENSAVER_DEST),
-                SCREENSAVER_PATH,
-                Some(SCREENSAVER_IFACE),
-                "UnInhibit",
-                &(cookie,),
-            )
-            .map(|_| ())
-            .map_err(|e| format!("ScreenSaver.UnInhibit: {e}"))
+        self.call_uninhibit(
+            SCREENSAVER_DEST,
+            SCREENSAVER_PATH,
+            SCREENSAVER_IFACE,
+            cookie,
+            "ScreenSaver.UnInhibit",
+        )
     }
 
     fn simulate_user_activity(&self) -> Result<(), String> {
@@ -90,33 +114,24 @@ impl InhibitBackend for DbusInhibitBackend {
     }
 
     fn inhibit_power(&self, app: &str, reason: &str) -> Result<u32, String> {
-        let reply = self
-            .conn
-            .call_method(
-                Some(POWER_DEST),
-                POWER_PATH,
-                Some(POWER_IFACE),
-                "Inhibit",
-                &(app, reason),
-            )
-            .map_err(|e| format!("PowerManagement.Inhibit: {e}"))?;
-        reply
-            .body()
-            .deserialize::<u32>()
-            .map_err(|e| format!("PowerManagement.Inhibit reply: {e}"))
+        self.call_inhibit(
+            POWER_DEST,
+            POWER_PATH,
+            POWER_IFACE,
+            app,
+            reason,
+            "PowerManagement.Inhibit",
+        )
     }
 
     fn uninhibit_power(&self, cookie: u32) -> Result<(), String> {
-        self.conn
-            .call_method(
-                Some(POWER_DEST),
-                POWER_PATH,
-                Some(POWER_IFACE),
-                "UnInhibit",
-                &(cookie,),
-            )
-            .map(|_| ())
-            .map_err(|e| format!("PowerManagement.UnInhibit: {e}"))
+        self.call_uninhibit(
+            POWER_DEST,
+            POWER_PATH,
+            POWER_IFACE,
+            cookie,
+            "PowerManagement.UnInhibit",
+        )
     }
 }
 
@@ -127,7 +142,7 @@ impl InhibitBackend for DbusInhibitBackend {
 /// `org.freedesktop.PowerManagement.Inhibit` (suspend), wakes the screen with
 /// `SimulateUserActivity`, and releases all held cookies cleanly on `Drop`.
 pub struct IdleInhibitor {
-    _inner: Option<IdleInhibitorInner<Box<dyn InhibitBackend>>>,
+    _inner: Option<IdleInhibitorInner<DbusInhibitBackend>>,
 }
 
 struct IdleInhibitorInner<B: InhibitBackend> {
@@ -189,28 +204,6 @@ impl<B: InhibitBackend> Drop for IdleInhibitorInner<B> {
     }
 }
 
-impl InhibitBackend for Box<dyn InhibitBackend> {
-    fn inhibit_screensaver(&self, app: &str, reason: &str) -> Result<u32, String> {
-        (**self).inhibit_screensaver(app, reason)
-    }
-
-    fn uninhibit_screensaver(&self, cookie: u32) -> Result<(), String> {
-        (**self).uninhibit_screensaver(cookie)
-    }
-
-    fn simulate_user_activity(&self) -> Result<(), String> {
-        (**self).simulate_user_activity()
-    }
-
-    fn inhibit_power(&self, app: &str, reason: &str) -> Result<u32, String> {
-        (**self).inhibit_power(app, reason)
-    }
-
-    fn uninhibit_power(&self, cookie: u32) -> Result<(), String> {
-        (**self).uninhibit_power(cookie)
-    }
-}
-
 impl IdleInhibitor {
     /// Acquire best-effort desktop idle/DPMS and suspend inhibitions for an active stream.
     ///
@@ -219,7 +212,7 @@ impl IdleInhibitor {
     pub fn acquire(reason: &str) -> Self {
         match DbusInhibitBackend::connect() {
             Ok(backend) => Self {
-                _inner: Some(IdleInhibitorInner::acquire(Box::new(backend), reason)),
+                _inner: Some(IdleInhibitorInner::acquire(backend, reason)),
             },
             Err(err) => {
                 log::debug!("g3d-desk: idle/DPMS inhibitor skipped ({err})");
