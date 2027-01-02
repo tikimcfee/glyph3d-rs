@@ -2145,7 +2145,7 @@ fn pick_surface_input(tape: &mut Tape) -> SurfaceInput {
 }
 
 fn pick_paired_ctrl_msg(tape: &mut Tape) -> PairedControlMsg {
-    match tape.pick(13) {
+    match tape.pick(14) {
         0 => PairedControlMsg::Hello {
             session_id: pick_extreme_u32(tape),
             meta: SurfaceMeta {
@@ -2226,6 +2226,10 @@ fn pick_paired_ctrl_msg(tape: &mut Tape) -> PairedControlMsg {
             }
             PairedControlMsg::DeskMonitors { monitors }
         }
+        12 => PairedControlMsg::PointerDelta {
+            dx: pick_finite_f32(tape),
+            dy: pick_finite_f32(tape),
+        },
         _ => PairedControlMsg::Close,
     }
 }

@@ -55,6 +55,13 @@ enum EisCmd {
         monitor_idx: usize,
         event: SurfaceInput,
     },
+    /// A button or wheel event where the pointer is, whatever coordinates it carries.
+    InPlace(SurfaceInput),
+    /// Move the pointer by this much.
+    MoveBy {
+        dx: f32,
+        dy: f32,
+    },
     ReleaseAll,
     Shutdown,
 }
@@ -69,6 +76,7 @@ struct EisQueueState {
 ///
 /// - Consecutive [`SurfaceInput::PointerMotion`] events collapse in-place into the latest
 ///   `(monitor_idx, x, y, mods)` slot so high-rate hover bursts never build a FIFO backlog.
+/// - Consecutive `MoveBy` add up in place: dropping one would turn a game's camera less.
 /// - Non-motion events (`PointerButton`, `Scroll`, `Key`, `ReleaseAll`, `SetDesktopSize`,
 ///   `Shutdown`) append after any pending motion slot, preserving strict ordering around clicks,
 ///   scrolls, and keystrokes.
@@ -125,6 +133,18 @@ impl EisCommandQueue {
                         monitor_idx,
                         event: SurfaceInput::PointerMotion { x, y, mods },
                     });
+                }
+            }
+            EisCmd::MoveBy { dx, dy } => {
+                if let Some(EisCmd::MoveBy {
+                    dx: sum_x,
+                    dy: sum_y,
+                }) = s.queue.back_mut()
+                {
+                    *sum_x += dx;
+                    *sum_y += dy;
+                } else if s.queue.len() < MAX_QUEUED_EVENTS {
+                    s.queue.push_back(EisCmd::MoveBy { dx, dy });
                 }
             }
             EisCmd::SetDesktopSize {
@@ -200,20 +220,22 @@ enum ReadOutcome {
 ///   after devices had been bound.
 /// - `Disconnected` or fatal socket read errors (`UnexpectedEof`, `ConnectionReset`, `BrokenPipe`,
 ///   etc. — never `WouldBlock`/`Interrupted`) record an explicit fatal error.
-struct EisDeviceTracker<D, K, P, B, S> {
+struct EisDeviceTracker<D, K, P, B, S, R> {
     keyboard: Option<DeviceSlot<D, K>>,
     pointer_abs: Option<DeviceSlot<D, P>>,
+    pointer_rel: Option<DeviceSlot<D, R>>,
     button: Option<DeviceSlot<D, B>>,
     scroll: Option<DeviceSlot<D, S>>,
     had_any_device: bool,
     fatal_error: Option<String>,
 }
 
-impl<D, K, P, B, S> Default for EisDeviceTracker<D, K, P, B, S> {
+impl<D, K, P, B, S, R> Default for EisDeviceTracker<D, K, P, B, S, R> {
     fn default() -> Self {
         Self {
             keyboard: None,
             pointer_abs: None,
+            pointer_rel: None,
             button: None,
             scroll: None,
             had_any_device: false,
@@ -222,7 +244,7 @@ impl<D, K, P, B, S> Default for EisDeviceTracker<D, K, P, B, S> {
     }
 }
 
-impl<D: Clone + PartialEq, K, P, B, S> EisDeviceTracker<D, K, P, B, S> {
+impl<D: Clone + PartialEq, K, P, B, S, R> EisDeviceTracker<D, K, P, B, S, R> {
     fn on_device_added(
         &mut self,
         dev: D,
@@ -230,6 +252,7 @@ impl<D: Clone + PartialEq, K, P, B, S> EisDeviceTracker<D, K, P, B, S> {
         pa: Option<P>,
         btn: Option<B>,
         scr: Option<S>,
+        rel: Option<R>,
     ) {
         if let Some(iface) = kb {
             self.keyboard = Some(DeviceSlot {
@@ -257,6 +280,14 @@ impl<D: Clone + PartialEq, K, P, B, S> EisDeviceTracker<D, K, P, B, S> {
         }
         if let Some(iface) = scr {
             self.scroll = Some(DeviceSlot {
+                dev: dev.clone(),
+                iface,
+                paused: true,
+            });
+            self.had_any_device = true;
+        }
+        if let Some(iface) = rel {
+            self.pointer_rel = Some(DeviceSlot {
                 dev,
                 iface,
                 paused: true,
@@ -272,6 +303,7 @@ impl<D: Clone + PartialEq, K, P, B, S> EisDeviceTracker<D, K, P, B, S> {
         pa: Option<P>,
         btn: Option<B>,
         scr: Option<S>,
+        rel: Option<R>,
     ) {
         if let Some(iface) = kb {
             self.keyboard = Some(DeviceSlot {
@@ -311,12 +343,24 @@ impl<D: Clone + PartialEq, K, P, B, S> EisDeviceTracker<D, K, P, B, S> {
         }
         if let Some(iface) = scr {
             self.scroll = Some(DeviceSlot {
-                dev,
+                dev: dev.clone(),
                 iface,
                 paused: false,
             });
             self.had_any_device = true;
         } else if let Some(slot) = self.scroll.as_mut() {
+            if slot.dev == dev {
+                slot.paused = false;
+            }
+        }
+        if let Some(iface) = rel {
+            self.pointer_rel = Some(DeviceSlot {
+                dev,
+                iface,
+                paused: false,
+            });
+            self.had_any_device = true;
+        } else if let Some(slot) = self.pointer_rel.as_mut() {
             if slot.dev == dev {
                 slot.paused = false;
             }
@@ -330,6 +374,11 @@ impl<D: Clone + PartialEq, K, P, B, S> EisDeviceTracker<D, K, P, B, S> {
             }
         }
         if let Some(slot) = self.pointer_abs.as_mut() {
+            if slot.dev == *dev {
+                slot.paused = true;
+            }
+        }
+        if let Some(slot) = self.pointer_rel.as_mut() {
             if slot.dev == *dev {
                 slot.paused = true;
             }
@@ -352,6 +401,9 @@ impl<D: Clone + PartialEq, K, P, B, S> EisDeviceTracker<D, K, P, B, S> {
         }
         if self.pointer_abs.as_ref().is_some_and(|s| s.dev == *dev) {
             self.pointer_abs = None;
+        }
+        if self.pointer_rel.as_ref().is_some_and(|s| s.dev == *dev) {
+            self.pointer_rel = None;
         }
         if self.button.as_ref().is_some_and(|s| s.dev == *dev) {
             self.button = None;
@@ -401,6 +453,7 @@ impl<D: Clone + PartialEq, K, P, B, S> EisDeviceTracker<D, K, P, B, S> {
     fn has_any_device(&self) -> bool {
         self.keyboard.is_some()
             || self.pointer_abs.is_some()
+            || self.pointer_rel.is_some()
             || self.button.is_some()
             || self.scroll.is_some()
     }
@@ -430,6 +483,13 @@ impl<D: Clone + PartialEq, K, P, B, S> EisDeviceTracker<D, K, P, B, S> {
 
     fn active_pointer_abs(&self) -> Option<(&D, &P)> {
         self.pointer_abs
+            .as_ref()
+            .filter(|s| !s.paused)
+            .map(|s| (&s.dev, &s.iface))
+    }
+
+    fn active_pointer_rel(&self) -> Option<(&D, &R)> {
+        self.pointer_rel
             .as_ref()
             .filter(|s| !s.paused)
             .map(|s| (&s.dev, &s.iface))
@@ -573,6 +633,7 @@ impl EisHub {
         Box::new(EisMonitorSink {
             hub: self.clone(),
             monitor_idx,
+            relative: false,
         })
     }
 }
@@ -580,6 +641,20 @@ impl EisHub {
 struct EisMonitorSink {
     hub: EisHub,
     monitor_idx: usize,
+    /// The viewer moves the pointer by amounts: see [`InputSink::set_pointer_relative`].
+    relative: bool,
+}
+
+/// The command for a viewer's event. While its pointer is `relative`, the event's coordinates
+/// say nothing: motion to them is dropped, and a click or the wheel acts where the pointer is.
+fn input_command(monitor_idx: usize, relative: bool, event: SurfaceInput) -> Option<EisCmd> {
+    match event {
+        SurfaceInput::PointerMotion { .. } if relative => None,
+        SurfaceInput::PointerButton { .. } | SurfaceInput::Scroll { .. } if relative => {
+            Some(EisCmd::InPlace(event))
+        }
+        _ => Some(EisCmd::Input { monitor_idx, event }),
+    }
 }
 
 impl InputSink for EisMonitorSink {
@@ -601,13 +676,19 @@ impl InputSink for EisMonitorSink {
             SurfaceInput::Key { pressed: false, .. }
                 | SurfaceInput::PointerButton { pressed: false, .. }
         );
-        self.hub.0.queue.push(
-            EisCmd::Input {
-                monitor_idx: self.monitor_idx,
-                event,
-            },
-            is_release,
-        );
+        if let Some(cmd) = input_command(self.monitor_idx, self.relative, event) {
+            self.hub.0.queue.push(cmd, is_release);
+        }
+    }
+
+    fn set_pointer_relative(&mut self, relative: bool) {
+        self.relative = relative;
+    }
+
+    fn move_pointer_by(&mut self, dx: f32, dy: f32) {
+        if self.relative && dx.is_finite() && dy.is_finite() {
+            self.hub.0.queue.push(EisCmd::MoveBy { dx, dy }, false);
+        }
     }
 
     fn release_all(&mut self) {
@@ -627,8 +708,14 @@ struct MonitorSlot {
     region: Option<RegionRect>,
 }
 
-type LiveDeviceTracker =
-    EisDeviceTracker<Device, ei::Keyboard, ei::PointerAbsolute, ei::Button, ei::Scroll>;
+type LiveDeviceTracker = EisDeviceTracker<
+    Device,
+    ei::Keyboard,
+    ei::PointerAbsolute,
+    ei::Button,
+    ei::Scroll,
+    ei::Pointer,
+>;
 
 struct EisWorker {
     ctx: ei::Context,
@@ -743,8 +830,10 @@ impl EisWorker {
                         }
                     }
                     EisCmd::Input { monitor_idx, event } => {
-                        self.handle_input(monitor_idx, event);
+                        self.handle_input(Some(monitor_idx), event);
                     }
+                    EisCmd::InPlace(event) => self.handle_input(None, event),
+                    EisCmd::MoveBy { dx, dy } => self.move_by(dx, dy),
                     EisCmd::ReleaseAll => self.release_all(),
                     EisCmd::Shutdown => {
                         self.release_all();
@@ -922,7 +1011,8 @@ impl EisWorker {
                 }
                 let btn = dev.interface::<ei::Button>();
                 let scr = dev.interface::<ei::Scroll>();
-                self.devices.on_device_added(dev, kb, pa, btn, scr);
+                let rel = dev.interface::<ei::Pointer>();
+                self.devices.on_device_added(dev, kb, pa, btn, scr, rel);
             }
             EiEvent::DeviceResumed(resumed) => {
                 let dev = resumed.device;
@@ -938,7 +1028,8 @@ impl EisWorker {
                 }
                 let btn = dev.interface::<ei::Button>();
                 let scr = dev.interface::<ei::Scroll>();
-                self.devices.on_device_resumed(dev, kb, pa, btn, scr);
+                let rel = dev.interface::<ei::Pointer>();
+                self.devices.on_device_resumed(dev, kb, pa, btn, scr, rel);
                 self.last_sent_abs = None;
                 self.flush_ei();
             }
@@ -998,8 +1089,21 @@ impl EisWorker {
         self.last_sent_abs = None;
     }
 
-    fn send_abs_motion(&mut self, monitor_idx: usize, x: f32, y: f32) {
-        let Some(slot) = self.monitors.get(monitor_idx) else {
+    fn move_by(&mut self, dx: f32, dy: f32) {
+        let serial = self.converter.connection().serial();
+        let ts = self.now_us();
+        let Some((dev, pointer)) = self.devices.active_pointer_rel() else {
+            return;
+        };
+        pointer.motion_relative(dx, dy);
+        dev.device().frame(serial, ts);
+        // The pointer is no longer where the last coordinates put it.
+        self.last_sent_abs = None;
+        self.flush_ei();
+    }
+
+    fn send_abs_motion(&mut self, monitor_idx: Option<usize>, x: f32, y: f32) {
+        let Some(slot) = monitor_idx.and_then(|i| self.monitors.get(i)) else {
             return;
         };
         let Some(region) = slot.region else {
@@ -1023,7 +1127,8 @@ impl EisWorker {
         self.flush_ei();
     }
 
-    fn handle_input(&mut self, monitor_idx: usize, event: SurfaceInput) {
+    /// Inject one event, its coordinates on monitor `at` (`None`: where the pointer is).
+    fn handle_input(&mut self, at: Option<usize>, event: SurfaceInput) {
         match event {
             SurfaceInput::Key {
                 key,
@@ -1059,7 +1164,7 @@ impl EisWorker {
                 self.flush_ei();
             }
             SurfaceInput::PointerMotion { x, y, .. } => {
-                self.send_abs_motion(monitor_idx, x, y);
+                self.send_abs_motion(at, x, y);
             }
             SurfaceInput::PointerButton {
                 button,
@@ -1068,7 +1173,7 @@ impl EisWorker {
                 y,
                 ..
             } => {
-                self.send_abs_motion(monitor_idx, x, y);
+                self.send_abs_motion(at, x, y);
                 let Some(btn_code) = mouse_button_to_evdev(button) else {
                     return;
                 };
@@ -1093,7 +1198,7 @@ impl EisWorker {
                 self.flush_ei();
             }
             SurfaceInput::Scroll { dx, dy, x, y, .. } => {
-                self.send_abs_motion(monitor_idx, x, y);
+                self.send_abs_motion(at, x, y);
                 let serial = self.converter.connection().serial();
                 let ts = self.now_us();
                 if let Some((dev, scr)) = self.devices.active_scroll() {
@@ -1150,12 +1255,18 @@ mod tests {
 
     #[test]
     fn eis_device_pause_keeps_handles_until_resume_and_disconnect_or_empty_remove_is_fatal() {
-        let mut tracker =
-            EisDeviceTracker::<u32, &'static str, &'static str, &'static str, ()>::default();
+        let mut tracker = EisDeviceTracker::<
+            u32,
+            &'static str,
+            &'static str,
+            &'static str,
+            (),
+            &'static str,
+        >::default();
 
         // Bind keyboard (dev 1) and pointer+button (dev 2) on resume.
-        tracker.on_device_resumed(1, Some("kb"), None, None, None);
-        tracker.on_device_resumed(2, None, Some("ptr"), Some("btn"), None);
+        tracker.on_device_resumed(1, Some("kb"), None, None, None, None);
+        tracker.on_device_resumed(2, None, Some("ptr"), Some("btn"), None, None);
         assert!(tracker.active_keyboard().is_some());
         assert!(tracker.active_pointer_abs().is_some());
         assert!(tracker.active_button().is_some());
@@ -1175,7 +1286,7 @@ mod tests {
         assert!(tracker.fatal_error().is_none());
 
         // Subsequent DeviceResumed (even without re-supplying interfaces) unpauses the kept handle!
-        tracker.on_device_resumed(2, None, None, None, None);
+        tracker.on_device_resumed(2, None, None, None, None, None);
         assert_eq!(tracker.active_pointer_abs(), Some((&2, &"ptr")));
         assert_eq!(tracker.active_button(), Some((&2, &"btn")));
         assert!(tracker.fatal_error().is_none());
@@ -1198,8 +1309,82 @@ mod tests {
     }
 
     #[test]
+    fn a_relative_pointer_device_follows_pause_resume_and_removal() {
+        let mut tracker =
+            EisDeviceTracker::<u32, (), (), &'static str, (), &'static str>::default();
+        tracker.on_device_added(3, None, None, Some("btn"), None, Some("rel"));
+        assert!(tracker.active_pointer_rel().is_none(), "added, not resumed");
+        tracker.on_device_resumed(3, None, None, None, None, None);
+        assert_eq!(tracker.active_pointer_rel(), Some((&3, &"rel")));
+        tracker.on_device_paused(&3);
+        assert!(tracker.active_pointer_rel().is_none());
+        tracker.on_device_removed(&3);
+        tracker.finish_event_batch(true);
+        assert!(tracker.fatal_error().is_some(), "it was the last device");
+    }
+
+    fn click(pressed: bool) -> SurfaceInput {
+        SurfaceInput::PointerButton {
+            button: MouseButton::Left,
+            pressed,
+            x: 5.0,
+            y: 6.0,
+            mods: Modifiers::default(),
+        }
+    }
+
+    #[test]
+    fn a_relative_pointer_is_never_sent_to_the_coordinates_an_event_carries() {
+        let motion = SurfaceInput::PointerMotion {
+            x: 1.0,
+            y: 2.0,
+            mods: Modifiers::default(),
+        };
+        let wheel = SurfaceInput::Scroll {
+            dx: 0.0,
+            dy: 1.0,
+            x: 5.0,
+            y: 6.0,
+            mods: Modifiers::default(),
+        };
+        let at = |event| {
+            Some(EisCmd::Input {
+                monitor_idx: 1,
+                event,
+            })
+        };
+        assert_eq!(input_command(1, true, motion.clone()), None);
+        for event in [click(true), click(false), wheel] {
+            assert_eq!(
+                input_command(1, true, event.clone()),
+                Some(EisCmd::InPlace(event.clone()))
+            );
+            assert_eq!(input_command(1, false, event.clone()), at(event));
+        }
+        assert_eq!(input_command(1, false, motion.clone()), at(motion));
+    }
+
+    #[test]
+    fn queued_movements_add_up_and_do_not_cross_a_click() {
+        let queue = EisCommandQueue::new().expect("queue");
+        queue.push(EisCmd::MoveBy { dx: 1.0, dy: 2.0 }, false);
+        queue.push(EisCmd::MoveBy { dx: 3.0, dy: -5.0 }, false);
+        queue.push(EisCmd::InPlace(click(true)), false);
+        queue.push(EisCmd::MoveBy { dx: 7.0, dy: 0.0 }, false);
+        let got: Vec<EisCmd> = queue.state.lock().unwrap().queue.drain(..).collect();
+        assert_eq!(
+            got,
+            [
+                EisCmd::MoveBy { dx: 4.0, dy: -3.0 },
+                EisCmd::InPlace(click(true)),
+                EisCmd::MoveBy { dx: 7.0, dy: 0.0 },
+            ]
+        );
+    }
+
+    #[test]
     fn eis_read_error_distinguishes_wouldblock_interrupted_from_fatal_eof_and_reset() {
-        let mut tracker = EisDeviceTracker::<u32, (), (), (), ()>::default();
+        let mut tracker = EisDeviceTracker::<u32, (), (), (), (), ()>::default();
         assert_eq!(
             tracker.classify_read_result(Err(io::Error::from(io::ErrorKind::WouldBlock))),
             ReadOutcome::RetryLater
@@ -1218,14 +1403,14 @@ mod tests {
         );
         assert!(tracker.fatal_error().is_some());
 
-        let mut tracker2 = EisDeviceTracker::<u32, (), (), (), ()>::default();
+        let mut tracker2 = EisDeviceTracker::<u32, (), (), (), (), ()>::default();
         assert_eq!(
             tracker2.classify_read_result(Err(io::Error::from(io::ErrorKind::ConnectionReset))),
             ReadOutcome::Fatal
         );
         assert!(tracker2.fatal_error().is_some());
 
-        let mut tracker3 = EisDeviceTracker::<u32, (), (), (), ()>::default();
+        let mut tracker3 = EisDeviceTracker::<u32, (), (), (), (), ()>::default();
         assert_eq!(
             tracker3.classify_read_result(Err(io::Error::from(io::ErrorKind::BrokenPipe))),
             ReadOutcome::Fatal

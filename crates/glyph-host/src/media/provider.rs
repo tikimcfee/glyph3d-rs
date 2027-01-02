@@ -131,6 +131,19 @@ impl SharedMailbox {
 
 struct MediaCtrlPolicy;
 
+/// Whether the remote is left wrong for good when this input message is lost.
+fn must_arrive(msg: &PairedControlMsg) -> bool {
+    matches!(
+        msg,
+        PairedControlMsg::ReleaseKeys
+            | PairedControlMsg::PointerMode { .. }
+            | PairedControlMsg::Input {
+                event: SurfaceInput::Key { pressed: false, .. }
+                    | SurfaceInput::PointerButton { pressed: false, .. }
+            }
+    )
+}
+
 impl CtrlQueuePolicy<PairedControlMsg> for MediaCtrlPolicy {
     fn is_close(msg: &PairedControlMsg) -> bool {
         matches!(msg, PairedControlMsg::Close)
@@ -160,41 +173,59 @@ impl CtrlQueuePolicy<PairedControlMsg> for MediaCtrlPolicy {
                             event: SurfaceInput::Key { pressed: true, .. }
                                 | SurfaceInput::PointerButton { pressed: true, .. }
                                 | SurfaceInput::PointerMotion { .. }
-                        } | PairedControlMsg::ReleaseKeys
+                        } | PairedControlMsg::PointerDelta { .. }
+                            | PairedControlMsg::ReleaseKeys
                     )
                 });
                 input.push_back(PairedControlMsg::ReleaseKeys);
             }
-            PairedControlMsg::Input { event } => {
-                if matches!(event, SurfaceInput::PointerMotion { .. }) {
-                    if let Some(PairedControlMsg::Input { event: last }) = input.back_mut() {
-                        if matches!(last, SurfaceInput::PointerMotion { .. }) {
-                            *last = event;
-                            return;
-                        }
+            msg @ (PairedControlMsg::Input { .. }
+            | PairedControlMsg::PointerMode { .. }
+            | PairedControlMsg::PointerDelta { .. }) => {
+                match (input.back_mut(), &msg) {
+                    (
+                        Some(PairedControlMsg::Input {
+                            event: last @ SurfaceInput::PointerMotion { .. },
+                        }),
+                        PairedControlMsg::Input {
+                            event: event @ SurfaceInput::PointerMotion { .. },
+                        },
+                    ) => {
+                        *last = event.clone();
+                        return;
                     }
+                    // Movements add up: one dropped would turn a game's camera less.
+                    (
+                        Some(PairedControlMsg::PointerDelta {
+                            dx: sum_x,
+                            dy: sum_y,
+                        }),
+                        PairedControlMsg::PointerDelta { dx, dy },
+                    ) => {
+                        *sum_x += dx;
+                        *sum_y += dy;
+                        return;
+                    }
+                    _ => {}
                 }
                 if input.len() >= MEDIA_INPUT_QUEUE_CAP {
-                    if let Some(pos) = input.iter().position(|m| {
+                    let motion = input.iter().position(|m| {
                         matches!(
                             m,
-                            PairedControlMsg::Input {
-                                event: SurfaceInput::PointerMotion { .. }
-                            }
+                            PairedControlMsg::PointerDelta { .. }
+                                | PairedControlMsg::Input {
+                                    event: SurfaceInput::PointerMotion { .. }
+                                }
                         )
-                    }) {
+                    });
+                    // Never a release or a pointer mode: the remote would hold the key, or read
+                    // the pointer wrong, from then on. Presses bound how many there can be.
+                    let drop = motion.or_else(|| input.iter().position(|m| !must_arrive(m)));
+                    if let Some(pos) = drop {
                         input.remove(pos);
-                    } else if let Some(pos) = input
-                        .iter()
-                        .position(|m| !matches!(m, PairedControlMsg::ReleaseKeys))
-                    {
-                        // Never evict a queued `ReleaseKeys` under input saturation (J4b).
-                        input.remove(pos);
-                    } else {
-                        input.pop_front();
                     }
                 }
-                input.push_back(PairedControlMsg::Input { event });
+                input.push_back(msg);
             }
             other => {
                 // Coalesce latest-wins control frames when saturated so control never grows
@@ -1481,6 +1512,60 @@ mod tests {
     use super::super::wire::write_ctrl_msg;
     use super::*;
     use crate::media::RawBgraCodec;
+
+    fn key_msg(pressed: bool) -> PairedControlMsg {
+        PairedControlMsg::Input {
+            event: SurfaceInput::Key {
+                key: "a".to_owned(),
+                code: Some("KeyA".to_owned()),
+                text: None,
+                pressed,
+                repeat: false,
+                mods: Modifiers::default(),
+            },
+        }
+    }
+
+    #[test]
+    fn queued_movements_add_up_and_keep_their_place_among_keys_and_modes() {
+        let ch = MediaCtrlChannel::new();
+        let delta = |dx, dy| PairedControlMsg::PointerDelta { dx, dy };
+        let relative = PairedControlMsg::PointerMode { relative: true };
+        for msg in [
+            relative.clone(),
+            delta(1.0, 2.0),
+            delta(3.0, -5.0),
+            key_msg(true),
+            delta(7.0, 0.0),
+        ] {
+            ch.push(msg);
+        }
+        let got: Vec<_> = (0..4).map(|_| ch.pop().expect("queued")).collect();
+        assert_eq!(
+            got,
+            [relative, delta(4.0, -3.0), key_msg(true), delta(7.0, 0.0)]
+        );
+    }
+
+    #[test]
+    fn a_full_queue_drops_presses_before_what_the_remote_cannot_do_without() {
+        let ch = MediaCtrlChannel::new();
+        let relative = PairedControlMsg::PointerMode { relative: true };
+        ch.push(key_msg(false));
+        ch.push(relative.clone());
+        for _ in 0..MEDIA_INPUT_QUEUE_CAP * 2 {
+            ch.push(key_msg(true));
+        }
+        ch.push(PairedControlMsg::Close);
+        let got: Vec<_> = std::iter::from_fn(|| match ch.pop() {
+            Some(PairedControlMsg::Close) | None => None,
+            msg => msg,
+        })
+        .collect();
+        assert!(got.len() <= MEDIA_INPUT_QUEUE_CAP, "{}", got.len());
+        assert!(got.contains(&key_msg(false)), "the release arrives");
+        assert!(got.contains(&relative), "the mode arrives");
+    }
 
     #[test]
     fn media_ctrl_channel_orders_release_keys_after_sent_inputs_and_drops_unsent_presses() {

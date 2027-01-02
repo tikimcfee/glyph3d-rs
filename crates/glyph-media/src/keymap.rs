@@ -26,6 +26,9 @@ pub const fn mouse_button_to_evdev(btn: MouseButton) -> Option<u32> {
         MouseButton::Middle => Some(BTN_MIDDLE),
         MouseButton::Other(3) | MouseButton::Other(8) => Some(BTN_SIDE),
         MouseButton::Other(4) | MouseButton::Other(9) => Some(BTN_EXTRA),
+        // A Mac counts the sixth button and up from 5; Wayland gives the evdev code itself.
+        MouseButton::Other(n @ 5..=7) => Some(BTN_EXTRA + n as u32 - 4),
+        MouseButton::Other(n @ 0x110..=0x117) => Some(n as u32),
         MouseButton::Other(_) => None,
     }
 }
@@ -179,6 +182,34 @@ pub fn w3c_code_to_evdev(code: &str) -> Option<u32> {
         "F22" => 192,
         "F23" => 193,
         "F24" => 194,
+        "Lang5" => 85,
+        "Katakana" | "Lang3" => 90,
+        "Hiragana" | "Lang4" => 91,
+        "Convert" => 92,
+        "KanaMode" => 93,
+        "NonConvert" => 94,
+        "BrowserStop" => 128,
+        "Again" => 129,
+        "Props" => 130,
+        "Undo" => 131,
+        "Copy" => 133,
+        "Open" => 134,
+        "Paste" => 135,
+        "Find" => 136,
+        "Cut" => 137,
+        "Help" => 138,
+        "LaunchApp2" => 140,
+        "LaunchMail" => 155,
+        "BrowserFavorites" => 156,
+        "LaunchApp1" => 157,
+        "BrowserBack" => 158,
+        "BrowserForward" => 159,
+        "Eject" => 161,
+        "MediaSelect" => 171,
+        "BrowserHome" => 172,
+        "BrowserRefresh" => 173,
+        "BrowserSearch" => 217,
+        // Power, Sleep and WakeUp stay with the keyboard they are on.
         _ => return None,
     };
     Some(ev)
@@ -504,6 +535,9 @@ mod tests {
         assert_eq!(w3c_to_evdev(None, "Enter"), Some(28));
         assert_eq!(w3c_to_evdev(None, " "), Some(57));
         assert_eq!(w3c_to_evdev(None, "UnknownKey"), None);
+        assert_eq!(w3c_to_evdev(Some("BrowserBack"), ""), Some(158));
+        assert_eq!(w3c_to_evdev(Some("Help"), ""), Some(138));
+        assert_eq!(w3c_to_evdev(Some("Power"), ""), None);
     }
 
     #[test]
@@ -512,6 +546,12 @@ mod tests {
         assert_eq!(mouse_button_to_evdev(MouseButton::Right), Some(BTN_RIGHT));
         assert_eq!(mouse_button_to_evdev(MouseButton::Middle), Some(BTN_MIDDLE));
         assert_eq!(mouse_button_to_evdev(MouseButton::Other(8)), Some(BTN_SIDE));
+        for (mac, evdev) in [(5, 0x115), (6, 0x116), (7, 0x117)] {
+            assert_eq!(mouse_button_to_evdev(MouseButton::Other(mac)), Some(evdev));
+            let wayland = MouseButton::Other(evdev as u16);
+            assert_eq!(mouse_button_to_evdev(wayland), Some(evdev));
+        }
+        assert_eq!(mouse_button_to_evdev(MouseButton::Other(10)), None);
     }
 
     #[test]

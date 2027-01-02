@@ -642,6 +642,12 @@ pub trait InputSink: Send + 'static {
     /// Forward one `SurfaceInput` event from Stage.
     fn handle_input(&mut self, event: SurfaceInput);
 
+    /// Whether the pointer moves by [`Self::move_pointer_by`] or to the coordinates events carry.
+    fn set_pointer_relative(&mut self, relative: bool);
+
+    /// Move the pointer by this much.
+    fn move_pointer_by(&mut self, dx: f32, dy: f32);
+
     /// Release every currently pressed key and mouse button (called on `ReleaseKeys` and exit).
     fn release_all(&mut self);
 
@@ -661,6 +667,8 @@ pub struct NullInputSink;
 impl InputSink for NullInputSink {
     fn set_desktop_size(&mut self, _width: u16, _height: u16) {}
     fn handle_input(&mut self, _event: SurfaceInput) {}
+    fn set_pointer_relative(&mut self, _relative: bool) {}
+    fn move_pointer_by(&mut self, _dx: f32, _dy: f32) {}
     fn release_all(&mut self) {}
 }
 
@@ -770,6 +778,18 @@ pub fn run_desk_session(
                             let _ = data_shutdown_ctl.shutdown(Shutdown::Both);
                             break;
                         }
+                    }
+                    Ok(PairedControlMsg::PointerMode { relative }) => {
+                        cr_input
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .set_pointer_relative(relative);
+                    }
+                    Ok(PairedControlMsg::PointerDelta { dx, dy }) => {
+                        cr_input
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .move_pointer_by(dx, dy);
                     }
                     Ok(PairedControlMsg::ReleaseKeys) => {
                         cr_input
@@ -1594,6 +1614,16 @@ mod tests {
     struct RecordingSink {
         releases: Arc<AtomicUsize>,
         inputs: Arc<Mutex<Vec<SurfaceInput>>>,
+        pointer: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl RecordingSink {
+        fn note(&self, what: String) {
+            self.pointer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(what);
+        }
     }
 
     impl InputSink for RecordingSink {
@@ -1603,6 +1633,12 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(event);
+        }
+        fn set_pointer_relative(&mut self, relative: bool) {
+            self.note(format!("relative {relative}"));
+        }
+        fn move_pointer_by(&mut self, dx: f32, dy: f32) {
+            self.note(format!("by {dx} {dy}"));
         }
         fn release_all(&mut self) {
             self.releases.fetch_add(1, Ordering::Relaxed);
@@ -1622,9 +1658,11 @@ mod tests {
 
         let releases = Arc::new(AtomicUsize::new(0));
         let inputs = Arc::new(Mutex::new(Vec::new()));
+        let pointer = Arc::new(Mutex::new(Vec::new()));
         let sink = RecordingSink {
             releases: Arc::clone(&releases),
             inputs: Arc::clone(&inputs),
+            pointer: Arc::clone(&pointer),
         };
         let mailbox = Arc::new(FrameMailbox::new());
         let mb_tx = Arc::clone(&mailbox);
@@ -1675,6 +1713,14 @@ mod tests {
         let df = read_data_frame(&mut peer_data).expect("first DataFrame");
         assert!(matches!(df, DataFrame::StreamNew(_)));
 
+        for msg in [
+            PairedControlMsg::PointerMode { relative: true },
+            PairedControlMsg::PointerDelta { dx: 2.0, dy: -3.0 },
+            PairedControlMsg::PointerMode { relative: false },
+        ] {
+            write_ctrl_msg(&mut peer_ctrl, &msg).unwrap();
+        }
+
         // Exercise ReleaseKeys + Visibility(false) + Close -> must release held keys and exit.
         write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::ReleaseKeys).unwrap();
         write_ctrl_msg(
@@ -1688,6 +1734,10 @@ mod tests {
         assert!(
             releases.load(Ordering::Relaxed) >= 3,
             "ReleaseKeys + Visibility(false) + teardown must all trigger release_all()"
+        );
+        assert_eq!(
+            *pointer.lock().unwrap(),
+            ["relative true", "by 2 -3", "relative false"]
         );
     }
 
@@ -1923,6 +1973,8 @@ mod tests {
             fn handle_input(&mut self, _event: glyph_port::SurfaceInput) {
                 self.fatal = Some("EIS sink died on input".to_owned());
             }
+            fn set_pointer_relative(&mut self, _relative: bool) {}
+            fn move_pointer_by(&mut self, _dx: f32, _dy: f32) {}
             fn release_all(&mut self) {}
             fn fatal_error(&self) -> Option<String> {
                 self.fatal.clone()
