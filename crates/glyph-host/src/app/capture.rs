@@ -368,7 +368,11 @@ impl StageApp {
             }
             if let Some((out, win)) = now_rel {
                 if self.relative_lock_refused != Some((out, win)) {
-                    match self.screens.set_relative_pointer_lock(out, true) {
+                    let warp_to_center = self.pointer_output != Some(out);
+                    match self
+                        .screens
+                        .set_relative_pointer_lock(out, true, warp_to_center)
+                    {
                         Ok(()) => {
                             if let Some(out_state) = self.outputs.get_mut(&out) {
                                 out_state.cursor_hidden = true;
@@ -382,7 +386,7 @@ impl StageApp {
                             log::warn!(
                                 "glyph-host: relative pointer lock failed on {out:?}: {err}"
                             );
-                            let _ = self.screens.set_relative_pointer_lock(out, false);
+                            let _ = self.screens.set_relative_pointer_lock(out, false, false);
                             if let Some(out_state) = self.outputs.get_mut(&out) {
                                 out_state.cursor_hidden = false;
                             }
@@ -406,7 +410,7 @@ impl StageApp {
         let Some((out, win)) = self.relative_lock_active.take() else {
             return;
         };
-        let _ = self.screens.set_relative_pointer_lock(out, false);
+        let _ = self.screens.set_relative_pointer_lock(out, false, false);
         if let Some(out_state) = self.outputs.get_mut(&out) {
             out_state.cursor_hidden = false;
             out_state.custom_cursor_hash = None;

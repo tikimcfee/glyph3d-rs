@@ -198,6 +198,8 @@ pub struct ScreenSet {
     #[cfg(test)]
     pub(crate) test_pointer_lock_attempts: usize,
     #[cfg(test)]
+    pub(crate) test_pointer_lock_warps: Vec<(OutputId, bool)>,
+    #[cfg(test)]
     pub(crate) test_lock_should_fail: bool,
     #[cfg(target_os = "macos")]
     macos_option_as_alt: MacosOptionAsAlt,
@@ -248,6 +250,8 @@ impl ScreenSet {
             test_pointer_lock_log: Vec::new(),
             #[cfg(test)]
             test_pointer_lock_attempts: 0,
+            #[cfg(test)]
+            test_pointer_lock_warps: Vec::new(),
             #[cfg(test)]
             test_lock_should_fail: false,
             #[cfg(target_os = "macos")]
@@ -914,24 +918,39 @@ impl ScreenSet {
     }
 
     /// Engage or release OS relative pointer lock (`CursorGrabMode::Locked`) and cursor hiding
-    /// on `output_id`. Unlocking is infallible and always restores cursor visibility.
+    /// on `output_id`. When `warp_to_center` is `true` (pointer was resting outside `output_id`'s
+    /// window), warps once to the window center before locking so clicks cannot land on another
+    /// app; when `false`, freezes the pointer in place without jumping. Unlocking is infallible
+    /// and always restores cursor visibility.
     pub fn set_relative_pointer_lock(
         &mut self,
         output_id: OutputId,
         locked: bool,
+        warp_to_center: bool,
     ) -> Result<(), String> {
         #[cfg(test)]
         if locked {
             self.test_pointer_lock_attempts += 1;
+            self.test_pointer_lock_warps
+                .push((output_id, warp_to_center));
             if self.test_lock_should_fail {
                 return Err("test pointer lock failure".to_owned());
             }
         }
         if let Some(screen) = self.screens.get(&output_id) {
             if locked {
-                // Do NOT warp the cursor before or during locking: on macOS `CursorGrabMode::Locked`
-                // freezes the pointer in place (and warping would jump the remote pointer to the
-                // center when an app hides the cursor while typing).
+                // Only warp when the pointer is outside this window (otherwise a cursor hidden
+                // while typing would jump to the center on the first mouse move). Never call
+                // `set_cursor_position` after `Locked` is engaged.
+                if warp_to_center {
+                    let (w, h) = screen.logical_size;
+                    let _ = screen
+                        .window
+                        .set_cursor_position(winit::dpi::LogicalPosition::new(
+                            f64::from(w) * 0.5,
+                            f64::from(h) * 0.5,
+                        ));
+                }
                 if let Err(err) = screen
                     .window
                     .set_cursor_grab(winit::window::CursorGrabMode::Locked)

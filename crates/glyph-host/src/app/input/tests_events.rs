@@ -619,7 +619,8 @@ fn capture_passthrough_and_release_chord_on_streamed_desktop() {
     assert!(app.capture_banner_visible);
 
     // While captured, Cmd+K, Cmd+Enter, Cmd+Q, Cmd+H, and Escape all go to the stream
-    // (never opening outer palette, never fullscreening outer Stage, never quitting).
+    // (never opening outer palette or fullscreening outer Stage; macOS QuitStage/HideStage
+    // routing is verified directly via `route_key_for_os(.., true)` in `route/tests.rs`).
     press_super_chord(&mut app, out, KeyCode::KeyK);
     press_super_chord(&mut app, out, KeyCode::Enter);
     press_super_chord(&mut app, out, KeyCode::KeyQ);
@@ -635,7 +636,6 @@ fn capture_passthrough_and_release_chord_on_streamed_desktop() {
         None,
         "Cmd+Enter must pass through while captured"
     );
-    assert!(!app.shutting_down, "Cmd+Q must pass through while captured");
 
     let forwarded = keys_sent(&mut host, "-Escape");
     for expected in ["+KeyK", "+Enter", "+KeyQ", "+KeyH", "+Escape", "-Escape"] {
@@ -1370,4 +1370,51 @@ fn stagectl_wm_fullscreen_matches_cmd_enter() {
     assert_eq!(app.fullscreen_window_on_output(out), None);
     assert!(!app.screens.is_os_fullscreen(out));
     assert_eq!(app.outputs[&out].os_fullscreen_owner, None);
+}
+
+#[test]
+fn relative_mouse_warps_to_center_only_when_pointer_is_outside_captured_output() {
+    use winit::event::{DeviceId, WindowEvent};
+
+    let dir = private_dir("capture-lock-warp-outside");
+    let (mut app, out, desk, _sid, _host, _data) = focused_streamed_desktop(&dir.0);
+    let (out_b, _) = app.wm.add_output("out-b", (1280.0, 800.0), 1.0);
+    app.install_output_hud_layers(out_b);
+    app.screens.register_test_camera(out_b, (1280.0, 800.0));
+    let dummy_win = winit::window::WindowId::dummy();
+
+    press_capture_toggle_chord(&mut app, out);
+    assert_eq!(app.active_capture_on(out), Some(desk));
+
+    // 1. Pointer inside the captured output (`pointer_output == Some(out)`): lock WITHOUT warp.
+    app.on_cursor_moved(None, out, dummy_win, (200.0, 200.0));
+    assert_eq!(app.pointer_output, Some(out));
+    app.toggle_relative_mouse();
+    assert_eq!(app.screens.test_pointer_lock_warps, vec![(out, false)]);
+    app.toggle_relative_mouse();
+
+    // 2. Pointer leaves the captured output (`CursorLeft` -> `pointer_output == None`): warp first.
+    app.handle_window_event_for_output(
+        None,
+        Some(dummy_win),
+        out,
+        WindowEvent::CursorLeft {
+            device_id: DeviceId::dummy(),
+        },
+    );
+    assert_eq!(app.pointer_output, None);
+    app.toggle_relative_mouse();
+    assert_eq!(
+        app.screens.test_pointer_lock_warps,
+        vec![(out, false), (out, true)]
+    );
+    app.toggle_relative_mouse();
+
+    // 3. Pointer resting on another output (`pointer_output == Some(out_b)`): warp first.
+    app.pointer_output = Some(out_b);
+    app.toggle_relative_mouse();
+    assert_eq!(
+        app.screens.test_pointer_lock_warps,
+        vec![(out, false), (out, true), (out, true)]
+    );
 }

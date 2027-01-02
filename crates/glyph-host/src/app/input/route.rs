@@ -233,6 +233,17 @@ pub(super) fn route_key_for_os(v: &KeyView, is_macos: bool) -> (KeyRoute, bool) 
         }
         return (KeyRoute::Focused, dismiss_notice);
     }
+    // macOS app-lifecycle shortcuts (`QuitStage` / `HideStage`) work regardless of what modal,
+    // context menu, or text input Stage has open (only Settings keybind recording and active
+    // desktop capture above take precedence).
+    if v.pressed {
+        if let Some(cmd @ (HostKeyCommand::QuitStage | HostKeyCommand::HideStage)) = &v.keybind {
+            if v.repeat {
+                return (KeyRoute::IgnoreCommandRepeat, dismiss_notice);
+            }
+            return (KeyRoute::Keybind(cmd.clone()), dismiss_notice);
+        }
+    }
     // The menu is modal and topmost: no key reaches a window, a chord or an arm under it.
     if v.pressed && v.context_menu_open && !v.palette_open {
         return (KeyRoute::ContextMenu, dismiss_notice);

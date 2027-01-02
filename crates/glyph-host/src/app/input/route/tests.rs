@@ -1195,6 +1195,99 @@ fn captured_key_routing_passes_everything_except_release_chord_above_escape_bran
 }
 
 #[test]
+fn macos_quit_and_hide_pass_through_when_captured_and_beat_modals_when_uncaptured() {
+    use KeyRoute as R;
+
+    for (code, cmd) in [
+        (KeyCode::KeyQ, HostKeyCommand::QuitStage),
+        (KeyCode::KeyH, HostKeyCommand::HideStage),
+    ] {
+        // Captured on macOS: QuitStage (Cmd+Q) and HideStage (Cmd+H) go to the remote stream.
+        let captured = KeyView {
+            input_captured: true,
+            mods: Modifiers {
+                super_key: true,
+                ..Modifiers::default()
+            },
+            keybind: Some(cmd.clone()),
+            ..press(code)
+        };
+        assert_eq!(
+            route_key_for_os(&captured, true).0,
+            R::Focused,
+            "{cmd:?} must route to remote stream when capture is active"
+        );
+
+        // Uncaptured on macOS: works over context menu, spawn modal, Settings text edit,
+        // rename prompt, UI text inputs, and palette.
+        let base_uncaptured = KeyView {
+            mods: Modifiers {
+                super_key: true,
+                ..Modifiers::default()
+            },
+            keybind: Some(cmd.clone()),
+            ..press(code)
+        };
+        for (label, view) in [
+            (
+                "context_menu",
+                KeyView {
+                    context_menu_open: true,
+                    ..base_uncaptured.clone()
+                },
+            ),
+            (
+                "spawn_modal",
+                KeyView {
+                    spawn_modal_open: true,
+                    ..base_uncaptured.clone()
+                },
+            ),
+            (
+                "settings_editing_text",
+                KeyView {
+                    settings_open: true,
+                    settings_editing_text: true,
+                    ui_text_focused: true,
+                    ..base_uncaptured.clone()
+                },
+            ),
+            (
+                "palette_rename",
+                KeyView {
+                    palette_open: true,
+                    rename_open: true,
+                    ui_text_focused: true,
+                    ..base_uncaptured.clone()
+                },
+            ),
+        ] {
+            assert_eq!(
+                route_key_for_os(&view, true).0,
+                R::Keybind(cmd.clone()),
+                "{cmd:?} must work when uncaptured even over {label}"
+            );
+        }
+
+        // Repeat press does not re-trigger QuitStage/HideStage.
+        let repeat = KeyView {
+            repeat: true,
+            context_menu_open: true,
+            ..base_uncaptured.clone()
+        };
+        assert_eq!(route_key_for_os(&repeat, true).0, R::IgnoreCommandRepeat);
+
+        // Settings keybind recording still records Cmd+Q / Cmd+H.
+        let recording = KeyView {
+            settings_open: true,
+            settings_recording: true,
+            ..base_uncaptured
+        };
+        assert_eq!(route_key_for_os(&recording, true).0, R::SettingsRecord);
+    }
+}
+
+#[test]
 fn captured_pointer_routing_bypasses_stage_orbit_drag_context_menu_dock_and_zoom() {
     let btn = ButtonView {
         pressed: true,

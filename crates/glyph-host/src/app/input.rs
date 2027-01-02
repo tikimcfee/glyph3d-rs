@@ -381,6 +381,9 @@ impl StageApp {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
+                if self.pointer_output == Some(output_id) {
+                    self.pointer_output = None;
+                }
                 self.alt_orbit_drag = None;
                 self.clear_hovered_terminal_link();
                 self.leave_hover();
