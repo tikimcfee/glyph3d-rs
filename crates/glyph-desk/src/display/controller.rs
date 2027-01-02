@@ -124,14 +124,21 @@ impl DisplayController {
     /// Allocate the lowest unused positive [`VirtualSlotId`] (`1..`) with a fresh monotonic
     /// allocation `epoch`, placed right-adjacent in row `0` (`GridCoord { row: 0, col: next_col }`).
     ///
-    /// Snapshots live outputs outside the state lock before inserting the slot so:
+    /// Serialized under `commit_lock` (matching `commit_lock -> state` order everywhere) and checks
+    /// for in-flight unregistered spawns both before and after `backend.snapshot()` so a concurrent
+    /// portal spawn's temporary compositor mutation can never be adopted as `physical_baseline`:
     /// - On `0 -> 1` active slots, captures `physical_baseline` + `session_initial_physical_baseline`.
-    /// - When `>= 1` slots are already registered (steady-state mid-session), refreshes
-    ///   `physical_baseline` for any physical monitor toggled or moved by the user.
+    /// - When `>= 1` slots are already registered (steady-state mid-session, no spawn in flight),
+    ///   refreshes `physical_baseline` for any physical monitor toggled or moved by the user.
     /// - Records pre-existing virtual output names so hintless registration never hijacks an
     ///   unmanaged `Virtual-*` output.
     #[must_use]
     pub fn allocate_virtual_slot(&self) -> (VirtualSlotId, u64) {
+        let _commit = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let had_unregistered_before = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.slots.values().any(|entry| entry.spec.is_none())
+        };
         let pre_snap = if self.backend.is_available() {
             match self.backend.snapshot() {
                 Ok(live) => Some(live),
@@ -152,12 +159,10 @@ impl DisplayController {
                 let phys = extract_connected_physical(live);
                 state.session_initial_physical_baseline = Some(phys.clone());
                 state.physical_baseline = Some(phys);
-            } else {
-                let any_unregistered_in_flight =
-                    state.slots.values().any(|entry| entry.spec.is_none());
-                if !any_unregistered_in_flight {
-                    refresh_physical_baseline_from_live(&mut state.physical_baseline, live);
-                }
+            } else if !had_unregistered_before
+                && !state.slots.values().any(|entry| entry.spec.is_none())
+            {
+                refresh_physical_baseline_from_live(&mut state.physical_baseline, live);
             }
         }
 
@@ -1466,5 +1471,42 @@ mod tests {
         let (s3, e3) = ctl.allocate_virtual_slot();
         assert_eq!(s3, VirtualSlotId(1));
         assert!(e3 > e2);
+    }
+
+    #[test]
+    fn allocate_during_in_flight_spawn_does_not_adopt_kwin_mutation_as_baseline() {
+        // Reproduces confirm-pass C1: Worker B is allocated, KWin mutates disabled HDMI-A-2 ->
+        // enabled when B's portal spawns, and Worker C calls allocate_virtual_slot while B is
+        // still unregistered (and even if B registers immediately afterward). C must NOT adopt
+        // HDMI-A-2=enabled into physical_baseline.
+        let backend = MockDisplayBackend::new(vec![
+            phys("DP-5", true, (0, 0), (1920, 1080)),
+            phys("HDMI-A-2", false, (-1920, 0), (1920, 1080)),
+        ]);
+        let ctl = DisplayController::with_teardown_wait(
+            Arc::clone(&backend) as Arc<dyn DisplayBackend>,
+            Duration::from_millis(10),
+            Duration::ZERO,
+        );
+
+        let (sb, eb) = ctl.allocate_virtual_slot();
+        backend.set_output_enabled("HDMI-A-2", true, (0, 360));
+        backend.add_output(virt("Virtual-B", (0, 0), (1920, 1080)));
+
+        // Worker C allocates while Worker B's spawn is still unregistered and KWin is mutated.
+        let (sc, ec) = ctl.allocate_virtual_slot();
+
+        // B registers and restores HDMI-A-2 -> disabled.
+        ctl.register_virtual(sb, eb, Some("Virtual-B"), 1920, 1080, 100)
+            .expect("register B");
+        assert_eq!(backend.output_enabled("HDMI-A-2"), Some(false));
+
+        // C registers: physical_baseline must still have HDMI-A-2=false, NOT re-enable it.
+        backend.add_output(virt("Virtual-C", (0, 0), (1280, 720)));
+        ctl.register_virtual(sc, ec, Some("Virtual-C"), 1280, 720, 100)
+            .expect("register C");
+        assert_eq!(backend.output_enabled("HDMI-A-2"), Some(false));
+        assert_eq!(backend.output_pos("Virtual-B"), Some((1920, 0)));
+        assert_eq!(backend.output_pos("Virtual-C"), Some((3840, 0)));
     }
 }
