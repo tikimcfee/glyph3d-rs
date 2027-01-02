@@ -345,9 +345,16 @@ pub enum PairedControlMsg {
         hotspot_y: i16,
         rgba_b64: String,
     },
-    /// Viewer <-> host pointer lock toggle (relative motion vs absolute desktop coordinates).
+    /// Viewer -> host: whether the pointer now moves by [`Self::PointerDelta`] (a game turning its
+    /// camera) or to the desktop coordinates its events carry. While it is relative, the
+    /// coordinates of a click or a wheel event say nothing.
     PointerMode {
         relative: bool,
+    },
+    /// Viewer -> host: move the pointer by this much, in the viewer's unaccelerated mouse units.
+    PointerDelta {
+        dx: f32,
+        dy: f32,
     },
     /// Bidirectional clipboard synchronization with monotonic sequence for loop suppression.
     Clipboard {
@@ -1031,6 +1038,7 @@ impl MediaGopSender {
             | PairedControlMsg::DeskGeometry { .. }
             | PairedControlMsg::CursorShape { .. }
             | PairedControlMsg::PointerMode { .. }
+            | PairedControlMsg::PointerDelta { .. }
             | PairedControlMsg::Clipboard { .. }
             | PairedControlMsg::AudioConfig { .. }
             | PairedControlMsg::DeskMonitors { .. }

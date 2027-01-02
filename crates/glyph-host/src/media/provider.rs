@@ -253,6 +253,7 @@ pub struct RemoteMediaProvider {
     retired_gpu_leases: Vec<SurfaceLease>,
     last_visible_sent: Option<bool>,
     modifiers: RemoteModifiers,
+    pointer_relative: bool,
     last_pace_hz_sent: Option<u16>,
     last_configure_serial: u64,
     last_configure_logical: (f32, f32),
@@ -837,6 +838,7 @@ impl RemoteMediaProvider {
             retired_gpu_leases: Vec::new(),
             last_visible_sent: None,
             modifiers: RemoteModifiers::default(),
+            pointer_relative: false,
             last_pace_hz_sent: None,
             last_configure_serial: 0,
             last_configure_logical: (0.0, 0.0),
@@ -1088,9 +1090,38 @@ impl RemoteMediaProvider {
     }
 
     /// Tell the host to release every key and button it holds for this stream.
-    fn release_keys(&mut self) {
+    pub fn release_keys(&mut self) {
         self.modifiers.released_all();
         self.send_ctrl(PairedControlMsg::ReleaseKeys);
+    }
+
+    /// Whether the remote pointer moves by [`Self::move_pointer_by`] rather than to a point.
+    #[must_use]
+    pub const fn pointer_relative(&self) -> bool {
+        self.pointer_relative
+    }
+
+    /// Switch between moving the remote pointer by amounts and moving it to points.
+    pub fn set_pointer_relative(&mut self, relative: bool) {
+        if self.pointer_relative != relative {
+            self.pointer_relative = relative;
+            self.send_ctrl(PairedControlMsg::PointerMode { relative });
+        }
+    }
+
+    /// Move the remote pointer, while [`Self::pointer_relative`].
+    pub fn move_pointer_by(&mut self, dx: f32, dy: f32) {
+        if self.pointer_relative {
+            self.send_ctrl(PairedControlMsg::PointerDelta { dx, dy });
+        }
+    }
+
+    /// Whether the remote hides its pointer, as a game does while the mouse turns the camera.
+    #[must_use]
+    pub fn cursor_hidden(&self) -> bool {
+        self.cursor_shape
+            .as_ref()
+            .is_some_and(|c| c.width == 0 || c.height == 0)
     }
 
     /// Drain the off-thread 1-slot latest-wins mailbox into pending upload slots **BEFORE**
