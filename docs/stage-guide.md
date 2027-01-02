@@ -279,7 +279,7 @@ Default chords below use `Super` (`Cmd` on macOS, or `Ctrl+Alt` when `--stage-mo
 <!-- BEGIN:stage-keybinds -->
 | Group | Action | Default | Alias | ID | Description |
 |---|---|---|---|---|---|
-| Navigation | Focus Left | `Super+Left` | `Super+H` | `focus_left` | Move keyboard focus to the neighbor on the left |
+| Navigation | Focus Left | `Super+Left` | `Super+H` (Linux) | `focus_left` | Move keyboard focus to the neighbor on the left |
 | Navigation | Focus Right | `Super+Right` | `Super+L` | `focus_right` | Move keyboard focus to the neighbor on the right |
 | Navigation | Focus Up | `Super+Up` | — | `focus_up` | Move keyboard focus to the window or workspace above |
 | Navigation | Focus Down | `Super+Down` | `Super+J` | `focus_down` | Move keyboard focus to the window or workspace below |
@@ -307,9 +307,12 @@ Default chords below use `Super` (`Cmd` on macOS, or `Ctrl+Alt` when `--stage-mo
 | Window | Cycle Pane Z-Stack (Prev) | `Shift+Super+Z` | — | `cycle_z_stack_prev` | Cycle to the previous layer in the focused pane's Z-stack |
 | Window | Pop Out / Re-Stack Pane Layer | `Alt+Super+Z` | — | `toggle_z_stack_pop_out` | Pop a Z-stack companion layer out side-by-side or tuck a popped-out pane back into its stack |
 | Window | Reorder Pane Z-Stack Layer | `Ctrl+Super+Z` | — | `swap_z_stack_layer` | Swap the active layer one step deeper inside the focused pane's Z-stack |
-| Window | Toggle Fullscreen | `Super+Enter` | — | `toggle_fullscreen` | Toggle fullscreen presentation for focused window |
+| Window | Toggle Fullscreen | `Super+Enter` | — | `toggle_fullscreen` | Toggle Stage and OS fullscreen for the focused window (captures desk:// streams) |
+| Stage | Toggle Input Capture | `Ctrl+Alt+Super+Backspace` | — | `toggle_input_capture` | Capture or release all keyboard and mouse input on the focused desktop stream |
 | Window | Close Focused Window | `Super+W` | — | `close_focused` | Hide focused terminal (keeps PTY running) or close window |
 | Window | Kill Focused (Permanent) | `Super+X` | — | `kill_focused` | Press twice within 3s to permanently kill focused terminal or app |
+| Stage | Quit Stage | — (`Cmd+Q` on macOS) | — | `quit_stage` | Quit Stage cleanly (saves layout state) |
+| Stage | Hide Stage | — (`Cmd+H` on macOS) | — | `hide_stage` | Hide Stage application window (macOS) |
 | Clipboard | Copy Selection | `Ctrl+Shift+C` (`Cmd+C` on macOS) | — | `copy` | Copy selected terminal or input text to clipboard (clears selection) |
 | Clipboard | Paste Clipboard | `Ctrl+Shift+V` (`Cmd+V` on macOS) | — | `paste` | Paste clipboard text into focused terminal or text field |
 | Stage | Toggle Command Palette | `Super+K` | `Super+Space` | `toggle_palette` | Open or close the live command palette overlay |
@@ -416,6 +419,8 @@ Every configurable property in `stage.json` and the native Settings window (`Mod
 | Behavior & Dock | `dock.row_style` | Dock Row Style | `Cards` | `Cards` / `2-line` / `Adapt` / `Compact` / `Classic` | Visual layout and density of rows in the dock sidebar lists |
 | Behavior & Dock | `fleet.auto_attach_chat` | Auto-Attach Agent Chat Layer | `false` | `true` / `false` | Automatically mount a live Agent Chat Z-stack layer behind fleet agent terminals (off = lazy on Mod+Z or CHAT chip) |
 | Behavior & Dock | `fleet.chat_enter_to_send` | Chat Enter to Send | `false` | `true` / `false` | Send Agent Chat messages on Enter (off = editor-style: Enter inserts newline, Cmd/Ctrl+Enter sends) |
+| Behavior & Dock | `desk.auto_capture_on_fullscreen` | Capture Input on Fullscreen | `true` | `true` / `false` | Automatically capture keyboard and mouse input when full-screening a desk:// stream (Mod+Enter) |
+| Behavior & Dock | `desk.auto_relative_mouse` | Auto Relative Mouse Lock | `true` | `true` / `false` | Automatically lock and hide the local pointer for relative motion while captured and the remote hides its cursor |
 | Behavior & Dock | `keybinds.wm_mod` | Primary Modifier | `Super` | `Super` (`Cmd` on macOS) / `Ctrl+Alt` | Primary modifier key for Stage shortcuts and drag |
 | Behavior & Dock | `terminal.macos_option_as_alt` | macOS Option as Alt | `Both` | `Both` / `Left` / `Right` / `None` | Which macOS Option key sends Alt/Meta (ESC) in focused terminals |
 | Behavior & Dock | `terminal.selection_clear_on_typing` | Clear Selection on Typing | `true` | `true` / `false` | Automatically clear active terminal text selection when typing |

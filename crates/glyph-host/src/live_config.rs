@@ -72,6 +72,14 @@ const fn default_unfocused_hollow_cursor() -> bool {
     true
 }
 
+const fn default_desk_auto_capture() -> bool {
+    true
+}
+
+const fn default_desk_auto_relative_mouse() -> bool {
+    true
+}
+
 /// Visual trail shader drawn when the active terminal cursor jumps across panes or by `>= 2` cells.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -451,6 +459,29 @@ pub struct FleetConfig {
     pub chat_enter_to_send: bool,
 }
 
+/// Streamed desktop (`desk://`) input capture and pointer settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeskConfig {
+    /// Automatically capture keyboard and pointer input when full-screening a `desk://` window
+    /// (`Mod+Enter`).
+    #[serde(default = "default_desk_auto_capture")]
+    pub auto_capture_on_fullscreen: bool,
+    /// Automatically lock and hide the local pointer for relative motion while captured and the
+    /// remote desktop hides its cursor.
+    #[serde(default = "default_desk_auto_relative_mouse")]
+    pub auto_relative_mouse: bool,
+}
+
+impl Default for DeskConfig {
+    fn default() -> Self {
+        Self {
+            auto_capture_on_fullscreen: true,
+            auto_relative_mouse: true,
+        }
+    }
+}
+
 /// Complete authoritative live-patchable Stage configuration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -464,6 +495,7 @@ pub struct StageLiveConfig {
     pub compose: ComposeConfig,
     pub dock: DockConfig,
     pub fleet: FleetConfig,
+    pub desk: DeskConfig,
     pub palette: PaletteConfig,
     pub links: LinksConfig,
     pub terminal: TerminalConfig,
@@ -482,6 +514,7 @@ impl Default for StageLiveConfig {
             compose: ComposeConfig::default(),
             dock: DockConfig::default(),
             fleet: FleetConfig::default(),
+            desk: DeskConfig::default(),
             palette: PaletteConfig::default(),
             links: LinksConfig::default(),
             terminal: TerminalConfig::default(),

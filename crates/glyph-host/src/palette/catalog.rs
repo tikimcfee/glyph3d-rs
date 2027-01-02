@@ -226,6 +226,10 @@ pub fn command_glyph(command: &HostKeyCommand, label: &str) -> &'static str {
         HostKeyCommand::AttachHiddenTerminal(_) => "→",
         HostKeyCommand::ConnectRemoteStream(_) => "⇄",
         HostKeyCommand::ToggleRemoteAudioMute => "◔",
+        HostKeyCommand::ToggleInputCapture => "▣",
+        HostKeyCommand::ToggleRelativeMouse => "◎",
+        HostKeyCommand::QuitStage => "×",
+        HostKeyCommand::HideStage => "−",
         HostKeyCommand::StopGroup(_) => "■",
         HostKeyCommand::Wm(WmAction::FocusWindow(_)) if label.starts_with("Agent:") => "◆",
         HostKeyCommand::Wm(WmAction::FocusWindow(_)) if label.starts_with("Terminal:") => "›",
@@ -286,6 +290,8 @@ pub fn categorize_command(command: &HostKeyCommand, label: &str) -> PaletteCateg
         | HostKeyCommand::AttachHiddenTerminal(_)
         | HostKeyCommand::ConnectRemoteStream(_)
         | HostKeyCommand::ToggleRemoteAudioMute
+        | HostKeyCommand::ToggleInputCapture
+        | HostKeyCommand::ToggleRelativeMouse
         | HostKeyCommand::StopGroup(_) => PaletteCategory::FleetAndTerminals,
         HostKeyCommand::Wm(WmAction::FocusWindow(_))
             if label.starts_with("Agent:")
@@ -328,6 +334,8 @@ pub fn categorize_command(command: &HostKeyCommand, label: &str) -> PaletteCateg
         | HostKeyCommand::ToggleSettings
         | HostKeyCommand::TogglePerfHud
         | HostKeyCommand::SaveState
+        | HostKeyCommand::QuitStage
+        | HostKeyCommand::HideStage
         | HostKeyCommand::RefreshAppCache
         | HostKeyCommand::TogglePalette
         | HostKeyCommand::Copy
@@ -485,6 +493,8 @@ pub fn builtin_commands_with_dmabuf(
         cmd("Zoom Out Content", HostKeyCommand::ContentZoomOut),
         cmd("Reset Content Zoom", HostKeyCommand::ContentZoomReset),
         cmd("Toggle Perf HUD", HostKeyCommand::TogglePerfHud),
+        cmd("Toggle Input Capture", HostKeyCommand::ToggleInputCapture),
+        cmd("Toggle Relative Mouse", HostKeyCommand::ToggleRelativeMouse),
         cmd("Open Settings", HostKeyCommand::ToggleSettings),
         cmd("Open User Guide", HostKeyCommand::ToggleGuide),
         cmd("Toggle Dock Sidebar", HostKeyCommand::ToggleDock),

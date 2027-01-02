@@ -121,6 +121,14 @@ pub enum HostKeyCommand {
     ConnectRemoteStream(String),
     /// Toggle mute on active remote desktop audio streams (`stage.desk.rt/v1`).
     ToggleRemoteAudioMute,
+    /// Toggle keyboard and pointer capture on the focused `desk://` stream (`Ctrl+Alt+Super+Backspace`).
+    ToggleInputCapture,
+    /// Toggle relative pointer lock on the captured `desk://` stream (for 3D/FPS mouse look).
+    ToggleRelativeMouse,
+    /// Quit Stage cleanly (default `Cmd+Q` on macOS, yielding to captured desktop streams).
+    QuitStage,
+    /// Hide Stage on macOS (default `Cmd+H` on macOS, yielding to captured desktop streams).
+    HideStage,
     /// Toggle the native `glyph-ui` performance & telemetry HUD (`Mod+F1`).
     TogglePerfHud,
     /// Cycle the focused pane's Z-stack forward/backward (lazily mounting Agent Chat on a fleet

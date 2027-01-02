@@ -1167,6 +1167,29 @@ pub static SETTINGS: &[Setting] = &[
             set: |c, v| c.fleet.chat_enter_to_send = v,
         },
     },
+    // Behavior & Dock — Remote Desktop
+    Setting {
+        key: "desk.auto_capture_on_fullscreen",
+        label: "Capture Input on Fullscreen",
+        description: "Automatically capture keyboard and mouse input when full-screening a desk:// stream (Mod+Enter)",
+        tab: Behavior,
+        section: "Remote Desktop",
+        kind: Kind::Bool {
+            get: |c| c.desk.auto_capture_on_fullscreen,
+            set: |c, v| c.desk.auto_capture_on_fullscreen = v,
+        },
+    },
+    Setting {
+        key: "desk.auto_relative_mouse",
+        label: "Auto Relative Mouse Lock",
+        description: "Automatically lock and hide the local pointer for relative motion while captured and the remote hides its cursor",
+        tab: Behavior,
+        section: "Remote Desktop",
+        kind: Kind::Bool {
+            get: |c| c.desk.auto_relative_mouse,
+            set: |c, v| c.desk.auto_relative_mouse = v,
+        },
+    },
     // Behavior & Dock — Input & Terminal
     Setting {
         key: WM_MOD_KEY,

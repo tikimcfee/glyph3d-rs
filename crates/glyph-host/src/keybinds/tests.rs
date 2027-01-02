@@ -681,6 +681,12 @@ fn pivot_coupled_resize_equalize_and_vim_focus_aliases_work_without_conflicts() 
         reg.lookup_command(KeyCode::Equal, super_ctrl),
         Some(HostKeyCommand::Wm(WmAction::EqualizeSplits))
     );
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        reg.lookup_command(KeyCode::KeyH, super_only),
+        Some(HostKeyCommand::HideStage)
+    );
+    #[cfg(not(target_os = "macos"))]
     assert_eq!(
         reg.lookup_command(KeyCode::KeyH, super_only),
         Some(HostKeyCommand::Wm(WmAction::FocusDir(Direction::Left)))
@@ -874,4 +880,82 @@ fn content_zoom_keybinds_aliases_plus_parse_and_reassigned_bindings() {
         ),
         Some(KeybindAction::ContentZoomIn)
     );
+}
+
+#[test]
+fn capture_quit_hide_defaults_are_conflict_free_on_both_macos_and_linux() {
+    let release = KeyChord {
+        ctrl: true,
+        alt: true,
+        shift: false,
+        super_key: true,
+        code: KeyCode::Backspace,
+    };
+    let cmd_q = KeyChord {
+        ctrl: false,
+        alt: false,
+        shift: false,
+        super_key: true,
+        code: KeyCode::KeyQ,
+    };
+    let cmd_h = KeyChord {
+        ctrl: false,
+        alt: false,
+        shift: false,
+        super_key: true,
+        code: KeyCode::KeyH,
+    };
+
+    for wm_mod in [StageModKey::Super, StageModKey::CtrlAlt] {
+        for is_macos in [false, true] {
+            assert_eq!(
+                KeybindAction::ToggleInputCapture.default_chord_for_os(wm_mod, is_macos),
+                Some(release)
+            );
+            assert_eq!(
+                KeybindAction::QuitStage.default_chord_for_os(wm_mod, is_macos),
+                is_macos.then_some(cmd_q)
+            );
+            assert_eq!(
+                KeybindAction::HideStage.default_chord_for_os(wm_mod, is_macos),
+                is_macos.then_some(cmd_h)
+            );
+            if is_macos {
+                assert_eq!(
+                    KeybindAction::FocusLeft.default_aliases_for_os(wm_mod, true),
+                    [None, None],
+                    "FocusLeft must drop Mod+H alias on macOS"
+                );
+            } else {
+                assert_eq!(
+                    KeybindAction::FocusLeft.default_aliases_for_os(wm_mod, false),
+                    [
+                        Some(KeyChord::with_wm_mod(KeyCode::KeyH, wm_mod, false)),
+                        None
+                    ]
+                );
+            }
+
+            let mut seen = std::collections::HashMap::new();
+            for action in KeybindAction::ALL {
+                for chord in action
+                    .default_chord_for_os(wm_mod, is_macos)
+                    .into_iter()
+                    .chain(
+                        action
+                            .default_aliases_for_os(wm_mod, is_macos)
+                            .into_iter()
+                            .flatten(),
+                    )
+                {
+                    if let Some(prev) = seen.insert(chord, action) {
+                        panic!(
+                            "duplicate default/alias chord {chord} for {prev:?} and {action:?} \
+                             (wm_mod={wm_mod:?}, is_macos={is_macos})"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

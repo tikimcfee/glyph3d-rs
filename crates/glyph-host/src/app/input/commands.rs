@@ -298,6 +298,14 @@ impl StageApp {
                 self.diagnostics.record("info", "desk", label.to_owned());
                 self.screens.mark_redraw_all();
             }
+            HostKeyCommand::ToggleInputCapture => {}
+            HostKeyCommand::ToggleRelativeMouse => {}
+            HostKeyCommand::QuitStage => {
+                if let Some(el) = event_loop {
+                    el.exit();
+                }
+            }
+            HostKeyCommand::HideStage => {}
             HostKeyCommand::TogglePerfHud => {
                 let mut next = self.debug_overlay;
                 next.toggle_perf_hud();

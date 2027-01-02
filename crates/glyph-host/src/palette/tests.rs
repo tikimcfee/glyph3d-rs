@@ -267,12 +267,14 @@ fn query_filters_case_insensitively_and_ranks_fuzzy_and_category_queries() {
     let labels: Vec<String> = model_items(&m).into_iter().map(|(l, _)| l).collect();
     assert!(labels.iter().all(|l| l.to_lowercase().contains("toggle")));
     assert!(labels.iter().any(|l| l == "Toggle Perf HUD"));
+    assert!(labels.iter().any(|l| l == "Toggle Input Capture"));
+    assert!(labels.iter().any(|l| l == "Toggle Relative Mouse"));
     assert!(labels.iter().any(|l| l == "Toggle Dock Sidebar"));
     assert!(labels.iter().any(|l| l == "Toggle Minimap"));
     assert!(labels
         .iter()
         .any(|l| l == "Toggle Navigation Mode (Camera Pan / Row Slide)"));
-    assert_eq!(labels.len(), 9);
+    assert_eq!(labels.len(), 11);
     type_str(&mut p, " full");
     assert_eq!(model_items(&p.model())[0].0, "Toggle Fullscreen");
     assert_eq!(model_items(&p.model()).len(), 1);

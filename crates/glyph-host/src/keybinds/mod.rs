@@ -62,8 +62,11 @@ pub enum KeybindAction {
     ToggleZStackPopOut,
     SwapZStackLayer,
     ToggleFullscreen,
+    ToggleInputCapture,
     CloseFocused,
     KillFocused,
+    QuitStage,
+    HideStage,
     Copy,
     Paste,
     TogglePalette,
@@ -97,7 +100,7 @@ pub enum KeybindAction {
 
 impl KeybindAction {
     /// Complete ordered list of every bindable Stage action.
-    pub const ALL: [Self; 60] = [
+    pub const ALL: [Self; 63] = [
         Self::FocusLeft,
         Self::FocusRight,
         Self::FocusUp,
@@ -127,8 +130,11 @@ impl KeybindAction {
         Self::ToggleZStackPopOut,
         Self::SwapZStackLayer,
         Self::ToggleFullscreen,
+        Self::ToggleInputCapture,
         Self::CloseFocused,
         Self::KillFocused,
+        Self::QuitStage,
+        Self::HideStage,
         Self::Copy,
         Self::Paste,
         Self::TogglePalette,
@@ -193,8 +199,11 @@ impl KeybindAction {
             Self::ToggleZStackPopOut => "toggle_z_stack_pop_out",
             Self::SwapZStackLayer => "swap_z_stack_layer",
             Self::ToggleFullscreen => "toggle_fullscreen",
+            Self::ToggleInputCapture => "toggle_input_capture",
             Self::CloseFocused => "close_focused",
             Self::KillFocused => "kill_focused",
+            Self::QuitStage => "quit_stage",
+            Self::HideStage => "hide_stage",
             Self::Copy => "copy",
             Self::Paste => "paste",
             Self::TogglePalette => "toggle_palette",
@@ -266,8 +275,11 @@ impl KeybindAction {
             Self::ToggleZStackPopOut => "Pop Out / Re-Stack Pane Layer",
             Self::SwapZStackLayer => "Reorder Pane Z-Stack Layer",
             Self::ToggleFullscreen => "Toggle Fullscreen",
+            Self::ToggleInputCapture => "Toggle Input Capture",
             Self::CloseFocused => "Close Focused Window",
             Self::KillFocused => "Kill Focused (Permanent)",
+            Self::QuitStage => "Quit Stage",
+            Self::HideStage => "Hide Stage",
             Self::Copy => "Copy Selection",
             Self::Paste => "Paste Clipboard",
             Self::TogglePalette => "Toggle Command Palette",
@@ -348,11 +360,18 @@ impl KeybindAction {
             Self::SwapZStackLayer => {
                 "Swap the active layer one step deeper inside the focused pane's Z-stack"
             }
-            Self::ToggleFullscreen => "Toggle fullscreen presentation for focused window",
+            Self::ToggleFullscreen => {
+                "Toggle Stage and OS fullscreen for the focused window (captures desk:// streams)"
+            }
+            Self::ToggleInputCapture => {
+                "Capture or release all keyboard and mouse input on the focused desktop stream"
+            }
             Self::CloseFocused => "Hide focused terminal (keeps PTY running) or close window",
             Self::KillFocused => {
                 "Press twice within 3s to permanently kill focused terminal or app"
             }
+            Self::QuitStage => "Quit Stage cleanly (saves layout state)",
+            Self::HideStage => "Hide Stage application window (macOS)",
             Self::Copy => "Copy selected terminal or input text to clipboard (clears selection)",
             Self::Paste => "Paste clipboard text into focused terminal or text field",
             Self::TogglePalette => "Open or close the live command palette overlay",
@@ -434,6 +453,9 @@ impl KeybindAction {
             | Self::KillFocused => "Window",
             Self::Copy | Self::Paste => "Clipboard",
             Self::TogglePalette
+            | Self::ToggleInputCapture
+            | Self::QuitStage
+            | Self::HideStage
             | Self::ToggleSettings
             | Self::ToggleDock
             | Self::ToggleMinimap
@@ -518,8 +540,11 @@ impl KeybindAction {
                 HostKeyCommand::Wm(WmAction::SwapZStackLayer { forward: true })
             }
             Self::ToggleFullscreen => HostKeyCommand::Wm(WmAction::ToggleFullscreen),
+            Self::ToggleInputCapture => HostKeyCommand::ToggleInputCapture,
             Self::CloseFocused => HostKeyCommand::Wm(WmAction::CloseFocused),
             Self::KillFocused => HostKeyCommand::KillFocused,
+            Self::QuitStage => HostKeyCommand::QuitStage,
+            Self::HideStage => HostKeyCommand::HideStage,
             Self::Copy => HostKeyCommand::Copy,
             Self::Paste => HostKeyCommand::Paste,
             Self::TogglePalette => HostKeyCommand::TogglePalette,
@@ -563,6 +588,17 @@ impl KeybindAction {
     /// Primary built-in keybinding chord for `wm_mod` (`None` when unbound by default).
     #[must_use]
     pub const fn default_chord(self, wm_mod: StageModKey) -> Option<KeyChord> {
+        self.default_chord_for_os(wm_mod, cfg!(target_os = "macos"))
+    }
+
+    /// OS-parameterized counterpart to [`Self::default_chord`] so cross-platform defaults and
+    /// conflict freedom are testable on any host.
+    #[must_use]
+    pub const fn default_chord_for_os(
+        self,
+        wm_mod: StageModKey,
+        is_macos: bool,
+    ) -> Option<KeyChord> {
         let (code, shift) = match self {
             Self::FocusLeft => (KeyCode::ArrowLeft, false),
             Self::FocusRight => (KeyCode::ArrowRight, false),
@@ -604,51 +640,80 @@ impl KeybindAction {
                 return Some(KeyChord::with_wm_mod_ctrl(KeyCode::KeyZ, wm_mod));
             }
             Self::ToggleFullscreen => (KeyCode::Enter, false),
+            Self::ToggleInputCapture => {
+                return Some(KeyChord {
+                    ctrl: true,
+                    alt: true,
+                    shift: false,
+                    super_key: true,
+                    code: KeyCode::Backspace,
+                });
+            }
             Self::CloseFocused => (KeyCode::KeyW, false),
             Self::KillFocused => (KeyCode::KeyX, false),
+            Self::QuitStage => {
+                return if is_macos {
+                    Some(KeyChord {
+                        ctrl: false,
+                        alt: false,
+                        shift: false,
+                        super_key: true,
+                        code: KeyCode::KeyQ,
+                    })
+                } else {
+                    None
+                };
+            }
+            Self::HideStage => {
+                return if is_macos {
+                    Some(KeyChord {
+                        ctrl: false,
+                        alt: false,
+                        shift: false,
+                        super_key: true,
+                        code: KeyCode::KeyH,
+                    })
+                } else {
+                    None
+                };
+            }
             Self::Copy => {
-                #[cfg(target_os = "macos")]
-                {
-                    return Some(KeyChord {
+                return if is_macos {
+                    Some(KeyChord {
                         ctrl: false,
                         alt: false,
                         shift: false,
                         super_key: true,
                         code: KeyCode::KeyC,
-                    });
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    return Some(KeyChord {
+                    })
+                } else {
+                    Some(KeyChord {
                         ctrl: true,
                         alt: false,
                         shift: true,
                         super_key: false,
                         code: KeyCode::KeyC,
-                    });
-                }
+                    })
+                };
             }
             Self::Paste => {
-                #[cfg(target_os = "macos")]
-                {
-                    return Some(KeyChord {
+                return if is_macos {
+                    Some(KeyChord {
                         ctrl: false,
                         alt: false,
                         shift: false,
                         super_key: true,
                         code: KeyCode::KeyV,
-                    });
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    return Some(KeyChord {
+                    })
+                } else {
+                    Some(KeyChord {
                         ctrl: true,
                         alt: false,
                         shift: true,
                         super_key: false,
                         code: KeyCode::KeyV,
-                    });
-                }
+                    })
+                };
             }
             Self::TogglePalette => (KeyCode::KeyK, false),
             Self::ToggleSettings => (KeyCode::Comma, false),
@@ -684,11 +749,27 @@ impl KeybindAction {
     /// Secondary built-in alias chords active while the user has not overridden this action.
     #[must_use]
     pub const fn default_aliases(self, wm_mod: StageModKey) -> [Option<KeyChord>; 2] {
+        self.default_aliases_for_os(wm_mod, cfg!(target_os = "macos"))
+    }
+
+    /// OS-parameterized counterpart to [`Self::default_aliases`].
+    #[must_use]
+    pub const fn default_aliases_for_os(
+        self,
+        wm_mod: StageModKey,
+        is_macos: bool,
+    ) -> [Option<KeyChord>; 2] {
         match self {
-            Self::FocusLeft => [
-                Some(KeyChord::with_wm_mod(KeyCode::KeyH, wm_mod, false)),
-                None,
-            ],
+            Self::FocusLeft => {
+                if is_macos {
+                    [None, None]
+                } else {
+                    [
+                        Some(KeyChord::with_wm_mod(KeyCode::KeyH, wm_mod, false)),
+                        None,
+                    ]
+                }
+            }
             Self::FocusRight => [
                 Some(KeyChord::with_wm_mod(KeyCode::KeyL, wm_mod, false)),
                 None,

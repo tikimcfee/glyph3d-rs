@@ -104,20 +104,27 @@ pub fn render_stage_keybinds_table() -> String {
         let default_str = match action {
             KeybindAction::Copy => "`Ctrl+Shift+C` (`Cmd+C` on macOS)".to_owned(),
             KeybindAction::Paste => "`Ctrl+Shift+V` (`Cmd+V` on macOS)".to_owned(),
+            KeybindAction::QuitStage => "— (`Cmd+Q` on macOS)".to_owned(),
+            KeybindAction::HideStage => "— (`Cmd+H` on macOS)".to_owned(),
             _ => action
-                .default_chord(StageModKey::Super)
+                .default_chord_for_os(StageModKey::Super, false)
                 .map_or_else(|| "—".to_owned(), |c| format!("`{}`", c.format_canonical())),
         };
-        let aliases: Vec<String> = action
-            .default_aliases(StageModKey::Super)
-            .into_iter()
-            .flatten()
-            .map(|c| format!("`{}`", c.format_canonical()))
-            .collect();
-        let alias_str = if aliases.is_empty() {
-            "—".to_owned()
-        } else {
-            aliases.join(", ")
+        let alias_str = match action {
+            KeybindAction::FocusLeft => "`Super+H` (Linux)".to_owned(),
+            _ => {
+                let aliases: Vec<String> = action
+                    .default_aliases_for_os(StageModKey::Super, false)
+                    .into_iter()
+                    .flatten()
+                    .map(|c| format!("`{}`", c.format_canonical()))
+                    .collect();
+                if aliases.is_empty() {
+                    "—".to_owned()
+                } else {
+                    aliases.join(", ")
+                }
+            }
         };
         let _ = writeln!(
             out,
