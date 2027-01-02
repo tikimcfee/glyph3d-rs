@@ -1392,10 +1392,12 @@ impl SurfaceProvider for RemoteMediaProvider {
                     self.retired_gpu_leases.push(active);
                 }
             }
-            CompositorMessage::Focus { focused: false, .. } => {
-                self.release_keys();
+            CompositorMessage::Focus { focused, .. } => {
+                self.modifiers.set_focused(focused);
+                if !focused {
+                    self.release_keys();
+                }
             }
-            CompositorMessage::Focus { focused: true, .. } => {}
         }
     }
 

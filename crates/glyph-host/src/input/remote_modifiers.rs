@@ -5,15 +5,12 @@ use glyph_port::{Modifiers, SurfaceInput};
 
 use super::keyboard::{flag, ModKey};
 
-/// A modifier that is down on the remote.
+/// A modifier key: what it acts as here, and the key the remote sees.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Down {
-    key: ModKey,
+struct ModifierKey {
+    acts_as: ModKey,
     /// Its W3C `KeyboardEvent.code`.
     code: String,
-    /// Sent by [`RemoteModifiers`] rather than by the key's own press, so it is also taken back
-    /// without one.
-    added: bool,
 }
 
 /// The modifiers sent to one remote machine.
@@ -22,13 +19,15 @@ struct Down {
 ///   Meta chords for itself (`Cmd+Tab` never reaches Stage; Stage runs `Cmd+K`). So a Meta press
 ///   is held back until a key, a button or the wheel uses it, and is never sent if nothing does.
 /// - **The others go straight through**, as they do at the remote's own keyboard.
-/// - **Before a key, button or wheel event**, a modifier it was made with that the remote does
-///   not have down (held since before the window had focus) is pressed first.
+/// - **Each key, button or wheel event first makes the remote's modifiers match its own**: one
+///   held since before the window had focus goes down, one whose release was lost goes up.
 #[derive(Debug, Default)]
 pub struct RemoteModifiers {
-    /// The code of a Meta key held here that nothing has used yet.
-    meta_waiting: Option<String>,
-    down: Vec<Down>,
+    /// The window has keyboard focus, so it will hear a modifier's release.
+    focused: bool,
+    /// A Meta key held here that nothing has used yet.
+    meta_waiting: Option<ModifierKey>,
+    down: Vec<ModifierKey>,
 }
 
 impl RemoteModifiers {
@@ -42,25 +41,34 @@ impl RemoteModifiers {
                 mods,
                 ..
             } => match modifier_of(code.as_deref(), key) {
-                Some(modifier) => {
-                    let code = code.as_deref().unwrap_or(left_code(modifier));
+                Some(acts_as) => {
+                    let key = ModifierKey {
+                        acts_as,
+                        code: code.as_deref().unwrap_or(left_code(acts_as)).to_owned(),
+                    };
                     if *pressed {
-                        (Vec::new(), self.modifier_pressed(modifier, code))
+                        (Vec::new(), self.modifier_pressed(key))
                     } else {
-                        self.modifier_released(modifier, code)
+                        self.modifier_released(&key)
                     }
                 }
                 None if *pressed => (self.match_to(*mods), true),
                 None => (Vec::new(), true),
             },
+            // A press gives the window focus; the wheel turns over a window without it.
             SurfaceInput::PointerButton {
                 pressed: true,
                 mods,
                 ..
-            }
-            | SurfaceInput::Scroll { mods, .. } => (self.match_to(*mods), true),
+            } => (self.match_to(*mods), true),
+            SurfaceInput::Scroll { mods, .. } if self.focused => (self.match_to(*mods), true),
             _ => (Vec::new(), true),
         }
+    }
+
+    /// The window gained or lost keyboard focus.
+    pub fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
     }
 
     /// The remote was told to release every key.
@@ -70,81 +78,80 @@ impl RemoteModifiers {
     }
 
     /// A modifier key went down: whether to send the press.
-    fn modifier_pressed(&mut self, key: ModKey, code: &str) -> bool {
-        if key == ModKey::Super {
-            if !self.is_down(key) {
-                self.meta_waiting.get_or_insert_with(|| code.to_owned());
+    fn modifier_pressed(&mut self, key: ModifierKey) -> bool {
+        if is_meta(&key.code) {
+            if !self.is_down(key.acts_as) {
+                self.meta_waiting.get_or_insert(key);
             }
             return false;
         }
-        if !self.down.iter().any(|d| d.code == code) {
-            self.down.push(Down {
-                key,
-                code: code.to_owned(),
-                added: false,
-            });
+        if !self.down.contains(&key) {
+            self.down.push(key);
         }
         true
     }
 
     /// A modifier key went up. The remote may know the modifier by another key (the left one,
-    /// when [`Self::match_to`] added it): then that one goes up instead.
-    fn modifier_released(&mut self, key: ModKey, code: &str) -> (Vec<SurfaceInput>, bool) {
-        if key == ModKey::Super {
+    /// when [`Self::match_to`] pressed it): then that one goes up instead.
+    fn modifier_released(&mut self, key: &ModifierKey) -> (Vec<SurfaceInput>, bool) {
+        if is_meta(&key.code) {
             self.meta_waiting = None;
         }
-        if let Some(i) = self.down.iter().position(|d| d.code == code) {
+        if let Some(i) = self.down.iter().position(|d| d == key) {
             self.down.remove(i);
             return (Vec::new(), true);
         }
         let mut out = Vec::new();
-        self.take_back(key, &mut out);
-        let forward = key != ModKey::Super && out.is_empty();
+        self.release(key.acts_as, &mut out);
+        let forward = out.is_empty() && !is_meta(&key.code);
         (out, forward)
     }
 
-    /// Press what `mods` has and the remote lacks, and take back what was added and is gone.
+    /// Press what `mods` has and the remote lacks, and release what it has and `mods` lacks.
     fn match_to(&mut self, mut mods: Modifiers) -> Vec<SurfaceInput> {
         let mut out = Vec::new();
-        for key in [ModKey::Ctrl, ModKey::Alt, ModKey::Shift, ModKey::Super] {
-            if !*flag(&mut mods, key) {
-                self.take_back(key, &mut out);
-            } else if !self.is_down(key) {
-                let waiting = (key == ModKey::Super)
-                    .then(|| self.meta_waiting.take())
-                    .flatten();
-                let code = waiting.unwrap_or_else(|| left_code(key).to_owned());
-                out.push(modifier_event(key, &code, true));
-                self.down.push(Down {
-                    key,
-                    code,
-                    added: true,
-                });
+        for acts_as in [ModKey::Ctrl, ModKey::Alt, ModKey::Shift, ModKey::Super] {
+            if !*flag(&mut mods, acts_as) {
+                self.release(acts_as, &mut out);
+            } else if !self.is_down(acts_as) {
+                let key = self
+                    .meta_waiting
+                    .take_if(|k| k.acts_as == acts_as)
+                    .unwrap_or_else(|| ModifierKey {
+                        acts_as,
+                        code: left_code(acts_as).to_owned(),
+                    });
+                out.push(modifier_event(&key, true));
+                self.down.push(key);
             }
         }
         out
     }
 
-    fn is_down(&self, key: ModKey) -> bool {
-        self.down.iter().any(|d| d.key == key)
+    fn is_down(&self, acts_as: ModKey) -> bool {
+        self.down.iter().any(|d| d.acts_as == acts_as)
     }
 
-    /// Release every `key` modifier that [`Self::match_to`] added.
-    fn take_back(&mut self, key: ModKey, out: &mut Vec<SurfaceInput>) {
+    /// Release what acts as `acts_as`, except `AltGr`: it is held without being reported.
+    fn release(&mut self, acts_as: ModKey, out: &mut Vec<SurfaceInput>) {
         self.down.retain(|d| {
-            let gone = d.key == key && d.added;
-            if gone {
-                out.push(modifier_event(key, &d.code, false));
+            let up = d.acts_as == acts_as && d.code != "AltRight";
+            if up {
+                out.push(modifier_event(d, false));
             }
-            !gone
+            !up
         });
     }
 }
 
-/// The modifier a key is, by its W3C code, else by its W3C key (a remapped Caps Lock).
+/// The modifier a key acts as: by its W3C key (a remapped key is what the OS reports), else by
+/// its W3C code.
 fn modifier_of(code: Option<&str>, key: &str) -> Option<ModKey> {
-    code.and_then(modifier_named)
-        .or_else(|| modifier_named(key))
+    modifier_named(key).or_else(|| code.and_then(modifier_named))
+}
+
+fn is_meta(code: &str) -> bool {
+    modifier_named(code) == Some(ModKey::Super)
 }
 
 fn modifier_named(name: &str) -> Option<ModKey> {
@@ -166,8 +173,8 @@ const fn left_code(key: ModKey) -> &'static str {
     }
 }
 
-fn modifier_event(key: ModKey, code: &str, pressed: bool) -> SurfaceInput {
-    let name = match key {
+fn modifier_event(key: &ModifierKey, pressed: bool) -> SurfaceInput {
+    let name = match key.acts_as {
         ModKey::Ctrl => "Control",
         ModKey::Alt => "Alt",
         ModKey::Shift => "Shift",
@@ -175,7 +182,7 @@ fn modifier_event(key: ModKey, code: &str, pressed: bool) -> SurfaceInput {
     };
     SurfaceInput::Key {
         key: name.to_owned(),
-        code: Some(code.to_owned()),
+        code: Some(key.code.clone()),
         text: None,
         pressed,
         repeat: false,
@@ -231,6 +238,7 @@ mod tests {
             ),
             SurfaceInput::PointerButton { .. } => "click".to_owned(),
             SurfaceInput::PointerMotion { .. } => "move".to_owned(),
+            SurfaceInput::Scroll { .. } => "wheel".to_owned(),
             other => format!("{other:?}"),
         }
     }
@@ -336,20 +344,69 @@ mod tests {
     }
 
     #[test]
-    fn a_meta_whose_release_was_lost_goes_up_before_the_next_key() {
-        let mut remote = RemoteModifiers::default();
-        assert_eq!(
-            sent(
-                &mut remote,
-                &[
-                    key("MetaLeft", true, CMD),
-                    key("KeyC", true, CMD),
-                    key("KeyC", false, CMD),
-                    key("KeyA", true, NONE),
+    fn a_modifier_whose_release_was_lost_goes_up_before_the_next_key() {
+        for (mods, code) in [(CMD, "MetaLeft"), (CTRL, "ControlLeft")] {
+            assert_eq!(
+                sent(
+                    &mut RemoteModifiers::default(),
+                    &[
+                        key(code, true, mods),
+                        key("KeyC", true, mods),
+                        key("KeyC", false, mods),
+                        key("KeyA", true, NONE),
+                    ]
+                ),
+                [
+                    format!("+{code}"),
+                    "+KeyC".to_owned(),
+                    "-KeyC".to_owned(),
+                    format!("-{code}"),
+                    "+KeyA".to_owned()
                 ]
-            ),
-            ["+MetaLeft", "+KeyC", "-KeyC", "-MetaLeft", "+KeyA"]
-        );
+            );
+        }
+    }
+
+    #[test]
+    fn the_wheel_presses_a_modifier_only_where_its_release_will_be_heard() {
+        let wheel = SurfaceInput::Scroll {
+            dx: 0.0,
+            dy: 1.0,
+            x: 0.0,
+            y: 0.0,
+            mods: CTRL,
+        };
+        let mut remote = RemoteModifiers::default();
+        assert_eq!(sent(&mut remote, std::slice::from_ref(&wheel)), ["wheel"]);
+        remote.set_focused(true);
+        assert_eq!(sent(&mut remote, &[wheel]), ["+ControlLeft", "wheel"]);
+    }
+
+    #[test]
+    fn a_remapped_modifier_arrives_once_as_the_key_that_was_pressed() {
+        // xkb altwin:swap_alt_win: the Alt key acts as Super, and the Super key as Alt.
+        let alt = Modifiers { alt: true, ..NONE };
+        for (code, name, mods) in [("AltLeft", "Meta", CMD), ("MetaLeft", "Alt", alt)] {
+            let swapped = |pressed, mods| SurfaceInput::Key {
+                key: name.to_owned(),
+                code: Some(code.to_owned()),
+                text: None,
+                pressed,
+                repeat: false,
+                mods,
+            };
+            assert_eq!(
+                sent(
+                    &mut RemoteModifiers::default(),
+                    &[
+                        swapped(true, mods),
+                        key("KeyC", true, mods),
+                        swapped(false, NONE),
+                    ]
+                ),
+                [format!("+{code}"), "+KeyC".to_owned(), format!("-{code}")]
+            );
+        }
     }
 
     #[test]

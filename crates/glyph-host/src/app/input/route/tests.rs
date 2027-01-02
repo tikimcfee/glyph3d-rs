@@ -196,7 +196,7 @@ fn a_window_that_got_a_press_gets_the_release_whatever_opened_since() {
         focused_has_press: true,
         ..release(KeyCode::ControlLeft)
     };
-    let opened: [(&str, KeyView); 5] = [
+    let opened: [(&str, KeyView); 4] = [
         (
             "palette",
             KeyView {
@@ -216,14 +216,6 @@ fn a_window_that_got_a_press_gets_the_release_whatever_opened_since() {
             KeyView {
                 settings_open: true,
                 settings_editing_text: true,
-                ..held.clone()
-            },
-        ),
-        (
-            "keybind recorder",
-            KeyView {
-                settings_open: true,
-                settings_recording: true,
                 ..held.clone()
             },
         ),

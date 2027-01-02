@@ -175,12 +175,9 @@ impl StageApp {
         }
         // A key Stage takes on press is remembered so its release and repeats never leak.
         if route.swallows_press() && pressed {
-            if let Some(c) = code {
+            // Not a modifier: it may be held into the next window, which then needs its release.
+            if let Some(c) = code.filter(|&c| !crate::keybinds::is_modifier_keycode(c)) {
                 self.swallowed_keys.insert(c);
-                // A new press: the release a window still waited for was lost.
-                if !event.repeat {
-                    self.key_press_window.remove(&c);
-                }
             }
         }
         let ctx = KeyDispatchCtx {

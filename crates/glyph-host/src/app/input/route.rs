@@ -199,12 +199,12 @@ pub(super) fn route_key(v: &KeyView) -> (KeyRoute, bool) {
 
 pub(super) fn route_key_for_os(v: &KeyView, is_macos: bool) -> (KeyRoute, bool) {
     let dismiss_notice = v.pressed && !v.palette_open && !v.code.is_some_and(is_modifier_keycode);
+    if v.settings_recording && !v.palette_open {
+        return (KeyRoute::SettingsRecord, false);
+    }
     // Whatever Stage has opened since the press: a remote machine would hold the key down.
     if !v.pressed && v.focused_has_press {
         return (KeyRoute::Focused, false);
-    }
-    if v.settings_recording && !v.palette_open {
-        return (KeyRoute::SettingsRecord, false);
     }
     if !v.pressed && v.swallowed {
         return (KeyRoute::ReleaseSwallowed, false);

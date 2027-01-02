@@ -350,6 +350,8 @@ fn streamed_desktop(dir: &std::path::Path) -> (StageApp, UnixStream, UnixStream)
 
     let mut app = test_app(dir);
     let (ctrl, host) = UnixStream::pair().expect("ctrl pair");
+    host.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .expect("a missing key fails the test instead of hanging it");
     let (data, host_data) = UnixStream::pair().expect("data pair");
     let sid = app.alloc_surface_id();
     let tex = app.alloc_texture_id();
@@ -469,4 +471,40 @@ fn cmd_held_while_focus_moves_into_a_streamed_desktop_reaches_it_with_the_next_k
         keys_sent(&mut host, "+KeyA"),
         ["+MetaLeft", "+KeyC", "-KeyC", "-MetaLeft", "+KeyA"]
     );
+}
+
+#[test]
+fn cmd_pressed_in_the_palette_and_held_into_a_streamed_desktop_is_released_there() {
+    let dir = private_dir("desk-palette-held");
+    let (mut app, mut host, _data) = streamed_desktop(&dir.0);
+    let out = *app.wm.outputs.keys().next().expect("output");
+    app.open_palette_with_prefix(out, None);
+    key(&mut app, KeyCode::SuperLeft, true);
+    key(&mut app, KeyCode::KeyK, true);
+    key(&mut app, KeyCode::KeyK, false);
+    assert!(!app.palette.is_open());
+    key(&mut app, KeyCode::KeyC, true);
+    key(&mut app, KeyCode::KeyC, false);
+    key(&mut app, KeyCode::SuperLeft, false);
+    assert_eq!(
+        keys_sent(&mut host, "-MetaLeft"),
+        ["+MetaLeft", "+KeyC", "-KeyC", "-MetaLeft"]
+    );
+}
+
+#[test]
+fn a_key_still_held_when_the_palette_opens_types_again_after_it_closes() {
+    let dir = private_dir("desk-repeat");
+    let (mut app, mut host, _data) = streamed_desktop(&dir.0);
+    let out = *app.wm.outputs.keys().next().expect("output");
+    key(&mut app, KeyCode::KeyA, true);
+    app.open_palette_with_prefix(out, None);
+    // The palette takes the held key's repeat; the release is still the desktop's.
+    key(&mut app, KeyCode::KeyA, true);
+    key(&mut app, KeyCode::KeyA, false);
+    app.close_palette();
+    assert!(app.swallowed_keys.is_empty());
+    key(&mut app, KeyCode::KeyA, true);
+    assert_eq!(keys_sent(&mut host, "-KeyA"), ["+KeyA", "-KeyA"]);
+    assert_eq!(keys_sent(&mut host, "+KeyA"), ["+KeyA"]);
 }
