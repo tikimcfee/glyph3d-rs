@@ -2,6 +2,7 @@
 
 mod desk_cursor;
 mod eis;
+mod inhibit;
 mod kscreen;
 mod portal;
 mod pw_audio;
@@ -91,6 +92,12 @@ pub fn run_linux_desk_worker(
     data_stream: UnixStream,
     cfg: MultiMonitorWorkerConfig,
 ) -> Result<(), String> {
+    // Keep the desktop awake (inhibiting KDE/freedesktop screen lock, DPMS, and suspend) strictly
+    // for the lifetime of this ephemeral worker, waking a dimmed/DPMS display on connect and
+    // releasing immediately on disconnect so monitors sleep normally when idle.
+    let _idle_inhibitor =
+        inhibit::IdleInhibitor::acquire(&format!("Remote desktop stream ({})", cfg.caller));
+
     // For virtual outputs on KDE Plasma, snapshot live physical outputs BEFORE opening the portal
     // so we can keep disabled physical monitors off, prevent KWin from overlapping `Virtual-*`
     // onto an active physical display, and preserve any mid-session physical monitor toggles.

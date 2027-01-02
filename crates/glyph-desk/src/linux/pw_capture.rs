@@ -14,6 +14,7 @@
 use std::cell::RefCell;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 
@@ -456,11 +457,60 @@ impl Drop for PwCaptureHandle {
     }
 }
 
+/// PipeWire format negotiation phase for one monitor stream, preventing modifier-fixation loops
+/// while ensuring post-`Ready` format teardowns (e.g. output mode switch or hotplug) re-advertise
+/// the full unfixated DMA-BUF modifier list instead of staying pinned to one stale modifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FormatNegotiationState {
+    Negotiating,
+    Fixating,
+    Ready,
+}
+
+impl FormatNegotiationState {
+    fn on_fixate_sent(&mut self) {
+        *self = Self::Fixating;
+    }
+
+    fn on_format_ready(&mut self) {
+        *self = Self::Ready;
+    }
+
+    /// Handle `param_changed(Format, None)`. Returns `true` iff the stream should re-advertise the
+    /// full unfixated DMA-BUF modifier list + MemFd fallback.
+    fn on_format_cleared(
+        &mut self,
+        stream_active: bool,
+        had_fixated_dmabuf: bool,
+        has_egl_modifiers: bool,
+        resize_in_flight: bool,
+    ) -> bool {
+        if resize_in_flight {
+            *self = Self::Negotiating;
+            return false;
+        }
+        match *self {
+            Self::Fixating => false,
+            Self::Ready if stream_active && had_fixated_dmabuf && has_egl_modifiers => {
+                *self = Self::Negotiating;
+                true
+            }
+            Self::Negotiating | Self::Ready => {
+                *self = Self::Negotiating;
+                false
+            }
+        }
+    }
+}
+
 struct StreamState {
     idx: usize,
     format: spa::param::video::VideoInfoRaw,
     has_format: bool,
     has_modifier: bool,
+    stream_active: bool,
+    negotiation: FormatNegotiationState,
+    resize_pending: Arc<AtomicBool>,
     preferred_size: (u32, u32),
     target_fps: u16,
     egl_modifiers: Vec<u64>,
@@ -490,6 +540,9 @@ pub fn spawn_pipewire_multi_capture(
                 targets.iter().map(|t| Arc::clone(&t.mailbox)).collect();
             if let Err(err) = run_pw_loop(pw_fd, targets, target_fps, cmd_rx) {
                 log::warn!("g3d-desk PipeWire capture ended with error: {err}");
+                for mb in &mailboxes {
+                    mb.close_with_error(format!("PipeWire capture error: {err}"));
+                }
             }
             for mb in mailboxes {
                 mb.close();
@@ -517,6 +570,7 @@ fn run_pw_loop(
         .map_err(|e| format!("connect_fd_rc: {e}"))?;
 
     let mut streams = Vec::with_capacity(targets.len());
+    let mut resize_flags = Vec::with_capacity(targets.len());
     let mut listeners = Vec::with_capacity(targets.len());
     let dmabuf_disabled =
         std::env::var_os("G3D_DESK_DISABLE_DMABUF").is_some_and(|v| !v.is_empty() && v != "0");
@@ -552,11 +606,15 @@ fn run_pw_loop(
         )
         .map_err(|e| format!("StreamRc::new({idx}): {e}"))?;
 
+        let resize_pending = Arc::new(AtomicBool::new(false));
         let state = StreamState {
             idx,
             format: spa::param::video::VideoInfoRaw::default(),
             has_format: false,
             has_modifier: false,
+            stream_active: false,
+            negotiation: FormatNegotiationState::Negotiating,
+            resize_pending: Arc::clone(&resize_pending),
             preferred_size: target.initial_size,
             target_fps,
             egl_modifiers: egl_modifiers.clone(),
@@ -569,8 +627,16 @@ fn run_pw_loop(
             .add_local_listener_with_user_data(state)
             .state_changed(move |_, st, old, new| {
                 log::info!("g3d-desk PipeWire mon[{}]: {old:?} -> {new:?}", st.idx);
-                if matches!(new, pw::stream::StreamState::Error(_)) {
-                    st.mailbox.close();
+                st.stream_active = !matches!(
+                    new,
+                    pw::stream::StreamState::Unconnected | pw::stream::StreamState::Error(_)
+                );
+                if let pw::stream::StreamState::Error(msg) = new {
+                    log::warn!("g3d-desk PipeWire mon[{}] error: {msg}", st.idx);
+                    st.mailbox.close_with_error(format!(
+                        "PipeWire capture error (monitor {}): {msg}",
+                        st.idx
+                    ));
                     tell(&st.mailboxes, st.cursor.borrow_mut().stream_ended(st.idx));
                 }
             })
@@ -579,10 +645,45 @@ fn run_pw_loop(
                     return;
                 }
                 let Some(param) = param else {
+                    let had_fixated_dmabuf = st.has_format && st.has_modifier;
                     st.has_format = false;
                     st.has_modifier = false;
+                    let resize_in_flight = st.resize_pending.swap(false, Ordering::AcqRel);
+                    let active = st.stream_active && !st.mailbox.is_closed();
+                    if st.negotiation.on_format_cleared(
+                        active,
+                        had_fixated_dmabuf,
+                        !st.egl_modifiers.is_empty(),
+                        resize_in_flight,
+                    ) {
+                        let (pw_w, pw_h) = st.preferred_size;
+                        let db_bytes = build_dmabuf_enum_format_pod(
+                            pw_w,
+                            pw_h,
+                            st.target_fps,
+                            &st.egl_modifiers,
+                        );
+                        let fallback_bytes = build_format_pod(pw_w, pw_h, st.target_fps);
+                        if let (Some(p0), Some(p1)) =
+                            (Pod::from_bytes(&db_bytes), Pod::from_bytes(&fallback_bytes))
+                        {
+                            let mut p = [p0, p1];
+                            log::info!(
+                                "g3d-desk PipeWire mon[{}] format cleared; re-advertising {} DMA-BUF modifiers + MemFd",
+                                st.idx,
+                                st.egl_modifiers.len(),
+                            );
+                            if let Err(err) = stream.update_params(&mut p) {
+                                log::warn!(
+                                    "g3d-desk PipeWire mon[{}] format re-advertisement failed: {err}",
+                                    st.idx
+                                );
+                            }
+                        }
+                    }
                     return;
                 };
+                st.resize_pending.store(false, Ordering::Release);
                 let Ok((media_type, media_subtype)) = spa::param::format_utils::parse_format(param)
                 else {
                     return;
@@ -639,7 +740,9 @@ fn run_pw_loop(
                             (Pod::from_bytes(&fix_pod), Pod::from_bytes(&fallback_pod))
                         {
                             let mut p = [p0, p1];
+                            st.negotiation.on_fixate_sent();
                             if let Err(err) = stream.update_params(&mut p) {
+                                st.negotiation = FormatNegotiationState::Negotiating;
                                 log::warn!(
                                     "g3d-desk PipeWire mon[{}] modifier fixation failed: {err}",
                                     st.idx
@@ -653,7 +756,10 @@ fn run_pw_loop(
                             st.idx
                         );
                         let mut p = [p0];
-                        let _ = stream.update_params(&mut p);
+                        st.negotiation.on_fixate_sent();
+                        if stream.update_params(&mut p).is_err() {
+                            st.negotiation = FormatNegotiationState::Negotiating;
+                        }
                         return;
                     }
                 }
@@ -661,6 +767,7 @@ fn run_pw_loop(
                 st.format = parsed;
                 st.has_format = true;
                 st.has_modifier = has_mod;
+                st.negotiation.on_format_ready();
                 log::info!(
                     "g3d-desk PipeWire mon[{}] format: {:?} {}x{} @ {}/{} dmabuf={} mod=0x{:016x}",
                     st.idx,
@@ -893,11 +1000,13 @@ fn run_pw_loop(
             .map_err(|e| format!("PipeWire stream.connect(node={}): {e}", target.node_id))?;
 
         streams.push(stream);
+        resize_flags.push(resize_pending);
         listeners.push(listener);
     }
 
     let ml_cmd = mainloop.clone();
     let streams_cmd = streams.clone();
+    let resize_flags_cmd = resize_flags;
     let egl_mods_cmd = egl_modifiers;
     let _cmd_attach = cmd_rx.attach(mainloop.loop_(), move |cmd| match cmd {
         PwCmd::Stop => {
@@ -911,6 +1020,9 @@ fn run_pw_loop(
         }
         PwCmd::Resize { idx, width, height } => {
             if let Some(stream) = streams_cmd.get(idx) {
+                if let Some(flag) = resize_flags_cmd.get(idx) {
+                    flag.store(true, Ordering::Release);
+                }
                 let fallback_bytes =
                     build_format_pod(u32::from(width), u32::from(height), target_fps);
                 let res = if !egl_mods_cmd.is_empty() {
@@ -935,6 +1047,9 @@ fn run_pw_loop(
                     Ok(())
                 };
                 if let Err(err) = res {
+                    if let Some(flag) = resize_flags_cmd.get(idx) {
+                        flag.store(false, Ordering::Release);
+                    }
                     log::warn!(
                         "g3d-desk PipeWire mon[{idx}] resize to {width}x{height} failed: {err}"
                     );
@@ -2004,5 +2119,38 @@ mod tests {
             t1 >= t0.saturating_add(1_000),
             "expected monotonic advance >= 1000 us: t0={t0}, t1={t1}"
         );
+    }
+
+    #[test]
+    fn format_negotiation_state_avoids_fixation_loop_and_readvertises_after_ready() {
+        let mut st = FormatNegotiationState::Negotiating;
+        // Initial fixation sends update_params -> PipeWire clears old format (None): MUST NOT loop.
+        st.on_fixate_sent();
+        assert!(!st.on_format_cleared(true, false, true, false));
+        assert_eq!(st, FormatNegotiationState::Fixating);
+
+        // Fixated format commits.
+        st.on_format_ready();
+        assert_eq!(st, FormatNegotiationState::Ready);
+
+        // Mid-stream format teardown while active with fixated DMA-BUF -> re-advertise full list.
+        assert!(st.on_format_cleared(true, true, true, false));
+        assert_eq!(st, FormatNegotiationState::Negotiating);
+
+        // Duplicate clear while already Negotiating must not re-advertise again.
+        assert!(!st.on_format_cleared(true, false, true, false));
+
+        // Explicit virtual resize already pushed fresh unfixated params: clear must NOT clobber it.
+        st.on_format_ready();
+        assert!(!st.on_format_cleared(true, true, true, true));
+        assert_eq!(st, FormatNegotiationState::Negotiating);
+
+        // Stream disconnecting/inactive or MemFd-only must NOT re-advertise DMA-BUF list.
+        st.on_format_ready();
+        assert!(!st.on_format_cleared(false, true, true, false));
+        st.on_format_ready();
+        assert!(!st.on_format_cleared(true, false, true, false));
+        st.on_format_ready();
+        assert!(!st.on_format_cleared(true, true, false, false));
     }
 }
