@@ -183,11 +183,75 @@ fn install_linux(repo: &Path, built: &Path, profile: &str, to: &Places) -> Resul
     )
 }
 
+/// Parse a positive PID from `systemctl --user show -p MainPID --value`.
+fn parse_systemd_main_pid(raw: &str) -> Option<u32> {
+    raw.trim().parse::<u32>().ok().filter(|&pid| pid > 0)
+}
+
+/// Extract a valid 64-char lowercase-hex `code_fingerprint` from `g3d-desk --version --json`.
+/// Fails closed (`None`) on legacy payloads, missing fields, malformed JSON, or invalid values.
+fn parse_desk_code_fingerprint(json: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(json).ok()?;
+    let fp = val.get("code_fingerprint")?.as_str()?.trim();
+    (fp.len() == 64 && fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| fp.to_owned())
+}
+
+/// Decide whether an active `g3d-desk.service` must be restarted after installing a new build.
+///
+/// Returns `false` **only** when the rendered unit file did not change AND both the currently
+/// running binary and the newly installed binary expose identical non-empty code fingerprints;
+/// fails closed (`true`) in every other case (unit change, code change, legacy pre-fingerprint
+/// binary, or probe failure).
+fn desk_service_needs_restart(
+    running_fp: Option<&str>,
+    installed_fp: Option<&str>,
+    unit_changed: bool,
+) -> bool {
+    if unit_changed {
+        return true;
+    }
+    !matches!(
+        (running_fp, installed_fp),
+        (Some(running), Some(installed)) if !running.is_empty() && running == installed
+    )
+}
+
+fn probe_desk_fingerprint(exe: &Path) -> Option<String> {
+    let out = capture(Command::new(exe).args(["--version", "--json"])).ok()?;
+    parse_desk_code_fingerprint(&out)
+}
+
+fn probe_running_desk_fingerprint(to: &Places) -> Option<String> {
+    if !to.manage_systemd {
+        return None;
+    }
+    let active = Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", DESK_SERVICE_NAME])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !active {
+        return None;
+    }
+    let pid_raw = capture(Command::new("systemctl").args([
+        "--user",
+        "show",
+        "-p",
+        "MainPID",
+        "--value",
+        DESK_SERVICE_NAME,
+    ]))
+    .ok()?;
+    let pid = parse_systemd_main_pid(&pid_raw)?;
+    probe_desk_fingerprint(&PathBuf::from(format!("/proc/{pid}/exe")))
+}
+
 /// Best-effort user systemd activation for `g3d-desk.service` on default-prefix Linux installs:
 /// reloads unit files, enables the unit for future graphical logins, and restarts it if already
-/// running (or starts it now when `graphical-session.target` is active and no transient
-/// `g3d-desk-live.service` holds the capability).
-fn sync_desk_systemd_unit(to: &Places) {
+/// running when `needs_restart` is true (skipping restart when both unit and `g3d-desk` code
+/// fingerprint are unchanged), or starts it now when `graphical-session.target` is active and no
+/// transient `g3d-desk-live.service` holds the capability.
+fn sync_desk_systemd_unit(to: &Places, needs_restart: bool) {
     if !to.manage_systemd {
         return;
     }
@@ -206,9 +270,14 @@ fn sync_desk_systemd_unit(to: &Places) {
             .is_ok_and(|s| s.success())
     };
     if is_active(DESK_SERVICE_NAME) {
-        match capture(Command::new("systemctl").args(["--user", "restart", DESK_SERVICE_NAME])) {
-            Ok(_) => println!("    restarted {DESK_SERVICE_NAME}"),
-            Err(e) => eprintln!("WARN  could not restart {DESK_SERVICE_NAME}: {e}"),
+        if needs_restart {
+            match capture(Command::new("systemctl").args(["--user", "restart", DESK_SERVICE_NAME]))
+            {
+                Ok(_) => println!("    restarted {DESK_SERVICE_NAME}"),
+                Err(e) => eprintln!("WARN  could not restart {DESK_SERVICE_NAME}: {e}"),
+            }
+        } else {
+            println!("    kept {DESK_SERVICE_NAME} running (code and unit unchanged)");
         }
     } else if is_active("graphical-session.target") && !is_active("g3d-desk-live.service") {
         match capture(Command::new("systemctl").args(["--user", "start", DESK_SERVICE_NAME])) {
@@ -339,8 +408,25 @@ fn install(repo: &Path, args: &InstallArgs) -> Result<(), String> {
     } else {
         let built = payload::stage_binaries(repo, profile, !args.no_build, args.pgo)?;
         let stamp_profile = crate::dist::dist_profile_label(repo, profile);
+        let prev_unit = fs::read_to_string(&to.systemd_unit).ok();
+        let running_fp = probe_running_desk_fingerprint(&to);
         install_linux(repo, &built, &stamp_profile, &to)?;
-        sync_desk_systemd_unit(&to);
+        let new_unit = fs::read_to_string(&to.systemd_unit).ok();
+        let unit_changed = match (&prev_unit, &new_unit) {
+            (Some(prev), Some(next)) => prev != next,
+            _ => true,
+        };
+        let installed_fp = if to.manage_systemd {
+            probe_desk_fingerprint(&to.bin.join("g3d-desk"))
+        } else {
+            None
+        };
+        let needs_restart = desk_service_needs_restart(
+            running_fp.as_deref(),
+            installed_fp.as_deref(),
+            unit_changed,
+        );
+        sync_desk_systemd_unit(&to, needs_restart);
         if let Some(dir) = to.desktop.parent() {
             // Optional: a desktop without it reads the entry itself.
             let _ = capture(Command::new("update-desktop-database").arg(dir));
@@ -500,5 +586,70 @@ mod tests {
             fs::read_link(to.bin.join("g3d-stage")).unwrap(),
             to.app.join("Contents/MacOS/g3d-stage")
         );
+    }
+
+    #[test]
+    fn parse_desk_code_fingerprint_validates_schema_and_fails_closed() {
+        let fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let valid = format!(
+            r#"{{"binary":"g3d-desk","version":"0.1.0","build_revision":"deadbeef","local_changes":false,"code_fingerprint":"{fp}","platform":"linux/amd64"}}"#
+        );
+        assert_eq!(parse_desk_code_fingerprint(&valid).as_deref(), Some(fp));
+
+        // Legacy pre-fingerprint JSON -> fail closed (`None`).
+        let legacy = r#"{"binary":"g3d-desk","version":"0.1.0","build_revision":"deadbeef","local_changes":false,"platform":"linux/amd64"}"#;
+        assert_eq!(parse_desk_code_fingerprint(legacy), None);
+
+        // Malformed JSON, empty string, whitespace, non-string, wrong length, or uppercase hex.
+        for bad in [
+            "",
+            "   ",
+            "{not-json",
+            r#"{"code_fingerprint":""}"#,
+            r#"{"code_fingerprint":"   "}"#,
+            r#"{"code_fingerprint":null}"#,
+            r#"{"code_fingerprint":12345}"#,
+            r#"{"code_fingerprint":"deadbeef"}"#,
+            r#"{"code_fingerprint":"0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+            r#"{"code_fingerprint":"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"}"#,
+        ] {
+            assert_eq!(
+                parse_desk_code_fingerprint(bad),
+                None,
+                "expected None for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn desk_service_needs_restart_only_skips_when_unit_and_fingerprints_match() {
+        let fp_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let fp_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        // The ONLY skip-restart case: unchanged unit + equal non-empty fingerprints.
+        assert!(!desk_service_needs_restart(Some(fp_a), Some(fp_a), false));
+
+        // Every other case fails closed (`true`).
+        assert!(desk_service_needs_restart(Some(fp_a), Some(fp_a), true));
+        assert!(desk_service_needs_restart(Some(fp_a), Some(fp_b), false));
+        assert!(desk_service_needs_restart(Some(fp_a), Some(fp_b), true));
+        assert!(desk_service_needs_restart(None, Some(fp_a), false));
+        assert!(desk_service_needs_restart(Some(fp_a), None, false));
+        assert!(desk_service_needs_restart(None, None, false));
+        assert!(desk_service_needs_restart(None, None, true));
+        assert!(desk_service_needs_restart(Some(""), Some(""), false));
+    }
+
+    #[test]
+    fn parse_systemd_main_pid_rejects_zero_and_invalid() {
+        assert_eq!(parse_systemd_main_pid("4242\n"), Some(4242));
+        assert_eq!(parse_systemd_main_pid("  1  "), Some(1));
+        for bad in ["0", "0\n", "", "   ", "-1", "abc"] {
+            assert_eq!(
+                parse_systemd_main_pid(bad),
+                None,
+                "expected None for {bad:?}"
+            );
+        }
     }
 }

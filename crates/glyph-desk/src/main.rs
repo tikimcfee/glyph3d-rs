@@ -295,6 +295,8 @@ struct VersionInfo {
     local_changes: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     commit_time: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code_fingerprint: Option<&'static str>,
     platform: String,
 }
 
@@ -321,6 +323,7 @@ fn build_version_info() -> VersionInfo {
         short_revision: non_empty_env(env!("G3D_DESK_SHORT_REV")),
         local_changes,
         commit_time: non_empty_env(env!("G3D_DESK_COMMIT_TIME")),
+        code_fingerprint: non_empty_env(env!("G3D_DESK_CODE_HASH")),
         platform: format!("{}/{arch}", std::env::consts::OS),
     }
 }
@@ -595,6 +598,35 @@ mod tests {
         }
         let plain = format_version(false);
         assert!(plain.starts_with("g3d-desk "));
+    }
+
+    #[test]
+    fn version_json_exposes_deterministic_sha256_code_fingerprint_without_local_paths() {
+        let info = build_version_info();
+        let fp = info
+            .code_fingerprint
+            .expect("G3D_DESK_CODE_HASH must populate code_fingerprint");
+        assert_eq!(fp.len(), 64, "expected 64-char SHA-256 hex, got {fp:?}");
+        assert!(
+            fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "code_fingerprint must be lowercase hex, got {fp:?}"
+        );
+
+        let raw = format_version(true);
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid version json");
+        assert_eq!(parsed["code_fingerprint"], fp);
+        assert!(
+            !raw.contains(env!("CARGO_MANIFEST_DIR")),
+            "version JSON must never leak local checkout path: {raw}"
+        );
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() && home != "/" {
+                assert!(
+                    !raw.contains(&home),
+                    "version JSON must never leak HOME path: {raw}"
+                );
+            }
+        }
     }
 
     #[test]
