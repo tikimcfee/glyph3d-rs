@@ -365,6 +365,9 @@ impl StageMetrics {
             gated: self.pacing.gated,
             key_to_present: self.key_to_present_stats(),
             cells_to_present: self.cells_to_present_stats(),
+            input_capture_window: telemetry.input_capture_window,
+            input_capture_active: telemetry.input_capture_active,
+            input_capture_relative_mouse: telemetry.input_capture_relative_mouse,
         }
     }
 }

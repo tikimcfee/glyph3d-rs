@@ -210,6 +210,8 @@ fn routing_of(kind: &str) -> (u8, Takes) {
         "perf_hud" => (7, Takes::Card),
         "dock" => (8, Takes::Rect),
         "empty_cue" => (9, Takes::HitBoxes),
+        // Non-clickable capture perimeter & entry banner: zero hit boxes, always passes through.
+        "capture_overlay" => (10, Takes::HitBoxes),
         // The minimap and any other WM layer: the pointer router's, topmost first.
         _ => (10, Takes::Rect),
     }
@@ -318,6 +320,8 @@ impl StageApp {
             "perf_hud"
         } else if layer_id == self.empty_viewport_layer {
             "empty_cue"
+        } else if layer_id == self.capture_overlay_layer {
+            "capture_overlay"
         } else if self.templates.values().any(|(lid, _)| *lid == layer_id) {
             "template"
         } else {

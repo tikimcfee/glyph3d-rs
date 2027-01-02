@@ -5,6 +5,8 @@
 //! lock is currently in effect is always derived from [`CaptureView`] so OS blur, modals, and
 //! macOS Space animations pause and resume capture automatically without scattered exit hooks.
 
+use glam::{Vec2, Vec3};
+use glyph_ui::{ThemeTokens, UiDrawList, UiRect, UiText};
 use glyph_wm::{OutputId, WindowId};
 
 use super::StageApp;
@@ -179,8 +181,7 @@ impl StageApp {
     #[must_use]
     pub(in crate::app) fn capture_view(&self) -> CaptureView {
         let captured_window = self.input_capture;
-        let captured_is_open_desk =
-            captured_window.is_some_and(|w| self.is_open_desk_window(w));
+        let captured_is_open_desk = captured_window.is_some_and(|w| self.is_open_desk_window(w));
         let captured_output = captured_window.and_then(|w| self.output_of_window(w));
         let remote_cursor_hidden = captured_window
             .and_then(|w| self.remote_media_for_window(w))
@@ -441,6 +442,131 @@ impl StageApp {
             self.reconcile_output_os_fullscreen(output_id, false);
         }
     }
+}
+
+/// Vertical offset (logical px) for the non-clickable input-capture entry/resume banner,
+/// clearing the macOS notch and auto-hiding fullscreen menu bar.
+pub(in crate::app) const CAPTURE_BANNER_Y_PX: f32 = 40.0;
+
+/// Perimeter stroke width (logical px) for the persistent capture-accent edge.
+pub(in crate::app) const CAPTURE_BORDER_WIDTH_PX: f32 = 2.0;
+
+/// Pure draw-list builder for the non-clickable input-capture overlay:
+/// - a persistent 2 px hollow accent perimeter around `border_rect` (zero interior fill/occlusion)
+/// - an optional compact entry/resume banner centered at `y = 40` logical px
+/// - zero hit boxes so pointer events always pass through cleanly.
+#[must_use]
+pub(in crate::app) fn build_capture_overlay_draw_list(
+    logical_size: (f32, f32),
+    border_rect: [f32; 4],
+    border_radius: f32,
+    banner_label: Option<&str>,
+    theme: &ThemeTokens,
+) -> UiDrawList {
+    let mut dl = UiDrawList::with_capacity(logical_size.0, logical_size.1, 2, 1, 0);
+    if border_rect[2] > 0.0 && border_rect[3] > 0.0 {
+        dl.rects.push(UiRect {
+            rect: border_rect,
+            fill: [0.0, 0.0, 0.0, 0.0],
+            border: theme.accent.0,
+            border_width: CAPTURE_BORDER_WIDTH_PX,
+            radius: border_radius.max(0.0),
+            corners: 0,
+            z: 1.0,
+        });
+    }
+    if let Some(label) = banner_label.filter(|s| !s.is_empty()) {
+        let font_px = (theme.font_px * 0.92).clamp(11.0, 14.0);
+        let text_w = glyph_ui::display_width(label) as f32 * font_px * theme.char_aspect;
+        let pad_x = 14.0;
+        let pad_y = 7.0;
+        let pill_h = (font_px + pad_y * 2.0).ceil();
+        let max_w = (logical_size.0 - 24.0).max(80.0);
+        let pill_w = (text_w + pad_x * 2.0).min(max_w);
+        let pill_x = ((logical_size.0 - pill_w) * 0.5).max(12.0);
+        let pill_y = CAPTURE_BANNER_Y_PX;
+        let pill_radius = theme.radius_md.max(6.0);
+        dl.push_shadow(
+            [pill_x, pill_y + 3.0, pill_w, pill_h],
+            [0.0, 0.0, 0.0, 0.42],
+            pill_radius,
+            12.0,
+            9.0,
+        );
+        let pill_rect = [pill_x, pill_y, pill_w, pill_h];
+        dl.rects.push(UiRect {
+            rect: pill_rect,
+            fill: theme.bg_panel.with_alpha(0.94).0,
+            border: theme.accent.0,
+            border_width: 1.5,
+            radius: pill_radius,
+            corners: 0,
+            z: 10.0,
+        });
+        let text_y = glyph_ui::text_y_centered(pill_rect, font_px);
+        let mut text = UiText::plain(
+            [pill_x + pad_x, text_y],
+            label,
+            theme.text_primary.0,
+            font_px,
+            Some((pill_w - pad_x * 2.0).max(1.0)),
+            11.0,
+        );
+        text.ellipsize = true;
+        dl.texts.push(text);
+    }
+    dl
+}
+
+impl StageApp {
+    /// Screen-space logical bounding rect for `window` on `output_id` (used to frame a tiled or
+    /// floating captured desktop pane with the 2 px accent border).
+    #[must_use]
+    pub(in crate::app) fn captured_window_screen_rect(
+        &self,
+        output_id: OutputId,
+        window: WindowId,
+        logical_size: (f32, f32),
+    ) -> [f32; 4] {
+        let Some(win) = self.wm.windows.get(&window) else {
+            return [0.0, 0.0, logical_size.0, logical_size.1];
+        };
+        let Some((vp, cam)) = self.output_view(output_id) else {
+            return [0.0, 0.0, logical_size.0, logical_size.1];
+        };
+        let anim = self.animator.visual_window(win);
+        let view_proj = cam.view_proj(vp);
+        let project = |x: f32, y: f32| -> Option<Vec2> {
+            let world = anim.transform.transform_point(Vec3::new(x, -y, 0.0));
+            let clip = view_proj * world.extend(1.0);
+            if clip.w <= 1e-6 {
+                return None;
+            }
+            let ndc = clip.truncate() / clip.w;
+            Some(Vec2::new(
+                (ndc.x * 0.5 + 0.5) * vp.0,
+                (0.5 - ndc.y * 0.5) * vp.1,
+            ))
+        };
+        let w = anim.bounds.width;
+        let h = anim.bounds.height;
+        let Some(corners) = project(0.0, 0.0)
+            .and_then(|tl| Some([tl, project(w, 0.0)?, project(0.0, h)?, project(w, h)?]))
+        else {
+            return [0.0, 0.0, logical_size.0, logical_size.1];
+        };
+        let min = corners.iter().fold(Vec2::INFINITY, |a, c| a.min(*c));
+        let max = corners.iter().fold(Vec2::NEG_INFINITY, |a, c| a.max(*c));
+        let x0 = min.x.clamp(0.0, logical_size.0);
+        let y0 = min.y.clamp(0.0, logical_size.1);
+        let x1 = max.x.clamp(0.0, logical_size.0);
+        let y1 = max.y.clamp(0.0, logical_size.1);
+        if x1 > x0 && y1 > y0 {
+            [x0, y0, x1 - x0, y1 - y0]
+        } else {
+            [0.0, 0.0, logical_size.0, logical_size.1]
+        }
+    }
 
     /// Forget `Cmd+Enter` OS fullscreen ownership on `output_id` after the user manually left
     /// OS fullscreen (e.g. macOS green button).
@@ -614,5 +740,41 @@ mod tests {
             reconcile_os_fullscreen(false, true, false, false),
             (OsFullscreenEffect::None, false)
         );
+    }
+
+    #[test]
+    fn capture_overlay_draw_list_has_hollow_2px_accent_border_y40_banner_and_zero_hit_boxes() {
+        let theme = ThemeTokens::dark();
+        let with_banner = build_capture_overlay_draw_list(
+            (1280.0, 800.0),
+            [0.0, 0.0, 1280.0, 800.0],
+            0.0,
+            Some("INPUT CAPTURED · Ctrl+Alt+Super+Backspace to release"),
+            &theme,
+        );
+        assert!(with_banner.hit_boxes.is_empty());
+        assert_eq!(with_banner.rects.len(), 2);
+        let border = &with_banner.rects[0];
+        assert_eq!(border.rect, [0.0, 0.0, 1280.0, 800.0]);
+        assert_eq!(border.fill, [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(border.border, theme.accent.0);
+        assert_eq!(border.border_width, CAPTURE_BORDER_WIDTH_PX);
+        let banner = &with_banner.rects[1];
+        assert_eq!(banner.rect[1], CAPTURE_BANNER_Y_PX);
+        assert_eq!(with_banner.texts.len(), 1);
+        assert!(with_banner.texts[0].text.contains("INPUT CAPTURED"));
+
+        let border_only = build_capture_overlay_draw_list(
+            (1280.0, 800.0),
+            [100.0, 50.0, 600.0, 400.0],
+            6.0,
+            None,
+            &theme,
+        );
+        assert!(border_only.hit_boxes.is_empty());
+        assert_eq!(border_only.rects.len(), 1);
+        assert!(border_only.texts.is_empty());
+        assert_eq!(border_only.rects[0].rect, [100.0, 50.0, 600.0, 400.0]);
+        assert_eq!(border_only.rects[0].fill, [0.0, 0.0, 0.0, 0.0]);
     }
 }

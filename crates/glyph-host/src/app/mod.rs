@@ -307,6 +307,9 @@ pub struct StageApp {
     spawn_modal: SpawnModalWindow,
     spawn_modal_layer: LayerSurfaceId,
     spawn_modal_pointer_captured: bool,
+    /// Non-clickable overlay layer for the active input-capture 2 px accent perimeter and
+    /// `y = 40` entry/resume banner (excluded from `hit_regions` so clicks pass straight through).
+    capture_overlay_layer: LayerSurfaceId,
     /// Per-modal anchor output so an open modal stays bound to its opening output across
     /// multi-window focus switches.
     modal_outputs: ModalOutputs,
@@ -526,6 +529,7 @@ impl StageApp {
             spawn_modal: SpawnModalWindow::new(),
             spawn_modal_layer: LayerSurfaceId(u64::MAX - 7),
             spawn_modal_pointer_captured: false,
+            capture_overlay_layer: LayerSurfaceId(u64::MAX - 8),
             modal_outputs: ModalOutputs::default(),
             app_os_focused_output: None,
             input_capture: None,

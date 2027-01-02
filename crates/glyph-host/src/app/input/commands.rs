@@ -131,8 +131,8 @@ impl StageApp {
                     .or(self.wm.seat.active_output)
             })
             .flatten();
-        let was_stage_fullscreen = toggle_fs_output
-            .is_some_and(|out| self.fullscreen_window_on_output(out).is_some());
+        let was_stage_fullscreen =
+            toggle_fs_output.is_some_and(|out| self.fullscreen_window_on_output(out).is_some());
         let prev_active_output = self.wm.seat.active_output;
         let prev_keyboard_focus = self.wm.seat.keyboard_focus;
         self.wm.dispatch(action);

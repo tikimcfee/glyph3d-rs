@@ -511,6 +511,7 @@ impl StageApp {
             && layer_id != self.guide_layer
             && layer_id != self.viewer_layer
             && layer_id != self.spawn_modal_layer
+            && layer_id != self.capture_overlay_layer
             && !self.templates.values().any(|(lid, _)| *lid == layer_id)
     }
 

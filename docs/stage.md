@@ -312,6 +312,17 @@ glyph or a cluster (a letter under combining marks, an emoji sequence) is drawn,
   A streamed desktop gets every modifier as it is pressed except Meta, which waits until a key,
   a button or the wheel uses it (`RemoteModifiers`, `glyph-host/src/input/remote_modifiers.rs`):
   a Meta the local OS or Stage used never reaches the remote as a lone tap.
+  On `desk://` panes, input capture (`StageApp::input_capture`, pure derivation and overlay
+  builder in `app/capture.rs`, pure routing in `app/input/route.rs`, zero-permission macOS menu
+  key-equivalent strip and local `CapsLock` monitor in `macos_capture.rs`) forwards every key,
+  modifier, wheel, and simultaneous mouse-button chord directly to the remote stream except the
+  configurable release chord (`Ctrl+Alt+Super+Backspace` / `Ctrl+Opt+Cmd+Delete` on macOS).
+  OS blur and Stage modals pause and resume capture automatically, releasing remote keys and
+  relative pointer lock while paused; `Mod+Enter` toggles Stage + output-owned OS fullscreen for
+  every window and auto-captures `desk://` panes (`desk.auto_capture_on_fullscreen`); viewer-side
+  relative mouse locks and hides the local cursor via `CursorGrabMode::Locked` +
+  `DeviceEvent::MouseMotion` when the remote hides its pointer (`desk.auto_relative_mouse`) or
+  via `"Toggle Relative Mouse"`.
   Direct unauthenticated TCP remains loopback-only.
 
 Shaders and stage.json also reload live (`live_config.rs`): a WGSL edit is validated before it
@@ -326,8 +337,8 @@ cargo test -p glyph-host --test stage_perf -- --ignored --nocapture   # a privat
 
 - Tests that start `g3d-termd` use a private `G3D_TERMD_DIR` under `/tmp` and stop it by PID.
 - Bus tests use `fleet_client::fake_bus::FakeBus` (feature `test-support`), never the live bus.
-- `term-session` decides from data; `terminal_plan.rs`, `app/input/route.rs` and
-  `settings/table.rs` are pure and table-tested. Test there first.
+- `term-session` decides from data; `terminal_plan.rs`, `app/capture.rs`,
+  `app/input/route.rs` and `settings/table.rs` are pure and table-tested. Test there first.
 
 **The chrome alone, as pictures.** `glyph_ui::fixtures` (feature `test-support`) holds
 deterministic models of a busy day, and `glyph_ui::gallery` places them in scenes (the dock,

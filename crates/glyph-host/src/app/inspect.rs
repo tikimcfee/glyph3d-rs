@@ -118,6 +118,9 @@ impl StageApp {
             config_path: self.config_path.as_ref().map(|p| p.display().to_string()),
             last_error: self.diagnostics.last_error().map(str::to_owned),
             recent_events: self.diagnostics.recent_events(),
+            input_capture_window: self.input_capture.map(|w| w.0),
+            input_capture_active: self.active_capture_window().is_some(),
+            input_capture_relative_mouse: self.relative_lock_active.is_some(),
         };
         if let Some(gpu) = self.gpu.as_ref() {
             telemetry = telemetry.with_adapter_memory(&gpu.adapter);
@@ -223,6 +226,9 @@ impl StageApp {
         serde_json::json!({
             "active_output": self.wm.seat.active_output.map(|o| o.0),
             "keyboard_focus": self.wm.seat.keyboard_focus.map(|w| w.0),
+            "input_capture_window": self.input_capture.map(|w| w.0),
+            "input_capture_active": self.active_capture_window().is_some(),
+            "input_capture_relative_mouse": self.relative_lock_active.is_some(),
             "debug_overlay": self.debug_overlay,
             "groups": groups,
             "outputs": outputs,

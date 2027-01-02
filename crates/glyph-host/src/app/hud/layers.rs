@@ -134,9 +134,15 @@ impl StageApp {
             .dock_for(output_id)
             .is_some_and(crate::dock::DockController::is_animating);
         let dock_cache_allowed = !self.kill_arm.is_active(now) && !dock_animating_before;
+        let hide_chrome_for_capture = self.is_fullscreen_captured_on(output_id);
 
         for placed in placed_layers {
             if !matches!(placed.layer, LayerZ::Top | LayerZ::Overlay) {
+                continue;
+            }
+            if hide_chrome_for_capture
+                && hud_ids.is_some_and(|ids| ids.dock == placed.id || ids.minimap == placed.id)
+            {
                 continue;
             }
             let mut layer_rect = placed.rect;
@@ -336,6 +342,36 @@ impl StageApp {
         logical_size: (f32, f32),
         built: &mut Vec<(LayerSurfaceId, Rect2D, Arc<UiDrawList>)>,
     ) {
+        // Non-clickable input-capture visual cue: persistent 2 px accent perimeter + entry/resume
+        // banner at y = 40 logical px (dismissed on first discrete forwarded input).
+        if let Some(cap_win) = self.active_capture_on(output_id) {
+            let fullscreen_captured = self.is_fullscreen_captured_on(output_id);
+            let (border_rect, border_radius) = if fullscreen_captured {
+                ([0.0, 0.0, logical_size.0, logical_size.1], 0.0)
+            } else {
+                (
+                    self.captured_window_screen_rect(output_id, cap_win, logical_size),
+                    self.live_config.theme.radius_md.min(6.0),
+                )
+            };
+            let banner_label = self.capture_banner_visible.then(|| {
+                let chord = self.keybinds.display_for(KeybindAction::ToggleInputCapture);
+                format!("INPUT CAPTURED · {chord} to release")
+            });
+            let dl = crate::app::capture::build_capture_overlay_draw_list(
+                logical_size,
+                border_rect,
+                border_radius,
+                banner_label.as_deref(),
+                &self.live_config.theme,
+            );
+            built.push((
+                self.capture_overlay_layer,
+                Rect2D::new(0.0, 0.0, logical_size.0, logical_size.1),
+                Arc::new(dl),
+            ));
+        }
+
         let active_output = self.active_overlay_output();
 
         // Native `glyph-ui` PerfHud card (`Mod+F1` / `SetDebugOverlay { perf_hud: true }`).

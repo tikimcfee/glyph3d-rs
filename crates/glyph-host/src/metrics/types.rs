@@ -262,6 +262,12 @@ pub struct InspectTelemetry {
     pub last_error: Option<String>,
     /// Recent structured diagnostic events (bounded to [`DIAGNOSTIC_EVENT_CAPACITY`]).
     pub recent_events: Vec<StageDiagnosticEvent>,
+    /// Window ID holding input-capture intent (`desk://` pane), even while paused by blur/modal.
+    pub input_capture_window: Option<u64>,
+    /// Whether input capture is currently in effect on the focused output.
+    pub input_capture_active: bool,
+    /// Whether viewer-side OS relative mouse lock is currently engaged for the captured stream.
+    pub input_capture_relative_mouse: bool,
 }
 
 impl InspectTelemetry {
@@ -345,4 +351,13 @@ pub struct InspectSnapshot {
     /// queue/present time — not scanout).
     #[serde(default)]
     pub cells_to_present: LatencyStats,
+    /// Window ID holding input-capture intent (`desk://` pane), even while paused by blur/modal.
+    #[serde(default)]
+    pub input_capture_window: Option<u64>,
+    /// Whether input capture is currently in effect on the focused output.
+    #[serde(default)]
+    pub input_capture_active: bool,
+    /// Whether viewer-side OS relative mouse lock is currently engaged for the captured stream.
+    #[serde(default)]
+    pub input_capture_relative_mouse: bool,
 }

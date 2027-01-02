@@ -886,9 +886,9 @@ impl ScreenSet {
     /// Enter or leave OS-level borderless fullscreen on `output_id`.
     pub fn set_os_fullscreen(&mut self, output_id: OutputId, fullscreen: bool) {
         if let Some(screen) = self.screens.get(&output_id) {
-            screen.window.set_fullscreen(
-                fullscreen.then_some(winit::window::Fullscreen::Borderless(None)),
-            );
+            screen
+                .window
+                .set_fullscreen(fullscreen.then_some(winit::window::Fullscreen::Borderless(None)));
         }
         #[cfg(test)]
         {

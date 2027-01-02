@@ -1570,13 +1570,7 @@ impl StageApp {
         }
     }
 
-    fn captured_button(
-        &mut self,
-        output_id: OutputId,
-        pt: Vec2,
-        pressed: bool,
-        btn: MouseButton,
-    ) {
+    fn captured_button(&mut self, output_id: OutputId, pt: Vec2, pressed: bool, btn: MouseButton) {
         let Some(cap_win) = self.active_capture_on(output_id) else {
             return;
         };
