@@ -24,6 +24,7 @@ use glyph_media::{create_media_encoder, CAP_DESK_RT, CAP_DESK_SCREEN, CAP_DESK_S
 use local_sock::{recv_with_fds, send_with_fds, SelfPipe, SocketWatcher, WatchEvent, WatchWake};
 
 use crate::data_sock::{AcceptError, DataSockListener, RegisterError};
+use crate::idle_policy::IdleInhibitGrace;
 #[cfg(target_os = "linux")]
 use crate::session::MultiMonitorWorkerConfig;
 use crate::session::{
@@ -42,6 +43,7 @@ pub(crate) struct ServeOpts {
     pub(crate) max_bitrate_kbps: u32,
     pub(crate) test_pattern: bool,
     pub(crate) audio_test_tone: bool,
+    pub(crate) inhibit_grace: IdleInhibitGrace,
 }
 
 /// Process-wide write FD written by the async-signal-safe `SIGTERM`/`SIGINT` handler.
@@ -724,7 +726,16 @@ fn spawn_ephemeral_worker(
         .arg("--min-bitrate-kbps")
         .arg(opts.min_bitrate_kbps.to_string())
         .arg("--max-bitrate-kbps")
-        .arg(opts.max_bitrate_kbps.to_string());
+        .arg(opts.max_bitrate_kbps.to_string())
+        .arg("--inhibit-hidden-grace-secs")
+        .arg(opts.inhibit_grace.hidden.as_secs().to_string())
+        .arg("--inhibit-idle-grace-secs")
+        .arg(
+            opts.inhibit_grace
+                .visible_idle
+                .map_or(0, |d| d.as_secs())
+                .to_string(),
+        );
     if opts.test_pattern {
         cmd.arg("--test-pattern");
     }
@@ -843,6 +854,7 @@ pub(crate) fn run_worker(
                             bitrate_kbps: opts.bitrate_kbps,
                             min_bitrate_kbps: opts.min_bitrate_kbps,
                             max_bitrate_kbps: opts.max_bitrate_kbps,
+                            inhibit_grace: opts.inhibit_grace,
                         },
                     )
                 }

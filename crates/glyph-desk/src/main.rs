@@ -12,6 +12,7 @@
 //!   reclamation on NVIDIA Linux.
 
 mod data_sock;
+mod idle_policy;
 #[cfg(target_os = "linux")]
 mod linux;
 mod rt_session;
@@ -27,6 +28,9 @@ use glyph_media::CodecId;
 use serde::Serialize;
 
 use crate::data_sock::resolve_data_socket;
+use crate::idle_policy::{
+    IdleInhibitGrace, DEFAULT_HIDDEN_INHIBIT_GRACE_SECS, DEFAULT_VISIBLE_IDLE_GRACE_SECS,
+};
 use crate::supervisor::ServeOpts;
 
 #[derive(Parser, Debug)]
@@ -121,6 +125,14 @@ enum Cmd {
         /// of capturing live OS desktop audio.
         #[arg(long)]
         audio_test_tone: bool,
+        /// Seconds to keep desktop idle/DPMS inhibition held after all panes become hidden
+        /// (`Visibility(false)`) before releasing (`0` releases immediately when hidden).
+        #[arg(long, default_value_t = DEFAULT_HIDDEN_INHIBIT_GRACE_SECS)]
+        inhibit_hidden_grace_secs: u64,
+        /// Seconds to keep desktop idle/DPMS inhibition held while visible with zero remote user
+        /// input (`0` holds inhibition indefinitely while visible).
+        #[arg(long, default_value_t = DEFAULT_VISIBLE_IDLE_GRACE_SECS)]
+        inhibit_idle_grace_secs: u64,
         /// Custom capability name override (when testing side-by-side without colliding).
         #[arg(long)]
         capability: Option<String>,
@@ -150,6 +162,10 @@ enum Cmd {
         test_pattern: bool,
         #[arg(long)]
         audio_test_tone: bool,
+        #[arg(long, default_value_t = DEFAULT_HIDDEN_INHIBIT_GRACE_SECS)]
+        inhibit_hidden_grace_secs: u64,
+        #[arg(long, default_value_t = DEFAULT_VISIBLE_IDLE_GRACE_SECS)]
+        inhibit_idle_grace_secs: u64,
     },
     /// Probe hardware video codecs, portal support, and `data.sock` reachability (`0 MiB` VRAM).
     Probe {
@@ -289,6 +305,8 @@ fn main() -> ExitCode {
             max_bitrate_kbps,
             test_pattern,
             audio_test_tone,
+            inhibit_hidden_grace_secs,
+            inhibit_idle_grace_secs,
             capability,
         } => resolve_data_socket(data_sock.as_deref()).and_then(|sock_path| {
             supervisor::run_serve(
@@ -301,6 +319,10 @@ fn main() -> ExitCode {
                     max_bitrate_kbps,
                     test_pattern,
                     audio_test_tone,
+                    inhibit_grace: IdleInhibitGrace::from_secs(
+                        inhibit_hidden_grace_secs,
+                        inhibit_idle_grace_secs,
+                    ),
                 },
                 capability.as_deref(),
             )
@@ -317,6 +339,8 @@ fn main() -> ExitCode {
             max_bitrate_kbps,
             test_pattern,
             audio_test_tone,
+            inhibit_hidden_grace_secs,
+            inhibit_idle_grace_secs,
         } => supervisor::run_worker(
             mode,
             ipc_fd,
@@ -330,6 +354,10 @@ fn main() -> ExitCode {
                 max_bitrate_kbps,
                 test_pattern,
                 audio_test_tone,
+                inhibit_grace: IdleInhibitGrace::from_secs(
+                    inhibit_hidden_grace_secs,
+                    inhibit_idle_grace_secs,
+                ),
             },
         ),
         Cmd::Probe { data_sock } => run_probe(data_sock.as_deref()),

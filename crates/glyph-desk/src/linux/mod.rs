@@ -18,6 +18,7 @@ use glyph_media::frame_to_rgba;
 pub use portal::{probe_portal_summary, reset_saved_tokens};
 pub use pw_audio::spawn_pipewire_audio_capture;
 
+use crate::idle_policy::ActivityObserver;
 use crate::session::{
     run_multi_monitor_desk_worker, watch_ctrl_hangup_during_setup, DeskHostBackend,
     DeskMonitorInfo, FrameMailbox, InputSink, MultiMonitorWorkerConfig, NullInputSink,
@@ -30,6 +31,7 @@ struct LinuxDeskBackend {
     pw_shared: Arc<Mutex<Option<pw_capture::PwCaptureHandle>>>,
     kscreen_shared: Arc<Mutex<Option<kscreen::KscreenVirtualGuard>>>,
     eis_hub: Option<eis::EisHub>,
+    activity: Arc<dyn ActivityObserver>,
     virtual_output: bool,
 }
 
@@ -78,6 +80,10 @@ impl DeskHostBackend for LinuxDeskBackend {
             }
         }
     }
+
+    fn activity_observer(&self) -> Option<Arc<dyn ActivityObserver>> {
+        Some(Arc::clone(&self.activity))
+    }
 }
 
 /// Run one ephemeral Linux desktop KVM worker session supporting `1..N` per-monitor streams.
@@ -92,11 +98,14 @@ pub fn run_linux_desk_worker(
     data_stream: UnixStream,
     cfg: MultiMonitorWorkerConfig,
 ) -> Result<(), String> {
-    // Keep the desktop awake (inhibiting KDE/freedesktop screen lock, DPMS, and suspend) strictly
-    // for the lifetime of this ephemeral worker, waking a dimmed/DPMS display on connect and
-    // releasing immediately on disconnect so monitors sleep normally when idle.
-    let _idle_inhibitor =
-        inhibit::IdleInhibitor::acquire(&format!("Remote desktop stream ({})", cfg.caller));
+    // Acquire desktop idle/DPMS + suspend inhibition synchronously (waking any dimmed/DPMS
+    // display before opening the portal), then supervise silence across all connected monitors so
+    // parked hidden or untouched panes still release cookies and let monitors sleep/refresh.
+    let idle_guard = inhibit::IdleInhibitGuard::start(
+        &format!("Remote desktop stream ({})", cfg.caller),
+        cfg.inhibit_grace,
+    );
+    let activity = idle_guard.observer();
 
     // For virtual outputs on KDE Plasma, snapshot live physical outputs BEFORE opening the portal
     // so we can keep disabled physical monitors off, prevent KWin from overlapping `Virtual-*`
@@ -204,10 +213,12 @@ pub fn run_linux_desk_worker(
         pw_shared: Arc::clone(&pw_shared),
         kscreen_shared: Arc::clone(&kscreen_shared),
         eis_hub,
+        activity,
         virtual_output: cfg.virtual_output,
     });
 
     let res = run_multi_monitor_desk_worker(backend, ctrl_stream, data_stream, cfg);
+    drop(idle_guard);
 
     if let Some(handle) = pw_shared.lock().unwrap_or_else(|e| e.into_inner()).take() {
         handle.stop();

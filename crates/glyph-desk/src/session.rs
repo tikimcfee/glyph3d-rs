@@ -32,6 +32,7 @@ use local_sock::SelfPipe;
 
 use crate::data_sock::DataSockListener;
 use crate::hostname_short;
+use crate::idle_policy::{ActivityObserver, IdleInhibitGrace};
 
 /// Minimum interval between consecutive adaptive bitrate adjustments.
 const ABR_ADJUST_INTERVAL: Duration = Duration::from_millis(500);
@@ -704,6 +705,37 @@ pub fn run_desk_session(
     input_sink: Box<dyn InputSink>,
     on_virtual_resize: Option<ResizeCallback>,
 ) -> Result<(), String> {
+    run_desk_session_with_activity(
+        ctrl_stream,
+        data_stream,
+        cfg,
+        encoder,
+        mailbox,
+        input_sink,
+        on_virtual_resize,
+        None,
+    )
+}
+
+/// Variant of [`run_desk_session`] that notifies an optional [`ActivityObserver`] of per-monitor
+/// visibility and remote user input events for silence-supervised desktop idle/DPMS inhibition.
+///
+/// # Errors
+/// Returns an error if the initial handshake or encoder setup fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "extends run_desk_session with optional per-monitor ActivityObserver seam"
+)]
+pub fn run_desk_session_with_activity(
+    ctrl_stream: UnixStream,
+    data_stream: UnixStream,
+    cfg: DeskSessionConfig,
+    encoder: Box<dyn MediaEncoder>,
+    mailbox: Arc<FrameMailbox>,
+    input_sink: Box<dyn InputSink>,
+    on_virtual_resize: Option<ResizeCallback>,
+    activity: Option<(usize, Arc<dyn ActivityObserver>)>,
+) -> Result<(), String> {
     let mut ctrl_writer = ctrl_stream
         .try_clone()
         .map_err(|e| format!("clone ctrl_fd: {e}"))?;
@@ -760,12 +792,18 @@ pub fn run_desk_session(
     let cr_mailbox = Arc::clone(&mailbox);
     let cr_stop = Arc::clone(&stop);
     let cr_input = Arc::clone(&input_sink_shared);
+    let cr_activity = activity;
     let ctrl_thread = thread::Builder::new()
         .name("g3d-desk-ctrl-rx".to_owned())
         .spawn(move || {
             loop {
                 match read_ctrl_msg(&mut ctrl_reader) {
                     Ok(PairedControlMsg::Input { event }) => {
+                        if !matches!(event, SurfaceInput::PointerLeave) {
+                            if let Some((idx, ref obs)) = cr_activity {
+                                obs.on_input(idx);
+                            }
+                        }
                         let fatal = {
                             let mut sink = cr_input.lock().unwrap_or_else(|e| e.into_inner());
                             sink.handle_input(event);
@@ -780,12 +818,18 @@ pub fn run_desk_session(
                         }
                     }
                     Ok(PairedControlMsg::PointerMode { relative }) => {
+                        if let Some((idx, ref obs)) = cr_activity {
+                            obs.on_input(idx);
+                        }
                         cr_input
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .set_pointer_relative(relative);
                     }
                     Ok(PairedControlMsg::PointerDelta { dx, dy }) => {
+                        if let Some((idx, ref obs)) = cr_activity {
+                            obs.on_input(idx);
+                        }
                         cr_input
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -804,6 +848,9 @@ pub fn run_desk_session(
                         cr_mailbox.push_control(msg);
                     }
                     Ok(PairedControlMsg::Visibility { visible }) => {
+                        if let Some((idx, ref obs)) = cr_activity {
+                            obs.on_visibility(idx, visible);
+                        }
                         if !visible {
                             cr_input
                                 .lock()
@@ -1236,6 +1283,7 @@ pub struct MultiMonitorWorkerConfig {
     pub bitrate_kbps: u32,
     pub min_bitrate_kbps: u32,
     pub max_bitrate_kbps: u32,
+    pub inhibit_grace: IdleInhibitGrace,
 }
 
 /// Platform-specific desktop capture and input backend driving [`run_multi_monitor_desk_worker`].
@@ -1262,6 +1310,10 @@ pub trait DeskHostBackend: Send + Sync {
     fn virtual_resize_callback(&self) -> Option<ResizeCallback>;
     /// Disconnect capture stream `idx` once its pane closes.
     fn disconnect_monitor(&self, idx: usize);
+    /// Optional per-monitor activity observer (e.g. Linux silence-supervised idle/DPMS inhibitor).
+    fn activity_observer(&self) -> Option<Arc<dyn ActivityObserver>> {
+        None
+    }
 }
 
 /// Choose the effective hardware codec for a capture of size `w x h`, automatically upgrading
@@ -1404,6 +1456,7 @@ pub fn run_multi_monitor_desk_worker<B: DeskHostBackend + 'static>(
 
     let host = hostname_short();
     let pid = std::process::id();
+    let activity_obs = backend.activity_observer();
     let mut sibling_specs = Vec::new();
     let mut sibling_threads = Vec::new();
 
@@ -1425,6 +1478,7 @@ pub fn run_multi_monitor_desk_worker<B: DeskHostBackend + 'static>(
                 });
                 let mb = backend.mailbox(idx);
                 let backend_cb = Arc::clone(&backend);
+                let sib_activity = activity_obs.clone();
                 let sink = backend.input_sink(idx);
                 let eff_codec = effective_codec_for_size(cfg.codec_id, mon.width, mon.height);
                 let expected_caller = cfg.caller.clone();
@@ -1450,9 +1504,12 @@ pub fn run_multi_monitor_desk_worker<B: DeskHostBackend + 'static>(
                                     let mut it = fds.into_iter();
                                     if let (Some(c_fd), Some(d_fd)) = (it.next(), it.next()) {
                                         drop(listener);
+                                        if let Some(ref obs) = sib_activity {
+                                            obs.on_monitor_connected(idx);
+                                        }
                                         match create_media_encoder(eff_codec) {
                                             Ok(enc) => {
-                                                let _ = run_desk_session(
+                                                let _ = run_desk_session_with_activity(
                                                     UnixStream::from(c_fd),
                                                     UnixStream::from(d_fd),
                                                     DeskSessionConfig {
@@ -1472,6 +1529,9 @@ pub fn run_multi_monitor_desk_worker<B: DeskHostBackend + 'static>(
                                                     Arc::clone(&mb),
                                                     sink,
                                                     None,
+                                                    sib_activity
+                                                        .as_ref()
+                                                        .map(|obs| (idx, Arc::clone(obs))),
                                                 );
                                             }
                                             Err(err) => {
@@ -1479,6 +1539,9 @@ pub fn run_multi_monitor_desk_worker<B: DeskHostBackend + 'static>(
                                                     "g3d-desk mon[{idx}] encoder init: {err}"
                                                 );
                                             }
+                                        }
+                                        if let Some(ref obs) = sib_activity {
+                                            obs.on_monitor_disconnected(idx);
                                         }
                                     }
                                 }
@@ -1517,7 +1580,10 @@ pub fn run_multi_monitor_desk_worker<B: DeskHostBackend + 'static>(
     };
 
     let mb0 = backend.mailbox(0);
-    let res = run_desk_session(
+    if let Some(ref obs) = activity_obs {
+        obs.on_monitor_connected(0);
+    }
+    let res = run_desk_session_with_activity(
         ctrl_stream,
         data_stream,
         DeskSessionConfig {
@@ -1541,8 +1607,12 @@ pub fn run_multi_monitor_desk_worker<B: DeskHostBackend + 'static>(
         Arc::clone(&mb0),
         sink0,
         on_virtual_resize,
+        activity_obs.as_ref().map(|obs| (0, Arc::clone(obs))),
     );
 
+    if let Some(ref obs) = activity_obs {
+        obs.on_monitor_disconnected(0);
+    }
     mb0.close();
     backend.disconnect_monitor(0);
 
@@ -3395,5 +3465,103 @@ mod tests {
 
         write_ctrl_msg(&mut peer_ctrl, &PairedControlMsg::close()).unwrap();
         worker.join().expect("worker joined cleanly");
+    }
+
+    #[test]
+    fn desk_session_notifies_activity_observer_only_on_visibility_and_real_input() {
+        struct RecordingActivity(Arc<Mutex<Vec<String>>>);
+        impl ActivityObserver for RecordingActivity {
+            fn on_monitor_connected(&self, idx: usize) {
+                self.0.lock().unwrap().push(format!("conn:{idx}"));
+            }
+            fn on_monitor_disconnected(&self, idx: usize) {
+                self.0.lock().unwrap().push(format!("disc:{idx}"));
+            }
+            fn on_visibility(&self, idx: usize, visible: bool) {
+                self.0.lock().unwrap().push(format!("vis:{idx}:{visible}"));
+            }
+            fn on_input(&self, idx: usize) {
+                self.0.lock().unwrap().push(format!("in:{idx}"));
+            }
+        }
+
+        let (mut peer_ctrl, host_ctrl) = UnixStream::pair().expect("ctrl pair");
+        let (_peer_data, host_data) = UnixStream::pair().expect("data pair");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let obs: Arc<dyn ActivityObserver> = Arc::new(RecordingActivity(Arc::clone(&events)));
+        let mailbox = Arc::new(FrameMailbox::new());
+        let mb_worker = Arc::clone(&mailbox);
+
+        let worker = thread::spawn(move || {
+            run_desk_session_with_activity(
+                host_ctrl,
+                host_data,
+                DeskSessionConfig {
+                    title: "activity-test".to_owned(),
+                    codec_id: CodecId::Raw,
+                    initial_width: 64,
+                    initial_height: 64,
+                    target_fps: 30,
+                    initial_bitrate_kbps: 2000,
+                    max_bitrate_kbps: 4000,
+                    min_bitrate_kbps: 1000,
+                    virtual_output: false,
+                    max_virtual_dim: 4096,
+                    sibling_monitors: Vec::new(),
+                },
+                Box::new(RawBgraCodec::new()),
+                mb_worker,
+                Box::new(NullInputSink),
+                None,
+                Some((2, obs)),
+            )
+            .expect("session exits cleanly");
+        });
+
+        let hello = read_ctrl_msg(&mut peer_ctrl).expect("Hello");
+        assert!(matches!(hello, PairedControlMsg::Hello { .. }));
+
+        // Background Configure, Pli, ReleaseKeys, and PointerLeave must NOT count as user input.
+        for msg in [
+            PairedControlMsg::Configure {
+                serial: 1,
+                width: 1280,
+                height: 720,
+                target_hz: 60,
+                max_kbps: 12_000,
+                scale_pct: 100,
+            },
+            PairedControlMsg::Pli {
+                last_good_gop: 0,
+                reason: "loss".to_owned(),
+            },
+            PairedControlMsg::ReleaseKeys,
+            PairedControlMsg::Input {
+                event: SurfaceInput::PointerLeave,
+            },
+            PairedControlMsg::Visibility { visible: false },
+            PairedControlMsg::Visibility { visible: true },
+            PairedControlMsg::Input {
+                event: SurfaceInput::Key {
+                    key: "a".to_owned(),
+                    code: Some("KeyA".to_owned()),
+                    text: Some("a".to_owned()),
+                    pressed: true,
+                    repeat: false,
+                    mods: glyph_port::Modifiers::default(),
+                },
+            },
+            PairedControlMsg::PointerDelta { dx: 3.0, dy: -1.0 },
+            PairedControlMsg::PointerMode { relative: true },
+            PairedControlMsg::close(),
+        ] {
+            write_ctrl_msg(&mut peer_ctrl, &msg).unwrap();
+        }
+        worker.join().expect("worker joined cleanly");
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["vis:2:false", "vis:2:true", "in:2", "in:2", "in:2"]
+        );
     }
 }
