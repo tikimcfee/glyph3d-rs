@@ -635,13 +635,9 @@ fn open_url_command_dispatches_to_glyph_web_with_surface_socket_and_rejects_bad_
     app.opts.surface_socket = Some(sock.clone());
     app.bind_surface_port();
 
-    // 1. Unsafe scheme is rejected cleanly via diagnostic notice without spawning.
-    let out_id = app.wm.seat.active_output.expect("active output");
-    app.dispatch_host_key_command(
-        None,
-        out_id,
-        crate::input::HostKeyCommand::OpenUrl("javascript:alert(1)".to_owned()),
-    );
+    // 1. Unsafe scheme is rejected cleanly via diagnostic notice without spawning (passing stub
+    //    directly so a regression could never reach the ambient desktop browser).
+    app.open_url_command_with("javascript:alert(1)".to_owned(), Some(stub.clone()));
     assert!(!out_file.exists());
     assert!(
         app.diagnostics
@@ -653,14 +649,9 @@ fn open_url_command_dispatches_to_glyph_web_with_surface_socket_and_rejects_bad_
 
     // 2. Valid https URL spawns glyph-web with --surface-socket and GLYPH_STAGE_SURFACE_SOCKET.
     app.open_url_command_with("https://github.com".to_owned(), Some(stub));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while std::time::Instant::now() < deadline {
-        app.reap_tracked_apps();
-        if out_file.exists() && app.launcher.list_running().is_empty() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    let exited = app.launcher.wait_all_for_test();
+    assert_eq!(exited.len(), 1);
+    assert!(!exited[0].is_unexpected_failure());
     let captured = std::fs::read_to_string(&out_file).expect("stub output");
     let lines: Vec<&str> = captured.lines().collect();
     assert_eq!(

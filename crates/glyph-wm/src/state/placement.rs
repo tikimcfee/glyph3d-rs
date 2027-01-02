@@ -487,7 +487,7 @@ impl WmState {
                     ClipBox::from_slab(win.pose, win.bounds)
                 });
             } else {
-                // Clip to the layout slot so oversized min-width constraints never bleed over neighbors.
+                // Clip to the layout slot so oversized bounds never bleed over neighbors.
                 let clip_bounds = Bounds3D::volume(
                     p.bounds.width.min(cw),
                     p.bounds.height.min(ch),

@@ -223,6 +223,83 @@ pub(super) struct TrackedChild {
     pub(super) child: Child,
 }
 
+/// Whether `port` is a valid decimal TCP/UDP port in `1..=65535`.
+pub(crate) fn has_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+/// Split an authority's `host[:port]` (supporting bracketed IPv6 `[::1]:8080`) into `(host, port)`.
+pub(crate) fn split_authority_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (ip, after) = rest.split_once(']')?;
+        if ip.is_empty() {
+            return None;
+        }
+        if after.is_empty() {
+            return Some((authority, None));
+        }
+        let port = after.strip_prefix(':')?;
+        return has_valid_port(port).then_some((&authority[..=ip.len() + 1], Some(port)));
+    }
+    if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') || !has_valid_port(port) {
+            return None;
+        }
+        return Some((host, Some(port)));
+    }
+    Some((authority, None))
+}
+
+/// Whether `host` is a loopback or private/link-local LAN IPv4 address (defaults to `http://`).
+pub(crate) fn is_local_or_private_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") || host == "[::1]" {
+        return true;
+    }
+    host.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| ip.is_loopback() || ip.is_private() || ip.is_link_local())
+}
+
+/// Validate and scheme-normalize an `http://` or `https://` URL (UTF-8 char-boundary safe,
+/// rejecting control/whitespace characters, empty hosts, and malformed ports).
+#[must_use]
+pub fn validate_http_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let normalized = if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        format!("https://{}", &trimmed[8..])
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        format!("http://{}", &trimmed[7..])
+    } else {
+        return None;
+    };
+    let after = normalized
+        .strip_prefix("https://")
+        .or_else(|| normalized.strip_prefix("http://"))?;
+    let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let (host, _) = split_authority_host_port(host_port)?;
+    if host.is_empty() || host.len() > 253 {
+        return None;
+    }
+    if host.starts_with('-') || host.ends_with('-') {
+        return None;
+    }
+    Some(normalized)
+}
+
 /// Whether `path` points to a regular executable file (following symlinks).
 pub(super) fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
@@ -242,9 +319,11 @@ pub(super) fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// Resolve a bare executable name (no path separators) against `PATH`, then standard user install
-/// dirs (`$HOME/.local/bin`, and on macOS `/opt/homebrew/bin` and `/usr/local/bin`) so GUI-launched
-/// Stage bundles with a minimal `PATH` can still launch tools like `machine-agents` or `glyph-web`.
+/// Resolve a bare executable name (no path separators) against absolute `PATH` entries, then
+/// standard user install dirs (`$HOME/.local/bin`, and on macOS `/opt/homebrew/bin` and
+/// `/usr/local/bin`) so GUI-launched Stage bundles with a minimal `PATH` can still launch tools
+/// like `machine-agents` or `glyph-web`. Relative `PATH` entries are skipped so `Command::current_dir`
+/// cannot redirect execution into a child's working directory.
 #[must_use]
 pub fn resolve_bare_executable_with_env(
     program: &str,
@@ -257,7 +336,7 @@ pub fn resolve_bare_executable_with_env(
     }
     if let Some(paths) = path_env {
         for dir in std::env::split_paths(paths) {
-            if dir.as_os_str().is_empty() {
+            if !dir.is_absolute() {
                 continue;
             }
             let cand = dir.join(program);
@@ -343,18 +422,8 @@ pub fn plan_open_url_argv(
     surface_socket: Option<&Path>,
     is_macos: bool,
 ) -> Result<(Vec<String>, bool), String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("URL must not be empty or contain whitespace/control characters".to_owned());
-    }
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .ok_or_else(|| "URL must start with http:// or https://".to_owned())?;
-    let host_part = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if host_part.is_empty() {
-        return Err("URL is missing a host".to_owned());
-    }
+    let normalized = validate_http_url(url)
+        .ok_or_else(|| "URL must be a valid http:// or https:// URL".to_owned())?;
     if let (Some(bin), Some(sock)) = (glyph_web_bin, surface_socket) {
         return Ok((
             vec![
@@ -362,13 +431,13 @@ pub fn plan_open_url_argv(
                 "open".to_owned(),
                 "--surface-socket".to_owned(),
                 sock.to_string_lossy().into_owned(),
-                trimmed.to_owned(),
+                normalized,
             ],
             true,
         ));
     }
     let opener = if is_macos { "open" } else { "xdg-open" };
-    Ok((vec![opener.to_owned(), trimmed.to_owned()], false))
+    Ok((vec![opener.to_owned(), normalized], false))
 }
 
 /// Registry of child processes launched by this host, enabling non-blocking reaping and
@@ -387,6 +456,8 @@ pub struct TrackedProcessRegistry {
     /// Stage's active `SurfacePort` socket path, exported to launched children as
     /// `GLYPH_STAGE_SURFACE_SOCKET` (or explicitly removed when `None`).
     surface_socket: Option<PathBuf>,
+    #[cfg(test)]
+    exec_search_override: Option<(Option<std::ffi::OsString>, Option<std::ffi::OsString>)>,
     #[cfg(test)]
     pub(super) reaped_in_kill: Vec<(u32, std::process::ExitStatus)>,
 }
@@ -574,12 +645,21 @@ impl TrackedProcessRegistry {
         }
         let isolated = isolate_app_launch(argv, profile_root)?;
         check_argv(&isolated.argv)?;
-        let resolved_prog = resolve_bare_executable(&isolated.argv[0])
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| isolated.argv[0].clone());
+        let mut launch_argv = isolated.argv.clone();
+        let target_idx = unwrap_env_prefix(&launch_argv);
+        if let Some(target_prog) = launch_argv.get(target_idx).cloned() {
+            if let Some(resolved) = self.resolve_exec(&target_prog) {
+                launch_argv[target_idx] = resolved.to_string_lossy().into_owned();
+            }
+        }
+        if target_idx > 0 {
+            if let Some(resolved_env) = self.resolve_exec(&launch_argv[0]) {
+                launch_argv[0] = resolved_env.to_string_lossy().into_owned();
+            }
+        }
         let cmd = build_isolated_wayland_command(
-            &resolved_prog,
-            &isolated.argv[1..],
+            &launch_argv[0],
+            &launch_argv[1..],
             wayland_display,
             runtime_dir,
             &isolated.extra_env,
@@ -593,6 +673,42 @@ impl TrackedProcessRegistry {
         )
     }
 
+    fn resolve_exec(&self, program: &str) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some((path_env, home)) = &self.exec_search_override {
+            return resolve_bare_executable_with_env(
+                program,
+                path_env.as_deref(),
+                home.as_deref(),
+                cfg!(target_os = "macos"),
+            );
+        }
+        resolve_bare_executable(program)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_exec_search_override_for_test(
+        &mut self,
+        path_env: Option<std::ffi::OsString>,
+        home: Option<std::ffi::OsString>,
+    ) {
+        self.exec_search_override = Some((path_env, home));
+    }
+
+    /// Synchronously wait for all tracked child processes in tests (zero wall-clock sleeps).
+    #[cfg(test)]
+    pub(crate) fn wait_all_for_test(&mut self) -> Vec<ExitedApp> {
+        for (_, mut entry) in std::mem::take(&mut self.processes) {
+            let status = entry.child.wait().ok();
+            Self::record_exit(&mut self.pending_exits, &entry, status, false);
+        }
+        for (_, mut entry) in std::mem::take(&mut self.terminating) {
+            let status = entry.child.wait().ok();
+            Self::record_exit(&mut self.pending_exits, &entry, status, true);
+        }
+        std::mem::take(&mut self.pending_exits)
+    }
+
     /// Starts a native app or detached helper as-is: no nested Wayland display, no isolated
     /// profile (resolving bare binary names against user bin dirs when omitted from `PATH`).
     pub(super) fn spawn_native_app(
@@ -602,11 +718,20 @@ impl TrackedProcessRegistry {
         working_dir: Option<&Path>,
     ) -> Result<TrackedAppInfo, String> {
         check_argv(argv)?;
-        let mut cmd = match resolve_bare_executable(&argv[0]) {
-            Some(resolved) => Command::new(resolved),
-            None => Command::new(&argv[0]),
-        };
-        cmd.args(&argv[1..]);
+        let mut launch_argv = argv.to_vec();
+        let target_idx = unwrap_env_prefix(&launch_argv);
+        if let Some(target_prog) = launch_argv.get(target_idx).cloned() {
+            if let Some(resolved) = self.resolve_exec(&target_prog) {
+                launch_argv[target_idx] = resolved.to_string_lossy().into_owned();
+            }
+        }
+        if target_idx > 0 {
+            if let Some(resolved_env) = self.resolve_exec(&launch_argv[0]) {
+                launch_argv[0] = resolved_env.to_string_lossy().into_owned();
+            }
+        }
+        let mut cmd = Command::new(&launch_argv[0]);
+        cmd.args(&launch_argv[1..]);
         self.spawn_tracked(cmd, argv.to_vec(), None, app_log_dir, working_dir)
     }
 

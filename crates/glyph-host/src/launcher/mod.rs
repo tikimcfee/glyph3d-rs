@@ -360,6 +360,12 @@ impl AppLauncher {
         self.registry.list_running()
     }
 
+    /// Synchronously wait for all tracked child processes in tests (zero wall-clock sleeps).
+    #[cfg(test)]
+    pub(crate) fn wait_all_for_test(&mut self) -> Vec<ExitedApp> {
+        self.registry.wait_all_for_test()
+    }
+
     /// Resolve `pid` (direct child or process-group member) to the tracked child PID owned by this
     /// launcher, or `None` if `pid` does not belong to any tracked child.
     pub fn resolve_tracked_pid(&mut self, pid: u32) -> Option<u32> {
@@ -2009,10 +2015,118 @@ NoDisplay=true
         assert!(!uses_web_lin);
         assert_eq!(argv_lin, vec!["xdg-open", "http://localhost:3000"]);
 
-        // Unsafe or malformed schemes are rejected.
+        // Unsafe or malformed schemes/hosts are rejected by the shared validator.
         assert!(plan_open_url_argv("javascript:alert(1)", Some(bin), Some(sock), true).is_err());
         assert!(plan_open_url_argv("file:///etc/passwd", Some(bin), Some(sock), true).is_err());
         assert!(plan_open_url_argv("https://", Some(bin), Some(sock), true).is_err());
+        assert!(plan_open_url_argv("https://@", Some(bin), Some(sock), true).is_err());
+        assert!(plan_open_url_argv("http://-x", Some(bin), Some(sock), true).is_err());
         assert!(plan_open_url_argv("https://a b.com", Some(bin), Some(sock), true).is_err());
+        assert!(plan_open_url_argv("日本語://x", Some(bin), Some(sock), true).is_err());
+        assert_eq!(
+            plan_open_url_argv("HTTP://Example.COM/Path", None, None, false)
+                .unwrap()
+                .0,
+            vec!["xdg-open", "http://Example.COM/Path"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_native_and_isolated_resolve_bare_exec_from_home_local_bin() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("glyph-launcher-spawn-res-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let empty_path = root.join("empty-path");
+        let home = root.join("home");
+        let local_bin = home.join(".local/bin");
+        let log_dir = root.join("logs");
+        let profile_root = root.join("profiles");
+        fs::create_dir_all(&empty_path).unwrap();
+        fs::create_dir_all(&local_bin).unwrap();
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::create_dir_all(&profile_root).unwrap();
+
+        let prog_name = format!("glyph-probe-bin-{}", std::process::id());
+        let bin_path = local_bin.join(&prog_name);
+        fs::write(
+            &bin_path,
+            b"#!/bin/sh\nprintf 'RAN=%s|%s' \"$1\" \"${PROBE_ENV-UNSET}\"\n",
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&bin_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&bin_path, perms).unwrap();
+
+        // Relative PATH entries must be ignored (no cwd hijacking).
+        assert_eq!(
+            resolve_bare_executable_with_env(
+                &prog_name,
+                Some(OsStr::new(".local/bin")),
+                None,
+                false,
+            ),
+            None
+        );
+
+        let mut reg = TrackedProcessRegistry::default();
+        reg.set_exec_search_override_for_test(
+            Some(empty_path.as_os_str().to_os_string()),
+            Some(home.as_os_str().to_os_string()),
+        );
+
+        // 1. spawn_native_app resolves bare executable from $HOME/.local/bin even when PATH is empty.
+        let info_native = reg
+            .spawn_native_app(
+                &[prog_name.clone(), "native".to_owned()],
+                Some(&log_dir),
+                None,
+            )
+            .expect("spawn_native_app should resolve from ~/.local/bin");
+        let _ = reg.wait_all_for_test();
+        assert_eq!(
+            fs::read_to_string(info_native.log_path.unwrap()).unwrap(),
+            "RAN=native|UNSET"
+        );
+
+        // 2. spawn_isolated_wayland_app resolves bare executable from $HOME/.local/bin.
+        let info_iso = reg
+            .spawn_isolated_wayland_app(
+                &[prog_name.clone(), "wayland".to_owned()],
+                "wayland-test-0",
+                None,
+                &profile_root,
+                Some(&log_dir),
+                None,
+            )
+            .expect("spawn_isolated_wayland_app should resolve from ~/.local/bin");
+        let _ = reg.wait_all_for_test();
+        assert_eq!(
+            fs::read_to_string(info_iso.log_path.unwrap()).unwrap(),
+            "RAN=wayland|UNSET"
+        );
+
+        // 3. `env`-wrapped argv also resolves the wrapped bare program from $HOME/.local/bin.
+        let info_env = reg
+            .spawn_native_app(
+                &[
+                    "/usr/bin/env".to_owned(),
+                    "PROBE_ENV=OK".to_owned(),
+                    prog_name,
+                    "wrapped".to_owned(),
+                ],
+                Some(&log_dir),
+                None,
+            )
+            .expect("env-wrapped spawn should resolve wrapped bare program");
+        let _ = reg.wait_all_for_test();
+        assert_eq!(
+            fs::read_to_string(info_env.log_path.unwrap()).unwrap(),
+            "RAN=wrapped|OK"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

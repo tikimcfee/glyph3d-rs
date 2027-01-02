@@ -2942,6 +2942,30 @@ fn tiled_non_stepped_window_with_large_min_size_fits_narrow_and_short_splits() {
         .expect("app vertical split ConfigureWindow");
     close(last_v_cfg.height, 285.0);
 
+    // Optional max_width/max_height caps still clamp tiled bounds when smaller than the slot.
+    s.windows.get_mut(&app).unwrap().constraints.max_width = Some(300.0);
+    s.windows.get_mut(&app).unwrap().constraints.max_height = Some(200.0);
+    s.relayout_all();
+    let max_effects = s.drain_effects();
+    close(s.windows[&app].bounds.width, 300.0);
+    close(s.windows[&app].bounds.height, 200.0);
+    let last_max_cfg = max_effects
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            WmEffect::ConfigureWindow {
+                window, configure, ..
+            } if *window == app => Some(*configure),
+            _ => None,
+        })
+        .expect("app max-capped ConfigureWindow");
+    close(last_max_cfg.width, 300.0);
+    close(last_max_cfg.height, 200.0);
+
+    // Clear max caps before verifying floating still honors min_width/min_height.
+    s.windows.get_mut(&app).unwrap().constraints.max_width = None;
+    s.windows.get_mut(&app).unwrap().constraints.max_height = None;
+
     // Floating still honors the app's min_width/min_height constraints.
     s.dispatch(WmAction::FocusWindow(app));
     s.dispatch(WmAction::ToggleFloating);

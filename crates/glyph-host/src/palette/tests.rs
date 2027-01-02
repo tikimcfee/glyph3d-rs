@@ -1833,6 +1833,8 @@ fn omnibar_opens_urls_and_domains_without_hijacking_filenames_or_unsafe_schemes(
         ("app.slack.com/client", "https://app.slack.com/client"),
         ("localhost:3000", "http://localhost:3000"),
         ("127.0.0.1:8200/docs", "http://127.0.0.1:8200/docs"),
+        ("172.16.0.5:8080", "http://172.16.0.5:8080"),
+        ("web 172.16.0.5:8080/ui", "http://172.16.0.5:8080/ui"),
         ("docs.rs", "https://docs.rs"),
         ("docs.rs/serde", "https://docs.rs/serde"),
         ("glyph3d.dev", "https://glyph3d.dev"),
@@ -1842,6 +1844,7 @@ fn omnibar_opens_urls_and_domains_without_hijacking_filenames_or_unsafe_schemes(
             "https://api.glyph3d.dev:8443/v1?x=1",
         ),
         ("web app.slack.com", "https://app.slack.com"),
+        ("web foo.app", "https://foo.app"),
         ("web localhost:8080", "http://localhost:8080"),
         ("web https://example.com/a", "https://example.com/a"),
     ] {
@@ -1854,14 +1857,20 @@ fn omnibar_opens_urls_and_domains_without_hijacking_filenames_or_unsafe_schemes(
         );
     }
 
-    // 3. Source/config filenames, malformed hosts, scoped queries, and non-http schemes must
-    //    NEVER resolve to OpenUrl.
+    // 3. Source/config filenames, version strings, macOS .app names, non-ASCII `://` strings,
+    //    malformed hosts, scoped queries, and non-http schemes must NEVER panic or resolve to OpenUrl.
     for non_url in [
         "main.rs",
         "resolve.rs",
+        "main.rs/foo",
+        "foo.rs?x",
         "config.toml",
         "README.md",
         "package.json",
+        "Safari.app",
+        "0.36.dev",
+        "1.2.3.dev",
+        "v2.1.co",
         "localhost",
         "-bad.com",
         "bad-.com",
@@ -1870,6 +1879,9 @@ fn omnibar_opens_urls_and_domains_without_hijacking_filenames_or_unsafe_schemes(
         "@github.com",
         "#github.com",
         "/docs.rs",
+        "日本語://x",
+        "abcdefé://x",
+        "web 日本語://x",
         "javascript:alert(1)",
         "file:///etc/passwd",
         "web javascript:alert(1)",
@@ -1885,7 +1897,77 @@ fn omnibar_opens_urls_and_domains_without_hijacking_filenames_or_unsafe_schemes(
         );
     }
 
-    // 4. When an open pane literally matches `github.com`, bare `github.com` keeps the live jump
+    // 4. `web <words>` still finds matching catalog apps/panes (never hides `Web Browser`),
+    //    and a direct non-live app (`draw.io`) keeps row 0 over bare `draw.io`, while a weak
+    //    fuzzy-only match (`Git Hub Console`) does NOT block bare `github.com` from row 0.
+    p.set_launcher_apps(&[
+        AppEntry {
+            id: "web-browser.desktop".to_owned(),
+            name: "Web Browser".to_owned(),
+            generic_name: None,
+            exec: vec!["epiphany".to_owned()],
+            keywords: vec![],
+            terminal: false,
+            source_path: None,
+            working_dir: None,
+        },
+        AppEntry {
+            id: "drawio.desktop".to_owned(),
+            name: "draw.io".to_owned(),
+            generic_name: None,
+            exec: vec!["drawio".to_owned()],
+            keywords: vec![],
+            terminal: false,
+            source_path: None,
+            working_dir: None,
+        },
+        AppEntry {
+            id: "gh-console.desktop".to_owned(),
+            name: "Git Hub . Console Manager".to_owned(),
+            generic_name: None,
+            exec: vec!["gh-console".to_owned()],
+            keywords: vec![],
+            terminal: false,
+            source_path: None,
+            working_dir: None,
+        },
+    ]);
+    for query in ["web", "web ", "web b", "web browser", "Web Browser"] {
+        p.open();
+        type_str(&mut p, query);
+        let items = model_items(&p.model());
+        assert_eq!(
+            items.first().map(|(l, _)| l.as_str()),
+            Some("App: Web Browser"),
+            "query {query:?} must keep App: Web Browser reachable"
+        );
+    }
+
+    // Direct app match `draw.io` stays at row 0 ahead of bare `Open Web: https://draw.io`.
+    p.open();
+    type_str(&mut p, "draw.io");
+    let items = model_items(&p.model());
+    assert_eq!(items[0].0, "App: draw.io");
+    assert_eq!(items[1].0, "Open Web: https://draw.io");
+
+    // Weak fuzzy-only match (`Git Hub . Console Manager` matches g-i-t-h-u-b-.-c-o-m via
+    // LabelFuzzy only) must NOT push bare `github.com` out of row 0.
+    p.open();
+    type_str(&mut p, "github.com");
+    let items = model_items(&p.model());
+    assert_eq!(
+        items[0].0, "Open Web: https://github.com",
+        "fuzzy-only catalog hit must not outrank bare domain github.com"
+    );
+    assert!(
+        items
+            .iter()
+            .skip(1)
+            .any(|(l, _)| l == "App: Git Hub . Console Manager"),
+        "expected fuzzy-only catalog hit below Open Web so the non-fuzzy gate is exercised"
+    );
+
+    // 5. When an open pane literally matches `github.com`, bare `github.com` keeps the live jump
     //    at row 0 and places `Open Web: https://github.com` right below at row 1, while explicit
     //    `web github.com` and `https://github.com` always place `Open Web` at row 0.
     let w_gh = glyph_wm::WindowId(77);
