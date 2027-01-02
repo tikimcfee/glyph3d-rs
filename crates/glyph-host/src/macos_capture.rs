@@ -241,14 +241,24 @@ pub(crate) enum TapAction {
     PassThrough,
     /// Swallow the OS event (return `NULL`) and forward once through `StageApp::on_key_parts`.
     TakeAndForward(TapKeyEvent),
-    /// Swallow the OS event (return `NULL`) without forwarding (trailing release-chord repeat/up).
-    SwallowOnly,
     /// Release chord matched: disable the tap inside the callback, swallow the event (`NULL`),
     /// and notify Stage to release capture and swallow trailing key-ups.
     ReleaseCapture { code: KeyCode },
     /// macOS disabled the tap (`TapDisabledByTimeout` / `TapDisabledByUserInput`): leave disabled,
     /// pass the event through, and notify Stage to end capture with a notice.
     DisabledByOs,
+}
+
+/// Whether a `CGEvent`'s `kCGEventTargetUnixProcessID` (`target_pid`) may be inspected by Stage
+/// (`own_pid`).
+///
+/// `0` means WindowServer has not stamped a target PID (unknown): treat as ours. Any other
+/// non-matching PID belongs to another application and must pass through untouched so other apps'
+/// shortcuts are never intercepted during a focus switch or main-thread stall.
+#[cfg(any(target_os = "macos", test))]
+#[must_use]
+pub(crate) const fn is_tap_target_pid(target_pid: i64, own_pid: u32) -> bool {
+    target_pid == 0 || target_pid == own_pid as i64
 }
 
 /// Pure classifier deciding whether the macOS `CGEventTap` should intercept `(code, mods)`.
@@ -516,13 +526,12 @@ pub(crate) fn tap_key_to_key_parts(ev: TapKeyEvent) -> KeyParts {
 ///
 /// Tracks which physical keys were swallowed on `KeyDown` so their repeats and matching `KeyUp`
 /// stay on the tap path even if modifiers are released before the key itself, and handles the
-/// capture release chord and macOS timeout disable inside the callback's own path.
+/// capture release chord and macOS tap-disable notifications inside the callback's own path.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Debug)]
 pub(crate) struct EventTapState {
     release_chord: KeyChord,
     taken_keys: HashSet<KeyCode>,
-    swallowed_release_keys: HashSet<KeyCode>,
     disabled: bool,
 }
 
@@ -533,7 +542,6 @@ impl EventTapState {
         Self {
             release_chord,
             taken_keys: HashSet::new(),
-            swallowed_release_keys: HashSet::new(),
             disabled: false,
         }
     }
@@ -558,12 +566,6 @@ impl EventTapState {
         pressed: bool,
         repeat: bool,
     ) -> TapAction {
-        if !pressed && self.swallowed_release_keys.remove(&code) {
-            return TapAction::SwallowOnly;
-        }
-        if pressed && repeat && self.swallowed_release_keys.contains(&code) {
-            return TapAction::SwallowOnly;
-        }
         if self.disabled {
             return TapAction::PassThrough;
         }
@@ -571,7 +573,6 @@ impl EventTapState {
             if self.release_chord.matches(code, mods) {
                 self.disabled = true;
                 self.taken_keys.clear();
-                self.swallowed_release_keys.insert(code);
                 return TapAction::ReleaseCapture { code };
             }
             if should_tap_take_key(code, mods) {
@@ -671,7 +672,7 @@ pub(crate) fn request_accessibility_permission() -> bool {
     unsafe { ax_ffi::AXIsProcessTrustedWithOptions(Some(&dict)) != 0 }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 fn modifiers_from_cg_flags(flags: objc2_core_graphics::CGEventFlags) -> Modifiers {
     use objc2_core_graphics::CGEventFlags;
     Modifiers {
@@ -682,14 +683,15 @@ fn modifiers_from_cg_flags(flags: objc2_core_graphics::CGEventFlags) -> Modifier
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 struct TapCallbackCtx {
     state: EventTapState,
+    own_pid: u32,
     proxy: EventLoopProxy<HostUserEvent>,
     port: Option<objc2_core_foundation::CFRetained<objc2_core_foundation::CFMachPort>>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 unsafe extern "C-unwind" fn event_tap_callback(
     _proxy: objc2_core_graphics::CGEventTapProxy,
     event_type: objc2_core_graphics::CGEventType,
@@ -723,6 +725,13 @@ unsafe extern "C-unwind" fn event_tap_callback(
             CGEventType::KeyDown | CGEventType::KeyUp => {
                 // SAFETY: CoreGraphics passes a valid `CGEvent` pointer for the callback duration.
                 let ev_ref = unsafe { event.as_ref() };
+                let target_pid = CGEvent::integer_value_field(
+                    Some(ev_ref),
+                    CGEventField::EventTargetUnixProcessID,
+                );
+                if !is_tap_target_pid(target_pid, ctx.own_pid) {
+                    return fallback;
+                }
                 let raw_code =
                     CGEvent::integer_value_field(Some(ev_ref), CGEventField::KeyboardEventKeycode);
                 let Ok(scancode) = u16::try_from(raw_code) else {
@@ -740,7 +749,6 @@ unsafe extern "C-unwind" fn event_tap_callback(
                     ) != 0;
                 match ctx.state.on_key(code, mods, pressed, repeat) {
                     TapAction::PassThrough | TapAction::DisabledByOs => fallback,
-                    TapAction::SwallowOnly => std::ptr::null_mut(),
                     TapAction::TakeAndForward(tap_ev) => {
                         let _ = ctx.proxy.send_event(HostUserEvent::MacosTapKey(tap_ev));
                         std::ptr::null_mut()
@@ -765,7 +773,7 @@ unsafe extern "C-unwind" fn event_tap_callback(
     .unwrap_or(fallback)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 unsafe extern "C-unwind" fn stop_source_perform(_info: *mut core::ffi::c_void) {
     if let Some(rl) = objc2_core_foundation::CFRunLoop::current() {
         rl.stop();
@@ -775,7 +783,7 @@ unsafe extern "C-unwind" fn stop_source_perform(_info: *mut core::ffi::c_void) {
 /// Cross-thread handle letting the main thread wake and stop the dedicated tap `CFRunLoop`
 /// thread cleanly without timers, sleeps, or startup races (`CFRunLoopSource::signal` latches
 /// even if invoked before `CFRunLoop::run()` enters its wait).
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 struct SendTapStopHandle {
     run_loop: std::ptr::NonNull<objc2_core_foundation::CFRunLoop>,
     stop_source: std::ptr::NonNull<objc2_core_foundation::CFRunLoopSource>,
@@ -783,10 +791,10 @@ struct SendTapStopHandle {
 
 // SAFETY: `CFRunLoopSourceSignal`, `CFRunLoopWakeUp`, and `CFRelease` are documented by Apple
 // CoreFoundation as thread-safe; no non-thread-safe operation is ever invoked through this handle.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 unsafe impl Send for SendTapStopHandle {}
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 impl SendTapStopHandle {
     fn signal_stop(&self) {
         // SAFETY: Both CoreFoundation objects are retained for the lifetime of `self`; signaling
@@ -798,7 +806,7 @@ impl SendTapStopHandle {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 impl Drop for SendTapStopHandle {
     fn drop(&mut self) {
         // SAFETY: Reconstructs the `CFRetained` handles converted with `CFRetained::into_raw`
@@ -812,40 +820,58 @@ impl Drop for SendTapStopHandle {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 struct ActiveEventTap {
     stop_handle: SendTapStopHandle,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Test double recorded directly inside [`MacosEventTap::start`] and [`MacosEventTap::stop`]
+/// so unit tests exercise the real seam (deleting `stop()` or `start()` breaks lifecycle tests)
+/// without ever creating a live macOS `CGEventTap`.
+#[cfg(test)]
+#[derive(Default)]
+struct TestEventTapState {
+    starts: Vec<crate::keybinds::KeyChord>,
+    stops: usize,
+    should_fail: bool,
+    running: bool,
+}
+
 /// Owned handle to the opt-in macOS `CGEventTap` (active strictly while `desk.macos_event_tap`
 /// is enabled and desktop input capture is in effect). Runs on its own dedicated `CFRunLoop`
-/// thread so a stalled Stage main thread can never hold the keyboard or block the release chord,
-/// and automatically disables, detaches, invalidates, and joins on [`Self::stop`] and [`Drop`].
-/// No-op on non-macOS.
+/// thread so the release chord still runs and tears down the tap when Stage's main thread is
+/// stalled, while [`is_tap_target_pid`] passes through events targeted at other apps;
+/// automatically disables, detaches, invalidates, and joins on [`Self::stop`] and [`Drop`].
+/// No-op on non-macOS (records calls under `cfg(test)`).
 #[derive(Default)]
 pub(crate) struct MacosEventTap {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(test)))]
     active: Option<ActiveEventTap>,
+    #[cfg(test)]
+    test: TestEventTapState,
 }
 
 impl MacosEventTap {
     /// Install and enable a session-level `CGEventTap` on a dedicated `CFRunLoop` thread
     /// filtering `KeyDown` and `KeyUp` events according to [`EventTapState`].
-    #[cfg_attr(
-        test,
-        expect(
-            dead_code,
-            reason = "unit tests never create live OS CGEventTap handles"
-        )
-    )]
     pub(crate) fn start(
         &mut self,
-        proxy: EventLoopProxy<HostUserEvent>,
+        proxy: Option<EventLoopProxy<HostUserEvent>>,
         release_chord: crate::keybinds::KeyChord,
     ) -> Result<(), String> {
         self.stop();
-        #[cfg(target_os = "macos")]
+        #[cfg(test)]
+        {
+            let _ = proxy;
+            self.test.starts.push(release_chord);
+            if self.test.should_fail {
+                return Err("test event tap start failure".to_owned());
+            }
+            self.test.running = true;
+            Ok(())
+        }
+        #[cfg(all(target_os = "macos", not(test)))]
         {
             use objc2_core_foundation::{
                 kCFRunLoopDefaultMode, CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource,
@@ -856,6 +882,10 @@ impl MacosEventTap {
                 CGEventType,
             };
 
+            let Some(proxy) = proxy else {
+                return Err("event loop proxy unavailable".to_owned());
+            };
+            let own_pid = std::process::id();
             let (ready_tx, ready_rx) =
                 std::sync::mpsc::sync_channel::<Result<SendTapStopHandle, String>>(1);
 
@@ -866,6 +896,7 @@ impl MacosEventTap {
                         (1u64 << CGEventType::KeyDown.0) | (1u64 << CGEventType::KeyUp.0);
                     let ctx = Box::new(TapCallbackCtx {
                         state: EventTapState::new(release_chord),
+                        own_pid,
                         proxy,
                         port: None,
                     });
@@ -887,7 +918,7 @@ impl MacosEventTap {
                         // SAFETY: Tap creation failed; `ctx_ptr` was never registered with macOS.
                         drop(unsafe { Box::from_raw(ctx_ptr) });
                         let _ = ready_tx.send(Err(
-                            "CGEventTapCreate returned null (Accessibility permission missing or Secure Event Input active)".to_owned(),
+                            "CGEventTapCreate returned null (Accessibility permission missing or denied)".to_owned(),
                         ));
                         return;
                     };
@@ -998,7 +1029,7 @@ impl MacosEventTap {
                 }
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(not(target_os = "macos"), not(test)))]
         {
             let _ = (proxy, release_chord);
             Ok(())
@@ -1007,7 +1038,14 @@ impl MacosEventTap {
 
     /// Disable, detach, invalidate, and join the active `CGEventTap` thread, if any.
     pub(crate) fn stop(&mut self) {
-        #[cfg(target_os = "macos")]
+        #[cfg(test)]
+        {
+            if self.test.running {
+                self.test.running = false;
+                self.test.stops += 1;
+            }
+        }
+        #[cfg(all(target_os = "macos", not(test)))]
         if let Some(mut active) = self.active.take() {
             active.stop_handle.signal_stop();
             if let Some(join) = active.join.take() {
@@ -1015,6 +1053,29 @@ impl MacosEventTap {
             }
             drop(active.stop_handle);
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_running_for_test(&self) -> bool {
+        self.test.running
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn starts_for_test(&self) -> &[crate::keybinds::KeyChord] {
+        &self.test.starts
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn stops_for_test(&self) -> usize {
+        self.test.stops
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_should_fail_for_test(&mut self, fail: bool) {
+        self.test.should_fail = fail;
     }
 }
 
@@ -1307,27 +1368,41 @@ mod tests {
                 code: KeyCode::Backspace,
             }
         );
-        // Repeat and release of the release key stay swallowed; other keys pass through.
-        assert_eq!(
-            st.on_key(KeyCode::Backspace, rel_mods, true, true),
-            TapAction::SwallowOnly
-        );
+        // Once the release chord fires, the callback disables the tap and stops its run loop;
+        // any further observation in the state machine passes through untouched.
         assert_eq!(
             st.on_key(KeyCode::Space, mods(false, false, false, true), true, false),
             TapAction::PassThrough
         );
-        assert_eq!(
-            st.on_key(KeyCode::Backspace, Modifiers::default(), false, false),
-            TapAction::SwallowOnly
-        );
 
-        // OS timeout disables the tap once (idempotent if repeated).
+        // OS disable notification disables the tap once (idempotent if repeated).
         let mut st2 = EventTapState::new(release);
         assert_eq!(st2.on_tap_disabled(), TapAction::DisabledByOs);
         assert_eq!(st2.on_tap_disabled(), TapAction::PassThrough);
         assert_eq!(
             st2.on_key(KeyCode::Space, mods(false, false, false, true), true, false),
             TapAction::PassThrough
+        );
+    }
+
+    #[test]
+    fn tap_target_pid_filter_passes_other_processes_and_treats_zero_as_ours() {
+        let own_pid = 4242;
+        assert!(
+            is_tap_target_pid(0, own_pid),
+            "unset target pid (0) must be treated as ours"
+        );
+        assert!(
+            is_tap_target_pid(4242, own_pid),
+            "events targeted at Stage's own pid must be inspected"
+        );
+        assert!(
+            !is_tap_target_pid(9999, own_pid),
+            "events targeted at another process must pass through untouched"
+        );
+        assert!(
+            !is_tap_target_pid(-1, own_pid),
+            "invalid negative target pid must pass through untouched"
         );
     }
 

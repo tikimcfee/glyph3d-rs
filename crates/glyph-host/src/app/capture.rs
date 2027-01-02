@@ -421,7 +421,16 @@ impl StageApp {
             if let Some((out, win, release_chord)) = want_tap {
                 if self.event_tap_refused != Some((out, win)) {
                     if !self.is_macos_accessibility_trusted() {
-                        // Never prompt on capture entry; capture continues normally until allowed.
+                        // Never prompt on capture entry; surface a single notice and warning per
+                        // refusal so the user knows why the opt-in tap is inactive while normal
+                        // capture keeps working.
+                        #[cfg(any(target_os = "macos", test))]
+                        {
+                            log::warn!(
+                                "glyph-host: macOS system-key tap enabled without Accessibility trust on {out:?}; capture continues without the tap"
+                            );
+                            self.record_accessibility_needed_notice();
+                        }
                         self.event_tap_refused = Some((out, win));
                     } else {
                         match self.start_macos_event_tap(release_chord) {
@@ -457,6 +466,18 @@ impl StageApp {
         }
     }
 
+    /// Surface the `ACCESSIBILITY` Stage notice explaining where to allow the opt-in macOS tap.
+    #[cfg(any(target_os = "macos", test))]
+    fn record_accessibility_needed_notice(&mut self) {
+        self.record_diagnostic_notice(
+            "warn",
+            "desk",
+            "ACCESSIBILITY",
+            "Allow Stage in System Settings -> Privacy & Security -> Accessibility for the macOS system-key tap; capture works normally until allowed",
+            crate::metrics::NOTICE_ACTION_WARN_COLOR,
+        );
+    }
+
     /// Prompt macOS once for Accessibility permission when `desk.macos_event_tap` is turned on
     /// after boot while untrusted, and display a Stage notice pointing to System Settings.
     /// Never called at startup or on capture entry.
@@ -477,13 +498,12 @@ impl StageApp {
                     let _ = crate::macos_capture::request_accessibility_permission();
                 }
             }
-            self.record_diagnostic_notice(
-                "warn",
-                "desk",
-                "ACCESSIBILITY",
-                "Allow Stage in System Settings -> Privacy & Security -> Accessibility for the macOS system-key tap; capture works normally until allowed",
-                crate::metrics::NOTICE_ACTION_WARN_COLOR,
-            );
+            self.record_accessibility_needed_notice();
+            // Avoid a duplicate notice from the immediately following `sync_capture_state()` when
+            // the user flips the setting on while capture is already active.
+            if let Some(active) = self.active_capture_window() {
+                self.event_tap_refused = Some(active);
+            }
         }
     }
 
@@ -491,34 +511,13 @@ impl StageApp {
         &mut self,
         release_chord: crate::keybinds::KeyChord,
     ) -> Result<(), String> {
-        #[cfg(test)]
-        {
-            self.test_event_tap_starts.push(release_chord);
-            if self.test_event_tap_should_fail {
-                return Err("test event tap start failure".to_owned());
-            }
-            self.test_event_tap_running = true;
-            Ok(())
-        }
-        #[cfg(not(test))]
-        {
-            let Some(proxy) = self.event_loop_proxy.clone() else {
-                return Err("event loop proxy unavailable".to_owned());
-            };
-            self.macos_event_tap.start(proxy, release_chord)
-        }
+        self.macos_event_tap
+            .start(self.event_loop_proxy.clone(), release_chord)
     }
 
     fn stop_macos_event_tap(&mut self) {
         self.event_tap_active = None;
         self.macos_event_tap.stop();
-        #[cfg(test)]
-        {
-            if self.test_event_tap_running {
-                self.test_event_tap_running = false;
-                self.test_event_tap_stops += 1;
-            }
-        }
     }
 
     /// Forward one key intercepted by the opt-in macOS `CGEventTap` through `StageApp::on_key_parts`
@@ -545,12 +544,15 @@ impl StageApp {
             };
             out
         };
-        // Sync the CGEvent's authoritative modifier snapshot before routing so a tap event
-        // arriving ahead of a queued winit `FlagsChanged` (e.g. after a main-thread hitch)
-        // never drops its modifier on the remote.
+        // Apply the CGEvent's authoritative modifier snapshot for this one key only, then restore
+        // the tracker: winit drains queued NSEvents before user events, so a tap event may arrive
+        // either before a queued modifier press OR after its release, and must not leave a stale
+        // modifier set for subsequent plain keys.
+        let saved_modifiers = self.modifiers.clone();
         self.modifiers.on_reported(ev.mods);
         let parts = crate::macos_capture::tap_key_to_key_parts(ev);
         self.on_key_parts(event_loop, output_id, &parts);
+        self.modifiers = saved_modifiers;
     }
 
     /// Handle a release chord matched directly inside the macOS `CGEventTap` callback: swallow
@@ -563,8 +565,8 @@ impl StageApp {
         self.sync_capture_state();
     }
 
-    /// Handle macOS disabling the active `CGEventTap` due to timeout/slowness: end capture,
-    /// remove the tap, release remote keys/pointer lock, and surface a Stage notice.
+    /// Handle macOS disabling the active `CGEventTap` (timeout, sleep/wake, or user input):
+    /// end capture, remove the tap, release remote keys/pointer lock, and surface a Stage notice.
     pub(in crate::app) fn on_macos_tap_disabled_by_timeout(&mut self) {
         self.input_capture = None;
         self.manual_relative_mouse = false;
@@ -573,7 +575,7 @@ impl StageApp {
             "warn",
             "desk",
             "EVENT TAP",
-            "macOS disabled the system-key tap because Stage was slow; input capture ended",
+            "macOS disabled the system-key tap; input capture ended",
             crate::metrics::NOTICE_ACTION_WARN_COLOR,
         );
     }

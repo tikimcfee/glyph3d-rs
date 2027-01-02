@@ -152,20 +152,20 @@ pub enum HostUserEvent {
     MacosCapsLock,
     /// System-intercepted key swallowed and forwarded by the opt-in macOS `CGEventTap`.
     #[cfg_attr(
-        not(target_os = "macos"),
+        any(not(target_os = "macos"), test),
         expect(
             dead_code,
-            reason = "constructed by macOS CGEventTap callback and cross-platform tests"
+            reason = "constructed by macOS CGEventTap callback (disabled under cfg(test))"
         )
     )]
     MacosTapKey(crate::macos_capture::TapKeyEvent),
     /// Release chord matched inside the macOS `CGEventTap` callback (tap already disabled in
     /// callback; Stage ends capture and swallows trailing repeat/release for `code`).
     #[cfg_attr(
-        not(target_os = "macos"),
+        any(not(target_os = "macos"), test),
         expect(
             dead_code,
-            reason = "constructed by macOS CGEventTap callback and cross-platform tests"
+            reason = "constructed by macOS CGEventTap callback (disabled under cfg(test))"
         )
     )]
     MacosTapReleaseCapture {
@@ -174,10 +174,10 @@ pub enum HostUserEvent {
     /// macOS disabled the active `CGEventTap` (`kCGEventTapDisabledByTimeout` /
     /// `kCGEventTapDisabledByUserInput`); Stage ends capture and notifies the user.
     #[cfg_attr(
-        not(target_os = "macos"),
+        any(not(target_os = "macos"), test),
         expect(
             dead_code,
-            reason = "constructed by macOS CGEventTap callback and cross-platform tests"
+            reason = "constructed by macOS CGEventTap callback (disabled under cfg(test))"
         )
     )]
     MacosTapDisabledByTimeout,
@@ -388,14 +388,6 @@ pub struct StageApp {
     pub(crate) test_accessibility_trusted: bool,
     #[cfg(test)]
     pub(crate) test_accessibility_prompts: usize,
-    #[cfg(test)]
-    pub(crate) test_event_tap_starts: Vec<crate::keybinds::KeyChord>,
-    #[cfg(test)]
-    pub(crate) test_event_tap_stops: usize,
-    #[cfg(test)]
-    pub(crate) test_event_tap_should_fail: bool,
-    #[cfg(test)]
-    pub(crate) test_event_tap_running: bool,
     pending_agent_spawns: HashMap<u64, PendingAgentSpawn>,
     /// In-flight `OP_SEND` fleet requests dispatched from an `AgentChatProvider` composer
     /// (`ticket -> (surface_id, sent_text)` so failed sends restore the user's draft).
@@ -609,14 +601,6 @@ impl StageApp {
             test_accessibility_trusted: false,
             #[cfg(test)]
             test_accessibility_prompts: 0,
-            #[cfg(test)]
-            test_event_tap_starts: Vec::new(),
-            #[cfg(test)]
-            test_event_tap_stops: 0,
-            #[cfg(test)]
-            test_event_tap_should_fail: false,
-            #[cfg(test)]
-            test_event_tap_running: false,
             pending_agent_spawns: HashMap::new(),
             pending_chat_sends: HashMap::new(),
             chat_companions: HashMap::new(),

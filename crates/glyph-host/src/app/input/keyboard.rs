@@ -382,14 +382,19 @@ impl StageApp {
             KeyRoute::Focused => {
                 // Remember which window got each press so its repeats never follow focus.
                 match (code, pressed, event.repeat) {
-                    (Some(c), true, false) => match self.wm.seat.keyboard_focus {
-                        Some(w) => {
-                            self.key_press_window.insert(c, w);
+                    (Some(c), true, false) => {
+                        // A fresh press that reached a window was not swallowed: clear any stale
+                        // entry (e.g. a late release-chord callback after its key-up already ran).
+                        self.swallowed_keys.remove(&c);
+                        match self.wm.seat.keyboard_focus {
+                            Some(w) => {
+                                self.key_press_window.insert(c, w);
+                            }
+                            None => {
+                                self.key_press_window.remove(&c);
+                            }
                         }
-                        None => {
-                            self.key_press_window.remove(&c);
-                        }
-                    },
+                    }
                     (Some(c), false, _) => {
                         self.key_press_window.remove(&c);
                         self.swallowed_keys.remove(&c);
