@@ -38,8 +38,8 @@ use crate::app_ctl::{
 pub(crate) const WORKER_SHUTDOWN_REASON: &str = "host g3d-desk restarting";
 
 /// Send a graceful `PairedControlMsg::Close { reason }` on `ctrl_stream` and tear down both
-/// sockets cleanly (sending FIN on `ctrl_stream`'s write half without truncating queued outbound
-/// bytes via `Shutdown::Both`).
+/// sockets cleanly: `Shutdown::Write` sends FIN after `Close` so the peer reads the frame before
+/// EOF, and `Shutdown::Read` unblocks any local reader on `ctrl_stream`.
 pub(crate) fn send_shutdown_close(
     mut ctrl_stream: UnixStream,
     data_stream: UnixStream,
@@ -333,7 +333,11 @@ struct SignalGuard {
 }
 
 impl SignalGuard {
-    fn install(stop: Arc<StopSignal>, role: &'static str) -> Result<Self, String> {
+    fn install(
+        stop: Arc<StopSignal>,
+        role: &'static str,
+        disarm_on_signal: bool,
+    ) -> Result<Self, String> {
         let sig_pipe = Arc::new(SelfPipe::new().map_err(|e| format!("create signal pipe: {e}"))?);
         let done_pipe = Arc::new(SelfPipe::new().map_err(|e| format!("create done pipe: {e}"))?);
         SIG_PIPE_WRITE_FD.store(sig_pipe.write_fd(), Ordering::Release);
@@ -367,6 +371,7 @@ impl SignalGuard {
                         revents: 0,
                     },
                 ];
+                let mut triggered = false;
                 loop {
                     // SAFETY: `fds` holds two open pipe read descriptors.
                     let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
@@ -383,14 +388,23 @@ impl SignalGuard {
                     }
                     if (fds[0].revents & libc::POLLIN) != 0 {
                         bg_sig.drain();
-                        // Disarm immediately so a second Ctrl-C/SIGTERM force-exits via SIG_DFL
-                        // while `SignalGuard::_sig_pipe` still keeps the pipe FD valid until drop.
-                        restore_default_termination_signals();
-                        log::info!(
-                            "g3d-desk {role}: received termination signal; initiating graceful shutdown"
-                        );
-                        stop.trigger();
-                        break;
+                        if disarm_on_signal {
+                            // Disarm immediately so a second Ctrl-C/SIGTERM force-exits `serve`
+                            // via SIG_DFL while `SignalGuard::_sig_pipe` keeps the pipe FD valid
+                            // until drop. Workers stay armed until drop so back-to-back SIGINT +
+                            // supervisor SIGTERM cannot abort graceful teardown.
+                            restore_default_termination_signals();
+                        }
+                        if !triggered {
+                            triggered = true;
+                            log::info!(
+                                "g3d-desk {role}: received termination signal; initiating graceful shutdown"
+                            );
+                            stop.trigger();
+                        }
+                        if disarm_on_signal {
+                            break;
+                        }
                     }
                 }
             })
@@ -560,7 +574,7 @@ struct CapabilitySpec {
 /// Returns an error if installing signal/stop pipes fails.
 pub(crate) fn run_serve(opts: ServeOpts, custom_capability: Option<&str>) -> Result<(), String> {
     let stop = StopSignal::new()?;
-    let _sig_guard = SignalGuard::install(Arc::clone(&stop), "serve")?;
+    let _sig_guard = SignalGuard::install(Arc::clone(&stop), "serve", true)?;
 
     let mut specs = Vec::new();
     if let Some(cap) = custom_capability {
@@ -1162,7 +1176,7 @@ pub(crate) fn run_worker(
         }
     }
     let stop = StopSignal::new()?;
-    let _sig_guard = SignalGuard::install(Arc::clone(&stop), "worker")?;
+    let _sig_guard = SignalGuard::install(Arc::clone(&stop), "worker", false)?;
     // SAFETY: `ipc_fd` is the anonymous `UnixStream::pair()` descriptor explicitly inherited from
     // `spawn_ephemeral_worker` for this one-shot FD handoff.
     let ipc = unsafe { UnixStream::from_raw_fd(ipc_fd) };

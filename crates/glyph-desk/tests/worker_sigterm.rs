@@ -31,17 +31,37 @@ impl WorkerGuard {
             .expect("child pid fits pid_t")
     }
 
-    fn send_sigterm(&self) {
+    fn send_signal(&self, sig: libc::c_int) {
         let pid = self.pid();
         assert!(pid > 0, "invalid child pid {pid}");
-        // SAFETY: sending `SIGTERM` exclusively to our own spawned worker child PID.
-        let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+        // SAFETY: sending a termination signal exclusively to our own spawned worker child PID.
+        let rc = unsafe { libc::kill(pid, sig) };
         assert_eq!(
             rc,
             0,
-            "kill({pid}, SIGTERM) failed: {}",
+            "kill({pid}, {sig}) failed: {}",
             std::io::Error::last_os_error()
         );
+    }
+
+    /// Send `sig` to our worker child, tolerating `ESRCH` when the child has already exited.
+    fn send_signal_allow_exited(&self, sig: libc::c_int) {
+        let pid = self.pid();
+        assert!(pid > 0, "invalid child pid {pid}");
+        // SAFETY: sending a termination signal exclusively to our own spawned worker child PID.
+        let rc = unsafe { libc::kill(pid, sig) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            assert_eq!(
+                err.raw_os_error(),
+                Some(libc::ESRCH),
+                "kill({pid}, {sig}) failed unexpectedly: {err}"
+            );
+        }
+    }
+
+    fn send_sigterm(&self) {
+        self.send_signal(libc::SIGTERM);
     }
 
     fn wait_exit(mut self) -> ExitStatus {
@@ -184,6 +204,46 @@ fn rt_audio_test_tone_worker_sends_close_reason_and_exits_zero_on_sigterm() {
     assert!(
         t0.elapsed() < Duration::from_secs(3),
         "rt audio worker took too long to exit after SIGTERM: {:?}",
+        t0.elapsed()
+    );
+}
+
+#[test]
+fn screen_worker_survives_back_to_back_sigint_and_sigterm_with_close_reason_and_exit_zero() {
+    let (guard, mut peer_ctrl, _peer_data) =
+        spawn_worker(&["--mode", "screen", "--test-pattern", "--codec", "raw"]);
+
+    let hello = read_ctrl_msg(&mut peer_ctrl).expect("read initial Hello from screen worker");
+    assert!(
+        matches!(hello, PairedControlMsg::Hello { .. }),
+        "expected Hello, got {hello:?}"
+    );
+
+    // Model interactive Ctrl-C (`SIGINT` to the process group) followed by `g3d-desk serve`
+    // forwarding `SIGTERM` once the worker has already entered teardown (signaled deterministically
+    // by `Close`): the worker's `SignalGuard` must stay armed through teardown so the follow-up
+    // `SIGTERM` cannot kill it by signal before exiting `0`.
+    let t0 = Instant::now();
+    guard.send_signal(libc::SIGINT);
+
+    let close_msg = read_ctrl_msg(&mut peer_ctrl).expect("read Close after SIGINT");
+    assert_eq!(
+        close_msg,
+        PairedControlMsg::Close {
+            reason: Some(EXPECTED_SHUTDOWN_REASON.to_owned()),
+        }
+    );
+
+    guard.send_signal_allow_exited(libc::SIGTERM);
+
+    let status = guard.wait_exit();
+    assert!(
+        status.success(),
+        "worker must ignore repeated SIGTERM during teardown and exit 0, got {status}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "worker took too long to exit after SIGINT+SIGTERM: {:?}",
         t0.elapsed()
     );
 }

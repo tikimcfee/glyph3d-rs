@@ -272,11 +272,28 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 fn rel_forward_slash(root: &Path, path: &Path) -> String {
-    let rel = path.strip_prefix(root).unwrap_or(path);
+    let root_norm = normalize_path(root);
+    let path_norm = normalize_path(path);
+    let root_comps: Vec<Component<'_>> = root_norm.components().collect();
+    let path_comps: Vec<Component<'_>> = path_norm.components().collect();
+
+    let common = root_comps
+        .iter()
+        .zip(&path_comps)
+        .take_while(|(a, b)| a == b)
+        .count();
+
     let mut parts = Vec::new();
-    for comp in rel.components() {
-        if let Component::Normal(s) = comp {
-            parts.push(s.to_string_lossy().into_owned());
+    for comp in &root_comps[common..] {
+        if matches!(comp, Component::Normal(_)) {
+            parts.push("..".to_owned());
+        }
+    }
+    for comp in &path_comps[common..] {
+        match comp {
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            Component::ParentDir => parts.push("..".to_owned()),
+            _ => {}
         }
     }
     parts.join("/")
@@ -556,6 +573,8 @@ enum ManifestSection {
     CodeDepSubtable(String),
     WorkspaceDepsTable,
     WorkspaceDepSubtable(String),
+    PatchTable,
+    PatchDepSubtable,
     Other,
 }
 
@@ -577,6 +596,8 @@ fn classify_section(header_inner: &str) -> ManifestSection {
         ["workspace", "dependencies", dep] => {
             ManifestSection::WorkspaceDepSubtable((*dep).to_owned())
         }
+        ["patch", _] => ManifestSection::PatchTable,
+        ["patch", _, _] => ManifestSection::PatchDepSubtable,
         _ => ManifestSection::Other,
     }
 }
@@ -660,6 +681,91 @@ fn extract_workspace_local_deps(workspace_root: &Path) -> BTreeMap<String, PathB
         }
     }
     map
+}
+
+fn extract_patch_local_dirs_str(text: &str, resolve_base: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut section = ManifestSection::Other;
+    for line in logical_toml_lines(text) {
+        if line.starts_with("[[") && line.ends_with("]]") {
+            section = ManifestSection::Other;
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = classify_section(&line[1..line.len() - 1]);
+            continue;
+        }
+        let Some((k, v)) = split_key_value(&line) else {
+            continue;
+        };
+        match section {
+            ManifestSection::PatchTable => {
+                let segs = parse_toml_path_segments(k);
+                if segs.len() == 1 {
+                    let (path_opt, _) = parse_inline_dep_table(v);
+                    if let Some(rel) = path_opt {
+                        dirs.push(normalize_path(&resolve_base.join(rel)));
+                    }
+                } else if segs.len() == 2 && segs[1] == "path" {
+                    if let Some(rel) = parse_toml_string_literal(v) {
+                        dirs.push(normalize_path(&resolve_base.join(rel)));
+                    }
+                }
+            }
+            ManifestSection::PatchDepSubtable => {
+                let segs = parse_toml_path_segments(k);
+                if segs.len() == 1 && segs[0] == "path" {
+                    if let Some(rel) = parse_toml_string_literal(v) {
+                        dirs.push(normalize_path(&resolve_base.join(rel)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    dirs
+}
+
+/// Extract local `path = "..."` crate directories declared under `[patch.*]` sections in a
+/// Cargo manifest or `.cargo/{config,host}.toml` file, resolving relative paths against
+/// `resolve_base` (the workspace root).
+fn extract_patch_local_dirs(toml_path: &Path, resolve_base: &Path) -> Vec<PathBuf> {
+    let Ok(text) = fs::read_to_string(toml_path) else {
+        return Vec::new();
+    };
+    extract_patch_local_dirs_str(&text, resolve_base)
+}
+
+fn verify_patch_and_path_helpers() {
+    let root = Path::new("/ws/repo");
+    assert_eq!(
+        rel_forward_slash(root, Path::new("/ws/repo/crates/glyph-desk")),
+        "crates/glyph-desk"
+    );
+    assert_eq!(
+        rel_forward_slash(root, Path::new("/ws/rmuxai/crates/agent-dp-wire")),
+        "../rmuxai/crates/agent-dp-wire"
+    );
+    let sample = r#"
+[patch."https://github.com/example/upstream"]
+alpha = { path = "../upstream/crates/alpha" }
+beta.path = '../upstream/crates/beta'
+
+[patch."https://github.com/example/upstream".gamma]
+path = "../upstream/crates/gamma"
+
+[dev-dependencies]
+ignored = { path = "../ignored" }
+"#;
+    let parsed = extract_patch_local_dirs_str(sample, root);
+    assert_eq!(
+        parsed,
+        vec![
+            PathBuf::from("/ws/upstream/crates/alpha"),
+            PathBuf::from("/ws/upstream/crates/beta"),
+            PathBuf::from("/ws/upstream/crates/gamma"),
+        ]
+    );
 }
 
 /// Extract all local path dependencies from `[dependencies]`, `[build-dependencies]`,
@@ -763,6 +869,7 @@ fn rustc_version_string() -> String {
 /// and directories that must be watched via `cargo:rerun-if-changed`.
 fn compute_desk_code_hash(manifest_dir: &Path) -> (String, BTreeSet<PathBuf>) {
     verify_sha256_vectors();
+    verify_patch_and_path_helpers();
 
     let manifest_norm = normalize_path(manifest_dir);
     let workspace_root = find_workspace_root(&manifest_norm);
@@ -771,6 +878,18 @@ fn compute_desk_code_hash(manifest_dir: &Path) -> (String, BTreeSet<PathBuf>) {
     let mut closure: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut queue: VecDeque<PathBuf> = VecDeque::new();
     queue.push_back(manifest_norm.clone());
+    // Follow any local `path = "..."` overrides in `[patch.*]` sections of root `Cargo.toml`,
+    // `.cargo/config.toml`, or `.cargo/host.toml` so path-patched upstream crates (e.g.
+    // `agent-dp-wire`, `rmux-ipc`) and their transitive local deps trigger service restart.
+    for patch_file in [
+        workspace_root.join("Cargo.toml"),
+        workspace_root.join(".cargo/config.toml"),
+        workspace_root.join(".cargo/host.toml"),
+    ] {
+        for patched_dir in extract_patch_local_dirs(&patch_file, &workspace_root) {
+            queue.push_back(patched_dir);
+        }
+    }
 
     while let Some(crate_dir) = queue.pop_front() {
         if !crate_dir.join("Cargo.toml").is_file() {
@@ -787,11 +906,23 @@ fn compute_desk_code_hash(manifest_dir: &Path) -> (String, BTreeSet<PathBuf>) {
     }
 
     let mut watch = BTreeSet::new();
+    let dot_cargo_dir = workspace_root.join(".cargo");
+    if dot_cargo_dir.is_dir() {
+        watch.insert(dot_cargo_dir);
+    }
     let mut h = Sha256::new();
     h.update(b"g3d-desk-code-hash-v1\0");
 
-    // Compiler and Cargo build configuration (never git HEAD/rev/dirty or absolute paths).
-    for var in ["PROFILE", "OPT_LEVEL", "TARGET"] {
+    // Compiler and Cargo build configuration (hashed only, never embedded as paths; excludes git
+    // HEAD/rev/dirty state). Including `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS` ensures flag
+    // changes such as `--pgo` trigger a service restart cleanly.
+    for var in [
+        "PROFILE",
+        "OPT_LEVEL",
+        "TARGET",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+    ] {
         let val = std::env::var(var).unwrap_or_default();
         hash_kv(&mut h, "env", var, val.as_bytes());
     }
@@ -806,12 +937,13 @@ fn compute_desk_code_hash(manifest_dir: &Path) -> (String, BTreeSet<PathBuf>) {
         hash_kv(&mut h, "feature", &k, v.as_bytes());
     }
 
-    // Workspace root manifests and toolchain/Cargo config.
+    // Workspace root manifests and toolchain/Cargo config (including optional `.cargo/host.toml`).
     for rel in [
         "Cargo.toml",
         "Cargo.lock",
         "rust-toolchain.toml",
         ".cargo/config.toml",
+        ".cargo/host.toml",
     ] {
         let abs = workspace_root.join(rel);
         if abs.is_file() {
@@ -966,7 +1098,14 @@ fn main() {
     let (code_hash, mut all_watch) = compute_desk_code_hash(&manifest_dir);
     all_watch.insert(manifest_dir.join("build.rs"));
 
-    for var in ["PROFILE", "OPT_LEVEL", "TARGET", "RUSTC"] {
+    for var in [
+        "PROFILE",
+        "OPT_LEVEL",
+        "TARGET",
+        "RUSTC",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+    ] {
         println!("cargo:rerun-if-env-changed={var}");
     }
 
