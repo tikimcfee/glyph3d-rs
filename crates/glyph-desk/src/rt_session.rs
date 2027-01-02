@@ -155,13 +155,15 @@ fn spawn_test_tone_capture(
 }
 
 fn spawn_system_audio_capture(
+    target_sink: Option<&str>,
     tx: mpsc::SyncSender<[f32; AUDIO_FRAME_FLOATS]>,
     stop: Arc<AtomicBool>,
     capture_drops: Arc<AtomicU64>,
 ) -> Result<Box<dyn AudioCaptureHandle>, String> {
     #[cfg(target_os = "linux")]
     {
-        Ok(Box::new(crate::linux::spawn_pipewire_audio_capture(
+        Ok(Box::new(crate::linux::spawn_pipewire_audio_capture_target(
+            target_sink.map(str::to_owned),
             tx,
             stop,
             capture_drops,
@@ -169,7 +171,7 @@ fn spawn_system_audio_capture(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = capture_drops;
+        let _ = (target_sink, capture_drops);
         // Phase 3 wires ScreenCaptureKit audio capture on macOS; fall back cleanly to synthetic
         // tone on non-Linux hosts in the interim.
         spawn_test_tone_capture(tx, stop)
@@ -184,6 +186,21 @@ pub fn run_rt_audio_worker(
     ctrl_stream: UnixStream,
     data_stream: UnixStream,
     caller: &str,
+    test_tone: bool,
+) -> Result<(), String> {
+    run_rt_audio_worker_for_sink(ctrl_stream, data_stream, caller, None, test_tone)
+}
+
+/// Like [`run_rt_audio_worker`], optionally capturing exclusively from a named isolated audio sink
+/// (e.g. a per-app PipeWire `support.null-audio-sink` for `stage.app.<id>.rt/v1`).
+///
+/// # Errors
+/// Returns an error if Opus or the OS audio capture source fails to initialize.
+pub fn run_rt_audio_worker_for_sink(
+    ctrl_stream: UnixStream,
+    data_stream: UnixStream,
+    caller: &str,
+    target_sink: Option<&str>,
     test_tone: bool,
 ) -> Result<(), String> {
     let mut ctrl_writer = ctrl_stream
@@ -288,7 +305,12 @@ pub fn run_rt_audio_worker(
     let capture_handle: Box<dyn AudioCaptureHandle> = if test_tone {
         spawn_test_tone_capture(pcm_tx, Arc::clone(&stop))?
     } else {
-        spawn_system_audio_capture(pcm_tx, Arc::clone(&stop), Arc::clone(&capture_drops))?
+        spawn_system_audio_capture(
+            target_sink,
+            pcm_tx,
+            Arc::clone(&stop),
+            Arc::clone(&capture_drops),
+        )?
     };
 
     log::info!(

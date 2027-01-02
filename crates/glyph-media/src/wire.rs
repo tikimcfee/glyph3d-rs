@@ -278,6 +278,10 @@ pub const CAP_DESK_SCREEN: &str = "stage.desk.screen/v1";
 pub const CAP_DESK_VIRTUAL: &str = "stage.desk.virtual/v1";
 /// Capability name for ultra-low-latency audio + hardware cursor (`datagram` + `paired_control`).
 pub const CAP_DESK_RT: &str = "stage.desk.rt/v1";
+/// Capability name for zero-idle remote single-app control RPC (`reliable_stream`).
+pub const CAP_APP_CTL: &str = "stage.app.ctl/v1";
+/// Capability prefix for remote single-app media and per-app audio endpoints (`stage.app.<id>[.rt]/v1`).
+pub const CAP_APP_PREFIX: &str = "stage.app.";
 
 /// Metadata for one monitor stream exposed by a multi-monitor `g3d-desk` session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -377,6 +381,11 @@ pub enum PairedControlMsg {
     /// session (`index >= 1`), allowing Stage to spawn one independent pane per monitor.
     DeskMonitors {
         monitors: Vec<DeskMonitorSpec>,
+    },
+    /// Host -> viewer advertisement of a dedicated per-session RT audio capability (e.g.
+    /// `stage.app.<id>.rt/v1` backed by an isolated PipeWire null sink).
+    AudioEndpoint {
+        capability: String,
     },
     Close {
         /// Optional human-readable reason when the host ends the session due to an error
@@ -1063,6 +1072,7 @@ impl MediaGopSender {
             | PairedControlMsg::Clipboard { .. }
             | PairedControlMsg::AudioConfig { .. }
             | PairedControlMsg::DeskMonitors { .. }
+            | PairedControlMsg::AudioEndpoint { .. }
             | PairedControlMsg::Close { .. } => {}
         }
         Ok(())

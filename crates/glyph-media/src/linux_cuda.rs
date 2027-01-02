@@ -62,6 +62,9 @@ pub struct LinuxDmaBufFrame {
     pub fd: Arc<OwnedFd>,
     /// Clamped damage rectangles from `SPA_META_VideoDamage` (empty when absent or full-frame).
     pub damage_rects: Vec<DamageRect>,
+    /// Optional buffer-release token dropped once the last frame carrying it is discarded or
+    /// replaced (e.g. to emit Wayland `BufferDone`). Never cloned into NVENC's fd LRU cache.
+    pub on_release: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl PartialEq for LinuxDmaBufFrame {

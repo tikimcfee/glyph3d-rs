@@ -886,6 +886,7 @@ fn run_pw_loop(
                                         damage_rects: selection
                                             .merged_damage
                                             .unwrap_or_default(),
+                                        on_release: None,
                                     },
                                 ));
                                 return;

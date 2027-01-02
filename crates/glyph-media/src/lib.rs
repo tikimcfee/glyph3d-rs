@@ -54,7 +54,8 @@ pub use wire::{
     encode_au, encode_gop_stream_new, parse_au, parse_gop_stream_new, read_ctrl_msg,
     write_ctrl_msg, AccessUnitHeader, DeskMonitorSpec, DeskRtDatagram, GopReceiveOutcome,
     GopStreamHeader, MediaGopReceiver, MediaGopSender, PairedControlMsg, PliRateLimiter,
-    AU_HEADER_LEN, CAP_DESK_RT, CAP_DESK_SCREEN, CAP_DESK_VIRTUAL, ERR_STALE_GOP,
+    AU_HEADER_LEN, CAP_APP_CTL, CAP_APP_PREFIX, CAP_DESK_RT, CAP_DESK_SCREEN, CAP_DESK_VIRTUAL,
+    ERR_STALE_GOP,
     GOP_STREAM_HEADER_LEN, MAX_AU_PAYLOAD_BYTES, MAX_CLIPBOARD_CTRL_BYTES, MEDIA_STREAM_KIND_GOP,
     MEDIA_WIRE_VERSION, PLI_MIN_INTERVAL,
 };

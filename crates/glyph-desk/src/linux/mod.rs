@@ -7,6 +7,7 @@ mod kscreen;
 mod portal;
 mod pw_audio;
 mod pw_capture;
+pub(crate) mod wayland_app;
 
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::AtomicBool;
@@ -16,7 +17,7 @@ use std::time::Duration;
 use glyph_media::frame_to_rgba;
 
 pub use portal::{probe_portal_summary, reset_saved_tokens};
-pub use pw_audio::spawn_pipewire_audio_capture;
+pub use pw_audio::{spawn_pipewire_audio_capture_target, IsolatedNullSink};
 
 use crate::idle_policy::ActivityObserver;
 use crate::session::{

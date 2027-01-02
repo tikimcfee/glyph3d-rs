@@ -652,6 +652,9 @@ pub trait InputSink: Send + 'static {
     /// Release every currently pressed key and mouse button (called on `ReleaseKeys` and exit).
     fn release_all(&mut self);
 
+    /// Apply clipboard text pushed from the viewer (e.g. `PairedControlMsg::Clipboard`).
+    fn handle_clipboard(&mut self, _text: String) {}
+
     /// Return an explicit fatal backend error (e.g. EIS disconnect or loss of all input devices)
     /// so `run_desk_session` closes `ctrl_fd` cleanly instead of silently black-holing input.
     fn fatal_error(&self) -> Option<String> {
@@ -692,6 +695,22 @@ pub struct DeskSessionConfig {
     pub sibling_monitors: Vec<DeskMonitorSpec>,
 }
 
+/// Surface identity and optional dedicated RT audio capability advertised after `Hello`.
+#[derive(Clone, Debug)]
+pub struct SessionIdentity {
+    pub app_id: String,
+    pub audio_capability: Option<String>,
+}
+
+impl Default for SessionIdentity {
+    fn default() -> Self {
+        Self {
+            app_id: "glyph.desk".to_owned(),
+            audio_capability: None,
+        }
+    }
+}
+
 /// Run one complete desktop KVM session until the viewer disconnects or the capture source ends.
 ///
 /// # Errors
@@ -705,10 +724,11 @@ pub fn run_desk_session(
     input_sink: Box<dyn InputSink>,
     on_virtual_resize: Option<ResizeCallback>,
 ) -> Result<(), String> {
-    run_desk_session_with_activity(
+    run_desk_session_with_identity(
         ctrl_stream,
         data_stream,
         cfg,
+        SessionIdentity::default(),
         encoder,
         mailbox,
         input_sink,
@@ -730,6 +750,39 @@ pub fn run_desk_session_with_activity(
     ctrl_stream: UnixStream,
     data_stream: UnixStream,
     cfg: DeskSessionConfig,
+    encoder: Box<dyn MediaEncoder>,
+    mailbox: Arc<FrameMailbox>,
+    input_sink: Box<dyn InputSink>,
+    on_virtual_resize: Option<ResizeCallback>,
+    activity: Option<(usize, Arc<dyn ActivityObserver>)>,
+) -> Result<(), String> {
+    run_desk_session_with_identity(
+        ctrl_stream,
+        data_stream,
+        cfg,
+        SessionIdentity::default(),
+        encoder,
+        mailbox,
+        input_sink,
+        on_virtual_resize,
+        activity,
+    )
+}
+
+/// Like [`run_desk_session_with_activity`], with custom surface identity (`app_id` and optional
+/// per-session RT audio capability such as `stage.app.<id>.rt/v1`).
+///
+/// # Errors
+/// Returns an error if the initial handshake or encoder setup fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "extends run_desk_session with SessionIdentity and optional ActivityObserver"
+)]
+pub fn run_desk_session_with_identity(
+    ctrl_stream: UnixStream,
+    data_stream: UnixStream,
+    cfg: DeskSessionConfig,
+    identity: SessionIdentity,
     encoder: Box<dyn MediaEncoder>,
     mailbox: Arc<FrameMailbox>,
     input_sink: Box<dyn InputSink>,
@@ -767,11 +820,18 @@ pub fn run_desk_session_with_activity(
     // decoder & geometry (`DeskGeometry` is emitted subsequently whenever dimensions change).
     let hello = gop_sender.hello_msg(SurfaceMeta {
         title: cfg.title.clone(),
-        app_id: "glyph.desk".to_owned(),
+        app_id: identity.app_id,
         kind: ContentKind::ExternalTexture,
         ..SurfaceMeta::default()
     });
     write_ctrl_msg(&mut ctrl_writer, &hello).map_err(|e| format!("send Hello: {e}"))?;
+    if let Some(audio_cap) = identity.audio_capability {
+        let audio_msg = PairedControlMsg::AudioEndpoint {
+            capability: audio_cap,
+        };
+        write_ctrl_msg(&mut ctrl_writer, &audio_msg)
+            .map_err(|e| format!("send AudioEndpoint: {e}"))?;
+    }
     if !cfg.sibling_monitors.is_empty() {
         let mon_msg = PairedControlMsg::DeskMonitors {
             monitors: cfg.sibling_monitors.clone(),
@@ -840,6 +900,12 @@ pub fn run_desk_session_with_activity(
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .release_all();
+                    }
+                    Ok(PairedControlMsg::Clipboard { text, .. }) => {
+                        cr_input
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .handle_clipboard(text);
                     }
                     Ok(msg @ PairedControlMsg::Configure { .. }) => {
                         // Forward raw Configure to the encode loop so virtual resize debouncing
@@ -3213,6 +3279,7 @@ mod tests {
                 inode: pts_us,
                 fd,
                 damage_rects,
+                on_release: None,
             });
             (frame, weak)
         }

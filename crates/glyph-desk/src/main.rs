@@ -11,6 +11,7 @@
 //!   tears down capture/NVENC/portal, and exits — OS process exit guarantees exact `0 MiB` VRAM
 //!   reclamation on NVIDIA Linux.
 
+mod app_ctl;
 mod data_sock;
 mod idle_policy;
 #[cfg(target_os = "linux")]
@@ -81,6 +82,7 @@ pub(crate) enum WorkerMode {
     Virtual,
     Rt,
     Snapshot,
+    App,
 }
 
 impl WorkerMode {
@@ -90,8 +92,73 @@ impl WorkerMode {
             Self::Virtual => "virtual",
             Self::Rt => "rt",
             Self::Snapshot => "snapshot",
+            Self::App => "app",
         }
     }
+}
+
+#[derive(Subcommand, Debug)]
+enum AppCmd {
+    /// Launch a GPU-accelerated single Linux app on a remote fleet host and open it in Stage.
+    Run {
+        /// Fleet host name (e.g. `workstation`).
+        host: String,
+        /// Wrap the command in `gamescope --backend wayland` (for X11/Steam/LWJGL/Proton games).
+        #[arg(long)]
+        gamescope: bool,
+        /// Initial window width in pixels.
+        #[arg(long, default_value_t = 1280)]
+        width: u16,
+        /// Initial window height in pixels.
+        #[arg(long, default_value_t = 720)]
+        height: u16,
+        /// Target frame rate in Hz.
+        #[arg(long, default_value_t = 60)]
+        fps: u16,
+        /// Target video bitrate in kbps.
+        #[arg(long, default_value_t = 20_000)]
+        bitrate_kbps: u32,
+        /// Disable isolated per-app audio streaming (`stage.app.<id>.rt/v1`).
+        #[arg(long)]
+        no_audio: bool,
+        /// Optional pane title override.
+        #[arg(long)]
+        title: Option<String>,
+        /// Optional working directory on the remote host.
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Extra environment variables (`KEY=VALUE`, repeatable).
+        #[arg(long = "env", value_parser = app_ctl::parse_env_pair)]
+        env: Vec<(String, String)>,
+        /// Remap Command/Super keys to Linux Control inside the remote app.
+        #[arg(long)]
+        remap_super_to_ctrl: bool,
+        /// Launch on the remote host without automatically calling `stagectl spawn stream`.
+        #[arg(long)]
+        no_open: bool,
+        /// Explicit `<bus_dir>/data.sock` path.
+        #[arg(long)]
+        data_sock: Option<PathBuf>,
+        /// Command and arguments to run on the remote host (after `--`).
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        argv: Vec<String>,
+    },
+    /// List active remote single-app sessions on a fleet host.
+    List {
+        /// Fleet host name.
+        host: String,
+        #[arg(long)]
+        data_sock: Option<PathBuf>,
+    },
+    /// Stop one active remote single-app session on a fleet host.
+    Stop {
+        /// Fleet host name.
+        host: String,
+        /// Session ID reported by `g3d-desk app list`.
+        id: String,
+        #[arg(long)]
+        data_sock: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -208,6 +275,11 @@ enum Cmd {
         source: Option<String>,
         #[arg(long)]
         data_sock: Option<PathBuf>,
+    },
+    /// Launch, list, or stop GPU-accelerated single-app streams on a remote fleet host.
+    App {
+        #[command(subcommand)]
+        cmd: AppCmd,
     },
 }
 
@@ -386,6 +458,52 @@ fn main() -> ExitCode {
             source,
             data_sock.as_deref(),
         ),
+        Cmd::App { cmd } => match cmd {
+            AppCmd::Run {
+                host,
+                gamescope,
+                width,
+                height,
+                fps,
+                bitrate_kbps,
+                no_audio,
+                title,
+                cwd,
+                env,
+                remap_super_to_ctrl,
+                no_open,
+                data_sock,
+                argv,
+            } => resolve_data_socket(data_sock.as_deref()).and_then(|sock| {
+                app_ctl::run_app_launch_cli(
+                    &sock,
+                    &host,
+                    app_ctl::AppLaunchSpec {
+                        argv,
+                        gamescope,
+                        width,
+                        height,
+                        fps,
+                        bitrate_kbps,
+                        audio: !no_audio,
+                        title,
+                        cwd,
+                        env,
+                        remap_super_to_ctrl,
+                    },
+                    no_open,
+                    cli.json,
+                )
+            }),
+            AppCmd::List { host, data_sock } => resolve_data_socket(data_sock.as_deref())
+                .and_then(|sock| app_ctl::run_app_list_cli(&sock, &host, cli.json)),
+            AppCmd::Stop {
+                host,
+                id,
+                data_sock,
+            } => resolve_data_socket(data_sock.as_deref())
+                .and_then(|sock| app_ctl::run_app_stop_cli(&sock, &host, &id, cli.json)),
+        },
     };
 
     match res {

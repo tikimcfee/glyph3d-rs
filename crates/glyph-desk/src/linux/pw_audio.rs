@@ -61,15 +61,109 @@ fn try_send_pcm_frame(
     }
 }
 
-/// Start low-latency PipeWire sink-monitor capture streaming exact 2.5 ms (`240` interleaved `f32`)
-/// fixed-size chunks into `tx`. Never allocates or blocks in PipeWire's RT audio callback.
-///
-/// Increments `dropped_frames` with `Ordering::Relaxed` whenever `tx` is full and a frame must be
-/// discarded to keep PipeWire's real-time callback non-blocking.
+/// Client-scoped PipeWire virtual null audio sink (`support.null-audio-sink`,
+/// `object.linger = false`) that isolates a launched app's audio from the host's physical speakers
+/// and disappears automatically when dropped or when the worker process exits.
+pub struct IsolatedNullSink {
+    sink_name: String,
+    inner: PwAudioThreadHandle,
+}
+
+impl IsolatedNullSink {
+    /// Create a new virtual null sink named `sink_name` on the live PipeWire daemon and wait
+    /// until the server acknowledges its creation (`core.sync`).
+    ///
+    /// # Errors
+    /// Returns an error if PipeWire is unreachable or rejects `adapter` / `support.null-audio-sink`.
+    pub fn create(sink_name: String, description: String) -> Result<Self, String> {
+        let name_for_thread = sink_name.clone();
+        let inner = PwAudioThreadHandle::spawn(
+            "g3d-app-null-sink",
+            Duration::from_secs(3),
+            move |quit_rx, ready_tx| {
+                run_isolated_null_sink(&name_for_thread, &description, quit_rx, ready_tx)
+            },
+        )?;
+        Ok(Self { sink_name, inner })
+    }
+
+    /// PipeWire `node.name` / PulseAudio `PULSE_SINK` identifier for this isolated sink.
+    #[must_use]
+    pub fn sink_name(&self) -> &str {
+        &self.sink_name
+    }
+
+    /// Tear down the virtual null sink cleanly.
+    pub fn stop(self) {
+        self.inner.stop();
+    }
+}
+
+fn run_isolated_null_sink(
+    sink_name: &str,
+    description: &str,
+    quit_rx: pw::channel::Receiver<()>,
+    ready_tx: &mpsc::SyncSender<Result<(), String>>,
+) -> Result<(), String> {
+    let mainloop = pw::main_loop::MainLoopRc::new(None)
+        .map_err(|e| format!("pw MainLoop::new (null-sink): {e}"))?;
+    let context = pw::context::ContextRc::new(&mainloop, None)
+        .map_err(|e| format!("pw Context::new (null-sink): {e}"))?;
+    let core = context
+        .connect_rc(None)
+        .map_err(|e| format!("pw connect (null-sink): {e}"))?;
+
+    let props = pw::properties::properties! {
+        "factory.name" => "support.null-audio-sink",
+        "node.name" => sink_name,
+        "node.description" => description,
+        "media.class" => "Audio/Sink",
+        "audio.channels" => "2",
+        "audio.position" => "[ FL FR ]",
+        "audio.rate" => "48000",
+        "monitor.channel-volumes" => "true",
+        "object.linger" => "false",
+    };
+    let _sink_node: pw::node::Node = core
+        .create_object("adapter", &props)
+        .map_err(|e| format!("pw create null-audio-sink {sink_name:?}: {e}"))?;
+
+    // Wait for PipeWire round-trip (`core.sync`) before reporting ready so the sink is visible to
+    // child apps (`PULSE_SINK` / `PIPEWIRE_NODE`) and capture streams immediately.
+    let sync_seq = core
+        .sync(0)
+        .map_err(|e| format!("pw core.sync (null-sink): {e}"))?;
+    let ready_tx_done = ready_tx.clone();
+    let ready_tx_err = ready_tx.clone();
+    let sink_label = sink_name.to_owned();
+    let _core_listener = core
+        .add_listener_local()
+        .done(move |id, seq| {
+            if id == pw::core::PW_ID_CORE && seq == sync_seq {
+                let _ = ready_tx_done.send(Ok(()));
+            }
+        })
+        .error(move |id, _seq, res, msg| {
+            if id == pw::core::PW_ID_CORE {
+                let _ = ready_tx_err.send(Err(format!(
+                    "pw null-sink {sink_label:?} core error {res}: {msg}"
+                )));
+            }
+        })
+        .register();
+
+    let _attached = attach_quit_handler(&mainloop, quit_rx);
+    mainloop.run();
+    Ok(())
+}
+
+/// Like `spawn_pipewire_audio_capture_target(None, ...)` — captures the default PipeWire sink
+/// monitor or a specific sink monitor (`target.object = sink_name`, e.g. [`IsolatedNullSink`]).
 ///
 /// # Errors
 /// Returns an error if the PipeWire audio daemon cannot be connected.
-pub fn spawn_pipewire_audio_capture(
+pub fn spawn_pipewire_audio_capture_target(
+    target_sink: Option<String>,
     tx: mpsc::SyncSender<[f32; AUDIO_FRAME_FLOATS]>,
     stop: Arc<AtomicBool>,
     dropped_frames: Arc<AtomicU64>,
@@ -77,12 +171,22 @@ pub fn spawn_pipewire_audio_capture(
     let inner = PwAudioThreadHandle::spawn(
         "g3d-desk-pw-audio",
         Duration::from_secs(3),
-        move |quit_rx, ready_tx| run_pw_audio_capture(tx, stop, dropped_frames, quit_rx, ready_tx),
+        move |quit_rx, ready_tx| {
+            run_pw_audio_capture(
+                target_sink.as_deref(),
+                tx,
+                stop,
+                dropped_frames,
+                quit_rx,
+                ready_tx,
+            )
+        },
     )?;
     Ok(PwAudioCaptureHandle { inner })
 }
 
 fn run_pw_audio_capture(
+    target_sink: Option<&str>,
     tx: mpsc::SyncSender<[f32; AUDIO_FRAME_FLOATS]>,
     stop: Arc<AtomicBool>,
     dropped_frames: Arc<AtomicU64>,
@@ -101,7 +205,7 @@ fn run_pw_audio_capture(
     // and avoid wireplumber Communication role ducking (J3).
     let latency = format!("128/{AUDIO_SAMPLE_RATE}");
     let rate = format!("1/{AUDIO_SAMPLE_RATE}");
-    let props = pw::properties::properties! {
+    let mut props = pw::properties::properties! {
         *pw::keys::MEDIA_TYPE => "Audio",
         *pw::keys::MEDIA_CATEGORY => "Capture",
         *pw::keys::MEDIA_ROLE => "Game",
@@ -110,6 +214,11 @@ fn run_pw_audio_capture(
         *pw::keys::NODE_LATENCY => latency.as_str(),
         "node.rate" => rate.as_str(),
     };
+    if let Some(sink) = target_sink {
+        props.insert(*pw::keys::TARGET_OBJECT, sink);
+        // Never silently re-route to physical desktop speakers if the isolated sink goes away.
+        props.insert(*pw::keys::NODE_DONT_RECONNECT, "true");
+    }
     let stream = StreamBox::new(&core, "g3d-desk-audio-cap", props)
         .map_err(|e| format!("pw audio Stream::new: {e}"))?;
 

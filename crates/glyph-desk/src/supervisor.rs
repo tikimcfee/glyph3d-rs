@@ -19,10 +19,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-use glyph_media::CAP_DESK_VIRTUAL;
+use glyph_media::{CAP_APP_CTL, CAP_DESK_VIRTUAL};
 use glyph_media::{create_media_encoder, CAP_DESK_RT, CAP_DESK_SCREEN, CAP_DESK_SNAPSHOT};
 use local_sock::{recv_with_fds, send_with_fds, SelfPipe, SocketWatcher, WatchEvent, WatchWake};
 
+#[cfg(target_os = "linux")]
+use crate::app_ctl::{
+    read_json_line, write_json_line, AppCtlReply, AppCtlRequest, AppRegistry, AppSessionInfo,
+    AppWorkerInit, AppWorkerReady, APP_CTL_IO_TIMEOUT,
+};
 use crate::data_sock::{AcceptError, DataSockListener, RegisterError};
 use crate::idle_policy::IdleInhibitGrace;
 #[cfg(target_os = "linux")]
@@ -528,11 +533,33 @@ pub(crate) fn run_serve(opts: ServeOpts, custom_capability: Option<&str>) -> Res
             max_channels: 4,
             mode: WorkerMode::Snapshot,
         });
+        #[cfg(target_os = "linux")]
+        specs.push(CapabilitySpec {
+            capability: CAP_APP_CTL.to_owned(),
+            modes: &["reliable_stream"],
+            paired_control: false,
+            max_channels: 8,
+            mode: WorkerMode::App,
+        });
     }
+
+    #[cfg(target_os = "linux")]
+    let app_registry = Arc::new(AppRegistry::new());
 
     let handles: Vec<_> = specs
         .into_iter()
-        .map(|spec| spawn_accept_thread(spec, opts.clone(), Arc::clone(&stop)))
+        .map(|spec| {
+            #[cfg(target_os = "linux")]
+            if spec.mode == WorkerMode::App {
+                return spawn_app_ctl_accept_thread(
+                    spec,
+                    opts.clone(),
+                    Arc::clone(&stop),
+                    Arc::clone(&app_registry),
+                );
+            }
+            spawn_accept_thread(spec, opts.clone(), Arc::clone(&stop))
+        })
         .collect();
 
     for h in handles {
@@ -780,6 +807,248 @@ fn spawn_ephemeral_worker(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn spawn_app_ctl_accept_thread(
+    spec: CapabilitySpec,
+    opts: ServeOpts,
+    stop: Arc<StopSignal>,
+    registry: Arc<AppRegistry>,
+) -> thread::JoinHandle<()> {
+    thread::Builder::new()
+        .name("g3d-desk-accept-app-ctl".to_owned())
+        .spawn(move || {
+            let cap_name = spec.capability;
+            let (mut watcher, _wake_reg) =
+                match SocketWatcher::new(opts.data_sock.clone(), None) {
+                    Ok((w, wake)) => (Some(w), Some(stop.register_wake(wake))),
+                    Err(err) => {
+                        log::warn!(
+                            "g3d-desk: fs_watch unavailable for {cap_name} ({err}); using supervised backoff"
+                        );
+                        (None, None)
+                    }
+                };
+            while !stop.is_stopped() {
+                let mut listener = match register_with_watch_inner(
+                    &opts.data_sock,
+                    &cap_name,
+                    spec.modes,
+                    spec.paired_control,
+                    spec.max_channels,
+                    &stop,
+                    watcher.as_mut(),
+                    RETRY_BACKOFF_MIN,
+                    RETRY_BACKOFF_MAX,
+                    || {},
+                ) {
+                    Ok(Some(l)) => {
+                        log::info!("g3d-desk serve: listening on {cap_name} (0 MiB VRAM idle)");
+                        l
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        log::warn!("g3d-desk: registration failed for {cap_name}: {err}");
+                        break;
+                    }
+                };
+
+                loop {
+                    if stop.is_stopped() {
+                        break;
+                    }
+                    match listener.accept_or_stop(stop.stop_fd()) {
+                        Ok(Some((notice, mut fds))) => {
+                            let Some(fd) = fds.pop() else {
+                                log::warn!("g3d-desk: {cap_name} delivery missing stream FD");
+                                continue;
+                            };
+                            let stream = UnixStream::from(fd);
+                            let caller = notice.caller;
+                            let opts_c = opts.clone();
+                            let stop_c = Arc::clone(&stop);
+                            let reg_c = Arc::clone(&registry);
+                            let slot = stop.enter_reaper();
+                            if thread::Builder::new()
+                                .name("g3d-desk-app-ctl".to_owned())
+                                .spawn(move || {
+                                    let _slot = slot;
+                                    handle_app_ctl_stream(stream, &caller, &opts_c, &stop_c, &reg_c);
+                                })
+                                .is_err()
+                            {
+                                log::warn!("g3d-desk: failed spawning app-ctl handler thread");
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(AcceptError::BadDelivery(err)) => {
+                            log::warn!(
+                                "g3d-desk: ignoring malformed delivery on {cap_name}: {err}"
+                            );
+                        }
+                        Err(AcceptError::BusClosed(err)) => {
+                            if !stop.is_stopped() {
+                                log::warn!(
+                                    "g3d-desk: listener {cap_name} lost bus ({err}); waiting via fs_watch to re-register"
+                                );
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .expect("spawn app-ctl accept thread")
+}
+
+#[cfg(target_os = "linux")]
+fn handle_app_ctl_stream(
+    mut stream: UnixStream,
+    caller: &str,
+    opts: &ServeOpts,
+    stop: &Arc<StopSignal>,
+    registry: &Arc<AppRegistry>,
+) {
+    let _ = stream.set_read_timeout(Some(APP_CTL_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(APP_CTL_IO_TIMEOUT));
+    let req: AppCtlRequest = match read_json_line(&mut stream) {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = write_json_line(&mut stream, &AppCtlReply::Error { message: err });
+            return;
+        }
+    };
+    let reply = match req {
+        AppCtlRequest::List => AppCtlReply::Sessions {
+            sessions: registry.list(),
+        },
+        AppCtlRequest::Stop { id } => match registry.get_pid(&id) {
+            Some(pid) => {
+                if let Ok(raw) = libc::pid_t::try_from(pid) {
+                    if raw > 0 {
+                        // SAFETY: `pid` is our own tracked app worker child process.
+                        let _ = unsafe { libc::kill(raw, libc::SIGTERM) };
+                    }
+                }
+                AppCtlReply::Stopped { id }
+            }
+            None => AppCtlReply::Error {
+                message: format!("unknown remote app session {id:?}"),
+            },
+        },
+        AppCtlRequest::Launch(mut spec) => match spec.validate_and_normalize() {
+            Err(err) => AppCtlReply::Error { message: err },
+            Ok(()) => match spawn_ephemeral_app_worker(spec, caller, opts, stop, registry) {
+                Ok(info) => AppCtlReply::Launched(info),
+                Err(err) => AppCtlReply::Error { message: err },
+            },
+        },
+    };
+    let _ = write_json_line(&mut stream, &reply);
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_ephemeral_app_worker(
+    spec: crate::app_ctl::AppLaunchSpec,
+    caller: &str,
+    opts: &ServeOpts,
+    stop: &Arc<StopSignal>,
+    registry: &Arc<AppRegistry>,
+) -> Result<AppSessionInfo, String> {
+    let exe = resolve_self_exe()?;
+    let (mut parent_ipc, child_ipc) =
+        UnixStream::pair().map_err(|e| format!("create app worker socketpair: {e}"))?;
+    let _ = parent_ipc.set_read_timeout(Some(APP_CTL_IO_TIMEOUT));
+    let _ = parent_ipc.set_write_timeout(Some(APP_CTL_IO_TIMEOUT));
+    let child_raw_fd = child_ipc.as_raw_fd();
+
+    let (id, video_cap, audio_cap) = registry.allocate_caps(spec.audio);
+    let title = spec.display_title();
+    let argv_copy = spec.argv.clone();
+
+    let mut cmd = Command::new(&exe);
+    cmd.arg("worker")
+        .arg("--mode")
+        .arg(WorkerMode::App.as_str())
+        .arg("--ipc-fd")
+        .arg(child_raw_fd.to_string())
+        .arg("--data-sock")
+        .arg(&opts.data_sock)
+        .arg("--caller")
+        .arg(caller)
+        .arg("--codec")
+        .arg(opts.codec.as_str())
+        .arg("--fps")
+        .arg(spec.fps.to_string())
+        .arg("--bitrate-kbps")
+        .arg(spec.bitrate_kbps.to_string())
+        .arg("--min-bitrate-kbps")
+        .arg(opts.min_bitrate_kbps.to_string())
+        .arg("--max-bitrate-kbps")
+        .arg(opts.max_bitrate_kbps.max(spec.bitrate_kbps).to_string());
+
+    // SAFETY: clears `FD_CLOEXEC` exclusively on `child_raw_fd` prior to `exec`.
+    unsafe {
+        cmd.pre_exec(move || {
+            let flags = libc::fcntl(child_raw_fd, libc::F_GETFD);
+            if flags < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::fcntl(child_raw_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let spawned = cmd
+        .spawn()
+        .map_err(|e| format!("spawn app worker {}: {e}", exe.display()))?;
+    let worker_pid = spawned.id();
+    let child = ChildReaper::new(spawned, Arc::clone(stop));
+    drop(child_ipc);
+
+    let init = AppWorkerInit {
+        id: id.clone(),
+        video_cap: video_cap.clone(),
+        audio_cap: audio_cap.clone(),
+        spec,
+    };
+    write_json_line(&mut parent_ipc, &init)?;
+    let ready: AppWorkerReady = read_json_line(&mut parent_ipc)?;
+    drop(parent_ipc);
+    if let AppWorkerReady::Error { message } = ready {
+        return Err(message);
+    }
+
+    let info = AppSessionInfo {
+        id: id.clone(),
+        video_cap,
+        audio_cap,
+        title,
+        argv: argv_copy,
+        pid: worker_pid,
+    };
+    registry.insert(info.clone());
+
+    let reg_reap = Arc::clone(registry);
+    let id_reap = id;
+    let caller_owned = caller.to_owned();
+    let slot = stop.enter_reaper();
+    thread::Builder::new()
+        .name("g3d-desk-reap-app".to_owned())
+        .spawn(move || {
+            let _slot = slot;
+            let status = child.wait_clean();
+            reg_reap.remove(&id_reap);
+            log::info!(
+                "g3d-desk: app worker {id_reap} (caller={caller_owned}) exited: {status:?} (VRAM reclaimed)"
+            );
+        })
+        .map_err(|e| format!("spawn app worker reaper: {e}"))?;
+
+    Ok(info)
+}
+
 /// Entrypoint for ephemeral `g3d-desk worker` child processes.
 ///
 /// # Errors
@@ -793,6 +1062,25 @@ pub(crate) fn run_worker(
     if ipc_fd < 3 {
         return Err(format!("invalid inherited worker ipc_fd {ipc_fd}"));
     }
+    if mode == WorkerMode::App {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `ipc_fd` is the anonymous `UnixStream::pair()` inherited from `spawn_ephemeral_app_worker`.
+            let ipc = unsafe { crate::linux::wayland_app::unix_stream_from_raw_fd(ipc_fd) };
+            return crate::linux::wayland_app::run_linux_app_worker(
+                ipc,
+                &opts.data_sock,
+                caller,
+                opts.codec.to_codec_id(),
+                opts.min_bitrate_kbps,
+                opts.max_bitrate_kbps,
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            return Err("remote single-app Wayland host worker is only supported on Linux".to_owned());
+        }
+    }
     // SAFETY: `ipc_fd` is the anonymous `UnixStream::pair()` descriptor explicitly inherited from
     // `spawn_ephemeral_worker` for this one-shot FD handoff.
     let ipc = unsafe { UnixStream::from_raw_fd(ipc_fd) };
@@ -805,6 +1093,7 @@ pub(crate) fn run_worker(
     drop(ipc);
 
     match mode {
+        WorkerMode::App => unreachable!("handled above"),
         WorkerMode::Snapshot => {
             let mut it = fds.into_iter();
             let stream_fd = it

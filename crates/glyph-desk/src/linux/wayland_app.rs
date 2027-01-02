@@ -1,0 +1,1405 @@
+//! Zero-copy Linux single-app GPU streamer (`g3d-desk worker --mode app`).
+//!
+//! Runs a private pure-Rust `glyph-wayland` compositor advertising NVIDIA's headless EGL DMA-BUF
+//! formats/modifiers (`0 MiB` VRAM on query), launches the target app (natively on Wayland or
+//! wrapped in `gamescope --backend wayland` for X11/Steam/Proton/LWJGL games), and feeds every
+//! committed GPU DMA-BUF frame zero-copy straight into `session::run_desk_session_with_identity`
+//! (NVENC HEVC -> QUIC `latest_wins` -> Stage VideoToolbox `IOSurface`).
+//!
+//! Audio isolation: creates a client-scoped PipeWire `support.null-audio-sink` (`object.linger =
+//! false`) BEFORE spawning the app (`PULSE_SINK` / `PIPEWIRE_NODE`) and serves ONLY that sink's
+//! monitor over `stage.app.<id>.rt/v1`, keeping the host's physical speakers silent.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use glyph_media::keymap::{mouse_button_to_evdev, w3c_to_evdev};
+use glyph_media::linux_cuda::{
+    query_dmabuf_egl_modifiers, DamageRect, LinuxDmaBufFrame, DRM_FORMAT_ABGR8888,
+    DRM_FORMAT_ARGB8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
+};
+use glyph_media::{
+    base64_encode, create_media_encoder, CodecId, MediaFrameInput, PairedControlMsg,
+};
+use glyph_port::SurfaceInput;
+use glyph_wayland::{
+    DmabufConfig, ShmFormat, ShmFrame, SurfaceKey, WaylandCommand, WaylandConfig, WaylandEvent,
+    WaylandHost,
+};
+use local_sock::SelfPipe;
+
+use crate::app_ctl::{AppLaunchSpec, AppWorkerInit, AppWorkerReady, write_json_line};
+use crate::data_sock::{AcceptError, DataSockListener};
+use crate::linux::IsolatedNullSink;
+use crate::rt_session::run_rt_audio_worker_for_sink;
+use crate::session::{
+    run_desk_session_with_identity, DeskSessionConfig, FrameMailbox, InputSink, ResizeCallback,
+    SessionIdentity,
+};
+
+const KEY_LEFTCTRL: u32 = 29;
+const KEY_RIGHTCTRL: u32 = 97;
+const KEY_LEFTMETA: u32 = 125;
+const KEY_RIGHTMETA: u32 = 126;
+
+/// Maximum time an app worker waits for the launching Stage peer to dial `video_cap` before
+/// self-terminating cleanly (`0 MiB` VRAM).
+const VIEWER_ATTACH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum cursor edge dimension forwarded via `PairedControlMsg::CursorShape` (`128*128*4 = 64 KiB`).
+const MAX_CURSOR_DIM: u32 = 128;
+
+/// NVIDIA PCI vendor ID string in `/sys/class/drm/renderD*/device/vendor`.
+const NVIDIA_VENDOR_HEX: &str = "0x10de";
+const NVIDIA_VK_ICD_PATH: &str = "/usr/share/vulkan/icd.d/nvidia_icd.json";
+
+/// Process-wide write FD written by the worker's async-signal-safe `SIGTERM`/`SIGINT` handler.
+static APP_SIG_PIPE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn handle_app_term_signal(_sig: libc::c_int) {
+    // SAFETY: `__errno_location` is async-signal-safe on Linux.
+    let err_p = unsafe { libc::__errno_location() };
+    // SAFETY: `err_p` points to this thread's valid `errno` storage.
+    let saved = unsafe { *err_p };
+    let fd = APP_SIG_PIPE_WRITE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte: u8 = 1;
+        // SAFETY: `write(2)` is async-signal-safe; pipe stays open for `AppSignalGuard`'s life.
+        let _ = unsafe { libc::write(fd, (&raw const byte).cast(), 1) };
+    }
+    // SAFETY: restore `errno`.
+    unsafe { *err_p = saved };
+}
+
+fn restore_default_app_signals() {
+    // SAFETY: restores default disposition for `SIGTERM`/`SIGINT`.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&raw mut sa.sa_mask);
+        let _ = libc::sigaction(libc::SIGTERM, &raw const sa, std::ptr::null_mut());
+        let _ = libc::sigaction(libc::SIGINT, &raw const sa, std::ptr::null_mut());
+    }
+    APP_SIG_PIPE_WRITE_FD.store(-1, Ordering::Release);
+}
+
+struct AppSignalGuard {
+    _sig_pipe: Arc<SelfPipe>,
+    done_pipe: Arc<SelfPipe>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl AppSignalGuard {
+    fn install(
+        stop_flag: Arc<AtomicBool>,
+        stop_pipe: Arc<SelfPipe>,
+        mailbox: Arc<FrameMailbox>,
+    ) -> Result<Self, String> {
+        let sig_pipe = Arc::new(SelfPipe::new().map_err(|e| format!("create app sig pipe: {e}"))?);
+        let done_pipe = Arc::new(SelfPipe::new().map_err(|e| format!("create app done pipe: {e}"))?);
+        APP_SIG_PIPE_WRITE_FD.store(sig_pipe.write_fd(), Ordering::Release);
+        // SAFETY: `handle_app_term_signal` is strictly async-signal-safe.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = handle_app_term_signal as *const () as usize;
+            libc::sigemptyset(&raw mut sa.sa_mask);
+            sa.sa_flags = libc::SA_RESTART;
+            let _ = libc::sigaction(libc::SIGTERM, &raw const sa, std::ptr::null_mut());
+            let _ = libc::sigaction(libc::SIGINT, &raw const sa, std::ptr::null_mut());
+        }
+        let bg_sig = Arc::clone(&sig_pipe);
+        let bg_done = Arc::clone(&done_pipe);
+        let join = thread::Builder::new()
+            .name("g3d-app-sigwait".to_owned())
+            .spawn(move || {
+                let mut fds = [
+                    libc::pollfd {
+                        fd: bg_sig.read_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: bg_done.read_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                loop {
+                    // SAFETY: `fds` references two live pipe descriptors.
+                    let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+                    if rc < 0 {
+                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                    if (fds[1].revents & libc::POLLIN) != 0 {
+                        bg_done.drain();
+                        break;
+                    }
+                    if (fds[0].revents & libc::POLLIN) != 0 {
+                        bg_sig.drain();
+                        restore_default_app_signals();
+                        log::info!("g3d-desk app: received termination signal; tearing down");
+                        stop_flag.store(true, Ordering::Release);
+                        stop_pipe.signal();
+                        mailbox.close();
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn app sigwait thread: {e}"))?;
+        Ok(Self {
+            _sig_pipe: sig_pipe,
+            done_pipe,
+            join: Some(join),
+        })
+    }
+}
+
+impl Drop for AppSignalGuard {
+    fn drop(&mut self) {
+        restore_default_app_signals();
+        self.done_pipe.signal();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+/// Discovered host GPU parameters for `glyph-wayland` DMA-BUF negotiation and child app offload.
+#[derive(Clone, Debug)]
+struct DiscoveredGpu {
+    dmabuf: Option<DmabufConfig>,
+    is_nvidia: bool,
+    /// `<vendor>:<device>` hex pair for `gamescope --prefer-vk-device` (e.g. `10de:2b85`).
+    vk_device_id: Option<String>,
+    nvidia_icd: Option<PathBuf>,
+}
+
+fn strip_hex_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
+    (!trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| trimmed.to_ascii_lowercase())
+}
+
+/// Discover the preferred DRM render node (NVIDIA first on multi-GPU hosts so apps never fall
+/// back to an AMD/Intel iGPU) and query NVIDIA's headless EGL DMA-BUF modifiers (`0 MiB` VRAM).
+fn discover_gpu_for_wayland() -> DiscoveredGpu {
+    let mut render_nodes: Vec<(PathBuf, bool, Option<String>)> = Vec::new();
+    if let Ok(entries) = fs::read_dir("/sys/class/drm") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with("renderD") {
+                continue;
+            }
+            let dev_path = PathBuf::from("/dev/dri").join(name_str);
+            if !dev_path.exists() {
+                continue;
+            }
+            let sys_dev = entry.path().join("device");
+            let vendor_raw = fs::read_to_string(sys_dev.join("vendor")).unwrap_or_default();
+            let is_nv = vendor_raw.trim().eq_ignore_ascii_case(NVIDIA_VENDOR_HEX);
+            let vk_id = if let (Some(v), Some(d)) = (
+                strip_hex_prefix(&vendor_raw),
+                fs::read_to_string(sys_dev.join("device"))
+                    .ok()
+                    .and_then(|s| strip_hex_prefix(&s)),
+            ) {
+                Some(format!("{v}:{d}"))
+            } else {
+                None
+            };
+            render_nodes.push((dev_path, is_nv, vk_id));
+        }
+    }
+    render_nodes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let Some((render_path, is_nvidia, vk_device_id)) = render_nodes.into_iter().next() else {
+        return DiscoveredGpu {
+            dmabuf: None,
+            is_nvidia: false,
+            vk_device_id: None,
+            nvidia_icd: None,
+        };
+    };
+
+    let main_device = fs::metadata(&render_path).map(|m| m.rdev()).unwrap_or(0);
+    let mut formats = Vec::new();
+    if main_device != 0 {
+        for fourcc in [
+            DRM_FORMAT_ARGB8888,
+            DRM_FORMAT_XRGB8888,
+            DRM_FORMAT_ABGR8888,
+            DRM_FORMAT_XBGR8888,
+        ] {
+            for modifier in query_dmabuf_egl_modifiers(fourcc) {
+                formats.push((fourcc, modifier));
+            }
+        }
+    }
+
+    let dmabuf = if main_device != 0 && !formats.is_empty() {
+        log::info!(
+            "g3d-desk app: advertising {} NVIDIA EGL DMA-BUF format/modifier pairs on {}",
+            formats.len(),
+            render_path.display()
+        );
+        Some(DmabufConfig {
+            main_device,
+            formats,
+            render_node: Some(render_path),
+        })
+    } else {
+        log::warn!(
+            "g3d-desk app: headless EGL DMA-BUF unavailable (main_device={main_device:#x}, pairs={}); using wl_shm",
+            formats.len()
+        );
+        None
+    };
+
+    let nvidia_icd = (is_nvidia && Path::new(NVIDIA_VK_ICD_PATH).exists())
+        .then(|| PathBuf::from(NVIDIA_VK_ICD_PATH));
+
+    DiscoveredGpu {
+        dmabuf,
+        is_nvidia,
+        vk_device_id,
+        nvidia_icd,
+    }
+}
+
+/// Drops a Wayland DMA-BUF buffer back to the client (`WaylandCommand::BufferDone`) the moment
+/// `FrameMailbox` or `session.rs`'s single `last_frame` slot drops or overwrites it.
+struct WaylandBufferReleaseGuard {
+    host: Arc<Mutex<WaylandHost>>,
+    surface: SurfaceKey,
+    buffer_id: u32,
+    commit_id: u64,
+}
+
+impl Drop for WaylandBufferReleaseGuard {
+    fn drop(&mut self) {
+        if let Ok(host) = self.host.lock() {
+            host.send(WaylandCommand::BufferDone {
+                surface: self.surface,
+                buffer_id: self.buffer_id,
+                commit_id: self.commit_id,
+            });
+        }
+    }
+}
+
+/// Shared active surface geometry so the input sink, resize callback, and Wayland event bridge
+/// always agree on which toplevel receives input and how capture pixels map to logical px.
+struct ActiveSurfaceState {
+    /// Active toplevel currently receiving frames and input.
+    active: Option<SurfaceKey>,
+    /// All currently open toplevels (stack order; fallback if a dialog/splash closes).
+    toplevels: Vec<SurfaceKey>,
+    /// Last configured logical size (`w, h`).
+    logical_size: (u32, u32),
+    /// Last committed buffer pixel size (`w, h`).
+    buffer_size: (u32, u32),
+    /// Active output scale factor (`1.0`, `2.0`, ...).
+    scale: f64,
+}
+
+impl ActiveSurfaceState {
+    fn new(w: u16, h: u16) -> Self {
+        Self {
+            active: None,
+            toplevels: Vec::new(),
+            logical_size: (u32::from(w), u32::from(h)),
+            buffer_size: (u32::from(w), u32::from(h)),
+            scale: 1.0,
+        }
+    }
+}
+
+struct WaylandInputSink {
+    host: Arc<Mutex<WaylandHost>>,
+    state: Arc<Mutex<ActiveSurfaceState>>,
+    start: Instant,
+    remap_super_to_ctrl: bool,
+    focused: Option<SurfaceKey>,
+    pointer_on: Option<SurfaceKey>,
+    held_keys: BTreeSet<u32>,
+    relative_mode: bool,
+}
+
+impl WaylandInputSink {
+    fn new(
+        host: Arc<Mutex<WaylandHost>>,
+        state: Arc<Mutex<ActiveSurfaceState>>,
+        start: Instant,
+        remap_super_to_ctrl: bool,
+    ) -> Self {
+        Self {
+            host,
+            state,
+            start,
+            remap_super_to_ctrl,
+            focused: None,
+            pointer_on: None,
+            held_keys: BTreeSet::new(),
+            relative_mode: false,
+        }
+    }
+
+    fn time_ms(&self) -> u32 {
+        (self.start.elapsed().as_millis() & u128::from(u32::MAX)) as u32
+    }
+
+    fn time_us(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+
+    fn send_cmd(&self, cmd: WaylandCommand) {
+        if let Ok(host) = self.host.lock() {
+            host.send(cmd);
+        }
+    }
+
+    fn active_surface(&self) -> Option<(SurfaceKey, (u32, u32), (u32, u32))> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Some((st.active?, st.logical_size, st.buffer_size))
+    }
+
+    fn ensure_kb_focus(&mut self, surf: SurfaceKey) {
+        if self.focused == Some(surf) {
+            return;
+        }
+        if let Some(old) = self.focused.take() {
+            self.held_keys.clear();
+            self.send_cmd(WaylandCommand::ReleaseAllKeys {
+                time_ms: self.time_ms(),
+            });
+            self.send_cmd(WaylandCommand::KeyboardLeave { surface: old });
+        }
+        self.focused = Some(surf);
+        self.send_cmd(WaylandCommand::KeyboardFocus {
+            surface: Some(surf),
+        });
+    }
+
+    fn map_xy(x: f32, y: f32, logical: (u32, u32), buffer: (u32, u32)) -> (f64, f64) {
+        let sx = if buffer.0 > 0 {
+            f64::from(logical.0.max(1)) / f64::from(buffer.0)
+        } else {
+            1.0
+        };
+        let sy = if buffer.1 > 0 {
+            f64::from(logical.1.max(1)) / f64::from(buffer.1)
+        } else {
+            1.0
+        };
+        (f64::from(x) * sx, f64::from(y) * sy)
+    }
+
+    fn pointer_at(&mut self, surf: SurfaceKey, lx: f64, ly: f64, time_ms: u32) {
+        if self.pointer_on == Some(surf) {
+            self.send_cmd(WaylandCommand::PointerMotion {
+                surface: surf,
+                x: lx,
+                y: ly,
+                time_ms,
+            });
+        } else {
+            if let Some(old) = self.pointer_on.replace(surf) {
+                self.send_cmd(WaylandCommand::PointerLeave { surface: old });
+            }
+            self.send_cmd(WaylandCommand::PointerEnter {
+                surface: surf,
+                x: lx,
+                y: ly,
+            });
+        }
+    }
+}
+
+impl InputSink for WaylandInputSink {
+    fn set_desktop_size(&mut self, width: u16, height: u16) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.buffer_size = (u32::from(width.max(1)), u32::from(height.max(1)));
+    }
+
+    fn handle_input(&mut self, event: SurfaceInput) {
+        let Some((surf, logical, buffer)) = self.active_surface() else {
+            return;
+        };
+        let time_ms = self.time_ms();
+        match event {
+            SurfaceInput::Key {
+                key, code, pressed, ..
+            } => {
+                let Some(mut evdev_keycode) = w3c_to_evdev(code.as_deref(), &key) else {
+                    return;
+                };
+                if self.remap_super_to_ctrl {
+                    evdev_keycode = match evdev_keycode {
+                        KEY_LEFTMETA => KEY_LEFTCTRL,
+                        KEY_RIGHTMETA => KEY_RIGHTCTRL,
+                        k => k,
+                    };
+                }
+                self.ensure_kb_focus(surf);
+                let forward = if pressed {
+                    self.held_keys.insert(evdev_keycode)
+                } else {
+                    self.held_keys.remove(&evdev_keycode);
+                    true
+                };
+                if forward {
+                    self.send_cmd(WaylandCommand::Key {
+                        evdev_keycode,
+                        pressed,
+                        time_ms,
+                    });
+                }
+            }
+            SurfaceInput::PointerMotion { x, y, .. } => {
+                if !self.relative_mode {
+                    let (lx, ly) = Self::map_xy(x, y, logical, buffer);
+                    self.pointer_at(surf, lx, ly, time_ms);
+                }
+            }
+            SurfaceInput::PointerLeave => {
+                if let Some(old) = self.pointer_on.take() {
+                    self.send_cmd(WaylandCommand::PointerLeave { surface: old });
+                }
+            }
+            SurfaceInput::PointerButton {
+                button,
+                pressed,
+                x,
+                y,
+                ..
+            } => {
+                if !self.relative_mode {
+                    let (lx, ly) = Self::map_xy(x, y, logical, buffer);
+                    self.pointer_at(surf, lx, ly, time_ms);
+                } else if self.pointer_on != Some(surf) {
+                    self.pointer_at(surf, f64::from(logical.0) * 0.5, f64::from(logical.1) * 0.5, time_ms);
+                }
+                self.ensure_kb_focus(surf);
+                let Some(linux_button) = mouse_button_to_evdev(button) else {
+                    return;
+                };
+                self.send_cmd(WaylandCommand::PointerButton {
+                    surface: surf,
+                    linux_button,
+                    pressed,
+                    time_ms,
+                });
+            }
+            SurfaceInput::Scroll { dx, dy, x, y, .. } => {
+                if !(dx.is_finite() && dy.is_finite()) || (dx == 0.0 && dy == 0.0) {
+                    return;
+                }
+                if !self.relative_mode {
+                    let (lx, ly) = Self::map_xy(x, y, logical, buffer);
+                    self.pointer_at(surf, lx, ly, time_ms);
+                }
+                // Stage deltas are positive for wheel-up; Wayland's axis is positive downward.
+                self.send_cmd(WaylandCommand::PointerWheel {
+                    surface: surf,
+                    dx_steps: -f64::from(dx),
+                    dy_steps: -f64::from(dy),
+                    time_ms,
+                });
+            }
+            SurfaceInput::Paste(text) => {
+                self.send_cmd(WaylandCommand::SetSelection { text });
+            }
+        }
+    }
+
+    fn set_pointer_relative(&mut self, relative: bool) {
+        self.relative_mode = relative;
+    }
+
+    fn move_pointer_by(&mut self, dx: f32, dy: f32) {
+        let Some((surf, logical, _)) = self.active_surface() else {
+            return;
+        };
+        if self.pointer_on != Some(surf) {
+            self.pointer_at(
+                surf,
+                f64::from(logical.0) * 0.5,
+                f64::from(logical.1) * 0.5,
+                self.time_ms(),
+            );
+        }
+        let dxf = f64::from(dx);
+        let dyf = f64::from(dy);
+        self.send_cmd(WaylandCommand::PointerRelativeMotion {
+            surface: surf,
+            dx: dxf,
+            dy: dyf,
+            dx_unaccel: dxf,
+            dy_unaccel: dyf,
+            time_us: self.time_us(),
+        });
+    }
+
+    fn release_all(&mut self) {
+        self.held_keys.clear();
+        self.send_cmd(WaylandCommand::ReleaseAllKeys {
+            time_ms: self.time_ms(),
+        });
+    }
+
+    fn handle_clipboard(&mut self, text: String) {
+        self.send_cmd(WaylandCommand::SetSelection { text });
+    }
+}
+
+fn fstat_dev_ino(fd: i32) -> (u64, u64) {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is an open file descriptor owned by the caller; `st` is valid stack storage.
+    let rc = unsafe { libc::fstat(fd, &raw mut st) };
+    if rc == 0 {
+        (st.st_dev as u64, st.st_ino as u64)
+    } else {
+        (0, 0)
+    }
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Convert a Wayland cursor `ShmFrame` into a bounded `PairedControlMsg::CursorShape` (RGBA).
+fn cursor_shm_to_ctrl_msg(hotspot: (i32, i32), frame: &ShmFrame) -> Option<PairedControlMsg> {
+    if frame.width == 0 || frame.height == 0 {
+        return None;
+    }
+    let w = frame.width.min(MAX_CURSOR_DIM) as usize;
+    let h = frame.height.min(MAX_CURSOR_DIM) as usize;
+    let stride = frame.stride as usize;
+    let opaque = matches!(frame.format, ShmFormat::Xrgb8888);
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for row in 0..h {
+        let row_start = row.checked_mul(stride)?;
+        let row_end = row_start.checked_add(w * 4)?;
+        if row_end > frame.data.len() {
+            return None;
+        }
+        for px in frame.data[row_start..row_end].chunks_exact(4) {
+            // Wayland `ARGB8888` / `XRGB8888` is little-endian `[B, G, R, A/x]`.
+            rgba.push(px[2]);
+            rgba.push(px[1]);
+            rgba.push(px[0]);
+            rgba.push(if opaque { 0xff } else { px[3] });
+        }
+    }
+    let hash = fnv1a64(&rgba).max(1);
+    let hx = i16::try_from(hotspot.0).unwrap_or(0);
+    let hy = i16::try_from(hotspot.1).unwrap_or(0);
+    Some(PairedControlMsg::CursorShape {
+        hash,
+        width: w as u16,
+        height: h as u16,
+        hotspot_x: hx,
+        hotspot_y: hy,
+        rgba_b64: base64_encode(&rgba),
+    })
+}
+
+fn hidden_cursor_msg() -> PairedControlMsg {
+    PairedControlMsg::CursorShape {
+        hash: 0,
+        width: 0,
+        height: 0,
+        hotspot_x: 0,
+        hotspot_y: 0,
+        rgba_b64: String::new(),
+    }
+}
+
+/// Even-aligned NVENC-safe dimensions for a committed `ShmFrame` (crops at most 1 edge pixel
+/// when a Wayland client commits an odd size).
+fn shm_to_bgra_frame(frame: ShmFrame, pts_us: u64) -> Option<MediaFrameInput> {
+    let w = (frame.width & !1).min(u32::from(u16::MAX));
+    let h = (frame.height & !1).min(u32::from(u16::MAX));
+    if w < 2 || h < 2 {
+        return None;
+    }
+    let row_bytes = (w as usize) * 4;
+    let src_stride = frame.stride as usize;
+    if src_stride < row_bytes {
+        return None;
+    }
+    let bgra = if w == frame.width && h == frame.height && src_stride == row_bytes {
+        frame.data
+    } else {
+        let mut packed = Vec::with_capacity(row_bytes * (h as usize));
+        for row in 0..(h as usize) {
+            let start = row * src_stride;
+            let end = start + row_bytes;
+            if end > frame.data.len() {
+                return None;
+            }
+            packed.extend_from_slice(&frame.data[start..end]);
+        }
+        packed
+    };
+    Some(MediaFrameInput::BgraCpu {
+        width: w as u16,
+        height: h as u16,
+        stride: row_bytes as u32,
+        data: bgra,
+        pts_us,
+    })
+}
+
+/// Spawn the user's requested app inside our private Wayland compositor (optionally wrapped in
+/// `gamescope --backend wayland`) in its own process group so teardown reaps the whole tree.
+fn spawn_child_app(
+    spec: &AppLaunchSpec,
+    wayland_socket_name: &str,
+    runtime_dir: &Path,
+    gpu: &DiscoveredGpu,
+    isolated_sink: Option<&str>,
+) -> Result<Child, String> {
+    let mut cmd = if spec.gamescope {
+        let mut c = Command::new("gamescope");
+        c.args([
+            "--backend",
+            "wayland",
+            "--expose-wayland",
+            "-W",
+            &spec.width.to_string(),
+            "-H",
+            &spec.height.to_string(),
+            "-r",
+            &spec.fps.to_string(),
+            "--force-windows-fullscreen",
+        ]);
+        if let Some(ref vk_id) = gpu.vk_device_id {
+            c.args(["--prefer-vk-device", vk_id]);
+        }
+        c.arg("--");
+        c.args(&spec.argv);
+        c
+    } else {
+        let (prog, args) = spec
+            .argv
+            .split_first()
+            .ok_or_else(|| "empty app argv".to_owned())?;
+        let mut c = Command::new(prog);
+        c.args(args);
+        c
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .env_remove("DISPLAY")
+        .env("WAYLAND_DISPLAY", wayland_socket_name)
+        .env("XDG_RUNTIME_DIR", runtime_dir)
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env("GDK_BACKEND", "wayland")
+        .env("QT_QPA_PLATFORM", "wayland")
+        .env("MOZ_ENABLE_WAYLAND", "1")
+        .env("ELECTRON_OZONE_PLATFORM_HINT", "wayland")
+        .env("SDL_VIDEODRIVER", "wayland")
+        .env("PROTON_ENABLE_WAYLAND", "1");
+
+    if gpu.is_nvidia {
+        cmd.env("__NV_PRIME_RENDER_OFFLOAD", "1")
+            .env("__GLX_VENDOR_LIBRARY_NAME", "nvidia");
+        if let Some(ref icd) = gpu.nvidia_icd {
+            cmd.env("VK_ICD_FILENAMES", icd);
+        }
+    }
+
+    if let Some(sink) = isolated_sink {
+        cmd.env("PULSE_SINK", sink);
+        cmd.env("PIPEWIRE_NODE", sink);
+    }
+
+    if let Some(ref cwd) = spec.cwd {
+        if !cwd.is_empty() {
+            cmd.current_dir(cwd);
+        }
+    }
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+    }
+
+    // Isolate into its own process group so teardown cleanly stops gamescope + Xwayland + app.
+    cmd.process_group(0);
+
+    cmd.spawn()
+        .map_err(|e| format!("spawn remote app {:?}: {e}", spec.argv[0]))
+}
+
+/// Terminate a child process group cleanly (`SIGTERM`, bounded grace, then `SIGKILL`).
+fn kill_process_group(pgid: u32) {
+    let Ok(raw) = libc::pid_t::try_from(pgid) else {
+        return;
+    };
+    if raw <= 1 {
+        return;
+    }
+    // SAFETY: `raw` is our own child's process group leader (`process_group(0)`).
+    unsafe {
+        let _ = libc::kill(-raw, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline {
+        // SAFETY: `kill(-raw, 0)` checks whether any member of our owned child group remains.
+        let alive = unsafe { libc::kill(-raw, 0) } == 0;
+        if !alive {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    // SAFETY: grace expired; force-kill remaining processes in our owned child process group.
+    unsafe {
+        let _ = libc::kill(-raw, libc::SIGKILL);
+    }
+}
+
+/// Wait for one peer channel on `listener`, enforcing `notice.caller == expected_caller` and a
+/// bounded attach deadline, interruptible by `stop_fd`.
+fn wait_for_viewer_channel(
+    listener: &mut DataSockListener,
+    expected_caller: &str,
+    stop_fd: i32,
+    timeout: Duration,
+) -> Result<(UnixStream, UnixStream), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(format!(
+                "timed out waiting {}s for {expected_caller} to attach",
+                timeout.as_secs()
+            ));
+        }
+        // Check stop_fd without blocking.
+        let mut sp = libc::pollfd {
+            fd: stop_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `sp.fd` is an open stop-pipe read descriptor.
+        if unsafe { libc::poll(&raw mut sp, 1, 0) } > 0 {
+            return Err("stopped before viewer attached".to_owned());
+        }
+        let step = rem.min(Duration::from_millis(200));
+        match listener.accept_timeout(step)? {
+            Some((notice, mut fds)) => {
+                if notice.caller != expected_caller {
+                    log::warn!(
+                        "g3d-desk app: rejecting unexpected caller={} (expected={expected_caller})",
+                        notice.caller
+                    );
+                    continue;
+                }
+                if fds.len() != 2 {
+                    log::warn!(
+                        "g3d-desk app: expected 2 split FDs, got {}; ignoring",
+                        fds.len()
+                    );
+                    continue;
+                }
+                let data_fd = fds.pop().expect("data fd");
+                let ctrl_fd = fds.pop().expect("ctrl fd");
+                return Ok((UnixStream::from(ctrl_fd), UnixStream::from(data_fd)));
+            }
+            None => continue,
+        }
+    }
+}
+
+/// Run one ephemeral Linux single-app GPU worker (`g3d-desk worker --mode app`).
+///
+/// Protocol on `ipc_stream`:
+/// 1. Reads one JSON [`AppWorkerInit`] line from `g3d-desk serve`.
+/// 2. Binds `video_cap` (and optional isolated PipeWire null sink + `audio_cap`) on `data.sock`.
+/// 3. Replies [`AppWorkerReady::Ready`] (or `Error`) on `ipc_stream` and closes it.
+/// 4. Accepts the viewer's split `(ctrl_fd, data_fd)`, spawns the private Wayland compositor +
+///    app, and streams zero-copy RTX DMA-BUF frames through NVENC until the app or viewer exits.
+///
+/// # Errors
+/// Returns an error if initialization, listener registration, compositor startup, or encoding fails.
+pub fn run_linux_app_worker(
+    mut ipc_stream: UnixStream,
+    data_sock: &Path,
+    expected_caller: &str,
+    codec_id: CodecId,
+    min_bitrate_kbps: u32,
+    max_bitrate_kbps: u32,
+) -> Result<(), String> {
+    let init: AppWorkerInit = crate::app_ctl::read_json_line(&mut ipc_stream)?;
+    let mut spec = init.spec;
+    spec.validate_and_normalize()?;
+    let title = spec.display_title();
+
+    // 1. Register `video_cap` FIRST (0 MiB VRAM until viewer attaches).
+    let mut video_listener = match DataSockListener::register(
+        data_sock,
+        &init.video_cap,
+        &["latest_wins"],
+        true,
+        1,
+    ) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = write_json_line(
+                &mut ipc_stream,
+                &AppWorkerReady::Error { message: e.clone() },
+            );
+            return Err(e);
+        }
+    };
+
+    // 2. If isolated audio is enabled, create the client-scoped PipeWire null sink BEFORE acking
+    //    `serve` or spawning the app, and register `audio_cap` on `data.sock`.
+    let (null_sink, audio_listener) = if let Some(ref audio_cap) = init.audio_cap {
+        let sink_name = format!("g3d-app-{}", init.id);
+        let sink_desc = format!("Stage App: {title}");
+        match IsolatedNullSink::create(sink_name, sink_desc) {
+            Ok(sink) => match DataSockListener::register(
+                data_sock,
+                audio_cap,
+                &["datagram"],
+                true,
+                2,
+            ) {
+                Ok(al) => (Some(sink), Some(al)),
+                Err(e) => {
+                    sink.stop();
+                    let _ = write_json_line(
+                        &mut ipc_stream,
+                        &AppWorkerReady::Error { message: e.clone() },
+                    );
+                    return Err(e);
+                }
+            },
+            Err(e) => {
+                log::warn!("g3d-desk app: isolated PipeWire null sink failed ({e}); continuing without audio");
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    let active_audio_cap = if audio_listener.is_some() {
+        init.audio_cap.clone()
+    } else {
+        None
+    };
+
+    // 3. Notify `g3d-desk serve` that capabilities are bound and ready for Stage to dial.
+    write_json_line(&mut ipc_stream, &AppWorkerReady::Ready)?;
+    drop(ipc_stream);
+
+    let stop_pipe = Arc::new(SelfPipe::new().map_err(|e| format!("create app stop pipe: {e}"))?);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let mailbox = Arc::new(FrameMailbox::new());
+    let _sig_guard = AppSignalGuard::install(
+        Arc::clone(&stop_flag),
+        Arc::clone(&stop_pipe),
+        Arc::clone(&mailbox),
+    )?;
+
+    let (ctrl_stream, data_stream) = wait_for_viewer_channel(
+        &mut video_listener,
+        expected_caller,
+        stop_pipe.read_fd(),
+        VIEWER_ATTACH_TIMEOUT,
+    )?;
+    // Viewer attached: drop the video listener so no second viewer can hijack the session.
+    drop(video_listener);
+
+    // 4. Spawn per-app RT audio accept loop (if isolated sink is active).
+    let audio_join = if let (Some(mut al), Some(ref sink)) = (audio_listener, &null_sink) {
+        let sink_name = sink.sink_name().to_owned();
+        let caller_owned = expected_caller.to_owned();
+        let audio_stop_pipe = Arc::clone(&stop_pipe);
+        let audio_stop_flag = Arc::clone(&stop_flag);
+        Some(
+            thread::Builder::new()
+                .name("g3d-app-audio-accept".to_owned())
+                .spawn(move || {
+                    while !audio_stop_flag.load(Ordering::Acquire) {
+                        match al.accept_or_stop(audio_stop_pipe.read_fd()) {
+                            Ok(Some((notice, mut fds))) => {
+                                if notice.caller != caller_owned || fds.len() != 2 {
+                                    continue;
+                                }
+                                let d = UnixStream::from(fds.pop().expect("data"));
+                                let c = UnixStream::from(fds.pop().expect("ctrl"));
+                                if let Err(err) = run_rt_audio_worker_for_sink(
+                                    c,
+                                    d,
+                                    &notice.caller,
+                                    Some(&sink_name),
+                                    false,
+                                ) {
+                                    log::warn!("g3d-desk app audio session ended: {err}");
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(AcceptError::BadDelivery(err)) => {
+                                log::warn!("g3d-desk app audio bad delivery: {err}");
+                            }
+                            Err(AcceptError::BusClosed(_)) => break,
+                        }
+                    }
+                })
+                .map_err(|e| format!("spawn app audio accept thread: {e}"))?,
+        )
+    } else {
+        None
+    };
+
+    // 5. Discover NVIDIA render node + headless EGL DMA-BUF modifiers and start private WaylandHost.
+    let gpu = discover_gpu_for_wayland();
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let wl_socket_name = format!("g3d-app-{}", init.id);
+    let (wl_wake_tx, wl_wake_rx) = mpsc::channel::<()>();
+    let wl_wake_cb = wl_wake_tx.clone();
+    let wl_config = WaylandConfig {
+        socket_name: Some(wl_socket_name.clone()),
+        output_size: (u32::from(spec.width), u32::from(spec.height)),
+        output_scale: 1,
+        advertise_dmabuf: gpu.dmabuf.is_some(),
+        dmabuf: gpu.dmabuf.clone(),
+    };
+    let wayland_host = WaylandHost::start_in(
+        &runtime_dir,
+        wl_config,
+        Arc::new(move || {
+            let _ = wl_wake_cb.send(());
+        }),
+    )?;
+    log::info!(
+        "g3d-desk app: private Wayland compositor {} (dmabuf={}, syncobj={})",
+        wayland_host.socket_path().display(),
+        wayland_host.dmabuf_enabled(),
+        wayland_host.syncobj_enabled(),
+    );
+
+    let host_shared = Arc::new(Mutex::new(wayland_host));
+    let surface_state = Arc::new(Mutex::new(ActiveSurfaceState::new(spec.width, spec.height)));
+    let start = Instant::now();
+
+    // 6. Spawn the child app inside the private Wayland compositor + isolated PipeWire sink.
+    let child = spawn_child_app(
+        &spec,
+        &wl_socket_name,
+        &runtime_dir,
+        &gpu,
+        null_sink.as_ref().map(IsolatedNullSink::sink_name),
+    )?;
+    let child_pid = child.id();
+    log::info!(
+        "g3d-desk app: launched {:?} (pid={child_pid}, gamescope={}, audio={})",
+        spec.argv,
+        spec.gamescope,
+        active_audio_cap.is_some()
+    );
+
+    // Watch child exit so quitting the app ends the Stage stream cleanly.
+    let child_mailbox = Arc::clone(&mailbox);
+    let child_stop = Arc::clone(&stop_flag);
+    let child_join = thread::Builder::new()
+        .name("g3d-app-child-wait".to_owned())
+        .spawn(move || {
+            let mut child = child;
+            let status = child.wait();
+            if !child_stop.load(Ordering::Acquire) {
+                match status {
+                    Ok(st) if st.success() => {
+                        log::info!("g3d-desk app: child pid={child_pid} exited cleanly");
+                        child_mailbox.close();
+                    }
+                    Ok(st) => {
+                        log::info!("g3d-desk app: child pid={child_pid} exited with {st}");
+                        child_mailbox.close_with_error(format!("app exited ({st})"));
+                    }
+                    Err(err) => {
+                        child_mailbox.close_with_error(format!("app wait failed: {err}"));
+                    }
+                }
+            }
+        })
+        .map_err(|e| format!("spawn child wait thread: {e}"))?;
+
+    // 7. Wayland event -> FrameMailbox + CursorShape + Clipboard bridge thread.
+    let br_host = Arc::clone(&host_shared);
+    let br_state = Arc::clone(&surface_state);
+    let br_mailbox = Arc::clone(&mailbox);
+    let br_stop = Arc::clone(&stop_flag);
+    let bridge_join = thread::Builder::new()
+        .name("g3d-app-wl-bridge".to_owned())
+        .spawn(move || {
+            run_wayland_event_bridge(br_host, br_state, br_mailbox, br_stop, wl_wake_rx, start);
+        })
+        .map_err(|e| format!("spawn wayland bridge thread: {e}"))?;
+
+    // 8. Resize callback: Stage pane resize -> Wayland output + toplevel configure.
+    let r_host = Arc::clone(&host_shared);
+    let r_state = Arc::clone(&surface_state);
+    let on_resize: ResizeCallback = Box::new(move |w: u16, h: u16, scale_pct: u16| {
+        let scale = if scale_pct >= 100 {
+            f64::from(scale_pct) / 100.0
+        } else {
+            1.0
+        };
+        let logical_w = ((f64::from(w) / scale).round() as u32).max(1);
+        let logical_h = ((f64::from(h) / scale).round() as u32).max(1);
+        let active = {
+            let mut st = r_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.scale = scale;
+            st.logical_size = (logical_w, logical_h);
+            st.active
+        };
+        if let Ok(host) = r_host.lock() {
+            host.send(WaylandCommand::SetOutputScale { scale });
+            host.send(WaylandCommand::SetOutputSize {
+                width: logical_w,
+                height: logical_h,
+                scale: scale.ceil() as i32,
+            });
+            if let Some(surface) = active {
+                host.send(WaylandCommand::ConfigureToplevel {
+                    surface,
+                    width: logical_w,
+                    height: logical_h,
+                    activated: true,
+                    maximized: false,
+                    fullscreen: false,
+                    resizing: false,
+                });
+            }
+        }
+    });
+
+    // 9. Run the canonical `g3d-desk` NVENC + MediaGopSender + ABR session.
+    let encoder = create_media_encoder(codec_id)?;
+    let input_sink = Box::new(WaylandInputSink::new(
+        Arc::clone(&host_shared),
+        Arc::clone(&surface_state),
+        start,
+        spec.remap_super_to_ctrl,
+    ));
+    let max_virtual_dim = if matches!(codec_id, CodecId::HevcAnnexB) {
+        7680
+    } else {
+        4096
+    };
+    let effective_max_kbps = max_bitrate_kbps.max(spec.bitrate_kbps);
+    let session_cfg = DeskSessionConfig {
+        title: title.clone(),
+        codec_id,
+        initial_width: spec.width,
+        initial_height: spec.height,
+        target_fps: spec.fps,
+        initial_bitrate_kbps: spec.bitrate_kbps.clamp(min_bitrate_kbps, effective_max_kbps),
+        max_bitrate_kbps: effective_max_kbps,
+        min_bitrate_kbps,
+        virtual_output: true,
+        max_virtual_dim,
+        sibling_monitors: Vec::new(),
+    };
+    let identity = SessionIdentity {
+        app_id: "glyph.app".to_owned(),
+        audio_capability: active_audio_cap,
+    };
+
+    let session_res = run_desk_session_with_identity(
+        ctrl_stream,
+        data_stream,
+        session_cfg,
+        identity,
+        encoder,
+        Arc::clone(&mailbox),
+        input_sink,
+        Some(on_resize),
+        None,
+    );
+
+    // 10. Clean teardown: stop child process group, threads, Wayland compositor, and null sink.
+    stop_flag.store(true, Ordering::Release);
+    stop_pipe.signal();
+    mailbox.close();
+    let _ = wl_wake_tx.send(());
+    kill_process_group(child_pid);
+    let _ = child_join.join();
+    let _ = bridge_join.join();
+    drop(host_shared);
+    if let Some(aj) = audio_join {
+        let _ = aj.join();
+    }
+    if let Some(sink) = null_sink {
+        sink.stop();
+    }
+    session_res
+}
+
+fn run_wayland_event_bridge(
+    host: Arc<Mutex<WaylandHost>>,
+    state: Arc<Mutex<ActiveSurfaceState>>,
+    mailbox: Arc<FrameMailbox>,
+    stop: Arc<AtomicBool>,
+    wake_rx: mpsc::Receiver<()>,
+    start: Instant,
+) {
+    let mut last_cursor_hash: Option<u64> = None;
+    let clipboard_seq = AtomicU64::new(1);
+
+    let send_cmd = |cmd: WaylandCommand| {
+        if let Ok(h) = host.lock() {
+            h.send(cmd);
+        }
+    };
+
+    while !stop.load(Ordering::Acquire) {
+        if wake_rx.recv().is_err() {
+            break;
+        }
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        while wake_rx.try_recv().is_ok() {}
+        let events = match host.lock() {
+            Ok(h) => h.drain_events(),
+            Err(_) => break,
+        };
+        let now_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let now_ms = (start.elapsed().as_millis() & u128::from(u32::MAX)) as u32;
+
+        for ev in events {
+            match ev {
+                WaylandEvent::ToplevelNew {
+                    surface,
+                    title,
+                    app_id,
+                } => {
+                    log::info!(
+                        "g3d-desk app: toplevel mapped {:?} title={title:?} app_id={app_id:?}",
+                        surface
+                    );
+                    let (lw, lh) = {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        if !st.toplevels.contains(&surface) {
+                            st.toplevels.push(surface);
+                        }
+                        st.active = Some(surface);
+                        st.logical_size
+                    };
+                    send_cmd(WaylandCommand::ConfigureToplevel {
+                        surface,
+                        width: lw,
+                        height: lh,
+                        activated: true,
+                        maximized: false,
+                        fullscreen: false,
+                        resizing: false,
+                    });
+                    send_cmd(WaylandCommand::KeyboardFocus {
+                        surface: Some(surface),
+                    });
+                }
+                WaylandEvent::ToplevelClosed { surface } => {
+                    let next_active = {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.toplevels.retain(|&s| s != surface);
+                        if st.active == Some(surface) {
+                            st.active = st.toplevels.last().copied();
+                        }
+                        st.active
+                    };
+                    if let Some(next) = next_active {
+                        send_cmd(WaylandCommand::KeyboardFocus {
+                            surface: Some(next),
+                        });
+                    }
+                }
+                WaylandEvent::CommitDmabuf { surface, frame } => {
+                    let is_active = state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .active
+                        == Some(surface);
+                    if !is_active {
+                        send_cmd(WaylandCommand::BufferDone {
+                            surface,
+                            buffer_id: frame.buffer_id,
+                            commit_id: frame.commit_id,
+                        });
+                        continue;
+                    }
+                    let w = (frame.width & !1).min(u32::from(u16::MAX));
+                    let h = (frame.height & !1).min(u32::from(u16::MAX));
+                    if w < 2 || h < 2 {
+                        send_cmd(WaylandCommand::BufferDone {
+                            surface,
+                            buffer_id: frame.buffer_id,
+                            commit_id: frame.commit_id,
+                        });
+                        send_cmd(WaylandCommand::FrameDone {
+                            surface,
+                            time_ms: now_ms,
+                        });
+                        continue;
+                    }
+                    if let Some(logical) = frame.logical_size {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.logical_size = logical;
+                        st.buffer_size = (w, h);
+                    } else {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.buffer_size = (w, h);
+                    }
+                    let (dev_id, inode) = fstat_dev_ino(frame.fd.as_raw_fd());
+                    let damage_rects: Vec<DamageRect> = frame
+                        .damage
+                        .into_iter()
+                        .filter_map(|r| {
+                            let x = u16::try_from(r.x).ok()?;
+                            let y = u16::try_from(r.y).ok()?;
+                            let rw = u16::try_from(r.width.min(w.saturating_sub(r.x))).ok()?;
+                            let rh = u16::try_from(r.height.min(h.saturating_sub(r.y))).ok()?;
+                            (rw > 0 && rh > 0).then_some(DamageRect {
+                                x,
+                                y,
+                                width: rw,
+                                height: rh,
+                            })
+                        })
+                        .collect();
+                    let guard = Arc::new(WaylandBufferReleaseGuard {
+                        host: Arc::clone(&host),
+                        surface,
+                        buffer_id: frame.buffer_id,
+                        commit_id: frame.commit_id,
+                    });
+                    mailbox.push_frame(MediaFrameInput::DmaBuf(LinuxDmaBufFrame {
+                        width: w as u16,
+                        height: h as u16,
+                        drm_fourcc: frame.drm_format,
+                        drm_modifier: frame.modifier,
+                        offset: frame.offset,
+                        stride: frame.stride,
+                        pts_us: now_us,
+                        dev_id,
+                        inode,
+                        fd: Arc::new(frame.fd),
+                        damage_rects,
+                        on_release: Some(guard),
+                    }));
+                    send_cmd(WaylandCommand::FrameDone {
+                        surface,
+                        time_ms: now_ms,
+                    });
+                }
+                WaylandEvent::CommitShm { surface, frame } => {
+                    let is_active = state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .active
+                        == Some(surface);
+                    if !is_active {
+                        continue;
+                    }
+                    if let Some(logical) = frame.logical_size {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.logical_size = logical;
+                    }
+                    if let Some(media_frame) = shm_to_bgra_frame(frame, now_us) {
+                        mailbox.push_frame(media_frame);
+                    }
+                    send_cmd(WaylandCommand::FrameDone {
+                        surface,
+                        time_ms: now_ms,
+                    });
+                }
+                WaylandEvent::FrameRequested { surface } => {
+                    send_cmd(WaylandCommand::FrameDone {
+                        surface,
+                        time_ms: now_ms,
+                    });
+                }
+                WaylandEvent::CursorSurface { hotspot, frame, .. } => {
+                    let msg = match frame {
+                        Some(ref shm) => cursor_shm_to_ctrl_msg(hotspot, shm),
+                        None => Some(hidden_cursor_msg()),
+                    };
+                    if let Some(msg) = msg {
+                        let h = match &msg {
+                            PairedControlMsg::CursorShape { hash, .. } => *hash,
+                            _ => 0,
+                        };
+                        if last_cursor_hash != Some(h) {
+                            last_cursor_hash = Some(h);
+                            mailbox.push_outbound_ctrl(msg);
+                        }
+                    }
+                }
+                WaylandEvent::PointerConstraint { locked, .. } => {
+                    if locked && last_cursor_hash != Some(0) {
+                        last_cursor_hash = Some(0);
+                        mailbox.push_outbound_ctrl(hidden_cursor_msg());
+                    }
+                }
+                WaylandEvent::SelectionChanged { text } => {
+                    if text.len() <= glyph_media::MAX_CLIPBOARD_CTRL_BYTES {
+                        let seq = clipboard_seq.fetch_add(1, Ordering::Relaxed);
+                        mailbox.push_outbound_ctrl(PairedControlMsg::Clipboard {
+                            seq,
+                            mime: "text/plain;charset=utf-8".to_owned(),
+                            text,
+                        });
+                    }
+                }
+                WaylandEvent::ClientError { client, pid, reason } => {
+                    log::warn!(
+                        "g3d-desk app: wayland client {client:?} (pid={pid:?}) protocol error: {reason}"
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Helper to construct a `UnixStream` from an inherited worker IPC fd.
+///
+/// # Safety
+/// Caller guarantees `ipc_fd` is a valid, uniquely owned Unix socket descriptor inherited across `exec`.
+pub unsafe fn unix_stream_from_raw_fd(ipc_fd: i32) -> UnixStream {
+    // SAFETY: caller upholds ownership of `ipc_fd`.
+    let owned = unsafe { OwnedFd::from_raw_fd(ipc_fd) };
+    UnixStream::from(owned)
+}

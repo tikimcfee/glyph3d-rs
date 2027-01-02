@@ -26,6 +26,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+glyph-wayland = { path = "../glyph-wayland" }
 pipewire = "0.10"
 reis = "0.7"
 zbus = "5"
