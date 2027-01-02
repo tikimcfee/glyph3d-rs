@@ -133,9 +133,25 @@ pub enum SpikeCommand {
     Spike4,
 }
 
+/// Print a spike report as pretty JSON, then return `Ok(())` on pass or `Err(fail_msg)` otherwise.
+fn print_spike_report<T: serde::Serialize>(
+    rep: &T,
+    label: &str,
+    pass: bool,
+    fail_msg: &str,
+) -> Result<(), String> {
+    let out =
+        serde_json::to_string_pretty(rep).map_err(|e| format!("format {label} report: {e}"))?;
+    println!("{out}");
+    if pass {
+        Ok(())
+    } else {
+        Err(fail_msg.to_owned())
+    }
+}
+
 /// Execute a parsed [`AppBoxCli`] invocation.
 pub fn dispatch(cli: AppBoxCli) -> ExitCode {
-    let config_path = cli.config.clone();
     let mut cfg = match AppBoxConfig::load_or_default(cli.config.as_deref()) {
         Ok(c) => c,
         Err(e) => {
@@ -147,7 +163,7 @@ pub fn dispatch(cli: AppBoxCli) -> ExitCode {
         cfg.stage_group = group;
     }
 
-    match run_command(cfg, config_path.as_deref(), cli.command, cli.json) {
+    match run_command(cfg, cli.config.as_deref(), cli.command, cli.json) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
@@ -253,36 +269,15 @@ fn run_command(
             match which {
                 SpikeCommand::Spike1 => {
                     let rep = run_spike1(&spike_dir)?;
-                    let out = serde_json::to_string_pretty(&rep)
-                        .map_err(|e| format!("format spike1 report: {e}"))?;
-                    println!("{out}");
-                    if rep.pass {
-                        Ok(())
-                    } else {
-                        Err("M0 Spike 1 failed".to_owned())
-                    }
+                    print_spike_report(&rep, "spike1", rep.pass, "M0 Spike 1 failed")
                 }
                 SpikeCommand::Spike3 => {
                     let rep = run_spike3(&spike_dir)?;
-                    let out = serde_json::to_string_pretty(&rep)
-                        .map_err(|e| format!("format spike3 report: {e}"))?;
-                    println!("{out}");
-                    if rep.pass {
-                        Ok(())
-                    } else {
-                        Err("M0 Spike 3 failed".to_owned())
-                    }
+                    print_spike_report(&rep, "spike3", rep.pass, "M0 Spike 3 failed")
                 }
                 SpikeCommand::Spike4 => {
                     let rep = run_spike4(&spike_dir)?;
-                    let out = serde_json::to_string_pretty(&rep)
-                        .map_err(|e| format!("format spike4 report: {e}"))?;
-                    println!("{out}");
-                    if rep.pass {
-                        Ok(())
-                    } else {
-                        Err("M0 Spike 4 failed".to_owned())
-                    }
+                    print_spike_report(&rep, "spike4", rep.pass, "M0 Spike 4 failed")
                 }
                 SpikeCommand::All => {
                     let s1 = run_spike1(&spike_dir)?;
@@ -294,14 +289,7 @@ fn run_command(
                         spike3: s3,
                         spike4: s4,
                     };
-                    let out = serde_json::to_string_pretty(&rep)
-                        .map_err(|e| format!("format all-spikes report: {e}"))?;
-                    println!("{out}");
-                    if all_pass {
-                        Ok(())
-                    } else {
-                        Err("one or more M0 spikes failed".to_owned())
-                    }
+                    print_spike_report(&rep, "all-spikes", all_pass, "one or more M0 spikes failed")
                 }
             }
         }

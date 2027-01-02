@@ -690,14 +690,20 @@ pub fn run_daemon_with_options(cfg: AppBoxConfig, opts: ServeOptions) -> Result<
                         idle_balloon_bytes,
                     );
                     if action == PowerAction::ResumedNeedEpochResync {
-                        if let Ok((ctl, _)) = connect_epoch_with_retry(
+                        match connect_epoch_with_retry(
                             &sup.vm,
                             vec!["remote_v2".to_owned()],
                             None,
                             Duration::from_secs(5),
                         ) {
-                            SupervisedVm::configure_ctl_timeouts(&ctl);
-                            sup.ctl = Some(ctl);
+                            Ok((ctl, _)) => {
+                                SupervisedVm::configure_ctl_timeouts(&ctl);
+                                sup.ctl = Some(ctl);
+                            }
+                            Err(e) => {
+                                eprintln!("glyph-appbox: epoch resync after wake failed: {e}");
+                                sup.ctl = None;
+                            }
                         }
                     }
                 } else {

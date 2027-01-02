@@ -91,9 +91,18 @@ pub struct RelaySession {
     socket_path: PathBuf,
     stats: Arc<Mutex<RelayStats>>,
     finished: Arc<AtomicBool>,
+    active_counter: Option<Arc<AtomicU64>>,
     close_endpoints: Arc<dyn Fn() + Send + Sync>,
     join_guest_to_stage: Option<JoinHandle<()>>,
     join_stage_to_guest: Option<JoinHandle<()>>,
+}
+
+fn mark_session_finished(finished: &AtomicBool, active_counter: Option<&AtomicU64>) {
+    if !finished.swap(true, Ordering::AcqRel) {
+        if let Some(counter) = active_counter {
+            counter.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 impl RelaySession {
@@ -122,7 +131,7 @@ impl RelaySession {
         if let Some(h) = self.join_stage_to_guest.take() {
             let _ = h.join();
         }
-        self.finished.store(true, Ordering::Release);
+        mark_session_finished(&self.finished, self.active_counter.as_deref());
         *self
             .stats
             .lock()
@@ -139,6 +148,7 @@ impl Drop for RelaySession {
         if let Some(h) = self.join_stage_to_guest.take() {
             let _ = h.join();
         }
+        mark_session_finished(&self.finished, self.active_counter.as_deref());
     }
 }
 
@@ -190,6 +200,24 @@ pub fn relay_stream_to_stage<S: SpliceEndpoint>(
     title: Option<String>,
     accept_timeout: Duration,
 ) -> Result<RelaySession, String> {
+    relay_stream_to_stage_tracked(
+        guest_stream,
+        runtime_dir,
+        stage,
+        title,
+        accept_timeout,
+        None,
+    )
+}
+
+fn relay_stream_to_stage_tracked<S: SpliceEndpoint>(
+    guest_stream: S,
+    runtime_dir: &Path,
+    stage: Arc<dyn StageNotifier>,
+    title: Option<String>,
+    accept_timeout: Duration,
+    active_counter: Option<Arc<AtomicU64>>,
+) -> Result<RelaySession, String> {
     let uid = local_sock::current_euid();
     local_sock::ensure_socket_dir(runtime_dir, uid)
         .map_err(|e| format!("unsafe relay socket dir {}: {e}", runtime_dir.display()))?;
@@ -238,9 +266,14 @@ pub fn relay_stream_to_stage<S: SpliceEndpoint>(
     let finished = Arc::new(AtomicBool::new(false));
     let done_count = Arc::new(AtomicU64::new(0));
 
+    if let Some(ref counter) = active_counter {
+        counter.fetch_add(1, Ordering::AcqRel);
+    }
+
     let stats_g2s = Arc::clone(&stats);
     let fin_g2s = Arc::clone(&finished);
     let dc_g2s = Arc::clone(&done_count);
+    let cnt_g2s = active_counter.clone();
     let join_guest_to_stage = thread::Builder::new()
         .name("appbox-relay-g2s".to_owned())
         .spawn(move || {
@@ -253,15 +286,19 @@ pub fn relay_stream_to_stage<S: SpliceEndpoint>(
                 guard.guest_to_stage_bytes = copied;
             }
             if dc_g2s.fetch_add(1, Ordering::AcqRel) == 1 {
-                fin_g2s.store(true, Ordering::Release);
+                mark_session_finished(&fin_g2s, cnt_g2s.as_deref());
             }
         })
-        .map_err(|e| format!("failed spawning guest->stage relay thread: {e}"))?;
+        .map_err(|e| {
+            mark_session_finished(&finished, active_counter.as_deref());
+            format!("failed spawning guest->stage relay thread: {e}")
+        })?;
 
     let stats_s2g = Arc::clone(&stats);
     let fin_s2g = Arc::clone(&finished);
     let dc_s2g = Arc::clone(&done_count);
-    let join_stage_to_guest = thread::Builder::new()
+    let cnt_s2g = active_counter.clone();
+    let join_stage_to_guest = match thread::Builder::new()
         .name("appbox-relay-s2g".to_owned())
         .spawn(move || {
             let mut sr = stage_read;
@@ -274,15 +311,23 @@ pub fn relay_stream_to_stage<S: SpliceEndpoint>(
                 guard.stage_to_guest_bytes = copied;
             }
             if dc_s2g.fetch_add(1, Ordering::AcqRel) == 1 {
-                fin_s2g.store(true, Ordering::Release);
+                mark_session_finished(&fin_s2g, cnt_s2g.as_deref());
             }
-        })
-        .map_err(|e| format!("failed spawning stage->guest relay thread: {e}"))?;
+        }) {
+        Ok(h) => h,
+        Err(e) => {
+            (close_endpoints)();
+            let _ = join_guest_to_stage.join();
+            mark_session_finished(&finished, active_counter.as_deref());
+            return Err(format!("failed spawning stage->guest relay thread: {e}"));
+        }
+    };
 
     Ok(RelaySession {
         socket_path,
         stats,
         finished,
+        active_counter,
         close_endpoints,
         join_guest_to_stage: Some(join_guest_to_stage),
         join_stage_to_guest: Some(join_stage_to_guest),
@@ -403,16 +448,16 @@ impl VsockRemoteRelay {
                         stream.force_close();
                         continue;
                     }
-                    match relay_stream_to_stage(
+                    match relay_stream_to_stage_tracked(
                         stream,
                         &runtime_dir,
                         Arc::clone(&stage),
                         default_title.clone(),
                         DEFAULT_ACCEPT_TIMEOUT,
+                        Some(Arc::clone(&active_bg)),
                     ) {
                         Ok(session) => {
                             sessions.push(session);
-                            active_bg.store(sessions.len() as u64, Ordering::Release);
                         }
                         Err(err) => {
                             eprintln!("glyph-appbox: remote relay handoff failed: {err}");
@@ -627,6 +672,48 @@ mod tests {
         let stats = session.join();
         assert!(stats.guest_to_stage_bytes > 0);
         assert!(stats.stage_to_guest_bytes > 0);
+        let _ = fs::remove_dir_all(&runtime_dir);
+    }
+
+    #[test]
+    fn tracked_relay_session_decrements_active_counter_immediately_on_eof() {
+        let uid = local_sock::current_euid();
+        let runtime_dir = PathBuf::from(format!("/tmp/abx-cnt-{uid}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&runtime_dir);
+        local_sock::ensure_socket_dir(&runtime_dir, uid).expect("runtime dir");
+
+        let (guest_peer, relay_guest_side) = UnixStream::pair().expect("guest unix pair");
+        let (addr_tx, addr_rx) = mpsc::channel();
+        let notifier = Arc::new(ChannelStageNotifier { tx: addr_tx });
+        let active = Arc::new(AtomicU64::new(0));
+
+        let stage_thread = thread::spawn(move || {
+            let (addr, _) = addr_rx.recv().unwrap();
+            let sock = UnixStream::connect(&addr).unwrap();
+            let _ = sock.shutdown(Shutdown::Both);
+        });
+
+        let session = relay_stream_to_stage_tracked(
+            TestUnixEndpoint(Arc::new(relay_guest_side)),
+            &runtime_dir,
+            notifier,
+            None,
+            Duration::from_secs(5),
+            Some(Arc::clone(&active)),
+        )
+        .expect("relay_stream_to_stage_tracked");
+
+        let _ = guest_peer.shutdown(Shutdown::Both);
+        stage_thread.join().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while active.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        assert!(session.is_finished());
+        let _ = session.join();
+        assert_eq!(active.load(Ordering::Acquire), 0);
         let _ = fs::remove_dir_all(&runtime_dir);
     }
 }
