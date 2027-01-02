@@ -8,6 +8,7 @@
 //!   workers cleanly, reaps every child (zero zombies), and exits `0`.
 
 use std::collections::HashMap;
+use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt as _;
@@ -18,7 +19,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use glyph_media::{create_media_encoder, CAP_DESK_RT, CAP_DESK_SCREEN, CAP_DESK_SNAPSHOT};
+use glyph_media::{
+    create_media_encoder, write_ctrl_msg, PairedControlMsg, CAP_DESK_RT, CAP_DESK_SCREEN,
+    CAP_DESK_SNAPSHOT,
+};
 #[cfg(target_os = "linux")]
 use glyph_media::{CAP_APP_CTL, CAP_DESK_VIRTUAL};
 use local_sock::{recv_with_fds, send_with_fds, SelfPipe, SocketWatcher, WatchEvent, WatchWake};
@@ -28,6 +32,27 @@ use crate::app_ctl::{
     read_json_line, write_json_line, AppCtlReply, AppCtlRequest, AppRegistry, AppSessionInfo,
     AppWorkerInit, AppWorkerReady, APP_CTL_IO_TIMEOUT, APP_WORKER_READY_TIMEOUT,
 };
+
+/// Canonical `PairedControlMsg::Close` reason emitted by ephemeral workers on graceful `SIGTERM`
+/// / `SIGINT` teardown (e.g. during `g3d-desk.service` restart).
+pub(crate) const WORKER_SHUTDOWN_REASON: &str = "host g3d-desk restarting";
+
+/// Send a graceful `PairedControlMsg::Close { reason }` on `ctrl_stream` and tear down both
+/// sockets cleanly (sending FIN on `ctrl_stream`'s write half without truncating queued outbound
+/// bytes via `Shutdown::Both`).
+pub(crate) fn send_shutdown_close(
+    mut ctrl_stream: UnixStream,
+    data_stream: UnixStream,
+    reason: &str,
+) {
+    let _ = write_ctrl_msg(
+        &mut ctrl_stream,
+        &PairedControlMsg::close_with_reason(Some(reason.to_owned())),
+    );
+    let _ = ctrl_stream.shutdown(Shutdown::Write);
+    let _ = ctrl_stream.shutdown(Shutdown::Read);
+    let _ = data_stream.shutdown(Shutdown::Both);
+}
 use crate::data_sock::{AcceptError, DataSockListener, RegisterError};
 use crate::idle_policy::IdleInhibitGrace;
 #[cfg(target_os = "linux")]
@@ -102,14 +127,18 @@ extern "C" fn handle_termination_signal(_sig: libc::c_int) {
     unsafe { *err_p = saved_errno };
 }
 
-/// Coordinated shutdown state for `g3d-desk serve`: wakes `DataSockListener::accept_or_stop`,
-/// `DataSockListener::register_or_stop`, all registered [`SocketWatcher`] handles, and tracks
-/// active ephemeral worker PIDs so `SIGTERM`/`SIGINT` drains cleanly with zero zombies.
+type StopHook = Box<dyn FnOnce() + Send>;
+
+/// Coordinated shutdown state shared by `g3d-desk serve` and ephemeral `g3d-desk worker`
+/// processes: wakes `DataSockListener::accept_or_stop`, `DataSockListener::accept_timeout_or_stop`,
+/// `DataSockListener::register_or_stop`, registered [`SocketWatcher`] handles, worker stop hooks,
+/// and tracks active ephemeral worker PIDs so `SIGTERM`/`SIGINT` drains cleanly with zero zombies.
 pub(crate) struct StopSignal {
     stopped: AtomicBool,
     pipe: SelfPipe,
     next_wake_id: AtomicU64,
     wakes: Mutex<HashMap<u64, WatchWake>>,
+    hooks: Mutex<HashMap<u64, StopHook>>,
     active_workers: Mutex<Vec<u32>>,
     active_reapers: (Mutex<usize>, Condvar),
 }
@@ -122,6 +151,7 @@ impl StopSignal {
             pipe,
             next_wake_id: AtomicU64::new(1),
             wakes: Mutex::new(HashMap::new()),
+            hooks: Mutex::new(HashMap::new()),
             active_workers: Mutex::new(Vec::new()),
             active_reapers: (Mutex::new(0), Condvar::new()),
         }))
@@ -135,8 +165,8 @@ impl StopSignal {
         self.pipe.read_fd()
     }
 
-    /// Trigger graceful supervisor shutdown: unblock all accept/watch waits and send `SIGTERM`
-    /// to any currently running ephemeral worker child PIDs.
+    /// Trigger graceful shutdown: unblock all accept/watch waits, invoke registered worker stop
+    /// hooks, and send `SIGTERM` to any currently running ephemeral worker child PIDs.
     pub(crate) fn trigger(&self) {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
@@ -148,6 +178,13 @@ impl StopSignal {
         };
         for w in wakes {
             w.trigger();
+        }
+        let hooks: Vec<StopHook> = {
+            let mut guard = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain().map(|(_, f)| f).collect()
+        };
+        for hook in hooks {
+            hook();
         }
         let pids: Vec<u32> = {
             let guard = self
@@ -163,6 +200,23 @@ impl StopSignal {
                     let _ = unsafe { libc::kill(raw, libc::SIGTERM) };
                 }
             }
+        }
+    }
+
+    /// Register a one-shot callback invoked immediately when this [`StopSignal`] triggers (or
+    /// right away if already stopped). Dropping the returned [`StopHookGuard`] unregisters it.
+    pub(crate) fn on_stop(self: &Arc<Self>, hook: impl FnOnce() + Send + 'static) -> StopHookGuard {
+        let mut guard = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_stopped() {
+            drop(guard);
+            hook();
+            return StopHookGuard { registration: None };
+        }
+        let id = self.next_wake_id.fetch_add(1, Ordering::Relaxed);
+        guard.insert(id, Box::new(hook));
+        drop(guard);
+        StopHookGuard {
+            registration: Some((Arc::clone(self), id)),
         }
     }
 
@@ -238,6 +292,20 @@ impl Drop for WakeRegistration {
     }
 }
 
+/// RAII handle unregistering a stop hook registered via [`StopSignal::on_stop`].
+pub(crate) struct StopHookGuard {
+    registration: Option<(Arc<StopSignal>, u64)>,
+}
+
+impl Drop for StopHookGuard {
+    fn drop(&mut self) {
+        if let Some((stop, id)) = self.registration.take() {
+            let mut guard = stop.hooks.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&id);
+        }
+    }
+}
+
 struct ReaperSlot {
     stop: Arc<StopSignal>,
 }
@@ -265,7 +333,7 @@ struct SignalGuard {
 }
 
 impl SignalGuard {
-    fn install(stop: Arc<StopSignal>) -> Result<Self, String> {
+    fn install(stop: Arc<StopSignal>, role: &'static str) -> Result<Self, String> {
         let sig_pipe = Arc::new(SelfPipe::new().map_err(|e| format!("create signal pipe: {e}"))?);
         let done_pipe = Arc::new(SelfPipe::new().map_err(|e| format!("create done pipe: {e}"))?);
         SIG_PIPE_WRITE_FD.store(sig_pipe.write_fd(), Ordering::Release);
@@ -319,7 +387,7 @@ impl SignalGuard {
                         // while `SignalGuard::_sig_pipe` still keeps the pipe FD valid until drop.
                         restore_default_termination_signals();
                         log::info!(
-                            "g3d-desk serve: received termination signal; draining listeners and active workers"
+                            "g3d-desk {role}: received termination signal; initiating graceful shutdown"
                         );
                         stop.trigger();
                         break;
@@ -492,7 +560,7 @@ struct CapabilitySpec {
 /// Returns an error if installing signal/stop pipes fails.
 pub(crate) fn run_serve(opts: ServeOpts, custom_capability: Option<&str>) -> Result<(), String> {
     let stop = StopSignal::new()?;
-    let _sig_guard = SignalGuard::install(Arc::clone(&stop))?;
+    let _sig_guard = SignalGuard::install(Arc::clone(&stop), "serve")?;
 
     let mut specs = Vec::new();
     if let Some(cap) = custom_capability {
@@ -1070,6 +1138,8 @@ pub(crate) fn run_worker(
     if ipc_fd < 3 {
         return Err(format!("invalid inherited worker ipc_fd {ipc_fd}"));
     }
+    // `WorkerMode::App` owns its own `AppSignalGuard` inside `wayland_app`; return BEFORE
+    // installing the worker `SignalGuard` so signal dispositions never clobber each other.
     if mode == WorkerMode::App {
         #[cfg(target_os = "linux")]
         {
@@ -1091,6 +1161,8 @@ pub(crate) fn run_worker(
             );
         }
     }
+    let stop = StopSignal::new()?;
+    let _sig_guard = SignalGuard::install(Arc::clone(&stop), "worker")?;
     // SAFETY: `ipc_fd` is the anonymous `UnixStream::pair()` descriptor explicitly inherited from
     // `spawn_ephemeral_worker` for this one-shot FD handoff.
     let ipc = unsafe { UnixStream::from_raw_fd(ipc_fd) };
@@ -1109,7 +1181,21 @@ pub(crate) fn run_worker(
             let stream_fd = it
                 .next()
                 .ok_or_else(|| "snapshot worker missing stream_fd".to_owned())?;
-            snapshot_cmd::run_snapshot_worker(UnixStream::from(stream_fd), opts.test_pattern)
+            let stream = UnixStream::from(stream_fd);
+            let _stop_hook = stream.try_clone().ok().map(|ctl| {
+                stop.on_stop(move || {
+                    let _ = ctl.shutdown(Shutdown::Both);
+                })
+            });
+            if stop.is_stopped() {
+                return Ok(());
+            }
+            let res = snapshot_cmd::run_snapshot_worker(stream, opts.test_pattern);
+            if stop.is_stopped() {
+                Ok(())
+            } else {
+                res
+            }
         }
         WorkerMode::Rt => {
             let mut it = fds.into_iter();
@@ -1124,6 +1210,7 @@ pub(crate) fn run_worker(
                 UnixStream::from(data_fd),
                 caller,
                 opts.audio_test_tone,
+                Some(Arc::clone(&stop)),
             )
         }
         WorkerMode::Screen | WorkerMode::Virtual => {
@@ -1137,7 +1224,7 @@ pub(crate) fn run_worker(
             let ctrl_stream = UnixStream::from(ctrl_fd);
             let data_stream = UnixStream::from(data_fd);
             if opts.test_pattern {
-                run_test_pattern_worker(mode, caller, ctrl_stream, data_stream, &opts)
+                run_test_pattern_worker(mode, caller, ctrl_stream, data_stream, &opts, &stop)
             } else {
                 #[cfg(target_os = "linux")]
                 {
@@ -1155,6 +1242,7 @@ pub(crate) fn run_worker(
                             max_bitrate_kbps: opts.max_bitrate_kbps,
                             inhibit_grace: opts.inhibit_grace,
                         },
+                        Some(Arc::clone(&stop)),
                     )
                 }
                 #[cfg(not(target_os = "linux"))]
@@ -1175,10 +1263,21 @@ fn run_test_pattern_worker(
     ctrl_stream: UnixStream,
     data_stream: UnixStream,
     opts: &ServeOpts,
+    worker_stop: &Arc<StopSignal>,
 ) -> Result<(), String> {
+    if worker_stop.is_stopped() {
+        send_shutdown_close(ctrl_stream, data_stream, WORKER_SHUTDOWN_REASON);
+        return Ok(());
+    }
     let codec_id = opts.codec.to_codec_id();
     let encoder = create_media_encoder(codec_id)?;
     let mailbox = Arc::new(FrameMailbox::new());
+    let _stop_hook = {
+        let mb = Arc::clone(&mailbox);
+        worker_stop.on_stop(move || {
+            mb.close_with_shutdown_reason(WORKER_SHUTDOWN_REASON.to_owned());
+        })
+    };
     let producer = spawn_test_pattern_producer(Arc::clone(&mailbox), 1280, 720, opts.fps);
     let host = hostname_short();
     let title = format!("{host} test-pattern ({}, {caller})", mode.as_str());

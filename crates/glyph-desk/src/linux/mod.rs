@@ -10,7 +10,7 @@ mod pw_capture;
 pub(crate) mod wayland_app;
 
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,6 +25,7 @@ use crate::session::{
     DeskMonitorInfo, FrameMailbox, InputSink, MultiMonitorWorkerConfig, NullInputSink,
     ResizeCallback,
 };
+use crate::supervisor::{send_shutdown_close, StopSignal, WORKER_SHUTDOWN_REASON};
 
 struct LinuxDeskBackend {
     monitors: Vec<DeskMonitorInfo>,
@@ -98,7 +99,13 @@ pub fn run_linux_desk_worker(
     ctrl_stream: UnixStream,
     data_stream: UnixStream,
     cfg: MultiMonitorWorkerConfig,
+    worker_stop: Option<Arc<StopSignal>>,
 ) -> Result<(), String> {
+    if worker_stop.as_ref().is_some_and(|s| s.is_stopped()) {
+        send_shutdown_close(ctrl_stream, data_stream, WORKER_SHUTDOWN_REASON);
+        return Ok(());
+    }
+
     // Acquire desktop idle/DPMS + suspend inhibition synchronously (waking any dimmed/DPMS
     // display before opening the portal), then supervise silence across all connected monitors so
     // parked hidden or untouched panes still release cookies and let monitors sleep/refresh.
@@ -117,11 +124,26 @@ pub fn run_linux_desk_worker(
         None
     };
 
-    // Watch `ctrl_stream` for viewer disconnect while waiting on KDE portal setup (D5).
+    // Watch `ctrl_stream` for viewer disconnect AND `worker_stop` for `SIGTERM`/`SIGINT` while
+    // waiting on KDE portal setup (D5), so daemon restarts unwind immediately instead of stalling
+    // until systemd's `TimeoutStopSec`.
     let portal_cancel = Arc::new(AtomicBool::new(false));
     let cancel_guard = watch_ctrl_hangup_during_setup(&ctrl_stream, Arc::clone(&portal_cancel));
+    let portal_stop_hook = worker_stop.as_ref().map(|stop| {
+        let cancel = Arc::clone(&portal_cancel);
+        stop.on_stop(move || {
+            cancel.store(true, Ordering::Release);
+        })
+    });
     let portal_res = portal::open_portal_session(cfg.virtual_output, true, Some(portal_cancel));
+    drop(portal_stop_hook);
     drop(cancel_guard);
+    if worker_stop.as_ref().is_some_and(|s| s.is_stopped()) {
+        drop(portal_res);
+        send_shutdown_close(ctrl_stream, data_stream, WORKER_SHUTDOWN_REASON);
+        drop(idle_guard);
+        return Ok(());
+    }
     let mut portal = portal_res?;
     if let Some(ref mut guard) = kscreen_guard {
         let hint = portal.streams.first().and_then(|s| s.mapping_id.as_deref());
@@ -218,7 +240,7 @@ pub fn run_linux_desk_worker(
         virtual_output: cfg.virtual_output,
     });
 
-    let res = run_multi_monitor_desk_worker(backend, ctrl_stream, data_stream, cfg);
+    let res = run_multi_monitor_desk_worker(backend, ctrl_stream, data_stream, cfg, worker_stop);
     drop(idle_guard);
 
     if let Some(handle) = pw_shared.lock().unwrap_or_else(|e| e.into_inner()).take() {

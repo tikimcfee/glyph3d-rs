@@ -47,6 +47,13 @@ struct CaptureState {
     dropped_frames: Arc<AtomicU64>,
 }
 
+impl Drop for CaptureState {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.tx.try_send([0.0f32; AUDIO_FRAME_FLOATS]);
+    }
+}
+
 /// Non-blocking RT-safe handoff from PipeWire's audio callback into the Opus encoder channel.
 ///
 /// Increments `dropped_frames` (`Ordering::Relaxed`) on `Full` so capture backpressure is never

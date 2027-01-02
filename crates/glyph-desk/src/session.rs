@@ -33,6 +33,7 @@ use local_sock::SelfPipe;
 use crate::data_sock::DataSockListener;
 use crate::hostname_short;
 use crate::idle_policy::{ActivityObserver, IdleInhibitGrace};
+use crate::supervisor::{send_shutdown_close, StopSignal, WORKER_SHUTDOWN_REASON};
 
 /// Minimum interval between consecutive adaptive bitrate adjustments.
 const ABR_ADJUST_INTERVAL: Duration = Duration::from_millis(500);
@@ -213,6 +214,9 @@ struct FrameMailboxState {
     closed: bool,
     /// Optional fatal backend error (e.g. EIS input disconnect) that triggered closure.
     fatal_error: Option<String>,
+    /// Optional graceful shutdown reason (e.g. host daemon restart on `SIGTERM`). Sent on
+    /// `ctrl_fd` in `PairedControlMsg::Close { reason }` while the session still returns `Ok(())`.
+    shutdown_reason: Option<String>,
     /// Pending control events forwarded from the `ctrl_fd` reader thread.
     ctrl_queue: Vec<PairedControlMsg>,
     /// Pending host -> viewer control messages (e.g. `CursorShape`) to write on `ctrl_fd`.
@@ -307,12 +311,34 @@ impl FrameMailbox {
         self.ready.notify_all();
     }
 
+    /// Signal graceful daemon/worker shutdown (e.g. `SIGTERM` on host restart) with a peer-facing
+    /// `PairedControlMsg::Close { reason }` and wake the encode loop immediately. Unlike
+    /// [`Self::close_with_error`], the session exits cleanly with `Ok(())`.
+    pub fn close_with_shutdown_reason(&self, reason: String) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.closed && s.shutdown_reason.is_none() {
+            s.shutdown_reason = Some(reason);
+        }
+        s.closed = true;
+        s.latest = None;
+        self.ready.notify_all();
+    }
+
     /// Take any fatal error recorded via [`Self::close_with_error`].
     pub fn take_fatal_error(&self) -> Option<String> {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .fatal_error
+            .take()
+    }
+
+    /// Take any graceful shutdown reason recorded via [`Self::close_with_shutdown_reason`].
+    pub fn take_shutdown_reason(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutdown_reason
             .take()
     }
 
@@ -1283,41 +1309,49 @@ pub fn run_desk_session_with_identity(
     }
 
     // Teardown: guarantee all held remote keys are released and sockets are shut down cleanly.
+    // Set `stop` first so `data_rx_thread` cannot race `ctrl_shutdown_ctl.shutdown(Shutdown::Both)`
+    // while we write the final `Close { reason }` frame onto `ctrl_fd`.
+    stop.store(true, Ordering::Release);
     let fatal_err = mailbox.take_fatal_error().or_else(|| {
         input_sink_shared
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .fatal_error()
     });
+    let shutdown_reason = mailbox.take_shutdown_reason();
+    let close_reason = fatal_err.clone().or_else(|| shutdown_reason.clone());
     mailbox.close();
     input_sink_shared
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .release_all();
     if let Ok(mut cw) = ctrl_writer_shared.lock() {
-        let _ = write_ctrl_msg(
-            &mut *cw,
-            &PairedControlMsg::close_with_reason(fatal_err.clone()),
-        );
+        let _ = write_ctrl_msg(&mut *cw, &PairedControlMsg::close_with_reason(close_reason));
+        // Send FIN after `Close` (`Shutdown::Write`) and unblock our own `ctrl_reader` on
+        // `ctrl_thread` (`Shutdown::Read`) without calling `Shutdown::Both`.
         let _ = cw.shutdown(Shutdown::Write);
+        let _ = cw.shutdown(Shutdown::Read);
     }
     let _ = data_writer.shutdown(Shutdown::Both);
-    if let Ok(cw) = ctrl_writer_shared.lock() {
-        let _ = cw.shutdown(Shutdown::Both);
-    }
     let _ = ctrl_thread.join();
     let _ = data_rx_thread.join();
     if let Some(err) = fatal_err {
         log::warn!("g3d-desk: session ended due to fatal error after {frames_sent} frames: {err}");
         return Err(err);
     }
-    log::info!("g3d-desk: session ended cleanly after {frames_sent} frames");
+    if let Some(reason) = shutdown_reason {
+        log::info!(
+            "g3d-desk: session ended cleanly after {frames_sent} frames (shutdown: {reason})"
+        );
+    } else {
+        log::info!("g3d-desk: session ended cleanly after {frames_sent} frames");
+    }
     Ok(())
 }
 
 /// Geometry and placement metadata for one captured OS monitor.
 #[cfg_attr(
-    not(target_os = "linux"),
+    all(not(target_os = "linux"), not(test)),
     expect(
         dead_code,
         reason = "platform-neutral multi-monitor worker seam (wired on Linux; macOS ScreenCaptureKit lands in Phase 3)"
@@ -1333,7 +1367,7 @@ pub struct DeskMonitorInfo {
 
 /// Configuration for [`run_multi_monitor_desk_worker`].
 #[cfg_attr(
-    not(target_os = "linux"),
+    all(not(target_os = "linux"), not(test)),
     expect(
         dead_code,
         reason = "platform-neutral multi-monitor worker seam (wired on Linux; macOS ScreenCaptureKit lands in Phase 3)"
@@ -1359,7 +1393,7 @@ pub struct MultiMonitorWorkerConfig {
 /// registration, caller verification (`m3`), codec auto-upgrade, and session teardown in ONE
 /// platform-neutral implementation.
 #[cfg_attr(
-    not(target_os = "linux"),
+    all(not(target_os = "linux"), not(test)),
     expect(
         dead_code,
         reason = "platform-neutral multi-monitor worker seam (wired on Linux; macOS ScreenCaptureKit lands in Phase 3)"
@@ -1503,22 +1537,42 @@ pub fn watch_ctrl_hangup_during_setup(
 /// # Errors
 /// Returns an error if `backend` exposes no monitors or the primary encoder/session fails.
 #[cfg_attr(
-    not(target_os = "linux"),
+    all(not(target_os = "linux"), not(test)),
     expect(
         dead_code,
         reason = "platform-neutral multi-monitor worker seam (wired on Linux; macOS ScreenCaptureKit lands in Phase 3)"
     )
 )]
-pub fn run_multi_monitor_desk_worker<B: DeskHostBackend + 'static>(
+pub(crate) fn run_multi_monitor_desk_worker<B: DeskHostBackend + 'static>(
     backend: Arc<B>,
     ctrl_stream: UnixStream,
     data_stream: UnixStream,
     cfg: MultiMonitorWorkerConfig,
+    worker_stop: Option<Arc<StopSignal>>,
 ) -> Result<(), String> {
     let monitors = backend.monitors().to_vec();
     if monitors.is_empty() {
         return Err("desktop capture backend returned zero monitors".to_owned());
     }
+
+    if worker_stop.as_ref().is_some_and(|s| s.is_stopped()) {
+        send_shutdown_close(ctrl_stream, data_stream, WORKER_SHUTDOWN_REASON);
+        for idx in 0..monitors.len() {
+            backend.mailbox(idx).close();
+        }
+        return Ok(());
+    }
+
+    let _worker_stop_hook = worker_stop.as_ref().map(|stop| {
+        let all_mailboxes: Vec<Arc<FrameMailbox>> =
+            (0..monitors.len()).map(|i| backend.mailbox(i)).collect();
+        stop.on_stop(move || {
+            for mb in &all_mailboxes {
+                mb.close_with_shutdown_reason(WORKER_SHUTDOWN_REASON.to_owned());
+            }
+        })
+    });
+    let stop_fd = worker_stop.as_ref().map(|s| s.stop_fd());
 
     let host = hostname_short();
     let pid = std::process::id();
@@ -1529,9 +1583,19 @@ pub fn run_multi_monitor_desk_worker<B: DeskHostBackend + 'static>(
     // Register ephemeral per-monitor `data.sock` listeners for monitors `1..N` BEFORE sending
     // `DeskMonitors` on Monitor 0 so Stage can dial them immediately with zero race.
     for (idx, mon) in monitors.iter().enumerate().skip(1) {
+        if worker_stop.as_ref().is_some_and(|s| s.is_stopped()) {
+            break;
+        }
         let cap = format!("stage.desk.mon.{pid}.{idx}/v1");
-        match DataSockListener::register(&cfg.data_sock_path, &cap, &["latest_wins"], true, 1) {
-            Ok(mut listener) => {
+        match DataSockListener::register_or_stop(
+            &cfg.data_sock_path,
+            &cap,
+            &["latest_wins"],
+            true,
+            1,
+            stop_fd,
+        ) {
+            Ok(Some(mut listener)) => {
                 let label = format!("{host} monitor {}", idx + 1);
                 sibling_specs.push(DeskMonitorSpec {
                     index: idx as u16,
@@ -1545,6 +1609,7 @@ pub fn run_multi_monitor_desk_worker<B: DeskHostBackend + 'static>(
                 let mb = backend.mailbox(idx);
                 let backend_cb = Arc::clone(&backend);
                 let sib_activity = activity_obs.clone();
+                let sib_stop = worker_stop.clone();
                 let sink = backend.input_sink(idx);
                 let eff_codec = effective_codec_for_size(cfg.codec_id, mon.width, mon.height);
                 let expected_caller = cfg.caller.clone();
@@ -1557,9 +1622,12 @@ pub fn run_multi_monitor_desk_worker<B: DeskHostBackend + 'static>(
                 let join = thread::Builder::new()
                     .name(format!("g3d-desk-mon-{idx}"))
                     .spawn(move || {
-                        // Bounded accept wait (15 s) and strict caller verification (m3) so an
-                        // unrelated peer cannot hijack a sibling monitor channel.
-                        match listener.accept_timeout(Duration::from_secs(15)) {
+                        let sib_stop_fd = sib_stop.as_ref().map(|s| s.stop_fd());
+                        // Bounded stop-interruptible accept wait (15 s) and strict caller
+                        // verification (m3) so an unrelated peer cannot hijack a sibling channel
+                        // and `SIGTERM` wakes immediately instead of stalling 15 s.
+                        match listener.accept_timeout_or_stop(Duration::from_secs(15), sib_stop_fd)
+                        {
                             Ok(Some((notice, fds))) => {
                                 if notice.caller != expected_caller {
                                     log::warn!(
@@ -1570,50 +1638,68 @@ pub fn run_multi_monitor_desk_worker<B: DeskHostBackend + 'static>(
                                     let mut it = fds.into_iter();
                                     if let (Some(c_fd), Some(d_fd)) = (it.next(), it.next()) {
                                         drop(listener);
-                                        if let Some(ref obs) = sib_activity {
-                                            obs.on_monitor_connected(idx);
-                                        }
-                                        match create_media_encoder(eff_codec) {
-                                            Ok(enc) => {
-                                                let _ = run_desk_session_with_activity(
-                                                    UnixStream::from(c_fd),
-                                                    UnixStream::from(d_fd),
-                                                    DeskSessionConfig {
-                                                        title: label,
-                                                        codec_id: eff_codec,
-                                                        initial_width: w,
-                                                        initial_height: h,
-                                                        target_fps,
-                                                        initial_bitrate_kbps: bitrate_kbps,
-                                                        max_bitrate_kbps,
-                                                        min_bitrate_kbps,
-                                                        virtual_output: false,
-                                                        max_virtual_dim: 4096,
-                                                        sibling_monitors: Vec::new(),
-                                                    },
-                                                    enc,
-                                                    Arc::clone(&mb),
-                                                    sink,
-                                                    None,
-                                                    sib_activity
-                                                        .as_ref()
-                                                        .map(|obs| (idx, Arc::clone(obs))),
-                                                );
+                                        let c_stream = UnixStream::from(c_fd);
+                                        let d_stream = UnixStream::from(d_fd);
+                                        if sib_stop.as_ref().is_some_and(|s| s.is_stopped()) {
+                                            send_shutdown_close(
+                                                c_stream,
+                                                d_stream,
+                                                WORKER_SHUTDOWN_REASON,
+                                            );
+                                        } else {
+                                            if let Some(ref obs) = sib_activity {
+                                                obs.on_monitor_connected(idx);
                                             }
-                                            Err(err) => {
-                                                log::warn!(
-                                                    "g3d-desk mon[{idx}] encoder init: {err}"
-                                                );
+                                            match create_media_encoder(eff_codec) {
+                                                Ok(enc) => {
+                                                    let _ = run_desk_session_with_activity(
+                                                        c_stream,
+                                                        d_stream,
+                                                        DeskSessionConfig {
+                                                            title: label,
+                                                            codec_id: eff_codec,
+                                                            initial_width: w,
+                                                            initial_height: h,
+                                                            target_fps,
+                                                            initial_bitrate_kbps: bitrate_kbps,
+                                                            max_bitrate_kbps,
+                                                            min_bitrate_kbps,
+                                                            virtual_output: false,
+                                                            max_virtual_dim: 4096,
+                                                            sibling_monitors: Vec::new(),
+                                                        },
+                                                        enc,
+                                                        Arc::clone(&mb),
+                                                        sink,
+                                                        None,
+                                                        sib_activity
+                                                            .as_ref()
+                                                            .map(|obs| (idx, Arc::clone(obs))),
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    log::warn!(
+                                                        "g3d-desk mon[{idx}] encoder init: {err}"
+                                                    );
+                                                }
                                             }
-                                        }
-                                        if let Some(ref obs) = sib_activity {
-                                            obs.on_monitor_disconnected(idx);
+                                            if let Some(ref obs) = sib_activity {
+                                                obs.on_monitor_disconnected(idx);
+                                            }
                                         }
                                     }
                                 }
                             }
                             Ok(None) => {
-                                log::info!("g3d-desk mon[{idx}] not dialed within 15 s; releasing");
+                                if sib_stop.as_ref().is_some_and(|s| s.is_stopped()) {
+                                    log::info!(
+                                        "g3d-desk mon[{idx}] accept interrupted by worker shutdown"
+                                    );
+                                } else {
+                                    log::info!(
+                                        "g3d-desk mon[{idx}] not dialed within 15 s; releasing"
+                                    );
+                                }
                             }
                             Err(err) => {
                                 log::warn!("g3d-desk mon[{idx}] accept failed: {err}");
@@ -1625,10 +1711,22 @@ pub fn run_multi_monitor_desk_worker<B: DeskHostBackend + 'static>(
                     .map_err(|e| format!("spawn sibling monitor thread {idx}: {e}"))?;
                 sibling_threads.push(join);
             }
+            Ok(None) => break,
             Err(err) => {
                 log::warn!("g3d-desk: failed registering sibling monitor {idx} ({cap}): {err}");
             }
         }
+    }
+
+    if worker_stop.as_ref().is_some_and(|s| s.is_stopped()) {
+        send_shutdown_close(ctrl_stream, data_stream, WORKER_SHUTDOWN_REASON);
+        for j in sibling_threads {
+            let _ = j.join();
+        }
+        for idx in 0..monitors.len() {
+            backend.mailbox(idx).close();
+        }
+        return Ok(());
     }
 
     let m0 = &monitors[0];
@@ -3630,5 +3728,280 @@ mod tests {
             *events.lock().unwrap(),
             vec!["vis:2:false", "vis:2:true", "in:2", "in:2", "in:2"]
         );
+    }
+
+    #[test]
+    fn desk_session_graceful_shutdown_sends_close_reason_releases_input_and_returns_ok() {
+        let (host_ctrl, mut peer_ctrl) = UnixStream::pair().expect("ctrl pair");
+        let (host_data, _peer_data) = UnixStream::pair().expect("data pair");
+        peer_ctrl
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let releases = Arc::new(AtomicUsize::new(0));
+        let sink = RecordingSink {
+            releases: Arc::clone(&releases),
+            inputs: Arc::new(Mutex::new(Vec::new())),
+            pointer: Arc::new(Mutex::new(Vec::new())),
+        };
+        let mailbox = Arc::new(FrameMailbox::new());
+        let mb_stop = Arc::clone(&mailbox);
+
+        let worker = thread::spawn(move || {
+            run_desk_session(
+                host_ctrl,
+                host_data,
+                DeskSessionConfig {
+                    title: "graceful shutdown test".to_owned(),
+                    codec_id: CodecId::Raw,
+                    initial_width: 32,
+                    initial_height: 32,
+                    target_fps: 60,
+                    initial_bitrate_kbps: 8_000,
+                    max_bitrate_kbps: 20_000,
+                    min_bitrate_kbps: 2_000,
+                    virtual_output: false,
+                    max_virtual_dim: 4096,
+                    sibling_monitors: Vec::new(),
+                },
+                Box::new(RawBgraCodec::new()),
+                mailbox,
+                Box::new(sink),
+                None,
+            )
+        });
+
+        let _hello = read_ctrl_msg(&mut peer_ctrl).expect("Hello");
+        mb_stop.close_with_shutdown_reason(WORKER_SHUTDOWN_REASON.to_owned());
+
+        let close_msg = read_ctrl_msg(&mut peer_ctrl).expect("Close on graceful shutdown");
+        assert_eq!(
+            close_msg,
+            PairedControlMsg::Close {
+                reason: Some(WORKER_SHUTDOWN_REASON.to_owned()),
+            }
+        );
+
+        let res = worker.join().expect("worker joined");
+        assert!(
+            res.is_ok(),
+            "graceful shutdown must return Ok(()), got {res:?}"
+        );
+        assert!(
+            releases.load(Ordering::Relaxed) >= 1,
+            "graceful shutdown must call release_all()"
+        );
+    }
+
+    #[test]
+    fn multi_monitor_worker_stop_wakes_sibling_accept_and_closes_active_monitors() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::fd::AsFd as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+
+        use agent_dp_wire::{DataChannelFraming, DataChannelMode, ListenerAcceptNotice};
+        use local_sock::send_with_fds;
+
+        struct FakeMultiBackend {
+            monitors: Vec<DeskMonitorInfo>,
+            mailboxes: Vec<Arc<FrameMailbox>>,
+            releases: Vec<Arc<AtomicUsize>>,
+        }
+
+        impl DeskHostBackend for FakeMultiBackend {
+            fn monitors(&self) -> &[DeskMonitorInfo] {
+                &self.monitors
+            }
+            fn mailbox(&self, idx: usize) -> Arc<FrameMailbox> {
+                Arc::clone(&self.mailboxes[idx])
+            }
+            fn input_sink(&self, idx: usize) -> Box<dyn InputSink> {
+                Box::new(RecordingSink {
+                    releases: Arc::clone(&self.releases[idx]),
+                    inputs: Arc::new(Mutex::new(Vec::new())),
+                    pointer: Arc::new(Mutex::new(Vec::new())),
+                })
+            }
+            fn virtual_resize_callback(&self) -> Option<ResizeCallback> {
+                None
+            }
+            fn disconnect_monitor(&self, _idx: usize) {}
+        }
+
+        struct ScratchDir(PathBuf);
+        impl Drop for ScratchDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = ScratchDir(PathBuf::from(format!(
+            "/tmp/g3d-mm-stop-{}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).expect("mkdir");
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let sock_path = dir.0.join("d.sock");
+        let srv = UnixListener::bind(&sock_path).expect("bind fake data.sock");
+
+        // Pair for monitor 1 (which will be actively streaming) while monitor 2 stays undialed in
+        // its 15 s `accept_timeout_or_stop` wait.
+        let (mon1_host_ctrl, mut mon1_peer_ctrl) = UnixStream::pair().expect("mon1 ctrl pair");
+        let (mon1_host_data, _mon1_peer_data) = UnixStream::pair().expect("mon1 data pair");
+        mon1_peer_ctrl
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let (mon2_registered_tx, mon2_registered_rx) = mpsc::channel::<()>();
+        let (server_done_tx, server_done_rx) = mpsc::channel::<()>();
+        let mut mon1_host_pair = Some((mon1_host_ctrl, mon1_host_data));
+        let server = thread::spawn(move || {
+            let mut held_conns = Vec::new();
+            for sibling_i in 0..2 {
+                let (mut conn, _) = srv.accept().expect("accept sibling register");
+                let mut line = String::new();
+                BufReader::new(conn.try_clone().expect("clone"))
+                    .read_line(&mut line)
+                    .expect("read listen req");
+                conn.write_all(b"{\"ok\":true,\"channel_id\":1}\n")
+                    .expect("write listen ack");
+                if sibling_i == 0 {
+                    // Deliver monitor 1's (ctrl, data) pair immediately.
+                    let (mon1_c, mon1_d) = mon1_host_pair.take().expect("mon1 pair");
+                    let notice = serde_json::to_string(&ListenerAcceptNotice {
+                        caller: "viewer".to_owned(),
+                        capability: "stage.desk.mon.test.1/v1".to_owned(),
+                        channel_id: 2,
+                        mode: DataChannelMode::LatestWins,
+                        paired_control: true,
+                        framing: DataChannelFraming::Raw,
+                        max_datagram_payload: 1200,
+                        meta: None,
+                    })
+                    .expect("serialize notice");
+                    let payload = format!("{notice}\n");
+                    let fds = [mon1_c.as_fd(), mon1_d.as_fd()];
+                    send_with_fds(&conn, payload.as_bytes(), &fds).expect("deliver mon1 fds");
+                    drop(mon1_c);
+                    drop(mon1_d);
+                } else {
+                    // Monitor 2 is registered but NEVER dialed (blocks in accept_timeout_or_stop).
+                    let _ = mon2_registered_tx.send(());
+                }
+                held_conns.push(conn);
+            }
+            let _ = server_done_rx.recv_timeout(Duration::from_secs(5));
+            drop(held_conns);
+        });
+
+        let (mon0_host_ctrl, mut mon0_peer_ctrl) = UnixStream::pair().expect("mon0 ctrl pair");
+        let (mon0_host_data, _mon0_peer_data) = UnixStream::pair().expect("mon0 data pair");
+        mon0_peer_ctrl
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let releases: Vec<Arc<AtomicUsize>> =
+            (0..3).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        let backend = Arc::new(FakeMultiBackend {
+            monitors: vec![
+                DeskMonitorInfo {
+                    width: 64,
+                    height: 64,
+                    x: 0,
+                    y: 0,
+                },
+                DeskMonitorInfo {
+                    width: 64,
+                    height: 64,
+                    x: 64,
+                    y: 0,
+                },
+                DeskMonitorInfo {
+                    width: 64,
+                    height: 64,
+                    x: 128,
+                    y: 0,
+                },
+            ],
+            mailboxes: (0..3).map(|_| Arc::new(FrameMailbox::new())).collect(),
+            releases: releases.clone(),
+        });
+
+        let stop = StopSignal::new().expect("stop signal");
+        let stop_bg = Arc::clone(&stop);
+        let sock_bg = sock_path.clone();
+        let worker = thread::spawn(move || {
+            run_multi_monitor_desk_worker(
+                backend,
+                mon0_host_ctrl,
+                mon0_host_data,
+                MultiMonitorWorkerConfig {
+                    virtual_output: false,
+                    caller: "viewer".to_owned(),
+                    data_sock_path: sock_bg,
+                    codec_id: CodecId::Raw,
+                    target_fps: 60,
+                    bitrate_kbps: 8_000,
+                    min_bitrate_kbps: 2_000,
+                    max_bitrate_kbps: 20_000,
+                    inhibit_grace: IdleInhibitGrace::default(),
+                },
+                Some(stop_bg),
+            )
+        });
+
+        // Wait deterministically until mon0 and mon1 have sent Hello and mon2 is registered.
+        assert!(matches!(
+            read_ctrl_msg(&mut mon0_peer_ctrl).expect("mon0 Hello"),
+            PairedControlMsg::Hello { .. }
+        ));
+        assert!(matches!(
+            read_ctrl_msg(&mut mon0_peer_ctrl).expect("mon0 DeskMonitors"),
+            PairedControlMsg::DeskMonitors { ref monitors } if monitors.len() == 2
+        ));
+        assert!(matches!(
+            read_ctrl_msg(&mut mon1_peer_ctrl).expect("mon1 Hello"),
+            PairedControlMsg::Hello { .. }
+        ));
+        mon2_registered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("mon2 listener registered");
+
+        let t0 = Instant::now();
+        stop.trigger();
+
+        // Both active monitor panes (0 and 1) must receive Close with the restart reason.
+        assert_eq!(
+            read_ctrl_msg(&mut mon0_peer_ctrl).expect("mon0 Close"),
+            PairedControlMsg::Close {
+                reason: Some(WORKER_SHUTDOWN_REASON.to_owned()),
+            }
+        );
+        assert_eq!(
+            read_ctrl_msg(&mut mon1_peer_ctrl).expect("mon1 Close"),
+            PairedControlMsg::Close {
+                reason: Some(WORKER_SHUTDOWN_REASON.to_owned()),
+            }
+        );
+
+        let res = worker.join().expect("multi-monitor worker joined");
+        assert!(
+            res.is_ok(),
+            "multi-monitor graceful stop must return Ok(()), got {res:?}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "undialed sibling monitor must wake immediately on StopSignal (elapsed={:?})",
+            t0.elapsed()
+        );
+        assert!(releases[0].load(Ordering::Relaxed) >= 1);
+        assert!(releases[1].load(Ordering::Relaxed) >= 1);
+
+        let _ = server_done_tx.send(());
+        server.join().expect("fake data.sock server joined");
+        drop(dir);
     }
 }

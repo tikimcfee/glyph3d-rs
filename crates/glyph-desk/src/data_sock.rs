@@ -9,7 +9,7 @@ use std::io::ErrorKind;
 use std::os::fd::{OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use agent_dp_wire::{AcceptError, ListenerAcceptNotice};
 use agent_dp_wire::{
@@ -91,7 +91,7 @@ impl DataSockListener {
         not(target_os = "linux"),
         expect(
             dead_code,
-            reason = "used by platform-neutral multi-monitor worker (wired on Linux; macOS ScreenCaptureKit lands in Phase 3)"
+            reason = "used by Linux single-app Wayland worker (wayland_app.rs)"
         )
     )]
     pub fn register(
@@ -113,8 +113,8 @@ impl DataSockListener {
         .ok_or_else(|| "listener registration interrupted".to_owned())
     }
 
-    /// Like [`Self::register`], returning `Ok(None)` immediately if `stop_fd` becomes readable
-    /// while waiting for `agent-busd`'s registration ack.
+    /// Register a listener for `capability` on `data_sock_path`, returning `Ok(None)` immediately
+    /// if `stop_fd` becomes readable while waiting for `agent-busd`'s registration ack.
     ///
     /// # Errors
     /// Returns [`RegisterError::WaitSocket`] for missing/refused socket paths and
@@ -145,24 +145,72 @@ impl DataSockListener {
             .map_err(classify_register_error)
     }
 
-    /// Wait up to `timeout` using `poll(2)` for one incoming peer channel on this listener.
+    /// Wait up to `timeout` using `poll(2)` for one incoming peer channel on this listener,
+    /// waking immediately and returning `Ok(None)` if `stop_fd` becomes readable.
     ///
     /// # Errors
     /// Returns an error on `poll(2)` failure, EOF, or malformed delivery.
     #[cfg_attr(
-        not(target_os = "linux"),
+        all(not(target_os = "linux"), not(test)),
         expect(
             dead_code,
             reason = "used by platform-neutral multi-monitor worker (wired on Linux; macOS ScreenCaptureKit lands in Phase 3)"
         )
     )]
-    pub fn accept_timeout(
+    pub fn accept_timeout_or_stop(
         &mut self,
         timeout: Duration,
+        stop_fd: Option<RawFd>,
     ) -> Result<Option<(ListenerAcceptNotice, Vec<OwnedFd>)>, String> {
-        self.inner
-            .accept_timeout(timeout)
-            .map_err(|e| e.to_string())
+        let Some(sfd) = stop_fd else {
+            return self
+                .inner
+                .accept_timeout(timeout)
+                .map_err(|e| e.to_string());
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(None);
+            };
+            let timeout_ms = rem.as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
+            let mut fds = [
+                libc::pollfd {
+                    fd: self.inner.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: sfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: `fds` references two live open descriptors (`self.inner`'s Unix socket and
+            // caller-owned `stop_fd`).
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms.max(1)) };
+            if rc == 0 {
+                return Ok(None);
+            }
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("poll listener: {err}"));
+            }
+            if fds[1].revents != 0 {
+                return Ok(None);
+            }
+            if (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                != 0
+            {
+                let rem = deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1));
+                return self.inner.accept_timeout(rem).map_err(|e| e.to_string());
+            }
+        }
     }
 
     /// Wait for either an incoming peer channel OR `stop_fd` becoming readable (zero timers).
@@ -308,5 +356,81 @@ mod tests {
 
         server.join().expect("server thread");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accept_timeout_or_stop_wakes_immediately_on_stop_signal() {
+        struct ScratchDir(PathBuf);
+        impl Drop for ScratchDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = ScratchDir(short_test_dir());
+        let sock_path = dir.0.join("d.sock");
+        let srv = UnixListener::bind(&sock_path).expect("bind fake data.sock");
+
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut peer_w, _) = srv.accept().expect("accept");
+            let mut req = String::new();
+            BufReader::new(peer_w.try_clone().expect("clone"))
+                .read_line(&mut req)
+                .expect("read listen");
+            peer_w
+                .write_all(b"{\"ok\":true,\"channel_id\":1}\n")
+                .expect("ack");
+            let _ = ack_tx.send(());
+            // Keep socket open until test drops listener; never send a delivery.
+            let mut sink = String::new();
+            let _ = BufReader::new(peer_w).read_line(&mut sink);
+        });
+
+        let stop = SelfPipe::new().expect("stop pipe");
+        let mut listener = DataSockListener::register_or_stop(
+            &sock_path,
+            "stage.desk.test/v1",
+            &["latest_wins"],
+            true,
+            1,
+            Some(stop.read_fd()),
+        )
+        .expect("register")
+        .expect("listener");
+        ack_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("server acked");
+
+        let stop_fd = stop.read_fd();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let waiter = thread::spawn(move || {
+            let _ = entered_tx.send(());
+            let res = listener.accept_timeout_or_stop(Duration::from_secs(15), Some(stop_fd));
+            drop(listener);
+            res
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter started");
+        let t0 = Instant::now();
+        stop.signal();
+        let accepted = waiter
+            .join()
+            .expect("waiter joined")
+            .expect("accept_timeout_or_stop ok");
+        assert!(
+            accepted.is_none(),
+            "stop_fd must interrupt accept_timeout_or_stop with Ok(None)"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "accept_timeout_or_stop must wake immediately on stop_fd (elapsed={:?})",
+            t0.elapsed()
+        );
+
+        server.join().expect("server joined");
+        drop(dir);
     }
 }

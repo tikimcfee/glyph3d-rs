@@ -28,6 +28,7 @@ use glyph_media::{
 };
 
 use crate::data_sock::open_split_stream;
+use crate::supervisor::{send_shutdown_close, StopSignal, WORKER_SHUTDOWN_REASON};
 
 /// Default piggybacked redundancy depth (`K = 2` prior frames `[seq-1, seq-2]`): recovers both
 /// 1- and 2-packet Wi-Fi bursts with 0 PLC at ~170 B/pkt (15% of MTU), and keeps a 6-packet drop
@@ -178,17 +179,28 @@ fn spawn_system_audio_capture(
     }
 }
 
-/// Run one ephemeral `stage.desk.rt/v1` audio worker session until the viewer disconnects.
+/// Run one ephemeral `stage.desk.rt/v1` audio worker session until the viewer disconnects or
+/// `worker_stop` triggers (`SIGTERM` / `SIGINT`), sending `PairedControlMsg::Close { reason }` on
+/// graceful daemon shutdown, tearing down capture, joining reader threads, and returning `Ok(())`.
 ///
 /// # Errors
 /// Returns an error if Opus or the OS audio capture source fails to initialize.
-pub fn run_rt_audio_worker(
+pub(crate) fn run_rt_audio_worker(
     ctrl_stream: UnixStream,
     data_stream: UnixStream,
     caller: &str,
     test_tone: bool,
+    worker_stop: Option<Arc<StopSignal>>,
 ) -> Result<(), String> {
-    run_rt_audio_worker_for_sink(ctrl_stream, data_stream, caller, None, test_tone, None)
+    run_rt_audio_worker_inner(
+        ctrl_stream,
+        data_stream,
+        caller,
+        None,
+        test_tone,
+        None,
+        worker_stop,
+    )
 }
 
 /// Like [`run_rt_audio_worker`], optionally capturing exclusively from a named isolated audio sink
@@ -197,6 +209,13 @@ pub fn run_rt_audio_worker(
 ///
 /// # Errors
 /// Returns an error if Opus or the OS audio capture source fails to initialize.
+#[cfg_attr(
+    all(not(target_os = "linux"), not(test)),
+    expect(
+        dead_code,
+        reason = "used by Linux single-app Wayland worker (wayland_app.rs) and unit tests"
+    )
+)]
 pub fn run_rt_audio_worker_for_sink(
     ctrl_stream: UnixStream,
     data_stream: UnixStream,
@@ -205,6 +224,38 @@ pub fn run_rt_audio_worker_for_sink(
     test_tone: bool,
     external_stop: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
+    run_rt_audio_worker_inner(
+        ctrl_stream,
+        data_stream,
+        caller,
+        target_sink,
+        test_tone,
+        external_stop,
+        None,
+    )
+}
+
+fn run_rt_audio_worker_inner(
+    ctrl_stream: UnixStream,
+    data_stream: UnixStream,
+    caller: &str,
+    target_sink: Option<&str>,
+    test_tone: bool,
+    external_stop: Option<Arc<AtomicBool>>,
+    worker_stop: Option<Arc<StopSignal>>,
+) -> Result<(), String> {
+    if worker_stop.as_ref().is_some_and(|s| s.is_stopped()) {
+        send_shutdown_close(ctrl_stream, data_stream, WORKER_SHUTDOWN_REASON);
+        return Ok(());
+    }
+    if external_stop
+        .as_ref()
+        .is_some_and(|ext| ext.load(Ordering::Acquire))
+    {
+        let _ = ctrl_stream.shutdown(Shutdown::Both);
+        let _ = data_stream.shutdown(Shutdown::Both);
+        return Ok(());
+    }
     let mut ctrl_writer = ctrl_stream
         .try_clone()
         .map_err(|e| format!("clone rt ctrl_fd: {e}"))?;
@@ -240,11 +291,20 @@ pub fn run_rt_audio_worker_for_sink(
     };
     let audio_enabled = Arc::new(AtomicBool::new(true));
     let red_reset = Arc::new(AtomicBool::new(false));
-    let ctrl_shutdown_ctl = ctrl_reader.try_clone().ok();
-    let data_shutdown_ctl = data_reader.try_clone().ok();
+    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<[f32; AUDIO_FRAME_FLOATS]>(16);
+
+    let _worker_stop_hook = worker_stop.as_ref().map(|ws| {
+        let hook_stop = Arc::clone(&stop);
+        let wake_tx = pcm_tx.clone();
+        ws.on_stop(move || {
+            hook_stop.store(true, Ordering::Release);
+            let _ = wake_tx.try_send([0.0f32; AUDIO_FRAME_FLOATS]);
+        })
+    });
 
     // `ctrl_fd` reader: handles mute/unmute (`AudioConfig`) and clean disconnect (`Close`/EOF).
     let cr_stop = Arc::clone(&stop);
+    let cr_wake_tx = pcm_tx.clone();
     let cr_enabled = Arc::clone(&audio_enabled);
     let cr_red_reset = Arc::clone(&red_reset);
     let cr_data_ctl = data_reader.try_clone().ok();
@@ -261,6 +321,7 @@ pub fn run_rt_audio_worker_for_sink(
                 }
                 Ok(PairedControlMsg::Close { .. }) | Err(_) => {
                     cr_stop.store(true, Ordering::Release);
+                    let _ = cr_wake_tx.try_send([0.0f32; AUDIO_FRAME_FLOATS]);
                     if let Some(ref d) = cr_data_ctl {
                         let _ = d.shutdown(Shutdown::Both);
                     }
@@ -273,6 +334,7 @@ pub fn run_rt_audio_worker_for_sink(
 
     // `data_fd` reader: immediately echoes `ClockPing` -> `ClockPong` for live RTT measurement.
     let dr_stop = Arc::clone(&stop);
+    let dr_wake_tx = pcm_tx.clone();
     let dr_writer = Arc::clone(&data_writer);
     let dr_ctrl_ctl = ctrl_writer.try_clone().ok();
     let data_join = thread::Builder::new()
@@ -292,6 +354,7 @@ pub fn run_rt_audio_worker_for_sink(
                             let mut w = dr_writer.lock().unwrap_or_else(|e| e.into_inner());
                             if write_data_frame(&mut *w, &DataFrame::Datagram(raw)).is_err() {
                                 dr_stop.store(true, Ordering::Release);
+                                let _ = dr_wake_tx.try_send([0.0f32; AUDIO_FRAME_FLOATS]);
                                 break;
                             }
                         }
@@ -299,9 +362,11 @@ pub fn run_rt_audio_worker_for_sink(
                 }
                 Ok(_) => {}
                 Err(_) => {
-                    dr_stop.store(true, Ordering::Release);
-                    if let Some(ref c) = dr_ctrl_ctl {
-                        let _ = c.shutdown(Shutdown::Both);
+                    if !dr_stop.swap(true, Ordering::AcqRel) {
+                        let _ = dr_wake_tx.try_send([0.0f32; AUDIO_FRAME_FLOATS]);
+                        if let Some(ref c) = dr_ctrl_ctl {
+                            let _ = c.shutdown(Shutdown::Both);
+                        }
                     }
                     break;
                 }
@@ -309,7 +374,6 @@ pub fn run_rt_audio_worker_for_sink(
         })
         .map_err(|e| format!("spawn rt data reader: {e}"))?;
 
-    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<[f32; AUDIO_FRAME_FLOATS]>(16);
     let capture_drops = Arc::new(AtomicU64::new(0));
 
     let capture_handle: Box<dyn AudioCaptureHandle> = if test_tone {
@@ -334,11 +398,21 @@ pub fn run_rt_audio_worker_for_sink(
     let mut packets_sent: u64 = 0;
 
     while !is_stopped() {
-        let pcm = match pcm_rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(p) => p,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        let pcm = if external_stop.is_some() {
+            match pcm_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(p) => p,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match pcm_rx.recv() {
+                Ok(p) => p,
+                Err(_) => break,
+            }
         };
+        if is_stopped() {
+            break;
+        }
         if !audio_enabled.load(Ordering::Acquire) {
             red_history.clear();
             red_reset.store(false, Ordering::Release);
@@ -376,17 +450,24 @@ pub fn run_rt_audio_worker_for_sink(
     }
 
     stop.store(true, Ordering::Release);
-    capture_handle.stop();
-    if let Some(ref c) = ctrl_shutdown_ctl {
-        let _ = c.shutdown(Shutdown::Both);
+    // Drop `pcm_rx` BEFORE stopping/joining `capture_handle` so a test-tone producer blocked in
+    // `SyncSender::send` on a full channel immediately receives `Disconnected` and exits.
+    drop(pcm_rx);
+    let graceful_shutdown = worker_stop.as_ref().is_some_and(|s| s.is_stopped());
+    if graceful_shutdown {
+        let _ = write_ctrl_msg(
+            &mut ctrl_writer,
+            &PairedControlMsg::close_with_reason(Some(WORKER_SHUTDOWN_REASON.to_owned())),
+        );
     }
-    if let Some(ref d) = data_shutdown_ctl {
-        let _ = d.shutdown(Shutdown::Both);
-    }
-    let _ = ctrl_writer.shutdown(Shutdown::Both);
+    // Send FIN after `Close` (`Shutdown::Write`) and unblock `ctrl_reader` on `ctrl_join`
+    // (`Shutdown::Read`) even when `external_stop` fired with an idle/partitioned viewer.
+    let _ = ctrl_writer.shutdown(Shutdown::Write);
+    let _ = ctrl_writer.shutdown(Shutdown::Read);
     if let Ok(w) = data_writer.lock() {
         let _ = w.shutdown(Shutdown::Both);
     }
+    capture_handle.stop();
     let _ = ctrl_join.join();
     let _ = data_join.join();
     let drops = capture_drops.load(Ordering::Relaxed);
@@ -432,6 +513,8 @@ fn generate_test_tone(tx: mpsc::SyncSender<[f32; AUDIO_FRAME_FLOATS]>, stop: Arc
         }
         frame_idx += 1;
     }
+    stop.store(true, Ordering::Release);
+    let _ = tx.try_send([0.0f32; AUDIO_FRAME_FLOATS]);
 }
 
 /// Stereo frames pulled per simulated silent-drain callback (matches 128-frame CoreAudio/PipeWire
@@ -996,7 +1079,7 @@ mod tests {
             .expect("data read timeout");
 
         let worker = thread::spawn(move || {
-            run_rt_audio_worker(server_ctrl, server_data, "test-red-mute", true)
+            run_rt_audio_worker(server_ctrl, server_data, "test-red-mute", true, None)
         });
 
         let cfg = read_ctrl_msg(&mut client_ctrl).expect("initial AudioConfig");
