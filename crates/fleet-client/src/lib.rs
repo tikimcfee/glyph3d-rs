@@ -40,7 +40,9 @@ pub use transcript::{
     ChatEntry, EntryKind, RespondKind,
 };
 pub use transcript_fold::{
-    classify_prompt_origin, parse_peer_sender, summarize_system_prompt, FoldEntry, FoldEntryKind,
-    FoldToolCall, FoldToolCategory, FoldToolStatus, PromptOriginClass, TranscriptFold,
+    classify_prompt_origin, clean_local_command_text, extract_human_source_and_body,
+    is_reconciler_prompt, is_sys_notice_subtype, parse_peer_sender, summarize_notice_subtype,
+    summarize_system_prompt, system_prompt_badge, FoldEntry, FoldEntryKind, FoldToolCall,
+    FoldToolCategory, FoldToolStatus, PromptOriginClass, TranscriptFold,
 };
 pub use transcript_stream::{TranscriptFollowState, TranscriptFollower, TranscriptTarget};

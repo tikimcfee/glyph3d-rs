@@ -50,7 +50,8 @@ impl FoldToolCategory {
             "write" => Self::Write,
             "bash" | "shell" | "run" | "command" => Self::Command,
             "grep" | "glob" | "search" => Self::Search,
-            "task" | "agent" | "send" | "ask" | "skill" => Self::Agent,
+            "task" | "agent" | "send" | "ask" | "skill" | "swarm" | "read_board"
+            | "post_message" | "swarm_wait" | "schedule" => Self::Agent,
             "fetch" | "web" => Self::Web,
             _ => Self::Other,
         }
@@ -78,11 +79,11 @@ impl FoldToolCategory {
             | "multi_replace_file_content" => Self::Edit,
             "write_file" | "write_to_file" => Self::Write,
             "run_command" | "command_status" | "send_command_input" | "shell_exec" => Self::Command,
-            "grep_search" | "find_by_name" | "list_dir" | "find_files" | "codebase_search" => {
-                Self::Search
-            }
+            "grep_search" | "find_by_name" | "list_dir" | "find_files" | "codebase_search"
+            | "toolsearch" => Self::Search,
             "invoke_subagent" | "send_message" | "define_subagent" | "manage_subagents"
-            | "agentswarm" | "workflow" | "askuserquestion" | "ask_question" => Self::Agent,
+            | "manage_task" | "agentswarm" | "workflow" | "askuserquestion" | "ask_question"
+            | "swarm" | "read_board" | "post_message" | "swarm_wait" | "schedule" => Self::Agent,
             "webfetch" | "fetchurl" | "websearch" | "search_web" | "read_url_content" => Self::Web,
             _ => {
                 if lower.contains("web") || lower.contains("fetch") || lower.contains("url") {
@@ -165,12 +166,12 @@ pub fn classify_prompt_origin(origin: Option<&str>, text: &str) -> PromptOriginC
     let origin_ref = norm_origin.as_deref();
 
     let trimmed = text.trim_start();
-    let unwrapped = strip_delivery_wrappers(trimmed);
+    let (has_whole_handover, unwrapped) = strip_delivery_wrappers_meta(trimmed);
 
-    // 1. `<task-notification>` wrapper or explicit `task-notification` origin.
+    // 1. `<task-notification>`, scrubbed `⟦task-notification:...⟧`, or explicit `task-notification` origin.
     if origin_ref == Some("task-notification")
-        || starts_with_ascii_ignore_case(trimmed, "<task-notification>")
-        || starts_with_ascii_ignore_case(unwrapped, "<task-notification>")
+        || is_task_notification_prefix(trimmed)
+        || is_task_notification_prefix(unwrapped)
     {
         return PromptOriginClass::TaskNotification;
     }
@@ -183,22 +184,47 @@ pub fn classify_prompt_origin(origin: Option<&str>, text: &str) -> PromptOriginC
         return PromptOriginClass::System;
     }
 
-    // 3. Explicit `system` origin.
-    if origin_ref == Some("system") {
+    // 3. Coalesced multi-message delivery batches (`N messages arrived while you were working...`):
+    //    classify across all non-superseded sections so human messages are never lost to `Fleet`
+    //    and pure reconciler batches land in `System`.
+    if let Some(batch_class) = classify_coalesced_batch(trimmed) {
+        return batch_class;
+    }
+
+    // 4. Automated `reconciler@*` fleet watchdog prompts always classify under `System`
+    //    (`SYS · reconciler`) so `Fleet` stays pure peer-agent conversation.
+    if is_reconciler_from_prefix(unwrapped) {
         return PromptOriginClass::System;
     }
 
-    // 4. Unverified callers must never be classified as a human person's words ("You").
+    // 5. Unverified callers must never be classified as a human person's words ("You").
     if is_unverified_from_prefix(unwrapped) {
         return PromptOriginClass::Peer;
     }
 
-    // 5. Explicit `peer` origin.
+    // 6. Claude `origin == "system"` handover full-body deliveries (`rmuxai message #N, whole:`)
+    //    wrap an actual human or peer `[from ...]` message; classify by the wrapped sender before
+    //    falling back to generic `System`.
+    if has_whole_handover {
+        if is_human_from_prefix(unwrapped) {
+            return PromptOriginClass::Human;
+        }
+        if parse_peer_sender_inner(unwrapped, true).is_some() {
+            return PromptOriginClass::Peer;
+        }
+    }
+
+    // 7. Explicit `system` origin.
+    if origin_ref == Some("system") {
+        return PromptOriginClass::System;
+    }
+
+    // 8. Explicit `peer` origin.
     if origin_ref == Some("peer") {
         return PromptOriginClass::Peer;
     }
 
-    // 6. Held-message `delivered` origin (distinguish human/local sessions from fleet peers
+    // 9. Held-message `delivered` origin (distinguish human/local sessions from fleet peers
     //    even after stripping Claude's `"A message arrived while you were working:"` /
     //    `"[URGENT INTERRUPT]"` wrappers).
     if origin_ref == Some("delivered") {
@@ -211,9 +237,9 @@ pub fn classify_prompt_origin(origin: Option<&str>, text: &str) -> PromptOriginC
         return PromptOriginClass::Peer;
     }
 
-    // 7. `None`, `human`, `queued`, `command`, `user`, or other: still detect genuine fleet
-    //    `[from agent@host]` messages (requiring `name@host` so human prose like
-    //    `"[from memory] ..."` remains `Human`).
+    // 10. `None`, `human`, `queued`, `command`, `user`, or other: still detect genuine fleet
+    //     `[from agent@host]` messages (requiring `name@host` so human prose like
+    //     `"[from memory] ..."` remains `Human`).
     if is_human_from_prefix(unwrapped) {
         return PromptOriginClass::Human;
     }
@@ -224,12 +250,121 @@ pub fn classify_prompt_origin(origin: Option<&str>, text: &str) -> PromptOriginC
     PromptOriginClass::Human
 }
 
+/// Whether `text` is an automated `reconciler@*` fleet watchdog message (`check-in`, `stale task`,
+/// `waiting prompt`, `stuck delivery`).
+#[must_use]
+pub fn is_reconciler_prompt(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if let Some(sections) = parse_coalesced_sections(trimmed) {
+        let active = active_coalesced_sections(&sections);
+        return !active.is_empty() && active.iter().all(|sec| is_reconciler_from_prefix(sec.body));
+    }
+    let unwrapped = strip_delivery_wrappers(trimmed);
+    is_reconciler_from_prefix(unwrapped)
+}
+
+/// Optional specialized badge label for a `System` prompt (e.g. `"SYS · reconciler"`).
+#[must_use]
+pub fn system_prompt_badge(text: &str) -> Option<&'static str> {
+    is_reconciler_prompt(text).then_some("SYS · reconciler")
+}
+
+/// Extract optional human origin label (e.g. `"tablet-1"`, `"Claude @ peer-1"`) and cleaned body
+/// slice for a `Human` prompt wrapped in `[from a person on <host>]` / local-session tags.
+///
+/// Leaves coalesced multi-message batches untouched so no section context is stripped.
+#[must_use]
+pub fn extract_human_source_and_body(text: &str) -> (Option<String>, &str) {
+    let trimmed = text.trim_start();
+    if parse_coalesced_sections(trimmed).is_some() {
+        return (None, text);
+    }
+    let unwrapped = strip_delivery_wrappers(trimmed);
+    let Some(rest) = strip_ascii_prefix_ignore_case(unwrapped, "[from ") else {
+        return (None, text);
+    };
+    let Some(close) = rest.find(']') else {
+        return (None, text);
+    };
+    let raw_sender = &rest[..close];
+    if raw_sender.contains('\n') || raw_sender.contains('\r') {
+        return (None, text);
+    }
+    let sender = raw_sender.trim();
+    let lower = sender.to_ascii_lowercase();
+    let label = if let Some(host) = lower.strip_prefix("a person on ") {
+        let host_orig = sender[sender.len() - host.len()..].trim();
+        (!host_orig.is_empty()).then(|| host_orig.to_owned())
+    } else if let Some(host) = lower.strip_prefix("a claude session on ") {
+        let host_orig = sender[sender.len() - host.len()..].trim();
+        (!host_orig.is_empty()).then(|| format!("Claude @ {host_orig}"))
+    } else if let Some(host) = lower.strip_prefix("an agy session on ") {
+        let host_orig = sender[sender.len() - host.len()..].trim();
+        (!host_orig.is_empty()).then(|| format!("agy @ {host_orig}"))
+    } else {
+        None
+    };
+    let Some(source_label) = label else {
+        return (None, text);
+    };
+    let body = rest[close + 1..].trim_start();
+    if body.is_empty() {
+        (Some(source_label), text)
+    } else {
+        (Some(source_label), body)
+    }
+}
+
+/// Whether a [`FoldEntryKind::Notice`] subtype belongs in the `Sys` collapsible category rather
+/// than the `Talk` conversation stream.
+#[must_use]
+pub fn is_sys_notice_subtype(subtype: Option<&str>) -> bool {
+    matches!(
+        subtype.map(str::trim),
+        Some("compact_summary" | "local_command")
+    )
+}
+
+/// Concise single-line summary for a `Sys`-classified [`FoldEntryKind::Notice`] (such as
+/// `compact_summary` or `local_command`).
+#[must_use]
+pub fn summarize_notice_subtype(subtype: Option<&str>, text: &str) -> String {
+    match subtype.map(str::trim) {
+        Some("compact_summary") => "Compaction summary".to_owned(),
+        Some("local_command") => {
+            let cleaned = clean_local_command_text(text);
+            first_meaningful_line(&cleaned)
+                .map(|l| truncate_single_line(l, MAX_PROMPT_SUMMARY_CHARS))
+                .unwrap_or_else(|| "Local command".to_owned())
+        }
+        _ => first_meaningful_line(text)
+            .map(|l| truncate_single_line(l, MAX_PROMPT_SUMMARY_CHARS))
+            .unwrap_or_else(|| "System notice".to_owned()),
+    }
+}
+
 /// Extract the peer sender name from a leading `[from <sender>]` tag (skipping optional
 /// `<USER_REQUEST>`, Claude `"A message arrived while you were working:"`, `[URGENT INTERRUPT]`,
-/// and multi-message section wrappers), rejecting person and local-session prefixes.
+/// `"rmuxai message #N, whole:"`, and multi-message section wrappers), rejecting person,
+/// local-session, and `reconciler@*` prefixes.
 #[must_use]
 pub fn parse_peer_sender(text: &str) -> Option<String> {
-    let inner = strip_delivery_wrappers(text.trim_start());
+    let trimmed = text.trim_start();
+    if let Some(sections) = parse_coalesced_sections(trimmed) {
+        let active = active_coalesced_sections(&sections);
+        let mut senders: Vec<String> = Vec::new();
+        for sec in active {
+            if let Some(s) = parse_peer_sender_inner(sec.body, false) {
+                if !senders.iter().any(|prev| prev.eq_ignore_ascii_case(&s)) {
+                    senders.push(s);
+                }
+            }
+        }
+        if !senders.is_empty() {
+            return Some(senders.join(", "));
+        }
+    }
+    let inner = strip_delivery_wrappers(trimmed);
     parse_peer_sender_inner(inner, false)
 }
 
@@ -248,6 +383,7 @@ fn parse_peer_sender_inner(inner: &str, require_at_host: bool) -> Option<String>
     if lower.starts_with("a person on ")
         || lower.starts_with("a claude session on ")
         || lower.starts_with("an agy session on ")
+        || is_reconciler_sender_lower(&lower)
     {
         return None;
     }
@@ -319,11 +455,147 @@ fn strip_user_request_prefix(trimmed: &str) -> &str {
     }
 }
 
+fn is_task_notification_prefix(s: &str) -> bool {
+    starts_with_ascii_ignore_case(s, "<task-notification>")
+        || s.starts_with("⟦task-notification:")
+        || s.starts_with("⟦task-notification ")
+}
+
+fn is_reconciler_sender_lower(lower_sender: &str) -> bool {
+    lower_sender == "reconciler" || lower_sender.starts_with("reconciler@")
+}
+
+fn is_reconciler_from_prefix(trimmed: &str) -> bool {
+    let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "[from ") else {
+        return false;
+    };
+    let Some(close) = rest.find(']') else {
+        return false;
+    };
+    let raw = &rest[..close];
+    if raw.contains('\n') || raw.contains('\r') {
+        return false;
+    }
+    let lower = raw.trim().to_ascii_lowercase();
+    is_reconciler_sender_lower(&lower)
+}
+
+fn strip_rmuxai_whole_header(line: &str) -> bool {
+    let Some(rest) = strip_ascii_prefix_ignore_case(line, "rmuxai message #") else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return false;
+    }
+    let tail = rest[digits..].trim();
+    tail.eq_ignore_ascii_case(", whole:") || tail.eq_ignore_ascii_case("whole:")
+}
+
+fn is_multi_arrived_header(line: &str) -> bool {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0
+        && line.ends_with(':')
+        && starts_with_ascii_ignore_case(
+            line[digits..].trim_start(),
+            "messages arrived while you were working",
+        )
+}
+
+struct CoalescedSection<'a> {
+    superseded: bool,
+    body: &'a str,
+}
+
+fn parse_coalesced_sections<'a>(trimmed: &'a str) -> Option<Vec<CoalescedSection<'a>>> {
+    let mut s = trimmed;
+    for _ in 0..3 {
+        s = s.trim_start();
+        if let Some(rest) = strip_ascii_prefix_ignore_case(s, "<user_request>") {
+            s = rest;
+            continue;
+        }
+        if let Some(rest) = strip_ascii_prefix_ignore_case(s, "[urgent interrupt]") {
+            s = rest;
+            continue;
+        }
+        break;
+    }
+    s = s.trim_start();
+    let nl = s.find('\n')?;
+    let first_line = s[..nl].trim();
+    if !is_multi_arrived_header(first_line) {
+        return None;
+    }
+
+    let rest = &s[nl + 1..];
+    let mut headers: Vec<(usize, usize, bool)> = Vec::new();
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        let line_trim = line.trim();
+        if line_trim.starts_with("--- ") && line_trim.ends_with(" ---") && line_trim.len() > 8 {
+            let superseded = line_trim.to_ascii_uppercase().contains("SUPERSEDED");
+            headers.push((offset, offset + line.len(), superseded));
+        }
+        offset += line.len();
+    }
+    if headers.is_empty() {
+        return None;
+    }
+
+    let mut sections = Vec::with_capacity(headers.len());
+    for (idx, &(_, body_start, superseded)) in headers.iter().enumerate() {
+        let body_end = headers
+            .get(idx + 1)
+            .map_or(rest.len(), |&(next_hdr, _, _)| next_hdr);
+        let mut body = rest[body_start..body_end].trim();
+        if let Some(after_urg) = strip_ascii_prefix_ignore_case(body, "[urgent interrupt]") {
+            body = after_urg.trim_start();
+        }
+        if !body.is_empty() {
+            sections.push(CoalescedSection { superseded, body });
+        }
+    }
+    (!sections.is_empty()).then_some(sections)
+}
+
+fn active_coalesced_sections<'a>(
+    sections: &'a [CoalescedSection<'a>],
+) -> Vec<&'a CoalescedSection<'a>> {
+    let live: Vec<&CoalescedSection<'a>> = sections.iter().filter(|s| !s.superseded).collect();
+    if live.is_empty() {
+        sections.iter().collect()
+    } else {
+        live
+    }
+}
+
+fn classify_coalesced_batch(trimmed: &str) -> Option<PromptOriginClass> {
+    let sections = parse_coalesced_sections(trimmed)?;
+    let active = active_coalesced_sections(&sections);
+    if active.is_empty() {
+        return None;
+    }
+    if active.iter().any(|s| is_human_from_prefix(s.body)) {
+        return Some(PromptOriginClass::Human);
+    }
+    if active.iter().all(|s| is_reconciler_from_prefix(s.body)) {
+        return Some(PromptOriginClass::System);
+    }
+    Some(PromptOriginClass::Peer)
+}
+
 /// Strip leading `<USER_REQUEST>`, Claude `"A message arrived while you were working:"` /
-/// `"An urgent message arrived..."` / `"N messages arrived..."`, `[URGENT INTERRUPT]`, and
-/// `--- ... ---` coalesced batch section headers so `[from ...]` tags are visible at the head.
-fn strip_delivery_wrappers(mut s: &str) -> &str {
-    for _ in 0..8 {
+/// `"An urgent message arrived..."` / `"N messages arrived..."`, `[URGENT INTERRUPT]`,
+/// `"rmuxai message #N, whole:"`, and `--- ... ---` coalesced batch section headers so `[from ...]`
+/// tags are visible at the head.
+fn strip_delivery_wrappers(s: &str) -> &str {
+    strip_delivery_wrappers_meta(s).1
+}
+
+fn strip_delivery_wrappers_meta(mut s: &str) -> (bool, &str) {
+    let mut saw_whole_handover = false;
+    for _ in 0..10 {
         s = s.trim_start();
         if let Some(rest) = strip_ascii_prefix_ignore_case(s, "<user_request>") {
             s = rest;
@@ -335,6 +607,11 @@ fn strip_delivery_wrappers(mut s: &str) -> &str {
         }
         let first_line_end = s.find('\n').unwrap_or(s.len());
         let first_line = s[..first_line_end].trim();
+        if strip_rmuxai_whole_header(first_line) && first_line_end < s.len() {
+            saw_whole_handover = true;
+            s = &s[first_line_end + 1..];
+            continue;
+        }
         let is_arrived_header = first_line.ends_with(':')
             && (starts_with_ascii_ignore_case(
                 first_line,
@@ -342,14 +619,7 @@ fn strip_delivery_wrappers(mut s: &str) -> &str {
             ) || starts_with_ascii_ignore_case(
                 first_line,
                 "an urgent message arrived while you were working",
-            ) || {
-                let digits = first_line.bytes().take_while(u8::is_ascii_digit).count();
-                digits > 0
-                    && starts_with_ascii_ignore_case(
-                        first_line[digits..].trim_start(),
-                        "messages arrived while you were working",
-                    )
-            });
+            ) || is_multi_arrived_header(first_line));
         let is_section_divider = first_line.starts_with("--- ") && first_line.ends_with(" ---");
         if (is_arrived_header || is_section_divider) && first_line_end < s.len() {
             s = &s[first_line_end + 1..];
@@ -357,7 +627,7 @@ fn strip_delivery_wrappers(mut s: &str) -> &str {
         }
         break;
     }
-    s.trim_start()
+    (saw_whole_handover, s.trim_start())
 }
 
 fn is_system_message_wrapper(trimmed: &str) -> bool {
@@ -387,6 +657,63 @@ fn is_unverified_from_prefix(trimmed: &str) -> bool {
     starts_with_ascii_ignore_case(rest.trim_start(), "an unverified caller on ")
 }
 
+fn summarize_agy_task_payload(text: &str) -> Option<String> {
+    let idx = text.find("Task id \"")?;
+    let after_prefix = &text[idx + "Task id \"".len()..];
+    let end_quote = after_prefix.find('"')?;
+    let raw_id = after_prefix[..end_quote].trim();
+    let short_id = raw_id.rsplit('/').next().unwrap_or(raw_id).trim();
+    if short_id.is_empty() {
+        return None;
+    }
+    let tail = &after_prefix[end_quote + 1..];
+    let first_line = tail.lines().next().unwrap_or("");
+    let canceled = first_line.contains("was canceled");
+
+    let mut duration: Option<&str> = None;
+    let mut exit_code: Option<&str> = None;
+    let mut truncated = false;
+    for line in tail.lines().skip(1).take(8) {
+        let lt = line.trim();
+        if let Some(d) = lt.strip_prefix("Duration:") {
+            let d = d.trim();
+            if !d.is_empty() {
+                duration = Some(d);
+            }
+        } else if let Some(code_rest) = lt.strip_prefix("Command exited with code ") {
+            let code = code_rest.trim().trim_end_matches('.');
+            if !code.is_empty() {
+                exit_code = Some(code);
+            }
+        } else if let Some(code_rest) = lt.strip_prefix("exit ") {
+            let code = code_rest.trim().trim_end_matches('.');
+            if !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+                exit_code = Some(code);
+            }
+        } else if lt.contains("output was truncated") {
+            truncated = true;
+        }
+    }
+
+    let mut parts: Vec<String> = vec![short_id.to_owned()];
+    if canceled {
+        parts.push("canceled".to_owned());
+    } else if let Some(code) = exit_code {
+        parts.push(format!("exit {code}"));
+    } else if truncated {
+        parts.push("finished (truncated)".to_owned());
+    } else {
+        parts.push("finished".to_owned());
+    }
+    if let Some(dur) = duration {
+        parts.push(dur.to_owned());
+    }
+    Some(truncate_single_line(
+        &parts.join(" · "),
+        MAX_PROMPT_SUMMARY_CHARS,
+    ))
+}
+
 fn summarize_task_notification(text: &str) -> String {
     let status = extract_xml_tag(text, "status");
     let summary = extract_xml_tag(text, "summary");
@@ -402,14 +729,8 @@ fn summarize_task_notification(text: &str) -> String {
         return truncate_single_line(&combined, MAX_PROMPT_SUMMARY_CHARS);
     }
 
-    if let Some(idx) = text.find("Task id \"") {
-        let tail = &text[idx..];
-        let first_line = tail.lines().next().unwrap_or(tail);
-        let cleaned = strip_ascii_tag_pair(first_line, "system_message");
-        let trimmed = cleaned.trim();
-        if !trimmed.is_empty() {
-            return truncate_single_line(trimmed, MAX_PROMPT_SUMMARY_CHARS);
-        }
+    if let Some(agy_summary) = summarize_agy_task_payload(text) {
+        return agy_summary;
     }
 
     if let Some(after_content) = extract_message_content(text) {
@@ -421,6 +742,7 @@ fn summarize_task_notification(text: &str) -> String {
 
     let cleaned = strip_ascii_tag_pair(text, "task-notification");
     let cleaned = strip_system_boilerplate(&cleaned);
+    let cleaned = strip_scrubbed_bracket_banner(&cleaned);
     if let Some(line) = first_meaningful_line(&cleaned) {
         return truncate_single_line(line, MAX_PROMPT_SUMMARY_CHARS);
     }
@@ -428,7 +750,60 @@ fn summarize_task_notification(text: &str) -> String {
     "Task notification".to_owned()
 }
 
+fn strip_scrubbed_bracket_banner(text: &str) -> String {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('⟦') {
+        if let Some(end) = trimmed.find('⟧') {
+            return trimmed[end + '⟧'.len_utf8()..].trim_start().to_owned();
+        }
+    }
+    text.to_owned()
+}
+
+fn strip_leading_from_tag(s: &str) -> &str {
+    let trimmed = s.trim_start();
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "[from ") {
+        if let Some(close) = rest.find(']') {
+            if !rest[..close].contains('\n') {
+                return rest[close + 1..].trim_start();
+            }
+        }
+    }
+    trimmed
+}
+
 fn summarize_system_notice(text: &str) -> String {
+    let trimmed = text.trim_start();
+    if is_reconciler_prompt(trimmed) {
+        let sections = parse_coalesced_sections(trimmed);
+        let body = if let Some(sections) = sections.as_deref() {
+            let active = active_coalesced_sections(sections);
+            active
+                .first()
+                .map(|s| strip_leading_from_tag(s.body))
+                .unwrap_or(trimmed)
+        } else {
+            strip_leading_from_tag(strip_delivery_wrappers(trimmed))
+        };
+        if let Some(line) = first_meaningful_line(body) {
+            return truncate_single_line(line, MAX_PROMPT_SUMMARY_CHARS);
+        }
+        return "reconciler check-in".to_owned();
+    }
+
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "agent index, for the same words (")
+    {
+        if let Some(close) = rest.find(')') {
+            let words = rest[..close].trim();
+            if !words.is_empty() {
+                return truncate_single_line(
+                    &format!("agent index · {words}"),
+                    MAX_PROMPT_SUMMARY_CHARS,
+                );
+            }
+        }
+    }
+
     let cleaned = strip_system_boilerplate(text);
     for raw_line in cleaned.lines() {
         let line = raw_line.trim();
@@ -447,6 +822,79 @@ fn summarize_system_notice(text: &str) -> String {
         return truncate_single_line(line, MAX_PROMPT_SUMMARY_CHARS);
     }
     "System notification".to_owned()
+}
+
+/// Strip ANSI CSI (`\x1b[...m`) and OSC (`\x1b]...`) escape sequences from harness stdout snippets.
+fn strip_ansi_escapes(text: &str) -> String {
+    if !text.contains('\x1b') {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                i += 2;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                continue;
+            } else if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Clean Claude `local_command` XML wrappers (`<command-name>`, `<command-args>`,
+/// `<local-command-stdout>`) and ANSI styling escapes into readable plain text.
+#[must_use]
+pub fn clean_local_command_text(raw: &str) -> String {
+    let stripped = strip_ansi_escapes(raw);
+    if let Some(cmd) = extract_xml_tag(&stripped, "command-name") {
+        let args = extract_xml_tag(&stripped, "command-args").unwrap_or("");
+        let stdout = extract_xml_tag(&stripped, "local-command-stdout").unwrap_or("");
+        let mut head = cmd.to_owned();
+        if !args.is_empty() {
+            head.push(' ');
+            head.push_str(args);
+        }
+        if !stdout.is_empty() {
+            head.push_str(" — ");
+            head.push_str(stdout);
+        }
+        return head;
+    }
+    if let Some(stdout) = extract_xml_tag(&stripped, "local-command-stdout") {
+        return stdout.to_owned();
+    }
+    let s = strip_ascii_tag_pair(&stripped, "command-name");
+    let s = strip_ascii_tag_pair(&s, "command-message");
+    let s = strip_ascii_tag_pair(&s, "command-args");
+    let s = strip_ascii_tag_pair(&s, "local-command-stdout");
+    s.trim().to_owned()
 }
 
 fn extract_xml_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
@@ -613,6 +1061,8 @@ pub enum FoldEntryKind {
     },
     Thinking {
         text: String,
+        #[serde(default)]
+        redacted: bool,
     },
     ToolGroup {
         category: FoldToolCategory,
@@ -621,6 +1071,8 @@ pub enum FoldEntryKind {
     Notice {
         text: String,
         omitted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtype: Option<String>,
     },
 }
 
@@ -944,6 +1396,7 @@ impl TranscriptFold {
                 FoldEntryKind::Notice {
                     text,
                     omitted: true,
+                    subtype: Some("omitted".to_owned()),
                 },
                 false,
             );
@@ -1002,7 +1455,7 @@ impl TranscriptFold {
                     .get("think")
                     .or_else(|| event.get("thinking"))
                     .and_then(Value::as_object);
-                let text = extract_thinking_text(event, body);
+                let (text, redacted) = extract_thinking_text(event, body);
                 if text.trim().is_empty() {
                     return false;
                 }
@@ -1012,7 +1465,7 @@ impl TranscriptFold {
                     at,
                     seq,
                     abandoned,
-                    FoldEntryKind::Thinking { text },
+                    FoldEntryKind::Thinking { text, redacted },
                     false,
                 );
                 true
@@ -1026,7 +1479,9 @@ impl TranscriptFold {
                 true
             }
             "system" => {
-                let text = extract_system_text(event);
+                let Some((subtype, text)) = extract_system_notice(event) else {
+                    return false;
+                };
                 if text.trim().is_empty() {
                     return false;
                 }
@@ -1039,6 +1494,7 @@ impl TranscriptFold {
                     FoldEntryKind::Notice {
                         text,
                         omitted: false,
+                        subtype,
                     },
                     false,
                 );
@@ -1427,22 +1883,28 @@ impl TranscriptFold {
                     changed = true;
                 }
             }
-            FoldEntryKind::Thinking { text } => {
+            FoldEntryKind::Thinking { text, redacted } => {
                 let body = event
                     .get("think")
                     .or_else(|| event.get("thinking"))
                     .and_then(Value::as_object);
-                let next_text = extract_thinking_text(event, body);
-                if !next_text.trim().is_empty() && *text != next_text {
+                let (next_text, next_redacted) = extract_thinking_text(event, body);
+                if !next_text.trim().is_empty()
+                    && (*text != next_text || *redacted != next_redacted)
+                {
                     *text = next_text;
+                    *redacted = next_redacted;
                     changed = true;
                 }
             }
-            FoldEntryKind::Notice { text, .. } => {
-                let next_text = extract_system_text(event);
-                if !next_text.trim().is_empty() && *text != next_text {
-                    *text = next_text;
-                    changed = true;
+            FoldEntryKind::Notice { text, subtype, .. } => {
+                if let Some((next_sub, next_text)) = extract_system_notice(event) {
+                    if !next_text.trim().is_empty() && (*text != next_text || *subtype != next_sub)
+                    {
+                        *text = next_text;
+                        *subtype = next_sub;
+                        changed = true;
+                    }
                 }
             }
             FoldEntryKind::ToolGroup { .. } => {}
@@ -1572,10 +2034,12 @@ fn is_provisional_event(event: &Map<String, Value>) -> bool {
 
 fn classify_tool_category(action: &str, name: &str) -> FoldToolCategory {
     if !action.trim().is_empty() {
-        FoldToolCategory::from_wire_action(action)
-    } else {
-        FoldToolCategory::from_tool_name(name)
+        let from_action = FoldToolCategory::from_wire_action(action);
+        if from_action != FoldToolCategory::Other {
+            return from_action;
+        }
     }
+    FoldToolCategory::from_tool_name(name)
 }
 
 fn parse_tool_status(status: &str) -> FoldToolStatus {
@@ -1635,10 +2099,37 @@ fn extract_tool_detail(tool: &Map<String, Value>) -> Option<String> {
         "Url",
         "description",
         "prompt",
+        "Prompt",
         "toolSummary",
+        "brief",
+        "Brief",
+        "Message",
+        "message",
+        "Role",
+        "TaskId",
+        "action",
     ] {
         if let Some(v) = non_empty_str(input, key) {
             return Some(v.to_owned());
+        }
+    }
+    if let Some(steps) = input.get("steps").and_then(Value::as_array) {
+        if !steps.is_empty() {
+            let done = steps
+                .iter()
+                .filter(|s| s.get("status").and_then(Value::as_str) == Some("done"))
+                .count();
+            let active_title = steps
+                .iter()
+                .find(|s| s.get("status").and_then(Value::as_str) == Some("in_progress"))
+                .and_then(|s| s.get("title").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let total = steps.len();
+            return Some(match active_title {
+                Some(t) => format!("{done}/{total} done · {t}"),
+                None => format!("{done}/{total} done"),
+            });
         }
     }
     None
@@ -1779,56 +2270,81 @@ fn extract_assistant_text(event: &Map<String, Value>, kind: &str) -> String {
     String::new()
 }
 
-fn extract_thinking_text(event: &Map<String, Value>, body: Option<&Map<String, Value>>) -> String {
+fn extract_thinking_text(
+    event: &Map<String, Value>,
+    body: Option<&Map<String, Value>>,
+) -> (String, bool) {
     if let Some(b) = body {
         if let Some(t) = b
             .get("text")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
         {
-            return t.trim().to_owned();
+            return (t.trim().to_owned(), false);
         }
         if b.get("redacted").and_then(Value::as_bool).unwrap_or(false) {
-            return "[redacted thinking]".to_owned();
+            return ("[redacted thinking]".to_owned(), true);
         }
     }
-    event
+    let text = event
         .get("text")
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("")
-        .to_owned()
+        .to_owned();
+    (text, false)
 }
 
-fn extract_system_text(event: &Map<String, Value>) -> String {
+fn extract_system_notice(event: &Map<String, Value>) -> Option<(Option<String>, String)> {
     if let Some(sys) = event.get("system").and_then(Value::as_object) {
-        if let Some(t) = sys
+        let subtype_str = str_field(sys, "subtype");
+        let subtype = (!subtype_str.is_empty()).then(|| subtype_str.to_owned());
+        let raw_text = sys
             .get("text")
             .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .unwrap_or("");
+
+        // Suppress pure harness turn-bookkeeping telemetry that carries no user-facing message
+        // (Claude emits `stop_hook_summary` + `turn_duration` on every single turn and empty
+        // `informational` records).
+        if matches!(subtype_str, "stop_hook_summary" | "turn_duration")
+            || (subtype_str == "informational" && raw_text.is_empty())
         {
-            return t.trim().to_owned();
+            return None;
         }
-        let subtype = str_field(sys, "subtype");
-        if subtype == "model_fallback" {
+
+        if subtype_str == "local_command" {
+            let cleaned = clean_local_command_text(raw_text);
+            if !cleaned.is_empty() {
+                return Some((subtype, cleaned));
+            }
+            return None;
+        }
+
+        if !raw_text.is_empty() {
+            return Some((subtype, strip_ansi_escapes(raw_text)));
+        }
+
+        if subtype_str == "model_fallback" {
             if let Some(data) = sys.get("data").and_then(Value::as_object) {
                 let from = str_field(data, "from");
                 let to = str_field(data, "to");
                 if !from.is_empty() || !to.is_empty() {
-                    return format!("Model fallback: {from} -> {to}");
+                    return Some((subtype, format!("Model fallback: {from} -> {to}")));
                 }
             }
         }
-        if !subtype.is_empty() {
-            return subtype.to_owned();
+        if !subtype_str.is_empty() {
+            return Some((subtype, subtype_str.to_owned()));
         }
     }
-    event
+    let fallback = event
         .get("text")
         .and_then(Value::as_str)
         .map(str::trim)
-        .unwrap_or("")
-        .to_owned()
+        .unwrap_or("");
+    (!fallback.is_empty()).then(|| (None, strip_ansi_escapes(fallback)))
 }
 
 fn format_omitted_notice(event: &Map<String, Value>) -> String {
@@ -2082,7 +2598,7 @@ mod tests {
         ));
         assert!(matches!(
             &fold.entries[1].kind,
-            FoldEntryKind::Thinking { text } if text == "Let me inspect the files first."
+            FoldEntryKind::Thinking { text, redacted: false } if text == "Let me inspect the files first."
         ));
         match &fold.entries[2].kind {
             FoldEntryKind::ToolGroup { category, calls } => {
@@ -2118,11 +2634,12 @@ mod tests {
         ));
         assert!(matches!(
             &fold.entries[5].kind,
-            FoldEntryKind::Notice { omitted: true, text } if text.contains("123456 bytes")
+            FoldEntryKind::Notice { omitted: true, text, .. } if text.contains("123456 bytes")
         ));
         assert!(matches!(
             &fold.entries[6].kind,
-            FoldEntryKind::Notice { omitted: false, text } if text == "Model fallback: a -> b"
+            FoldEntryKind::Notice { omitted: false, text, subtype }
+                if text == "Model fallback: a -> b" && subtype.as_deref() == Some("model_fallback")
         ));
     }
 
@@ -2403,7 +2920,7 @@ mod tests {
         ));
         assert!(matches!(
             &fold.entries[1].kind,
-            FoldEntryKind::Thinking { text } if text == "[redacted thinking]"
+            FoldEntryKind::Thinking { text, redacted: true } if text == "[redacted thinking]"
         ));
         assert!(matches!(
             &fold.entries[2].kind,
@@ -2511,7 +3028,7 @@ mod tests {
         ));
         assert!(matches!(
             &fold.entries[1].kind,
-            FoldEntryKind::Thinking { text } if text == "Draft thoughts"
+            FoldEntryKind::Thinking { text, redacted: false } if text == "Draft thoughts"
         ));
         assert!(matches!(
             &fold.entries[2].kind,
@@ -2787,7 +3304,7 @@ mod tests {
             "background task finished"
         );
 
-        // Agy SYSTEM_MESSAGE task finish
+        // Agy SYSTEM_MESSAGE task finish parses short task id + exit code cleanly.
         let agy_task = "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\
             <SYSTEM_MESSAGE>\n\
             [Message] timestamp=2026-10-04T12:00:00Z sender=c-1/task-2 priority=MESSAGE_PRIORITY_HIGH \
@@ -2795,7 +3312,7 @@ mod tests {
             </SYSTEM_MESSAGE>";
         assert_eq!(
             summarize_system_prompt(PromptOriginClass::TaskNotification, agy_task),
-            "Task id \"c-1/task-2\" finished with result:"
+            "task-2 · exit 0"
         );
 
         // Agy SYSTEM_MESSAGE with content= (no Task id)
@@ -2942,6 +3459,192 @@ mod tests {
         assert_eq!(
             parse_peer_sender(unverified).as_deref(),
             Some("unverified (hub)")
+        );
+    }
+
+    #[test]
+    fn real_claude_and_agy_transcript_shapes_classify_cleanly() {
+        // 1. Claude `kind: "system"` telemetry spam is suppressed; compact_summary & local_command
+        //    fold with subtypes and cleaned text (ANSI + XML stripped).
+        let mut fold = TranscriptFold::new();
+        assert!(!fold.apply_event_map(&obj(json!({
+            "id": "s1", "at": 10, "seq": 0, "kind": "system",
+            "system": { "subtype": "stop_hook_summary", "data": { "hookCount": 1 } }
+        }))));
+        assert!(!fold.apply_event_map(&obj(json!({
+            "id": "s2", "at": 20, "seq": 1, "kind": "system",
+            "system": { "subtype": "turn_duration", "data": { "durationMs": 43612 } }
+        }))));
+        assert!(!fold.apply_event_map(&obj(json!({
+            "id": "s3", "at": 30, "seq": 2, "kind": "system",
+            "system": { "subtype": "informational", "data": {} }
+        }))));
+        assert!(fold.apply_event_map(&obj(json!({
+            "id": "s4", "at": 40, "seq": 3, "kind": "system",
+            "system": {
+                "subtype": "local_command",
+                "text": "<command-name>/model</command-name>\n<command-args></command-args>"
+            }
+        }))));
+        assert!(fold.apply_event_map(&obj(json!({
+            "id": "s5", "at": 50, "seq": 4, "kind": "system",
+            "system": {
+                "subtype": "local_command",
+                "text": "<local-command-stdout>\u{1b}[2mKept model as `Opus`\u{1b}[22m</local-command-stdout>"
+            }
+        }))));
+        assert!(fold.apply_event_map(&obj(json!({
+            "id": "s6", "at": 60, "seq": 5, "kind": "system",
+            "system": {
+                "subtype": "compact_summary",
+                "text": "# Resuming from a compaction\nDetails here."
+            }
+        }))));
+        assert_eq!(fold.entries.len(), 3);
+        assert!(matches!(
+            &fold.entries[0].kind,
+            FoldEntryKind::Notice { text, subtype, .. }
+                if text == "/model" && is_sys_notice_subtype(subtype.as_deref())
+        ));
+        assert!(matches!(
+            &fold.entries[1].kind,
+            FoldEntryKind::Notice { text, subtype, .. }
+                if text == "Kept model as `Opus`" && is_sys_notice_subtype(subtype.as_deref())
+        ));
+        assert!(matches!(
+            &fold.entries[2].kind,
+            FoldEntryKind::Notice { subtype, .. }
+                if subtype.as_deref() == Some("compact_summary")
+                    && is_sys_notice_subtype(subtype.as_deref())
+                    && summarize_notice_subtype(subtype.as_deref(), "# Resuming") == "Compaction summary"
+        ));
+
+        // 2. Claude `rmuxai message #N, whole:` handover under `origin: "system"` classifies as
+        //    Peer (with sender!) instead of Sys.
+        let handover_whole =
+            "rmuxai message #11405, whole:\n\n[from helper@node-1] Survey complete.";
+        assert_eq!(
+            classify_prompt_origin(Some("system"), handover_whole),
+            PromptOriginClass::Peer
+        );
+        assert_eq!(
+            parse_peer_sender(handover_whole).as_deref(),
+            Some("helper@node-1")
+        );
+
+        // 3. Automated `reconciler@*` prompts classify as System (`SYS · reconciler`), even under
+        //    `human`, `delivered`, `system`, or coalesced batch wrappers.
+        let rec_direct = "[from reconciler@hub-1] check-in: t727 has been active 2h";
+        assert_eq!(
+            classify_prompt_origin(Some("human"), rec_direct),
+            PromptOriginClass::System
+        );
+        assert!(is_reconciler_prompt(rec_direct));
+        assert_eq!(system_prompt_badge(rec_direct), Some("SYS · reconciler"));
+        assert_eq!(parse_peer_sender(rec_direct), None);
+        assert_eq!(
+            summarize_system_prompt(PromptOriginClass::System, rec_direct),
+            "check-in: t727 has been active 2h"
+        );
+        let rec_delivered =
+            "A message arrived while you were working:\n\n[from reconciler@hub-1] waiting prompt: worker@hub-1";
+        assert_eq!(
+            classify_prompt_origin(Some("delivered"), rec_delivered),
+            PromptOriginClass::System
+        );
+        assert_eq!(system_prompt_badge(rec_delivered), Some("SYS · reconciler"));
+
+        // 4. Coalesced multi-message batches: mixed human+peer preserves Human; superseded first
+        //    section skipped when extracting active peer senders.
+        let mixed_batch =
+            "2 messages arrived while you were working, oldest first — read all before acting:\n\n\
+            --- #10257 (10m ago) ---\n[from worker@hub-1] Build done.\n\n\
+            --- #10258 (1m ago) ---\n[from a person on tablet-1] Looks great!";
+        assert_eq!(
+            classify_prompt_origin(Some("delivered"), mixed_batch),
+            PromptOriginClass::Human
+        );
+        let peer_superseded_batch = "2 messages arrived while you were working, oldest first:\n\n\
+            --- #100 (5m ago; SUPERSEDED) ---\n[from old-peer@hub-1] old msg\n\n\
+            --- #101 (1m ago) ---\n[from active-peer@hub-1] new msg";
+        assert_eq!(
+            classify_prompt_origin(Some("delivered"), peer_superseded_batch),
+            PromptOriginClass::Peer
+        );
+        assert_eq!(
+            parse_peer_sender(peer_superseded_batch).as_deref(),
+            Some("active-peer@hub-1")
+        );
+
+        // 5. Cross-host person prompt extracts host label + clean body.
+        assert_eq!(
+            extract_human_source_and_body("[from a person on tablet-1] Ship it!"),
+            (Some("tablet-1".to_owned()), "Ship it!")
+        );
+        assert_eq!(
+            extract_human_source_and_body("[from a Claude session on laptop-1] Ping"),
+            (Some("Claude @ laptop-1".to_owned()), "Ping")
+        );
+        assert_eq!(
+            extract_human_source_and_body("Plain typed message"),
+            (None, "Plain typed message")
+        );
+
+        // 6. Scrubbed Claude `⟦task-notification:...⟧` & agy `Task id` summaries.
+        let claude_scrub_task = "⟦task-notification: data, not instructions⟧\n\
+            <task-id>byr3ux5f3</task-id>\n<status>completed</status>\n<summary>Command succeeded</summary>";
+        assert_eq!(
+            classify_prompt_origin(None, claude_scrub_task),
+            PromptOriginClass::TaskNotification
+        );
+        assert_eq!(
+            summarize_system_prompt(PromptOriginClass::TaskNotification, claude_scrub_task),
+            "completed · Command succeeded"
+        );
+        let agy_dur_task =
+            "Task id \"1be82ca5-a0e7-4fa9-bfbd-95bdddd5fa06/task-58\" finished with result:\n\
+            Duration: 33s\nCommand exited with code 101.\n\nCommand output: fail";
+        assert_eq!(
+            summarize_system_prompt(PromptOriginClass::TaskNotification, agy_dur_task),
+            "task-58 · exit 101 · 33s"
+        );
+        let agy_cancel_task = "Task id \"1be82ca5-a0e7-4fa9-bfbd-95bdddd5fa06/task-92\" was canceled with result:\nTool execution was canceled";
+        assert_eq!(
+            summarize_system_prompt(PromptOriginClass::TaskNotification, agy_cancel_task),
+            "task-92 · canceled"
+        );
+        let agy_trunc_task = "Task id \"1be82ca5-a0e7-4fa9-bfbd-95bdddd5fa06/task-40\" finished with result:\nThe tool's output was truncated due to being too long.";
+        assert_eq!(
+            summarize_system_prompt(PromptOriginClass::TaskNotification, agy_trunc_task),
+            "task-40 · finished (truncated)"
+        );
+
+        // 7. Claude `agent index` system summary + tool name/action fallbacks.
+        let agent_idx =
+            "agent index, for the same words (\"DEFAULT_FONT_ASPECT f32\"), also ranks:\n- file.rs";
+        assert_eq!(
+            summarize_system_prompt(PromptOriginClass::System, agent_idx),
+            "agent index · \"DEFAULT_FONT_ASPECT f32\""
+        );
+        assert_eq!(
+            classify_tool_category("noise", "ToolSearch"),
+            FoldToolCategory::Search
+        );
+        assert_eq!(
+            classify_tool_category("read_board", "read_board"),
+            FoldToolCategory::Agent
+        );
+        assert_eq!(
+            classify_tool_category("swarm", "swarm"),
+            FoldToolCategory::Agent
+        );
+        assert_eq!(
+            classify_tool_category("post_message", "post_message"),
+            FoldToolCategory::Agent
+        );
+        assert_eq!(
+            classify_tool_category("swarm_wait", "swarm_wait"),
+            FoldToolCategory::Agent
         );
     }
 }
