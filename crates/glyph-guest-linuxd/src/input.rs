@@ -47,6 +47,7 @@ impl Seat {
     fn leave(&mut self, time_ms: u32, out: &mut Vec<WaylandCommand>) {
         if let Some(old) = self.focused.take() {
             self.held.clear();
+            self.swallowed_buttons.clear();
             out.push(WaylandCommand::ReleaseAllKeys { time_ms });
             out.push(WaylandCommand::KeyboardLeave { surface: old });
         }
@@ -109,9 +110,11 @@ impl Seat {
         if self.focused == Some(surface) {
             self.focused = None;
             self.held.clear();
+            self.swallowed_buttons.clear();
         }
         if self.pointer_on == Some(surface) {
             self.pointer_on = None;
+            self.swallowed_buttons.clear();
         }
     }
 
@@ -209,6 +212,7 @@ impl Seat {
                 if let Some(cur) = self.pointer_on {
                     if owned.contains(&cur) {
                         self.pointer_on = None;
+                        self.swallowed_buttons.clear();
                         out.push(WaylandCommand::PointerLeave { surface: cur });
                     }
                 }
@@ -228,6 +232,11 @@ impl Seat {
                         self.swallowed_buttons.insert(linux_button);
                         return out;
                     }
+                }
+                if pressed {
+                    // A fresh normal press supersedes any prior orphaned swallow state so its
+                    // matching release is never dropped.
+                    self.swallowed_buttons.remove(&linux_button);
                 }
                 self.pointer_at(target_surf, lx, ly, time_ms, &mut out);
                 out.push(WaylandCommand::PointerButton {
@@ -485,6 +494,61 @@ mod tests {
         assert!(
             rel_cmds.is_empty(),
             "release of grab-dismissing button must be swallowed: {rel_cmds:?}"
+        );
+
+        // If a grab-dismiss release is lost, PointerLeave / blur / a fresh normal press must
+        // clear swallowed_buttons so the next normal click's release is never stuck.
+        let _ = seat.input_routed(
+            root,
+            &owned,
+            (root, 5.0, 5.0, false),
+            Some(popup),
+            SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: true,
+                x: 5.0,
+                y: 5.0,
+                mods: Modifiers::default(),
+            },
+            5,
+        );
+        // No release delivered! Now a normal click arrives on root: both press AND release must forward.
+        let normal_press = seat.input_routed(
+            root,
+            &owned,
+            (root, 5.0, 5.0, false),
+            None,
+            SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: true,
+                x: 5.0,
+                y: 5.0,
+                mods: Modifiers::default(),
+            },
+            6,
+        );
+        assert!(normal_press
+            .iter()
+            .any(|c| matches!(c, WaylandCommand::PointerButton { pressed: true, .. })));
+        let normal_rel = seat.input_routed(
+            root,
+            &owned,
+            (root, 5.0, 5.0, false),
+            None,
+            SurfaceInput::PointerButton {
+                button: MouseButton::Left,
+                pressed: false,
+                x: 5.0,
+                y: 5.0,
+                mods: Modifiers::default(),
+            },
+            7,
+        );
+        assert!(
+            normal_rel
+                .iter()
+                .any(|c| matches!(c, WaylandCommand::PointerButton { pressed: false, .. })),
+            "fresh normal press must clear stale swallowed_buttons so release forwards: {normal_rel:?}"
         );
     }
 }

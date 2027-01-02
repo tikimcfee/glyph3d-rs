@@ -463,7 +463,32 @@ fn ime_preedit_commit_and_area_projection_work_across_focus_and_blur() {
     let persp =
         project_pane_rect_to_screen(pose, cam.view_proj(vp), vp, 28.0, [20.0, 10.0, 4.0, 16.0])
             .expect("perspective projection");
-    assert!(persp[2] >= 1.0 && persp[3] >= 1.0);
+    assert!(
+        persp[0] > 0.0
+            && persp[0] < vp.0
+            && persp[1] > 0.0
+            && persp[1] < vp.1
+            && (persp[0] - projected[0]).abs() < 200.0
+            && (persp[1] - projected[1]).abs() < 200.0,
+        "perspective caret projection must remain within viewport near ortho: {persp:?} vs {projected:?}"
+    );
+
+    // 5. apply_focused_ime_area accounts for titlebar height when tiled and drops it in fullscreen.
+    let s2 = app.wm.windows[&w2].surface;
+    if let Some(HostProvider::ExternalRing(r)) = app.providers.get_mut(&s2) {
+        r.handle_ring_event(ExternalSurfaceEvent::ImeAreaSet {
+            surface: r.port_surface(),
+            rect: [16.0, 24.0, 2.0, 18.0],
+        });
+    }
+    let tiled_rect = app.apply_focused_ime_area(s2).expect("tiled ime area");
+    app.wm.set_window_fullscreen(w2, true);
+    app.drain_wm_effects();
+    let fs_rect = app.apply_focused_ime_area(s2).expect("fullscreen ime area");
+    assert!(
+        (tiled_rect[1] - fs_rect[1]).abs() > 1.0,
+        "fullscreen must shift projected IME caret Y by titlebar/layout offset: tiled={tiled_rect:?} fs={fs_rect:?}"
+    );
 }
 
 #[test]
@@ -727,4 +752,233 @@ fn remote_stream_overlays_upload_hit_regions_and_grab_dismissal_work_end_to_end(
         std::thread::yield_now();
     }
     assert!(app.active_popup_hit_regions(out).is_empty());
+}
+
+#[test]
+fn remote_v2_popup_close_acks_purged_overlay_batches_under_window_one() {
+    use glyph_port::remote::TileBatchSender;
+
+    let dir = private_dir("wave2-window1-popup-close");
+    let mut app = test_app(&dir.0);
+    let out = *app.wm.outputs.keys().next().expect("output");
+    let ws = app.wm.outputs[&out].active_workspace;
+
+    let (client_sock, mut server_sock) = UnixStream::pair().expect("pair");
+    server_sock
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    let sid = app.alloc_surface_id();
+    let tex = app.alloc_texture_id();
+    let provider = RemoteStreamProvider::from_unix_stream(
+        sid,
+        tex,
+        client_sock,
+        "unix:win1".to_owned(),
+        Some("vm-win1".to_owned()),
+        Arc::new(|| {}),
+    )
+    .expect("remote");
+    let (_win, _) = app
+        .register_provider_window_split(
+            HostProvider::RemoteStream(Box::new(provider)),
+            Some(ws),
+            SplitPlacement::Default,
+            true,
+        )
+        .expect("register remote");
+
+    // Wait for RemoteStreamProvider to observe Connected.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.drain_remote_stream_events();
+        if matches!(app.providers.get(&sid), Some(HostProvider::RemoteStream(r)) if r.is_connected())
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for Connected");
+        std::thread::yield_now();
+    }
+
+    // Simulate VM guest TileBatchSender with inflight_window = 1.
+    let now = Instant::now();
+    let mut sender = TileBatchSender::new(
+        8,
+        8,
+        DEFAULT_SCALE_FP8,
+        PixelFormat::Bgra8,
+        ColorSpace::Srgb,
+        true,
+        1,
+        120,
+        now,
+    );
+    let main_fb = solid_rgba(8, 8, [10, 20, 30, 255]);
+    let ov_fb = solid_rgba(4, 4, [0, 255, 0, 255]);
+    assert!(sender.layer_reconfigure(
+        1,
+        4,
+        4,
+        DEFAULT_SCALE_FP8,
+        PixelFormat::Bgra8,
+        ColorSpace::Srgb,
+        true,
+    ));
+
+    // Menu-item click: popup emits batch seq=1 (filling window=1) and immediately closes
+    // (RemoveOverlay) before the host drains!
+    write_packet(
+        &mut server_sock,
+        &RemotePacket::UpsertOverlay {
+            overlay: OverlayPlacement {
+                id: 1,
+                rect: [4, 4, 4, 4],
+                z: 1000,
+                clipped: false,
+                grab: true,
+            },
+        },
+    )
+    .expect("upsert");
+    let b1 = sender
+        .emit_layer_from_framebuffer(1, &ov_fb, 4 * 4, now)
+        .expect("emit popup")
+        .expect("popup batch 1");
+    assert_eq!((b1.layer, b1.batch_seq), (1, 1));
+    assert_eq!(sender.available_window(), 0, "window=1 is now full");
+    write_packet(&mut server_sock, &RemotePacket::TileBatch(b1)).expect("write popup batch");
+    write_packet(&mut server_sock, &RemotePacket::RemoveOverlay { id: 1 }).expect("remove overlay");
+    write_packet(&mut server_sock, &RemotePacket::Ping { nonce: 101 }).expect("ping 1");
+
+    // Barrier 1: wait for Pong(101) so the reader thread has definitely processed both
+    // TileBatch(seq=1) and RemoveOverlay(id=1) before we drain on the host thread.
+    let mut got_ack_1 = false;
+    loop {
+        match read_packet(&mut server_sock).expect("read reply 1") {
+            RemotePacket::BatchAck {
+                last_batch_seq,
+                window,
+            } => {
+                sender.handle_control(
+                    &RemotePacket::BatchAck {
+                        last_batch_seq,
+                        window,
+                    },
+                    now,
+                );
+                if last_batch_seq >= 1 {
+                    got_ack_1 = true;
+                }
+            }
+            RemotePacket::Pong { nonce: 101 } => break,
+            _ => {}
+        }
+    }
+    // Host drains (even without uploading) -> if the ack wasn't already sent by the reader
+    // thread on RemoveOverlay, drain_remote_stream_events queues it synchronously before Ping(102).
+    app.drain_remote_stream_events();
+    if !got_ack_1 {
+        write_packet(&mut server_sock, &RemotePacket::Ping { nonce: 102 }).expect("ping 2");
+        loop {
+            match read_packet(&mut server_sock).expect("read reply 2") {
+                RemotePacket::BatchAck {
+                    last_batch_seq,
+                    window,
+                } => {
+                    sender.handle_control(
+                        &RemotePacket::BatchAck {
+                            last_batch_seq,
+                            window,
+                        },
+                        now,
+                    );
+                    if last_batch_seq >= 1 {
+                        got_ack_1 = true;
+                    }
+                }
+                RemotePacket::Pong { nonce: 102 } => break,
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        got_ack_1,
+        "purged overlay batch seq=1 must receive BatchAck under inflight_window=1"
+    );
+    assert_eq!(
+        sender.available_window(),
+        1,
+        "window=1 must reopen so main pane never freezes after popup close"
+    );
+
+    // Main pane can immediately emit seq=2!
+    let b2 = sender
+        .emit_from_framebuffer(&main_fb, 8 * 4, now + Duration::from_millis(20))
+        .expect("emit main")
+        .expect("main batch 2");
+    assert_eq!((b2.layer, b2.batch_seq), (0, 2));
+
+    // Also verify a batch sent for an unregistered overlay (layer=99, seq=3) is acked rather
+    // than freezing the stream.
+    write_packet(
+        &mut server_sock,
+        &RemotePacket::TileBatch(TileBatch {
+            batch_seq: 3,
+            surface_gen: 1,
+            layer: 99,
+            ack_configure: 0,
+            surface_w: 4,
+            surface_h: 4,
+            scale_fp8: DEFAULT_SCALE_FP8,
+            format: PixelFormat::Bgra8,
+            color_space: ColorSpace::Srgb,
+            full_frame: true,
+            premultiplied: true,
+            rects: vec![TileRect {
+                x: 0,
+                y: 0,
+                w: 4,
+                h: 4,
+                codec: FrameEncoding::Raw,
+                solid_fill: true,
+                payload: vec![1, 2, 3, 255],
+            }],
+        }),
+    )
+    .expect("write unregistered overlay batch");
+    // Barrier 1: wait for Pong(103) so the reader thread has definitely queued TileBatch(seq=3)
+    // in RemoteEventQueue before host drain runs.
+    write_packet(&mut server_sock, &RemotePacket::Ping { nonce: 103 }).expect("ping 3");
+    let mut got_ack_3 = false;
+    loop {
+        match read_packet(&mut server_sock).expect("read reply 3") {
+            RemotePacket::BatchAck {
+                last_batch_seq: 3, ..
+            } => {
+                got_ack_3 = true;
+            }
+            RemotePacket::Pong { nonce: 103 } => break,
+            _ => {}
+        }
+    }
+    // Synchronously drain TileBatch(seq=3) -> drops unregistered layer=99 and queues BatchAck(3)
+    // into OutboundChannel strictly before Ping(104) is written on the wire.
+    app.drain_remote_stream_events();
+    if !got_ack_3 {
+        write_packet(&mut server_sock, &RemotePacket::Ping { nonce: 104 }).expect("ping 4");
+        loop {
+            match read_packet(&mut server_sock).expect("read reply 4") {
+                RemotePacket::BatchAck {
+                    last_batch_seq: 3, ..
+                } => {
+                    got_ack_3 = true;
+                }
+                RemotePacket::Pong { nonce: 104 } => break,
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        got_ack_3,
+        "unregistered overlay batch seq=3 must still receive BatchAck"
+    );
 }

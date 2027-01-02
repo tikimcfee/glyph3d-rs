@@ -18,7 +18,7 @@ use glyph_port::remote::{
 };
 use glyph_port::{
     ColorSpace, ContentKind, OverlayPlacement, PixelFormat, SurfaceMeta, MAX_OVERLAYS_PER_PANE,
-    MAX_RING_DIM,
+    MAX_OVERLAY_COORD, MAX_RING_DIM,
 };
 use glyph_wayland::{ShmFormat, ShmFrame, SurfaceKey, WaylandCommand};
 
@@ -46,6 +46,9 @@ pub struct Pane {
     window_geometry: Option<(i32, i32, u32, u32)>,
     popups: Vec<PopupEntry>,
     next_overlay_id: u32,
+    /// Alternates popup vs main-pane priority in [`Self::try_emit`] so an animating popup cannot
+    /// starve the main pane while freshly opened menus still emit on turn 1.
+    prefer_popup: bool,
     /// Last Stage configure: `(serial, width px, height px, scale_fp8)`.
     stage: Option<(u64, u32, u32, u16)>,
     activated: bool,
@@ -98,6 +101,7 @@ impl Pane {
             window_geometry: None,
             popups: Vec::new(),
             next_overlay_id: 1,
+            prefer_popup: true,
             stage: None,
             activated: false,
             visible: true,
@@ -383,13 +387,16 @@ impl Pane {
         let p = self.popups.get(idx)?;
         let buf = self.popup_buffer_origin(p);
         let (w, h) = Self::popup_logical_size(p);
+        let max_coord = f64::from(MAX_OVERLAY_COORD);
+        let clamp_coord = |v: f64| v.round().clamp(-max_coord, max_coord) as i32;
+        let clamp_dim = |v: f32| v.round().clamp(1.0, MAX_RING_DIM as f32) as i32;
         Some(OverlayPlacement {
             id: p.overlay_id,
             rect: [
-                buf.0.round() as i32,
-                buf.1.round() as i32,
-                w.round().max(1.0) as i32,
-                h.round().max(1.0) as i32,
+                clamp_coord(buf.0),
+                clamp_coord(buf.1),
+                clamp_dim(w),
+                clamp_dim(h),
             ],
             z: 1000 + idx as i32,
             clipped: false,
@@ -603,8 +610,9 @@ impl Pane {
         (self.key, x, y, false)
     }
 
-    /// The next batch to send (checking dirty popup layers first so menus never wait behind
-    /// continuous main-pane frames, then the main pane), if window and pace allow.
+    /// The next batch to send (alternating popup and main-pane priority when both are damaged so
+    /// menus emit promptly without letting an animating popup starve the main pane), if window and
+    /// pace allow.
     ///
     /// # Errors
     /// When the stored frame does not match the sender's surface (a bug, logged by the caller).
@@ -612,26 +620,51 @@ impl Pane {
         let Some(s) = self.sender.as_mut() else {
             return Ok(None);
         };
-        for p in &self.popups {
-            if s.layer_has_damage(p.overlay_id) {
-                if let Some(f) = p.frame.as_ref() {
-                    if let Some(batch) = s.emit_layer_from_framebuffer(
-                        p.overlay_id,
-                        &f.data,
-                        f.stride as usize,
-                        now,
-                    )? {
-                        return Ok(Some(batch));
+        let try_popup =
+            |s: &mut TileBatchSender, popups: &[PopupEntry]| -> Result<Option<TileBatch>, String> {
+                for p in popups {
+                    if s.layer_has_damage(p.overlay_id) {
+                        if let Some(f) = p.frame.as_ref() {
+                            return s.emit_layer_from_framebuffer(
+                                p.overlay_id,
+                                &f.data,
+                                f.stride as usize,
+                                now,
+                            );
+                        }
                     }
-                    // Window full or pace-limited: cannot emit main layer either.
-                    return Ok(None);
                 }
+                Ok(None)
+            };
+        let try_main = |s: &mut TileBatchSender,
+                        frame: Option<&ShmFrame>|
+         -> Result<Option<TileBatch>, String> {
+            let Some(f) = frame else {
+                return Ok(None);
+            };
+            s.emit_from_framebuffer(&f.data, f.stride as usize, now)
+        };
+        let first_popup = self.prefer_popup;
+        if first_popup {
+            if let Some(batch) = try_popup(s, &self.popups)? {
+                self.prefer_popup = false;
+                return Ok(Some(batch));
+            }
+            if let Some(batch) = try_main(s, self.frame.as_ref())? {
+                self.prefer_popup = true;
+                return Ok(Some(batch));
+            }
+        } else {
+            if let Some(batch) = try_main(s, self.frame.as_ref())? {
+                self.prefer_popup = true;
+                return Ok(Some(batch));
+            }
+            if let Some(batch) = try_popup(s, &self.popups)? {
+                self.prefer_popup = false;
+                return Ok(Some(batch));
             }
         }
-        let Some(f) = self.frame.as_ref() else {
-            return Ok(None);
-        };
-        s.emit_from_framebuffer(&f.data, f.stride as usize, now)
+        Ok(None)
     }
 
     /// Whether the main toplevel's frame callbacks are due.

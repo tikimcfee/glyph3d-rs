@@ -70,8 +70,11 @@ pub(super) fn decode_inbound_packet(
             decode_tile_batch(batch, *max_dim).map(DecodedInbound::Batch)
         }
         RemotePacket::SetCursor { cursor } => {
-            cursor.validate_wire()?;
-            Ok(DecodedInbound::CursorChanged(cursor))
+            if cursor.validate_wire().is_err() {
+                Ok(DecodedInbound::Ignore)
+            } else {
+                Ok(DecodedInbound::CursorChanged(cursor))
+            }
         }
         RemotePacket::SetClipboard { text, primary } => {
             let clamped = truncate_utf8_bytes(&text, MAX_INLINE_CLIPBOARD_BYTES);
@@ -85,14 +88,18 @@ pub(super) fn decode_inbound_packet(
             }
         }
         RemotePacket::UpsertOverlay { overlay } => {
-            overlay.validate(*max_dim)?;
-            Ok(DecodedInbound::OverlayUpserted(overlay))
+            if overlay.validate(*max_dim).is_err() {
+                Ok(DecodedInbound::Ignore)
+            } else {
+                Ok(DecodedInbound::OverlayUpserted(overlay))
+            }
         }
         RemotePacket::RemoveOverlay { id } => {
             if id == 0 {
-                return Err("RemoveOverlay id 0 is reserved for the main pane".to_owned());
+                Ok(DecodedInbound::Ignore)
+            } else {
+                Ok(DecodedInbound::OverlayRemoved { id })
             }
-            Ok(DecodedInbound::OverlayRemoved { id })
         }
         RemotePacket::Ping { nonce } => Ok(DecodedInbound::Ping { nonce }),
         RemotePacket::Pong { nonce } => Ok(DecodedInbound::Pong { nonce }),
@@ -155,6 +162,14 @@ pub(super) fn apply_decoded_inbound(
                 }),
                 close: false,
             },
+            PushBatchOutcome::DroppedOverlayCap(last_batch_seq) => InboundAction {
+                wake: false,
+                reply: Some(RemotePacket::BatchAck {
+                    last_batch_seq,
+                    window: None,
+                }),
+                close: false,
+            },
         },
         DecodedInbound::CursorChanged(cursor) => {
             events.push_event(RemoteStreamEvent::CursorChanged(cursor));
@@ -181,10 +196,13 @@ pub(super) fn apply_decoded_inbound(
             }
         }
         DecodedInbound::OverlayRemoved { id } => {
-            events.push_event(RemoteStreamEvent::OverlayRemoved { id });
+            let purged_seq = events.push_event(RemoteStreamEvent::OverlayRemoved { id });
             InboundAction {
                 wake: true,
-                reply: None,
+                reply: purged_seq.map(|last_batch_seq| RemotePacket::BatchAck {
+                    last_batch_seq,
+                    window: None,
+                }),
                 close: false,
             }
         }

@@ -386,7 +386,9 @@ impl OverlayPlacement {
             return Err("overlay id 0 is reserved for the main pane".to_owned());
         }
         let [x, y, w, h] = self.rect;
-        if x.abs() > MAX_OVERLAY_COORD || y.abs() > MAX_OVERLAY_COORD {
+        if x.unsigned_abs() > (MAX_OVERLAY_COORD as u32)
+            || y.unsigned_abs() > (MAX_OVERLAY_COORD as u32)
+        {
             return Err(format!(
                 "overlay {} origin ({x}, {y}) exceeds +/-{MAX_OVERLAY_COORD}",
                 self.id
@@ -654,6 +656,24 @@ mod tests {
         .is_err());
         assert!(OverlayPlacement {
             rect: [MAX_OVERLAY_COORD + 1, 0, 10, 10],
+            ..valid
+        }
+        .validate(4096)
+        .is_err());
+        assert!(OverlayPlacement {
+            rect: [i32::MIN, 0, 10, 10],
+            ..valid
+        }
+        .validate(4096)
+        .is_err());
+        assert!(OverlayPlacement {
+            rect: [0, i32::MIN, 10, 10],
+            ..valid
+        }
+        .validate(4096)
+        .is_err());
+        assert!(OverlayPlacement {
+            rect: [i32::MAX, i32::MAX, 10, 10],
             ..valid
         }
         .validate(4096)

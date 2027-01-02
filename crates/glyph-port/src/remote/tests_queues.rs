@@ -768,3 +768,72 @@ fn remote_v2_tile_batch_sender_multilayer_shares_seq_and_request_full_marks_all_
     sender.layer_remove(1);
     assert!(!sender.layer_has_damage(1));
 }
+
+#[test]
+fn overlay_remove_and_cap_return_purged_batch_seq_and_outbound_ack_stays_monotonic() {
+    use crate::pane::MAX_OVERLAYS_PER_PANE;
+
+    let make_layer = |layer: u32, seq: u32| PixelBatch {
+        batch_seq: seq,
+        surface_gen: 1,
+        layer,
+        width: 2,
+        height: 2,
+        scale_fp8: 256,
+        format: PixelFormat::Bgra8,
+        color_space: ColorSpace::Srgb,
+        premultiplied: true,
+        full_frame: true,
+        ack_configure: None,
+        rects: vec![PixelRectUpdate {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+            stride: 8,
+            data: vec![1; 16],
+        }],
+    };
+
+    // 1. OverlayRemoved returns the highest purged batch_seq so the endpoint can ack it.
+    let mut q = RemoteEventQueue::default();
+    assert!(matches!(
+        q.push_batch(make_layer(1, 12)),
+        PushBatchOutcome::Queued
+    ));
+    assert_eq!(
+        q.push_event(RemoteStreamEvent::OverlayRemoved { id: 1 }),
+        Some(12)
+    );
+
+    // 2. Non-zero layers past MAX_OVERLAYS_PER_PANE are rejected with DroppedOverlayCap(seq).
+    for id in 1..=(MAX_OVERLAYS_PER_PANE as u32) {
+        assert!(matches!(
+            q.push_batch(make_layer(id, 100 + id)),
+            PushBatchOutcome::Queued
+        ));
+    }
+    let over_id = (MAX_OVERLAYS_PER_PANE as u32) + 1;
+    assert!(matches!(
+        q.push_batch(make_layer(over_id, 200)),
+        PushBatchOutcome::DroppedOverlayCap(200)
+    ));
+
+    // 3. OutboundState BatchAck advances monotonically (newer purge ack not overwritten by older).
+    let ch = OutboundChannel::default();
+    assert!(ch.push(RemotePacket::BatchAck {
+        last_batch_seq: 12,
+        window: None,
+    }));
+    assert!(ch.push(RemotePacket::BatchAck {
+        last_batch_seq: 10,
+        window: Some(3),
+    }));
+    assert_eq!(
+        ch.try_pop(),
+        Some(RemotePacket::BatchAck {
+            last_batch_seq: 12,
+            window: Some(3),
+        })
+    );
+}

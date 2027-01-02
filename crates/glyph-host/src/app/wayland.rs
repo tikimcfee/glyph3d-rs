@@ -245,14 +245,14 @@ impl StageApp {
     }
 
     /// Handle a `SurfacePort` producer's fullscreen request (`SetFullscreen { fullscreen }`).
-    /// Entering fullscreen is gated on keyboard focus so background tabs cannot steal fullscreen;
-    /// exiting fullscreen is always honored. Always resends the last `Configure` when the request
-    /// produces no WM configure change so the producer is never left waiting.
+    /// Gated on keyboard focus for both entry and exit so background tabs cannot steal or drop
+    /// Stage fullscreen; always resends the last `Configure` when the request produces no WM
+    /// configure change so the producer is never left waiting.
     pub(super) fn handle_surface_fullscreen_request(&mut self, sid: SurfaceId, want: bool) {
         let Some(&win_id) = self.wm.surface_window.get(&sid) else {
             return;
         };
-        let allowed = !want || self.wm.seat.keyboard_focus == Some(win_id);
+        let allowed = self.wm.seat.keyboard_focus == Some(win_id);
         let prev_cfg = self.wm.windows.get(&win_id).and_then(|w| w.configured);
         if allowed {
             self.wm.set_window_fullscreen(win_id, want);

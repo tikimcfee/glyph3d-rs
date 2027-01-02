@@ -112,8 +112,9 @@ impl StageApp {
     }
 
     /// Apply a clipboard write emitted by an external pane (`ExternalRing` or `RemoteStream`),
-    /// gated strictly on `sid` being the currently keyboard-focused surface so background panes
-    /// can never clobber the host clipboard.
+    /// gated strictly on `sid` being the currently keyboard-focused surface on an OS-focused
+    /// Stage window so background panes or unfocused Stage windows can never clobber the host
+    /// clipboard.
     pub(in crate::app) fn apply_pane_clipboard_write(
         &mut self,
         sid: SurfaceId,
@@ -123,13 +124,14 @@ impl StageApp {
         if text.is_empty() {
             return false;
         }
-        let focused_sid = self
-            .wm
-            .seat
-            .keyboard_focus
-            .and_then(|win_id| self.wm.windows.get(&win_id))
-            .map(|w| w.surface);
+        let Some(win_id) = self.wm.seat.keyboard_focus else {
+            return false;
+        };
+        let focused_sid = self.wm.windows.get(&win_id).map(|w| w.surface);
         if focused_sid != Some(sid) {
+            return false;
+        }
+        if !self.screens.is_empty() && self.app_os_focused_output != self.output_of_window(win_id) {
             return false;
         }
         if primary {

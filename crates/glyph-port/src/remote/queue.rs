@@ -5,6 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Condvar, Mutex};
 
+use crate::pane::MAX_OVERLAYS_PER_PANE;
 use crate::surface::{PixelBatch, SurfaceInput};
 
 use super::protocol::{
@@ -22,6 +23,9 @@ pub(super) enum PushBatchOutcome {
     Queued,
     DroppedAwaitingFull,
     OverflowRequestFull,
+    /// Non-zero overlay layer exceeded [`MAX_OVERLAYS_PER_PANE`]: batch dropped without queuing,
+    /// carrying its `batch_seq` so the endpoint still advances `BatchAck` cleanly.
+    DroppedOverlayCap(u32),
 }
 
 #[derive(Default)]
@@ -69,9 +73,14 @@ fn fold_max_ack(dst: &mut Option<u64>, incoming: Option<u64>) {
 }
 
 impl RemoteEventQueue {
-    pub(super) fn push_event(&mut self, ev: RemoteStreamEvent) {
+    /// Push a control event into the mailbox. When [`RemoteStreamEvent::OverlayRemoved`] purges
+    /// un-drained batches for that layer, returns the highest purged `batch_seq` so the endpoint
+    /// can emit a `BatchAck` and never stall a `inflight_window = 1` sender.
+    pub(super) fn push_event(&mut self, ev: RemoteStreamEvent) -> Option<u32> {
+        let mut purged_max_seq = None;
         if let RemoteStreamEvent::OverlayRemoved { id } = &ev {
             if let Some(removed) = self.layers.remove(id) {
+                purged_max_seq = removed.pending_batches.back().map(|b| b.batch_seq);
                 self.total_delta_bytes = self
                     .total_delta_bytes
                     .saturating_sub(removed.queued_delta_bytes);
@@ -94,9 +103,15 @@ impl RemoteEventQueue {
             }
         }
         self.items.push_back(QueuedRemote::Event(ev));
+        purged_max_seq
+    }
+
+    fn overlay_layer_count(&self) -> usize {
+        self.layers.keys().filter(|&&l| l != 0).count()
     }
 
     /// Push a decoded [`PixelBatch`] scoped strictly to `batch.layer`:
+    /// - Caps non-zero overlay layer entries to [`MAX_OVERLAYS_PER_PANE`].
     /// - A `FULL_FRAME` batch supersedes only older un-uploaded batches of the SAME layer
     ///   (preserving `max(ack_configure)` on `layer == 0`), never wiping sibling layers.
     /// - A patch batch never drops individual older delta rects: if the layer's pending count
@@ -105,6 +120,12 @@ impl RemoteEventQueue {
     ///   the caller to send `RequestFull`.
     pub(super) fn push_batch(&mut self, mut batch: PixelBatch) -> PushBatchOutcome {
         let layer = batch.layer;
+        if layer != 0
+            && !self.layers.contains_key(&layer)
+            && self.overlay_layer_count() >= MAX_OVERLAYS_PER_PANE
+        {
+            return PushBatchOutcome::DroppedOverlayCap(batch.batch_seq);
+        }
         let bytes = batch_byte_len(&batch);
         let layer_q = self.layers.entry(layer).or_default();
 
@@ -234,8 +255,20 @@ impl OutboundState {
                 if self.closed || self.close_requested {
                     return false;
                 }
-                let prev_window = self.pending_batch_ack.and_then(|(_, w)| w);
-                self.pending_batch_ack = Some((last_batch_seq, window.or(prev_window)));
+                let (next_seq, prev_window) = match self.pending_batch_ack {
+                    Some((prev_seq, prev_win)) => {
+                        // Advance monotonically (wrap-safe) so an older main-pane upload ack never
+                        // overwrites a newer overlay-purge ack still pending flush.
+                        let seq = if last_batch_seq.wrapping_sub(prev_seq) < 0x8000_0000 {
+                            last_batch_seq
+                        } else {
+                            prev_seq
+                        };
+                        (seq, prev_win)
+                    }
+                    None => (last_batch_seq, None),
+                };
+                self.pending_batch_ack = Some((next_seq, window.or(prev_window)));
                 true
             }
             RemotePacket::Input { event } => self.push_input(event),

@@ -119,6 +119,7 @@ impl StageApp {
         cursor: Option<(usize, usize)>,
     ) {
         if self.context_menu.is_open() && self.context_menu.output() == Some(output_id) {
+            self.clear_active_ime_preedit();
             return;
         }
         if self.palette_open_on(output_id)

@@ -319,14 +319,15 @@ impl OverlaySet {
             .collect()
     }
 
-    /// Content-local rectangles of unclipped overlays (`!clipped`), ordered bottom-to-top so
-    /// [`crate::input::PointerRouter`] hit-tests overhanging popups topmost-first.
+    /// Content-local rectangles of presented foreground unclipped overlays (`!clipped && z >= 0`),
+    /// ordered bottom-to-top so [`crate::input::PointerRouter`] hit-tests overhanging popups
+    /// topmost-first without letting invisible or behind-pane overlays steal pointer hits.
     #[must_use]
     pub(crate) fn popup_overlay_rects(&self) -> Vec<Rect2D> {
         let mut sorted: Vec<&OverlayEntry> = self
             .entries
             .values()
-            .filter(|e| !e.placement.clipped)
+            .filter(|e| e.presented.is_some() && !e.placement.clipped && e.placement.z >= 0)
             .collect();
         sorted.sort_by_key(|e| (e.placement.z, e.placement.id));
         sorted

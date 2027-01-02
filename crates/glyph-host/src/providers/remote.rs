@@ -412,6 +412,13 @@ impl RemoteStreamProvider {
         if events.is_empty() || self.lifecycle.is_closed() {
             return false;
         }
+        let mut dropped_ack_seq: Option<u32> = None;
+        let fold_seq = |dst: &mut Option<u32>, seq: u32| {
+            *dst = Some(match *dst {
+                Some(prev) if seq.wrapping_sub(prev) >= 0x8000_0000 => prev,
+                _ => seq,
+            });
+        };
         for ev in events {
             match ev {
                 RemoteStreamEvent::Connected => {
@@ -495,7 +502,13 @@ impl RemoteStreamProvider {
                                 self.pending_batches.push_back(batch);
                             } else if !self.overlays.is_awaiting_full(layer) {
                                 self.pending_batches.push_back(batch);
+                            } else {
+                                fold_seq(&mut dropped_ack_seq, batch.batch_seq);
                             }
+                        } else {
+                            // Unregistered or capped overlay layer: advance BatchAck so a
+                            // `inflight_window = 1` guest stream never freezes.
+                            fold_seq(&mut dropped_ack_seq, batch.batch_seq);
                         }
                     }
                     Err(err) => {
@@ -525,6 +538,11 @@ impl RemoteStreamProvider {
                 }
                 RemoteStreamEvent::OverlayRemoved { id } => {
                     let (existed, _, _) = self.overlays.remove(id);
+                    for b in &self.pending_batches {
+                        if b.layer == id {
+                            fold_seq(&mut dropped_ack_seq, b.batch_seq);
+                        }
+                    }
                     self.pending_batches.retain(|b| b.layer != id);
                     if existed {
                         self.overlay_visual_dirty = true;
@@ -540,6 +558,14 @@ impl RemoteStreamProvider {
                     let _ = self.overlays.close_all();
                     self.lifecycle.mark_closed();
                 }
+            }
+        }
+        if let Some(last_batch_seq) = dropped_ack_seq {
+            if self.connected && !self.lifecycle.is_closed() {
+                self.send(RemotePacket::BatchAck {
+                    last_batch_seq,
+                    window: None,
+                });
             }
         }
         true
