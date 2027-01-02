@@ -182,7 +182,7 @@
 # 3027 -> 3034 set: t748: Stage omnibar live fuzzy search & jump across open panes, hidden terminals, and workspaces (+7 tests, job 3086: 3034 passed)
 # 3034 -> 3044 set: t749: Track 1 glyph-app native SurfacePort (+ macOS zero-copy IOSurface / cross-platform SHM FrameRing) embedding in Stage (+10 tests, job 3087: 3044 passed)
 # 3044 -> 3047 set: t750: Stage omnibar untruncated agent names, per-token metadata fuzzy, and front-of-stack/active-tab preference (+3 tests, job 3093: 3047 passed)
-test_floor = 3232
+test_floor = 3233
 # The longest any one process a gate runs may take, in seconds
 # (2026-11-01, glyph/src/bounded.rs): each test binary cargo-test runs, each
 # golden render, and each kind = "cmd"
