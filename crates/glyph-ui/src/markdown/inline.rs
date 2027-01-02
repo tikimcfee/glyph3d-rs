@@ -106,9 +106,10 @@ fn skip_code_span(raw: &str, i: usize) -> usize {
     }
 }
 
-/// Find the closing `***` for bold+italic starting at `start`, skipping backslash escapes and
-/// inline code spans.
-fn find_closing_triple_star(raw: &str, start: usize) -> Option<usize> {
+/// Find the closing `*` run starting at `start`, skipping backslash escapes and inline code spans.
+/// Matches `run == target` when `exact` is true, else `run >= target` (returning the start of the
+/// trailing `target` stars so `**a *b***` closes inner `*b*` before outer `**`).
+fn find_closing_star_run(raw: &str, start: usize, target: usize, exact: bool) -> Option<usize> {
     let bytes = raw.as_bytes();
     let mut i = start;
     while i < bytes.len() {
@@ -117,8 +118,9 @@ fn find_closing_triple_star(raw: &str, start: usize) -> Option<usize> {
             b'`' => i = skip_code_span(raw, i),
             b'*' => {
                 let run = count_byte_run(bytes, i, b'*');
-                if run >= 3 && i > start && !bytes[i - 1].is_ascii_whitespace() {
-                    return Some(i + run - 3);
+                let matched = if exact { run == target } else { run >= target };
+                if matched && i > start && !bytes[i - 1].is_ascii_whitespace() {
+                    return Some(i + run - target);
                 }
                 i += run;
             }
@@ -128,82 +130,19 @@ fn find_closing_triple_star(raw: &str, start: usize) -> Option<usize> {
     None
 }
 
-/// Find the closing `**` for bold starting at `start`, skipping backslash escapes and inline code
-/// spans so `` **bold `a ** b` end** `` closes at the outer `**`.
-fn find_closing_double_star(raw: &str, start: usize) -> Option<usize> {
-    let bytes = raw.as_bytes();
-    let mut i = start;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' if i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() => i += 2,
-            b'`' => i = skip_code_span(raw, i),
-            b'*' => {
-                let run = count_byte_run(bytes, i, b'*');
-                if run >= 2 && i > start && !bytes[i - 1].is_ascii_whitespace() {
-                    return Some(i + run - 2);
-                }
-                i += run;
-            }
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-/// Find the closing single `*` for italic starting at `start`, skipping backslash escapes, inline
-/// code spans, and double-star runs.
-fn find_closing_single_star(raw: &str, start: usize) -> Option<usize> {
-    let bytes = raw.as_bytes();
-    let mut i = start;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' if i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() => i += 2,
-            b'`' => i = skip_code_span(raw, i),
-            b'*' => {
-                let run = count_byte_run(bytes, i, b'*');
-                if run == 1 && i > start && !bytes[i - 1].is_ascii_whitespace() {
-                    return Some(i);
-                }
-                i += run;
-            }
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-/// Find the closing `__` in plain text (post-autolink scan) enforcing intraword boundaries.
-fn find_closing_double_underscore(s: &str, start: usize) -> Option<usize> {
+/// Find the closing `_` run in plain text (post-autolink scan) enforcing intraword boundaries so
+/// `snake_case_ident` is never italicized or bolded.
+fn find_closing_underscore_run(s: &str, start: usize, target: usize, exact: bool) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut i = start;
     while i < bytes.len() {
         if bytes[i] == b'_' {
             let run = count_byte_run(bytes, i, b'_');
             let after = i + run;
+            let matched = if exact { run == target } else { run >= target };
             let boundary_ok = after == bytes.len() || !bytes[after].is_ascii_alphanumeric();
-            if run >= 2 && i > start && !bytes[i - 1].is_ascii_whitespace() && boundary_ok {
-                return Some(i + run - 2);
-            }
-            i += run;
-        } else {
-            i += 1;
-        }
-    }
-    None
-}
-
-/// Find the closing single `_` in plain text (post-autolink scan) enforcing intraword boundaries
-/// so `snake_case_ident` is never italicized.
-fn find_closing_single_underscore(s: &str, start: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut i = start;
-    while i < bytes.len() {
-        if bytes[i] == b'_' {
-            let run = count_byte_run(bytes, i, b'_');
-            let after = i + run;
-            let boundary_ok = after == bytes.len() || !bytes[after].is_ascii_alphanumeric();
-            if run == 1 && i > start && !bytes[i - 1].is_ascii_whitespace() && boundary_ok {
-                return Some(i);
+            if matched && i > start && !bytes[i - 1].is_ascii_whitespace() && boundary_ok {
+                return Some(i + run - target);
             }
             i += run;
         } else {
@@ -441,31 +380,29 @@ impl InlineParser {
                 }
                 b'*' => {
                     let run = count_byte_run(bytes, i, b'*');
-                    if run == 3
-                        && i + 3 < len
-                        && !bytes[i + 3].is_ascii_whitespace()
-                        && find_closing_triple_star(raw, i + 3).is_some()
-                    {
-                        let close = find_closing_triple_star(raw, i + 3).expect("checked above");
+                    let triple_close =
+                        (run == 3 && i + 3 < len && !bytes[i + 3].is_ascii_whitespace())
+                            .then(|| find_closing_star_run(raw, i + 3, 3, false))
+                            .flatten();
+                    if let Some(close) = triple_close {
                         self.flush_plain_run(&mut plain_buf, base_bold, base_italic);
                         self.parse(&raw[i + 3..close], true, true);
                         i = close + 3;
-                    } else if run >= 2
-                        && i + 2 < len
-                        && !bytes[i + 2].is_ascii_whitespace()
-                        && find_closing_double_star(raw, i + 2).is_some()
+                    } else if let Some(close) =
+                        (run >= 2 && i + 2 < len && !bytes[i + 2].is_ascii_whitespace())
+                            .then(|| find_closing_star_run(raw, i + 2, 2, false))
+                            .flatten()
                     {
-                        let close = find_closing_double_star(raw, i + 2).expect("checked above");
                         self.flush_plain_run(&mut plain_buf, base_bold, base_italic);
                         self.parse(&raw[i + 2..close], true, base_italic);
                         i = close + 2;
-                    } else if run == 1
+                    } else if let Some(close) = (run == 1
                         && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
                         && i + 1 < len
-                        && !bytes[i + 1].is_ascii_whitespace()
-                        && find_closing_single_star(raw, i + 1).is_some()
+                        && !bytes[i + 1].is_ascii_whitespace())
+                    .then(|| find_closing_star_run(raw, i + 1, 1, true))
+                    .flatten()
                     {
-                        let close = find_closing_single_star(raw, i + 1).expect("checked above");
                         self.flush_plain_run(&mut plain_buf, base_bold, base_italic);
                         self.parse(&raw[i + 1..close], base_bold, true);
                         i = close + 1;
@@ -538,13 +475,13 @@ impl InlineParser {
             if bytes[i] == b'_' && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
                 let run = count_byte_run(bytes, i, b'_');
                 if run == 2 && i + 2 < len && !bytes[i + 2].is_ascii_whitespace() {
-                    if let Some(close) = find_closing_double_underscore(s, i + 2) {
+                    if let Some(close) = find_closing_underscore_run(s, i + 2, 2, false) {
                         self.push_plain_with_extra_inline(&s[i + 2..close], true, base_italic);
                         i = close + 2;
                         continue;
                     }
                 } else if run == 1 && i + 1 < len && !bytes[i + 1].is_ascii_whitespace() {
-                    if let Some(close) = find_closing_single_underscore(s, i + 1) {
+                    if let Some(close) = find_closing_underscore_run(s, i + 1, 1, true) {
                         self.push_plain_with_extra_inline(&s[i + 1..close], base_bold, true);
                         i = close + 1;
                         continue;

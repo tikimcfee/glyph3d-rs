@@ -214,11 +214,17 @@ impl ChatFilterSet {
         }
     }
 
-    fn tool_index(cat: ChatToolCategory) -> usize {
-        ChatToolCategory::ALL
-            .iter()
-            .position(|&c| c == cat)
-            .unwrap_or(ChatToolCategory::ALL.len() - 1)
+    const fn tool_index(cat: ChatToolCategory) -> usize {
+        match cat {
+            ChatToolCategory::Read => 0,
+            ChatToolCategory::Edit => 1,
+            ChatToolCategory::Write => 2,
+            ChatToolCategory::Command => 3,
+            ChatToolCategory::Search => 4,
+            ChatToolCategory::Agent => 5,
+            ChatToolCategory::Web => 6,
+            ChatToolCategory::Other => 7,
+        }
     }
 
     fn tool_enabled(&self, cat: ChatToolCategory) -> bool {
@@ -533,16 +539,11 @@ fn build_filter_chips(entries: &[FoldEntry], active: ChatFilterSet) -> Vec<ChatF
             }
             FoldEntryKind::ToolGroup { category, calls } => {
                 if calls.is_empty() {
-                    let mapped = map_tool_category(*category);
-                    if let Some(idx) = ChatToolCategory::ALL.iter().position(|&c| c == mapped) {
-                        cat_counts[idx] += 1;
-                    }
+                    cat_counts[ChatFilterSet::tool_index(map_tool_category(*category))] += 1;
                 } else {
                     for call in calls {
-                        let mapped = map_tool_category(call.category);
-                        if let Some(idx) = ChatToolCategory::ALL.iter().position(|&c| c == mapped) {
-                            cat_counts[idx] += 1;
-                        }
+                        cat_counts[ChatFilterSet::tool_index(map_tool_category(call.category))] +=
+                            1;
                     }
                 }
             }
@@ -1499,6 +1500,63 @@ impl AgentChatProvider {
         let _ = self.composer.ensure_caret_visible(max_cols, line_h, vp_h);
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "renders borrowed AgentChatModel with md_cache across initial and scroll-adjusted passes"
+    )]
+    fn render_chat_view(
+        &mut self,
+        projected: &ProjectedChat,
+        w: f32,
+        h: f32,
+        host: &str,
+        harness: &str,
+        placeholder: &str,
+        waiting_hint: Option<&str>,
+        retry_available: bool,
+        scroll_offset_px: f32,
+        composer_scroll_px: f32,
+        unread_below: usize,
+        show_jump_latest: bool,
+    ) -> glyph_ui::AgentChatOutput {
+        let model = AgentChatModel {
+            agent_name: &self.binding.agent_name,
+            host,
+            harness,
+            status_label: &self.status_label,
+            status_color: self.status_color,
+            waiting_hint,
+            connection_label: &projected.connection_label,
+            blocks: &projected.blocks,
+            filters: &projected.filters,
+            search_open: self.search_open,
+            search_query: self.search_input.as_str(),
+            search_cursor: self.search_input.cursor_chars(),
+            search_matches: projected.search_matches,
+            composer_text: self.composer.as_str(),
+            composer_cursor: self.composer.cursor_chars(),
+            composer_wrap_end_affinity: self.composer.wrap_end_affinity(),
+            composer_focused: self.composer_focused,
+            composer_placeholder: placeholder,
+            composer_error: self.composer_error.as_deref(),
+            composer_selection: self.composer.selection_range(),
+            composer_scroll_px,
+            composer_height_override: self.composer_height_override,
+            composer_enter_to_send: self.composer_enter_to_send,
+            selection: self.timeline_selection,
+            copied_hit: self.copied_hit.as_deref(),
+            unread_below,
+            show_jump_latest,
+            retry_available,
+            has_older_history: projected.has_older_history,
+            loading_older: projected.loading_older,
+            scroll_offset_px,
+            hovered_hit: self.hovered_hit.as_deref(),
+            font_px: self.font_px,
+        };
+        build_agent_chat_view_cached(&model, w, h, &self.theme, &mut self.md_cache)
+    }
+
     fn rebuild_if_dirty(&mut self) -> bool {
         let (cur_gen, cur_state, cur_loading) = self.source.meta_snapshot();
         if cur_gen != self.last_fold_gen
@@ -1516,7 +1574,7 @@ impl AgentChatProvider {
         let prev_block_count = self.last_block_count;
         let projected = self.project_fold();
         self.last_fold_gen = projected.fold_gen;
-        self.last_follow_state = projected.follow_state;
+        self.last_follow_state = projected.follow_state.clone();
         self.last_loading_older = projected.loading_older;
 
         let w = self.size.0.max(1.0);
@@ -1524,13 +1582,13 @@ impl AgentChatProvider {
         let prev_content_h = self.scroll.content_height();
         let painted_view_top = self.scroll.view_top_px();
         let waiting_hint = self.waiting.then_some(WAITING_PROMPT_HINT);
-        let host = self.binding.host.as_deref().unwrap_or("");
+        let host = self.binding.host.clone().unwrap_or_default();
         let harness = if !self.harness.is_empty() {
-            self.harness.as_str()
+            self.harness.clone()
         } else if !projected.fold_harness.is_empty() {
-            projected.fold_harness.as_str()
+            projected.fold_harness.clone()
         } else {
-            self.binding.harness.as_str()
+            self.binding.harness.clone()
         };
         let placeholder = if self.binding.agent_name.is_empty() {
             Cow::Borrowed("Send a message…")
@@ -1567,44 +1625,21 @@ impl AgentChatProvider {
         let retry_available = matches!(self.last_follow_state, TranscriptFollowState::Error(_))
             && self.can_retry_stream();
 
-        let mut out = {
-            let model = AgentChatModel {
-                agent_name: &self.binding.agent_name,
-                host,
-                harness,
-                status_label: &self.status_label,
-                status_color: self.status_color,
-                waiting_hint,
-                connection_label: &projected.connection_label,
-                blocks: &projected.blocks,
-                filters: &projected.filters,
-                search_open: self.search_open,
-                search_query: self.search_input.as_str(),
-                search_cursor: self.search_input.cursor_chars(),
-                search_matches: projected.search_matches,
-                composer_text: self.composer.as_str(),
-                composer_cursor: self.composer.cursor_chars(),
-                composer_wrap_end_affinity: self.composer.wrap_end_affinity(),
-                composer_focused: self.composer_focused,
-                composer_placeholder: placeholder.as_ref(),
-                composer_error: self.composer_error.as_deref(),
-                composer_selection: self.composer.selection_range(),
-                composer_scroll_px: self.composer.scroll_px(),
-                composer_height_override: self.composer_height_override,
-                composer_enter_to_send: self.composer_enter_to_send,
-                selection: self.timeline_selection,
-                copied_hit: self.copied_hit.as_deref(),
-                unread_below: initial_unread,
-                show_jump_latest: initial_show_jump,
-                retry_available,
-                has_older_history: projected.has_older_history,
-                loading_older: projected.loading_older,
-                scroll_offset_px: painted_view_top,
-                hovered_hit: self.hovered_hit.as_deref(),
-                font_px: self.font_px,
-            };
-            build_agent_chat_view_cached(&model, w, h, &self.theme, &mut self.md_cache)
-        };
+        let init_comp_scroll = self.composer.scroll_px();
+        let mut out = self.render_chat_view(
+            &projected,
+            w,
+            h,
+            &host,
+            &harness,
+            placeholder.as_ref(),
+            waiting_hint,
+            retry_available,
+            painted_view_top,
+            init_comp_scroll,
+            initial_unread,
+            initial_show_jump,
+        );
         #[cfg(test)]
         let effective_content_h = out.content_height.max(self.test_min_content_height);
         #[cfg(not(test))]
@@ -1670,42 +1705,20 @@ impl AgentChatProvider {
             || next_show_jump != initial_show_jump
             || self.unread_below != initial_unread
         {
-            let model = AgentChatModel {
-                agent_name: &self.binding.agent_name,
-                host,
-                harness,
-                status_label: &self.status_label,
-                status_color: self.status_color,
+            out = self.render_chat_view(
+                &projected,
+                w,
+                h,
+                &host,
+                &harness,
+                placeholder.as_ref(),
                 waiting_hint,
-                connection_label: &projected.connection_label,
-                blocks: &projected.blocks,
-                filters: &projected.filters,
-                search_open: self.search_open,
-                search_query: self.search_input.as_str(),
-                search_cursor: self.search_input.cursor_chars(),
-                search_matches: projected.search_matches,
-                composer_text: self.composer.as_str(),
-                composer_cursor: self.composer.cursor_chars(),
-                composer_wrap_end_affinity: self.composer.wrap_end_affinity(),
-                composer_focused: self.composer_focused,
-                composer_placeholder: placeholder.as_ref(),
-                composer_error: self.composer_error.as_deref(),
-                composer_selection: self.composer.selection_range(),
-                composer_scroll_px: next_comp_scroll,
-                composer_height_override: self.composer_height_override,
-                composer_enter_to_send: self.composer_enter_to_send,
-                selection: self.timeline_selection,
-                copied_hit: self.copied_hit.as_deref(),
-                unread_below: self.unread_below,
-                show_jump_latest: next_show_jump,
                 retry_available,
-                has_older_history: projected.has_older_history,
-                loading_older: projected.loading_older,
-                scroll_offset_px: adjusted_view_top,
-                hovered_hit: self.hovered_hit.as_deref(),
-                font_px: self.font_px,
-            };
-            out = build_agent_chat_view_cached(&model, w, h, &self.theme, &mut self.md_cache);
+                adjusted_view_top,
+                next_comp_scroll,
+                self.unread_below,
+                next_show_jump,
+            );
         }
 
         #[cfg(test)]

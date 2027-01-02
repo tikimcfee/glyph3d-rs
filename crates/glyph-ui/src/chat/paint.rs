@@ -1828,6 +1828,48 @@ impl<'a> ChatPainter<'a> {
 
     #[expect(
         clippy::too_many_arguments,
+        reason = "shared line-sequence helper for Heading, Paragraph, ListItem, and Quote markdown blocks"
+    )]
+    fn paint_selectable_styled_lines(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        origin: [f32; 2],
+        width: f32,
+        lines: &[StyledLine],
+        font_px: f32,
+        line_h: f32,
+        color: Color,
+        force_bold: bool,
+        sel_cursor: &mut usize,
+        selectable_lines: &[ChatSelectableLine],
+    ) {
+        let mut ly = origin[1];
+        for line in lines {
+            self.paint_selection_highlight(
+                canvas,
+                *sel_cursor,
+                selectable_lines,
+                ly,
+                Z_SELECTION_HIGHLIGHT,
+            );
+            *sel_cursor += 1;
+            self.paint_styled_line(
+                canvas,
+                [origin[0], ly],
+                line,
+                font_px,
+                line_h,
+                width,
+                color,
+                force_bold,
+                z::CONTENT,
+            );
+            ly += line_h;
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
         reason = "shared markdown item painter for Assistant, Human, Peer, and expanded Task/System cards"
     )]
     fn paint_markdown_items(
@@ -1878,29 +1920,18 @@ impl<'a> ChatPainter<'a> {
                     } else {
                         t.text_primary
                     };
-                    let mut ly = cy;
-                    for line in lines {
-                        self.paint_selection_highlight(
-                            canvas,
-                            *sel_cursor,
-                            selectable_lines,
-                            ly,
-                            Z_SELECTION_HIGHLIGHT,
-                        );
-                        *sel_cursor += 1;
-                        self.paint_styled_line(
-                            canvas,
-                            [tx, ly],
-                            line,
-                            *font_px,
-                            *line_h,
-                            tw,
-                            hcolor,
-                            true,
-                            z::CONTENT,
-                        );
-                        ly += *line_h;
-                    }
+                    self.paint_selectable_styled_lines(
+                        canvas,
+                        [tx, cy],
+                        tw,
+                        lines,
+                        *font_px,
+                        *line_h,
+                        hcolor,
+                        true,
+                        sel_cursor,
+                        selectable_lines,
+                    );
                     if *level <= 2 {
                         let _ = canvas.flat(
                             [tx, cy + ih - 3.0, (tw * 0.36).min(180.0), 1.0],
@@ -1916,29 +1947,18 @@ impl<'a> ChatPainter<'a> {
                     line_h,
                     ..
                 } => {
-                    let mut ly = cy;
-                    for line in lines {
-                        self.paint_selection_highlight(
-                            canvas,
-                            *sel_cursor,
-                            selectable_lines,
-                            ly,
-                            Z_SELECTION_HIGHLIGHT,
-                        );
-                        *sel_cursor += 1;
-                        self.paint_styled_line(
-                            canvas,
-                            [tx, ly],
-                            line,
-                            *font_px,
-                            *line_h,
-                            tw,
-                            body_color,
-                            false,
-                            z::CONTENT,
-                        );
-                        ly += *line_h;
-                    }
+                    self.paint_selectable_styled_lines(
+                        canvas,
+                        [tx, cy],
+                        tw,
+                        lines,
+                        *font_px,
+                        *line_h,
+                        body_color,
+                        false,
+                        sel_cursor,
+                        selectable_lines,
+                    );
                 }
                 MarkdownItem::CodeBlock {
                     fence_idx,
@@ -2065,29 +2085,18 @@ impl<'a> ChatPainter<'a> {
                         (marker_w - 2.0).max(4.0),
                         z::CONTENT,
                     );
-                    let mut ly = cy;
-                    for line in lines {
-                        self.paint_selection_highlight(
-                            canvas,
-                            *sel_cursor,
-                            selectable_lines,
-                            ly,
-                            Z_SELECTION_HIGHLIGHT,
-                        );
-                        *sel_cursor += 1;
-                        self.paint_styled_line(
-                            canvas,
-                            [body_x, ly],
-                            line,
-                            *font_px,
-                            *line_h,
-                            body_w,
-                            body_color,
-                            false,
-                            z::CONTENT,
-                        );
-                        ly += *line_h;
-                    }
+                    self.paint_selectable_styled_lines(
+                        canvas,
+                        [body_x, cy],
+                        body_w,
+                        lines,
+                        *font_px,
+                        *line_h,
+                        body_color,
+                        false,
+                        sel_cursor,
+                        selectable_lines,
+                    );
                 }
                 MarkdownItem::Quote {
                     lines,
@@ -2110,29 +2119,18 @@ impl<'a> ChatPainter<'a> {
                     );
                     let qx = tx + 10.0;
                     let qw = (tw - 14.0).max(0.0);
-                    let mut ly = qrect[1] + 1.0;
-                    for line in lines {
-                        self.paint_selection_highlight(
-                            canvas,
-                            *sel_cursor,
-                            selectable_lines,
-                            ly,
-                            Z_SELECTION_HIGHLIGHT,
-                        );
-                        *sel_cursor += 1;
-                        self.paint_styled_line(
-                            canvas,
-                            [qx, ly],
-                            line,
-                            *font_px,
-                            *line_h,
-                            qw,
-                            t.text_muted.mix_oklab(t.text_primary, 0.55),
-                            false,
-                            z::CONTENT,
-                        );
-                        ly += *line_h;
-                    }
+                    self.paint_selectable_styled_lines(
+                        canvas,
+                        [qx, qrect[1] + 1.0],
+                        qw,
+                        lines,
+                        *font_px,
+                        *line_h,
+                        t.text_muted.mix_oklab(t.text_primary, 0.55),
+                        false,
+                        sel_cursor,
+                        selectable_lines,
+                    );
                 }
                 MarkdownItem::Table { layout, height } => {
                     self.paint_table_item(
