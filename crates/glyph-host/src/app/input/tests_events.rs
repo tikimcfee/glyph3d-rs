@@ -1865,3 +1865,40 @@ fn macos_event_tap_keys_route_through_on_key_parts_with_remote_modifiers_and_cal
         "OS tap disable must record an accurate Stage notice saying capture ended"
     );
 }
+
+#[test]
+fn a_dropped_stream_gives_back_the_keyboard_and_the_pointer_for_its_reconnect_card() {
+    use crate::media::RemoteCursorShape;
+
+    let dir = private_dir("capture-dropped-stream");
+    let (mut app, out, desk, sid, host, host_data) = focused_streamed_desktop(&dir.0);
+    press_capture_toggle_chord(&mut app, out);
+    if let Some(HostProvider::RemoteMedia(m)) = app.providers.get(&sid) {
+        m.inject_cursor_shape_for_test(RemoteCursorShape {
+            hash: 0,
+            width: 0,
+            height: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba: Vec::new(),
+        });
+    }
+    let _ = app.drain_remote_stream_events();
+    assert!(app.is_relative_mouse_locked_on(out));
+
+    drop((host, host_data));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.is_open_desk_window(desk) {
+        assert!(std::time::Instant::now() < deadline, "the drop is noticed");
+        std::thread::yield_now();
+        let _ = app.drain_remote_stream_events();
+    }
+
+    assert!(app.wm.windows.contains_key(&desk), "its card stays open");
+    assert_eq!(app.input_capture, None);
+    assert!(!app.is_relative_mouse_locked_on(out));
+    assert_eq!(app.screens.test_pointer_locked.get(&out), Some(&false));
+    // Stage's own keys work again.
+    press_super_chord(&mut app, out, KeyCode::KeyK);
+    assert!(app.palette.is_open());
+}
