@@ -4,6 +4,7 @@
 //! smooth camera/strip interpolation, and multi-output `StageCompositor::render`.
 
 mod boot;
+mod capture;
 mod config;
 mod context;
 mod control;

@@ -59,6 +59,7 @@ impl StageApp {
                 .dock_for(output_id)
                 .is_some_and(crate::dock::DockController::is_pointer_active),
             window_dragging: self.drag.is_active(),
+            captured_surface: false,
         };
         for stage in route_motion(&view) {
             let consumed = match stage {
@@ -76,6 +77,7 @@ impl StageApp {
                     self.context_menu_motion(output_id, pt);
                     true
                 }
+                MotionStage::CapturedSurface => true,
                 MotionStage::ViewerCapture | MotionStage::ViewerHover => {
                     self.viewer_motion(output_id, pt)
                 }
@@ -624,6 +626,7 @@ impl StageApp {
             window_dragging: self.drag.is_active(),
             over_popup: self.over_popup(output_id, pt),
             has_screen: self.screens.get(output_id).is_some(),
+            captured_surface: false,
         }
     }
 
@@ -715,6 +718,7 @@ impl StageApp {
                 self.context_menu_button(output_id, pt, pressed, btn);
                 true
             }
+            ButtonStage::CapturedSurface => true,
             ButtonStage::ContextMenuOpen => {
                 let window = match self.context_spot(output_id, pt) {
                     Some(
@@ -1301,10 +1305,12 @@ impl StageApp {
             settings_here: self.settings_open_on(output_id),
             alt: self.modifiers.alt_key(),
             has_screen: self.screens.get(output_id).is_some(),
+            captured_surface: false,
         };
         for stage in route_wheel(&view) {
             let consumed = match stage {
                 WheelStage::Palette => self.palette_wheel(output_id, delta),
+                WheelStage::CapturedSurface => true,
                 WheelStage::Viewer => self.viewer_wheel(output_id, pt, delta),
                 WheelStage::Guide => self.guide_wheel(output_id, pt, delta),
                 WheelStage::Settings => self.settings_wheel(output_id, pt, delta),

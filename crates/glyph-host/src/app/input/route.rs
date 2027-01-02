@@ -53,6 +53,10 @@ pub(super) struct KeyView {
     pub(super) focus_moved_since_press: bool,
     /// The focused window got this key's press and not yet its release.
     pub(super) focused_has_press: bool,
+    /// Input capture is currently in effect on this output (derived, never stored).
+    pub(super) input_captured: bool,
+    /// This key matches the configured capture toggle / release chord (`ToggleInputCapture`).
+    pub(super) is_capture_toggle: bool,
 }
 
 /// Clipboard / line-editing chord intercepted when a Stage UI text field has focus.
@@ -209,6 +213,26 @@ pub(super) fn route_key_for_os(v: &KeyView, is_macos: bool) -> (KeyRoute, bool) 
     if !v.pressed && v.swallowed {
         return (KeyRoute::ReleaseSwallowed, false);
     }
+    // Input capture: every key goes straight to the captured stream except the one release chord.
+    // Runs above kill-arm, dock-drag, window-drag Escape and all other Stage keybinds.
+    if v.input_captured {
+        if v.pressed && v.is_capture_toggle {
+            if v.repeat {
+                return (KeyRoute::IgnoreCommandRepeat, dismiss_notice);
+            }
+            return (
+                KeyRoute::Keybind(HostKeyCommand::ToggleInputCapture),
+                dismiss_notice,
+            );
+        }
+        if v.pressed && v.repeat && v.focus_moved_since_press {
+            return (KeyRoute::IgnoreMovedRepeat, dismiss_notice);
+        }
+        if v.pressed && v.repeat && v.swallowed {
+            return (KeyRoute::IgnoreSwallowedRepeat, dismiss_notice);
+        }
+        return (KeyRoute::Focused, dismiss_notice);
+    }
     // The menu is modal and topmost: no key reaches a window, a chord or an arm under it.
     if v.pressed && v.context_menu_open && !v.palette_open {
         return (KeyRoute::ContextMenu, dismiss_notice);
@@ -333,6 +357,9 @@ pub(super) struct ButtonView {
     pub(super) over_popup: bool,
     /// The output still has a window.
     pub(super) has_screen: bool,
+    /// Capture is in effect and this button event targets the captured desktop stream (fullscreen,
+    /// relative-locked, inside the captured body, or releasing a button held on the stream).
+    pub(super) captured_surface: bool,
 }
 
 /// A receiver offered a mouse button event, in precedence order.
@@ -345,6 +372,9 @@ pub(super) enum ButtonStage {
     /// The open context menu is modal: a press runs a row or dismisses it; a release it
     /// captured ends there.
     ContextMenu,
+    /// Forward directly to the captured `desk://` stream (bypasses Stage pointer steals and
+    /// supports multiple buttons held simultaneously).
+    CapturedSurface,
     /// File Viewer ends its own drag or capture on release, if it has one.
     ViewerRelease,
     /// Guide ends its own drag or capture on release, if it has one.
@@ -397,6 +427,9 @@ pub(super) fn route_button(v: &ButtonView) -> Vec<ButtonStage> {
     }
     if v.spawn_modal_open {
         return vec![S::SpawnModal];
+    }
+    if v.captured_surface {
+        return vec![S::CapturedSurface];
     }
     let mut stages = Vec::new();
     if !v.pressed {
@@ -502,6 +535,8 @@ pub(super) struct MotionView {
     pub(super) orbiting_here: bool,
     pub(super) dock_pointer_active: bool,
     pub(super) window_dragging: bool,
+    /// Capture is in effect and this motion targets the captured desktop stream.
+    pub(super) captured_surface: bool,
 }
 
 /// A receiver offered a pointer move, in precedence order.
@@ -513,6 +548,8 @@ pub(super) enum MotionStage {
     SpawnModal,
     /// The context menu is open: the move selects the row under the pointer.
     ContextMenu,
+    /// Forward directly to the captured `desk://` stream (or suppress while relative-locked).
+    CapturedSurface,
     /// File Viewer's own drag or capture.
     ViewerCapture,
     /// Guide's own drag or capture.
@@ -545,6 +582,9 @@ pub(super) fn route_motion(v: &MotionView) -> Vec<MotionStage> {
     }
     if v.spawn_modal_open {
         return vec![S::SpawnModal];
+    }
+    if v.captured_surface {
+        return vec![S::CapturedSurface];
     }
     let mut stages = Vec::new();
     if v.viewer_here && v.viewer_captured {
@@ -596,6 +636,8 @@ pub(super) struct WheelView {
     pub(super) settings_here: bool,
     pub(super) alt: bool,
     pub(super) has_screen: bool,
+    /// Capture is in effect and this wheel event targets the captured desktop stream.
+    pub(super) captured_surface: bool,
 }
 
 /// A receiver offered a wheel event, in precedence order.
@@ -604,6 +646,8 @@ pub(super) enum WheelStage {
     /// The modal Command Palette consumes every wheel event while open (scrolling its list and
     /// blocking windows underneath).
     Palette,
+    /// Forward directly to the captured `desk://` stream (bypasses Dock scroll and Alt+zoom).
+    CapturedSurface,
     /// The File Viewer modal scrolls when the pointer is over it.
     Viewer,
     /// The guide window scrolls when the pointer is over it.
@@ -625,6 +669,9 @@ pub(super) fn route_wheel(v: &WheelView) -> Vec<WheelStage> {
     }
     if v.context_menu_open || v.spawn_modal_open {
         return Vec::new();
+    }
+    if v.captured_surface {
+        return vec![S::CapturedSurface];
     }
     let mut stages = Vec::new();
     if v.viewer_here {

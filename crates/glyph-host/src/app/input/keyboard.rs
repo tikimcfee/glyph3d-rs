@@ -258,6 +258,8 @@ impl StageApp {
             keybind,
             focus_moved_since_press: press_window.is_some_and(|w| focus != Some(w)),
             focused_has_press: press_window.is_some_and(|w| focus == Some(w)),
+            input_captured: false,
+            is_capture_toggle: false,
         }
     }
 

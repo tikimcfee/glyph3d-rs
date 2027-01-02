@@ -1132,3 +1132,108 @@ fn the_open_context_menu_is_modal_for_buttons_motion_and_wheel() {
     };
     assert!(route_wheel(&wheel).is_empty());
 }
+
+#[test]
+fn captured_key_routing_passes_everything_except_release_chord_above_escape_branches() {
+    use KeyRoute as R;
+
+    let release_chord = KeyView {
+        input_captured: true,
+        is_capture_toggle: true,
+        kill_armed: true,
+        dock_dragging: true,
+        window_dragging: true,
+        ..press(KeyCode::Escape)
+    };
+    assert_eq!(
+        route_key(&release_chord).0,
+        R::Keybind(HostKeyCommand::ToggleInputCapture),
+        "release chord must outrank CancelKillArm, CancelDockDrag, and CancelWindowDrag even when rebound to Escape"
+    );
+
+    let release_repeat = KeyView {
+        repeat: true,
+        ..release_chord.clone()
+    };
+    assert_eq!(
+        route_key(&release_repeat).0,
+        R::IgnoreCommandRepeat,
+        "holding the release chord must not repeat-toggle capture"
+    );
+
+    // Every other keybind, bare Escape, and modifier goes straight to the captured surface.
+    let captured_keybind = KeyView {
+        input_captured: true,
+        keybind: Some(HostKeyCommand::TogglePalette),
+        ..press(KeyCode::KeyK)
+    };
+    assert_eq!(route_key(&captured_keybind).0, R::Focused);
+
+    let captured_escape = KeyView {
+        input_captured: true,
+        kill_armed: true,
+        dock_dragging: true,
+        window_dragging: true,
+        ..press(KeyCode::Escape)
+    };
+    assert_eq!(route_key(&captured_escape).0, R::Focused);
+
+    // Swallowed entry chord (e.g. Mod+Enter auto-capture) still suppresses Enter repeats/release.
+    let entry_repeat = KeyView {
+        input_captured: true,
+        repeat: true,
+        swallowed: true,
+        ..press(KeyCode::Enter)
+    };
+    assert_eq!(route_key(&entry_repeat).0, R::IgnoreSwallowedRepeat);
+    let entry_release = KeyView {
+        input_captured: true,
+        swallowed: true,
+        ..release(KeyCode::Enter)
+    };
+    assert_eq!(route_key(&entry_release).0, R::ReleaseSwallowed);
+}
+
+#[test]
+fn captured_pointer_routing_bypasses_stage_orbit_drag_context_menu_dock_and_zoom() {
+    let btn = ButtonView {
+        pressed: true,
+        left: true,
+        right: true,
+        alt: true,
+        over_title_bar: true,
+        over_perf_hud: true,
+        over_template: true,
+        link_click_candidate: true,
+        has_screen: true,
+        captured_surface: true,
+        ..ButtonView::default()
+    };
+    assert_eq!(route_button(&btn), vec![ButtonStage::CapturedSurface]);
+
+    let motion = MotionView {
+        orbiting_here: true,
+        dock_pointer_active: true,
+        window_dragging: true,
+        captured_surface: true,
+        ..MotionView::default()
+    };
+    assert_eq!(route_motion(&motion), vec![MotionStage::CapturedSurface]);
+
+    let wheel = WheelView {
+        alt: true,
+        has_screen: true,
+        captured_surface: true,
+        ..WheelView::default()
+    };
+    assert_eq!(route_wheel(&wheel), vec![WheelStage::CapturedSurface]);
+
+    // When a modal opens, palette/context/spawn still win if set.
+    assert_eq!(
+        route_button(&ButtonView {
+            palette_open: true,
+            ..btn
+        }),
+        vec![ButtonStage::Palette]
+    );
+}
